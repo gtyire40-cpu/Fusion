@@ -1,5 +1,6 @@
 pub mod executor;
 pub mod job_types;
+pub mod limits;
 
 use std::{
     fs,
@@ -34,7 +35,45 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use uuid::Uuid;
 
-use crate::{executor::Executor, job_types::JobRegistry};
+use crate::{
+    executor::{ExecutionPolicy, Executor},
+    job_types::JobRegistry,
+    limits::LimitOptions,
+};
+
+/// Hidden first argument that turns the binary into the job launcher shim.
+pub const JOB_EXEC_SHIM_ARG: &str = "__fusion-job-exec";
+
+/// Must be called first in `main`, before any runtime starts. When the
+/// process was started as `<binary> __fusion-job-exec <cgroup.procs> <program>
+/// [args...]`, it joins the job cgroup and execs the program; otherwise it
+/// returns immediately. Joining before exec means no part of the job ever
+/// runs outside its limits.
+pub fn maybe_run_job_exec_shim() {
+    use std::os::unix::process::CommandExt;
+
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(std::ffi::OsStr::new(JOB_EXEC_SHIM_ARG)) {
+        return;
+    }
+    let (Some(procs_file), Some(program)) = (args.next(), args.next()) else {
+        eprintln!("fusion: invalid job launcher invocation");
+        std::process::exit(126);
+    };
+    if let Err(error) = fs::write(&procs_file, "0") {
+        eprintln!(
+            "fusion: could not place the job in its cgroup ({}): {error}",
+            Path::new(&procs_file).display()
+        );
+        std::process::exit(126);
+    }
+    let error = std::process::Command::new(&program).args(args).exec();
+    eprintln!(
+        "fusion: could not start {}: {error}",
+        Path::new(&program).display()
+    );
+    std::process::exit(127);
+}
 
 const PAIRING_PORT: u16 = 50051;
 const NODE_PORT: u16 = 50052;
@@ -68,6 +107,8 @@ pub enum WorkerCommand {
         /// Allow running as root (not recommended: jobs would run as root).
         #[arg(long)]
         allow_root: bool,
+        #[command(flatten)]
+        limits: LimitOptions,
     },
 }
 
@@ -81,6 +122,7 @@ struct JoinOptions {
     recover_node_id: Option<String>,
     approval_timeout_secs: u64,
     data_dir: PathBuf,
+    policy: ExecutionPolicy,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -103,6 +145,7 @@ pub async fn run(command: WorkerCommand) -> Result<()> {
             approval_timeout_secs,
             data_dir,
             allow_root,
+            limits,
         } => {
             if nix::unistd::geteuid().is_root() && !allow_root {
                 bail!(
@@ -114,6 +157,7 @@ pub async fn run(command: WorkerCommand) -> Result<()> {
                 Some(path) => path,
                 None => default_data_dir()?,
             };
+            let policy = limits::prepare(&limits, &data_dir)?;
             join(JoinOptions {
                 master_ip,
                 expected_fingerprint: fingerprint,
@@ -124,6 +168,7 @@ pub async fn run(command: WorkerCommand) -> Result<()> {
                 recover_node_id,
                 approval_timeout_secs,
                 data_dir,
+                policy,
             })
             .await
         }
@@ -291,6 +336,7 @@ async fn join(options: JoinOptions) -> Result<()> {
         node_name,
         data_dir: options.data_dir,
         registry,
+        policy: Arc::new(options.policy),
         probe: HardwareProbe::new(),
         pending_identity_save,
     };
@@ -330,6 +376,7 @@ struct Session {
     node_name: String,
     data_dir: PathBuf,
     registry: Arc<JobRegistry>,
+    policy: Arc<ExecutionPolicy>,
     probe: HardwareProbe,
     pending_identity_save: Option<WorkerIdentity>,
 }
@@ -384,6 +431,7 @@ impl Session {
             Arc::clone(&self.registry),
             event_tx,
             self.data_dir.join("jobs"),
+            Arc::clone(&self.policy),
         );
 
         let result = self

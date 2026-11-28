@@ -47,6 +47,12 @@ enum JobCommand {
         /// Times to retry if the Worker disconnects mid-run.
         #[arg(long, default_value_t = 0)]
         retries: u32,
+        /// Memory limit for the job (e.g. 512M, 2G). Default: the Worker budget.
+        #[arg(long, value_name = "SIZE")]
+        memory: Option<String>,
+        /// CPU limit for the job in cores (e.g. 1.5). Default: the Worker budget.
+        #[arg(long, value_name = "CPUS")]
+        cpus: Option<String>,
         /// Job type registered on the Worker (for example: echo, sleep).
         job_type: String,
         /// Arguments for the job type.
@@ -105,8 +111,14 @@ enum NodesCommand {
     },
 }
 
+fn main() -> Result<()> {
+    // Must run before the async runtime starts: it may exec a job program.
+    fusion_worker::maybe_run_job_exec_shim();
+    run()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
     match Cli::parse().command {
         Command::Master { command } => fusion_master::run(command).await,
         Command::Worker { command } => fusion_worker::run(command).await,
@@ -132,6 +144,8 @@ async fn run_job_command(command: JobCommand) -> Result<()> {
             node,
             timeout,
             retries,
+            memory,
+            cpus,
             job_type,
             args,
             data_dir,
@@ -143,6 +157,14 @@ async fn run_job_command(command: JobCommand) -> Result<()> {
                 args,
                 timeout_secs: timeout,
                 retries,
+                memory_max_bytes: memory
+                    .as_deref()
+                    .map(fusion_resources::parse_size)
+                    .transpose()?,
+                cpu_millicores: cpus
+                    .as_deref()
+                    .map(fusion_resources::parse_cpus)
+                    .transpose()?,
             },
         )
         .map(drop),

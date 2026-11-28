@@ -446,6 +446,7 @@ dependencies = [
  "anyhow",
  "clap",
  "fusion-master",
+ "fusion-resources",
  "fusion-worker",
  "serde_json",
  "tempfile",
@@ -471,6 +472,7 @@ dependencies = [
  "fusion-discovery",
  "fusion-network",
  "fusion-proto",
+ "fusion-resources",
  "rcgen",
  "rusqlite",
  "serde",
@@ -512,6 +514,11 @@ dependencies = [
 [[package]]
 name = "fusion-resources"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "nix",
+ "tempfile",
+]
 
 [[package]]
 name = "fusion-scheduler"
@@ -526,6 +533,7 @@ dependencies = [
  "fusion-discovery",
  "fusion-network",
  "fusion-proto",
+ "fusion-resources",
  "nix",
  "rcgen",
  "serde",

@@ -18,9 +18,11 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use fusion_proto::v1::{
-    JobCancel, JobFailureKind, JobSubmit, MasterJobCommand, OutputStream, WorkerJobEvent,
-    job_service_server::JobService, master_job_command::Command, worker_job_event::Event,
+    JobCancel, JobFailureKind, JobLimits, JobSubmit, MasterJobCommand, OutputStream,
+    WorkerJobEvent, job_service_server::JobService, master_job_command::Command,
+    worker_job_event::Event,
 };
+use fusion_resources::{format_bytes, format_cpus};
 use rusqlite::{Connection, OptionalExtension, params};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -34,8 +36,9 @@ const MAX_PROGRESS_CHUNK: usize = 64 * 1024;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 3600;
 
 const ACTIVE_STATES: &str = "('dispatched', 'running')";
-const TERMINAL_STATES: [&str; 6] = [
+const TERMINAL_STATES: [&str; 7] = [
     "completed",
+    "oom_killed",
     "failed",
     "cancelled",
     "timed_out",
@@ -74,6 +77,24 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
          );
          CREATE INDEX IF NOT EXISTS job_logs_by_job ON job_logs (job_id, seq);",
     )?;
+    // Phase 3b: requested and effective resource limits.
+    let mut statement = connection.prepare("PRAGMA table_info(jobs)")?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    for column in [
+        "memory_max_bytes",
+        "cpu_millicores",
+        "eff_memory_max_bytes",
+        "eff_cpu_millicores",
+        "eff_pids_max",
+        "limits_enforced",
+    ] {
+        if !columns.iter().any(|existing| existing == column) {
+            connection.execute(&format!("ALTER TABLE jobs ADD COLUMN {column} INTEGER"), [])?;
+        }
+    }
     Ok(())
 }
 
@@ -85,6 +106,8 @@ pub struct SubmitOptions {
     pub args: Vec<String>,
     pub timeout_secs: u64,
     pub retries: u32,
+    pub memory_max_bytes: Option<u64>,
+    pub cpu_millicores: Option<u32>,
 }
 
 pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
@@ -101,8 +124,9 @@ pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
     let (node_id, node_name) = resolve_node(&connection, &options.node)?;
     let job_id = uuid::Uuid::new_v4().to_string();
     connection.execute(
-        "INSERT INTO jobs (job_id, node_id, job_type, args_json, timeout_secs, state, max_attempts, created_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7)",
+        "INSERT INTO jobs (job_id, node_id, job_type, args_json, timeout_secs, state, max_attempts,
+                           created_ms, memory_max_bytes, cpu_millicores)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7, ?8, ?9)",
         params![
             job_id,
             node_id,
@@ -111,6 +135,12 @@ pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
             i64::try_from(options.timeout_secs).context("--timeout is too large")?,
             i64::from(options.retries) + 1,
             now_unix_ms()?,
+            options
+                .memory_max_bytes
+                .map(i64::try_from)
+                .transpose()
+                .context("--memory is too large")?,
+            options.cpu_millicores,
         ],
     )?;
     println!("Job {job_id} queued on {node_name}.");
@@ -206,6 +236,56 @@ pub fn show_job(data_dir: &Path, job: &str) -> Result<()> {
         println!("Duration: {:.2} s", (finished - started) as f64 / 1000.0);
     }
     println!("Output stored: {} bytes", row.14);
+    print_job_limits(&connection, &job_id)?;
+    Ok(())
+}
+
+fn print_job_limits(connection: &Connection, job_id: &str) -> Result<()> {
+    type LimitRow = (
+        Option<i64>,
+        Option<u32>,
+        Option<i64>,
+        Option<u32>,
+        Option<i64>,
+        Option<bool>,
+    );
+    let (memory, cpu, eff_memory, eff_cpu, eff_pids, enforced): LimitRow = connection.query_row(
+        "SELECT memory_max_bytes, cpu_millicores, eff_memory_max_bytes, eff_cpu_millicores,
+                eff_pids_max, limits_enforced
+         FROM jobs WHERE job_id = ?1",
+        [job_id],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        },
+    )?;
+    let bytes = |value: Option<i64>| {
+        value
+            .and_then(|value| u64::try_from(value).ok())
+            .map_or_else(|| "Worker default".to_owned(), format_bytes)
+    };
+    let cpus = |value: Option<u32>| value.map_or_else(|| "Worker default".to_owned(), format_cpus);
+    println!(
+        "Requested limits: memory {}, CPU {}",
+        bytes(memory),
+        cpus(cpu)
+    );
+    match enforced {
+        None => println!("Applied limits: (job has not started)"),
+        Some(false) => println!("Applied limits: NONE (Worker runs without cgroups v2)"),
+        Some(true) => println!(
+            "Applied limits: memory {}, CPU {}, processes {}",
+            bytes(eff_memory).replace("Worker default", "not limited"),
+            cpus(eff_cpu).replace("Worker default", "not limited"),
+            eff_pids.map_or_else(|| "not limited".to_owned(), |pids| pids.to_string()),
+        ),
+    }
     Ok(())
 }
 
@@ -479,8 +559,8 @@ fn collect_commands(
 ) -> Result<Vec<MasterJobCommand>> {
     let mut commands = Vec::new();
     let mut queued = connection.prepare_cached(
-        "SELECT job_id, job_type, args_json, timeout_secs FROM jobs
-         WHERE node_id = ?1 AND state = 'queued' AND cancel_requested = 0
+        "SELECT job_id, job_type, args_json, timeout_secs, memory_max_bytes, cpu_millicores
+         FROM jobs WHERE node_id = ?1 AND state = 'queued' AND cancel_requested = 0
          ORDER BY created_ms LIMIT 16",
     )?;
     let jobs = queued
@@ -490,10 +570,12 @@ fn collect_commands(
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, i64>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+                row.get::<_, Option<u32>>(5)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (job_id, job_type, args_json, timeout_secs) in jobs {
+    for (job_id, job_type, args_json, timeout_secs, memory, cpu) in jobs {
         let changed = connection.execute(
             "UPDATE jobs SET state = 'dispatched', dispatch_session = ?2, attempts = attempts + 1,
                     cancel_sent = 0
@@ -509,7 +591,11 @@ fn collect_commands(
                 job_type,
                 args: serde_json::from_str(&args_json).context("stored job arguments")?,
                 timeout_secs: u64::try_from(timeout_secs).unwrap_or(DEFAULT_TIMEOUT_SECS),
-                limits: None,
+                limits: Some(JobLimits {
+                    cpu_millicores: cpu,
+                    memory_max_bytes: memory.and_then(|value| u64::try_from(value).ok()),
+                    pids_max: None,
+                }),
             })),
         });
     }
@@ -580,10 +666,22 @@ fn record_event(
         Event::Accept(accept) => {
             finish("rejected", None, &truncate(&accept.reason, 1024))?;
         }
-        Event::Start(_) => {
+        Event::Start(start) => {
+            let limits = start.effective_limits.unwrap_or_default();
             connection.execute(
-                "UPDATE jobs SET state = 'running', started_ms = ?2 WHERE job_id = ?1",
-                params![job_id, now],
+                "UPDATE jobs SET state = 'running', started_ms = ?2, limits_enforced = ?3,
+                        eff_memory_max_bytes = ?4, eff_cpu_millicores = ?5, eff_pids_max = ?6
+                 WHERE job_id = ?1",
+                params![
+                    job_id,
+                    now,
+                    start.limits_enforced,
+                    limits
+                        .memory_max_bytes
+                        .and_then(|value| i64::try_from(value).ok()),
+                    limits.cpu_millicores,
+                    limits.pids_max.and_then(|value| i64::try_from(value).ok()),
+                ],
             )?;
         }
         Event::Progress(progress) => {
@@ -627,6 +725,7 @@ fn record_event(
             let state = match JobFailureKind::try_from(failed.kind) {
                 Ok(JobFailureKind::Timeout) => "timed_out",
                 Ok(JobFailureKind::Cancelled) => "cancelled",
+                Ok(JobFailureKind::MemoryLimit) => "oom_killed",
                 _ => "failed",
             };
             finish(state, failed.exit_code, &truncate(&failed.message, 1024))?;
@@ -747,6 +846,8 @@ mod tests {
                 args: vec!["hi".to_owned()],
                 timeout_secs: 60,
                 retries,
+                memory_max_bytes: None,
+                cpu_millicores: None,
             },
         )
     }
@@ -791,6 +892,7 @@ mod tests {
             event(Event::Start(JobStart {
                 job_id: job_id.clone(),
                 started_unix_ms: 1,
+                ..JobStart::default()
             })),
         )?;
         record_event(

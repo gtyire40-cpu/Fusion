@@ -1,1 +1,618 @@
 //! Resource management and cgroups v2 integration.
+//!
+//! Layout created inside the Worker's own (delegated) cgroup:
+//!
+//! ```text
+//! <worker cgroup>/            no processes; enables cpu, memory, pids below
+//! ├── supervisor/             the Worker process itself
+//! └── jobs/                   Worker budget: total limits for all jobs
+//!     └── <job-id>/           per-job limits; the job's whole process tree
+//! ```
+//!
+//! cgroups v2 forbids processes in a cgroup that distributes controllers to
+//! its children ("no internal processes"), which is why the Worker moves
+//! itself into `supervisor/` first. That move is only safe when the Worker is
+//! alone in its cgroup, as it is under `systemd-run --user --scope` or a
+//! systemd service with `Delegate=yes`.
+
+use std::{
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, bail};
+use nix::{
+    sys::signal::{Signal, kill},
+    unistd::Pid,
+};
+
+pub const DEFAULT_CGROUP_ROOT: &str = "/sys/fs/cgroup";
+const CPU_PERIOD_US: u64 = 100_000;
+pub const DEFAULT_PIDS_MAX: u64 = 1024;
+
+/// Limits applied to one job (or to the whole Worker budget).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Limits {
+    pub memory_max_bytes: Option<u64>,
+    /// Thousandths of a CPU core (1500 = 1.5 cores).
+    pub cpu_millicores: Option<u32>,
+    pub pids_max: Option<u64>,
+}
+
+/// What the owner of a Worker allows jobs to use in total.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Budget {
+    pub memory_max_bytes: u64,
+    pub cpu_millicores: u32,
+    pub pids_max: u64,
+}
+
+impl Budget {
+    /// Default budget: half of the RAM and all logical CPUs but one.
+    pub fn detect_default() -> Result<Self> {
+        let meminfo = fs::read_to_string("/proc/meminfo").context("reading /proc/meminfo")?;
+        let total = parse_meminfo_total(&meminfo).context("MemTotal missing in /proc/meminfo")?;
+        let cpus = std::thread::available_parallelism()
+            .map(|count| count.get() as u32)
+            .unwrap_or(1);
+        Ok(Self {
+            memory_max_bytes: total / 2,
+            cpu_millicores: cpus.saturating_sub(1).max(1) * 1000,
+            pids_max: DEFAULT_PIDS_MAX,
+        })
+    }
+
+    /// Combines a job's requested limits with the budget. A request above the
+    /// budget is refused rather than silently reduced.
+    pub fn effective(&self, requested: Limits) -> Result<Limits> {
+        if let Some(memory) = requested.memory_max_bytes {
+            if memory == 0 {
+                bail!("memory limit must be greater than zero");
+            }
+            if memory > self.memory_max_bytes {
+                bail!(
+                    "job asks for {} of memory; this Worker allows at most {}",
+                    format_bytes(memory),
+                    format_bytes(self.memory_max_bytes)
+                );
+            }
+        }
+        if let Some(cpu) = requested.cpu_millicores {
+            if cpu == 0 {
+                bail!("CPU limit must be greater than zero");
+            }
+            if cpu > self.cpu_millicores {
+                bail!(
+                    "job asks for {} CPUs; this Worker allows at most {}",
+                    format_cpus(cpu),
+                    format_cpus(self.cpu_millicores)
+                );
+            }
+        }
+        Ok(Limits {
+            memory_max_bytes: Some(requested.memory_max_bytes.unwrap_or(self.memory_max_bytes)),
+            cpu_millicores: Some(requested.cpu_millicores.unwrap_or(self.cpu_millicores)),
+            pids_max: Some(
+                requested
+                    .pids_max
+                    .unwrap_or(self.pids_max)
+                    .min(self.pids_max),
+            ),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Controllers {
+    pub cpu: bool,
+    pub memory: bool,
+    pub pids: bool,
+}
+
+/// A prepared, delegated cgroup tree where jobs can be placed.
+#[derive(Clone, Debug)]
+pub struct CgroupManager {
+    jobs_dir: PathBuf,
+    controllers: Controllers,
+}
+
+impl CgroupManager {
+    /// Prepares the layout described in the module documentation.
+    ///
+    /// `cgroup_root` is the cgroup2 mount (normally `/sys/fs/cgroup`),
+    /// `proc_self_cgroup` the contents of `/proc/self/cgroup`.
+    pub fn prepare(cgroup_root: &Path, proc_self_cgroup: &str, self_pid: u32) -> Result<Self> {
+        if !cgroup_root.join("cgroup.controllers").is_file() {
+            bail!(
+                "cgroups v2 is not mounted in unified mode at {}",
+                cgroup_root.display()
+            );
+        }
+        let relative = proc_self_cgroup
+            .lines()
+            .find_map(|line| line.strip_prefix("0::"))
+            .context("this process has no cgroups v2 membership")?
+            .trim()
+            .trim_start_matches('/');
+        let own = cgroup_root.join(relative);
+        if relative.is_empty() {
+            bail!("the Worker runs in the root cgroup; start it inside a delegated scope");
+        }
+
+        let others: Vec<u32> = read_pids(&own.join("cgroup.procs"))?
+            .into_iter()
+            .filter(|pid| *pid != self_pid)
+            .collect();
+        if !others.is_empty() {
+            bail!(
+                "the Worker's cgroup {} also contains other processes ({} more); \
+                 start the Worker in its own scope, e.g. \
+                 `systemd-run --user --scope -p Delegate=yes fusion worker join ...`",
+                own.display(),
+                others.len()
+            );
+        }
+
+        let available = read_controllers(&own.join("cgroup.controllers"))?;
+        if !available.memory {
+            bail!(
+                "the memory controller is not delegated to {} (available: {})",
+                own.display(),
+                fs::read_to_string(own.join("cgroup.controllers"))
+                    .unwrap_or_default()
+                    .trim()
+            );
+        }
+
+        let supervisor = own.join("supervisor");
+        create_dir(&supervisor)?;
+        write(&supervisor.join("cgroup.procs"), &self_pid.to_string())
+            .context("moving the Worker into its supervisor cgroup (is the cgroup delegated?)")?;
+
+        let enabled = enable_controllers(&own, available)?;
+        let jobs_dir = own.join("jobs");
+        create_dir(&jobs_dir)?;
+        let enabled = enable_controllers(&jobs_dir, enabled)?;
+        if !enabled.memory {
+            bail!("could not enable the memory controller for jobs");
+        }
+        Ok(Self {
+            jobs_dir,
+            controllers: enabled,
+        })
+    }
+
+    pub fn controllers(&self) -> Controllers {
+        self.controllers
+    }
+
+    pub fn jobs_dir(&self) -> &Path {
+        &self.jobs_dir
+    }
+
+    /// Applies the Worker budget to the parent of all job cgroups, so that
+    /// concurrent jobs together can never exceed it.
+    pub fn apply_budget(&self, budget: &Budget) -> Result<()> {
+        apply_limits(
+            &self.jobs_dir,
+            self.controllers,
+            &Limits {
+                memory_max_bytes: Some(budget.memory_max_bytes),
+                cpu_millicores: Some(budget.cpu_millicores),
+                pids_max: Some(budget.pids_max),
+            },
+        )
+    }
+
+    pub fn create_job(&self, job_id: &str, limits: &Limits) -> Result<JobCgroup> {
+        if job_id.is_empty() || job_id.contains('/') || job_id.starts_with('.') {
+            bail!("invalid job cgroup name");
+        }
+        let path = self.jobs_dir.join(job_id);
+        create_dir(&path)?;
+        let cgroup = JobCgroup { path };
+        apply_limits(&cgroup.path, self.controllers, limits)?;
+        // An out-of-memory kill takes the whole job down, not a random child.
+        let _ = write(&cgroup.path.join("memory.oom.group"), "1");
+        Ok(cgroup)
+    }
+
+    /// Kills and removes job cgroups left behind by an earlier Worker run in
+    /// another cgroup (for example after the Worker was killed with SIGKILL).
+    pub fn cleanup_stale_jobs_dir(previous_jobs_dir: &Path, current: Option<&Path>) -> usize {
+        if current == Some(previous_jobs_dir) || !previous_jobs_dir.is_dir() {
+            return 0;
+        }
+        let mut cleaned = 0;
+        if let Ok(entries) = fs::read_dir(previous_jobs_dir) {
+            for entry in entries.flatten() {
+                if entry.path().is_dir() {
+                    let job = JobCgroup { path: entry.path() };
+                    job.kill_all();
+                    if job.remove(Duration::from_secs(2)).is_ok() {
+                        cleaned += 1;
+                    }
+                }
+            }
+        }
+        cleaned
+    }
+}
+
+/// The cgroup of one running job.
+#[derive(Debug)]
+pub struct JobCgroup {
+    path: PathBuf,
+}
+
+impl JobCgroup {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// File a process writes `0` to in order to join this cgroup.
+    pub fn procs_file(&self) -> PathBuf {
+        self.path.join("cgroup.procs")
+    }
+
+    /// Kills every process in the cgroup, including ones that left the
+    /// job's process group (setsid, double fork).
+    pub fn kill_all(&self) {
+        if write(&self.path.join("cgroup.kill"), "1").is_ok() {
+            return;
+        }
+        // Kernels before 5.14 have no cgroup.kill.
+        for _ in 0..10 {
+            let pids = read_pids(&self.procs_file()).unwrap_or_default();
+            if pids.is_empty() {
+                return;
+            }
+            for pid in pids {
+                if let Ok(pid) = i32::try_from(pid) {
+                    let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Whether the kernel killed a process of this job for exceeding
+    /// `memory.max`.
+    pub fn oom_killed(&self) -> bool {
+        fs::read_to_string(self.path.join("memory.events"))
+            .ok()
+            .and_then(|events| {
+                events.lines().find_map(|line| {
+                    line.strip_prefix("oom_kill ")
+                        .and_then(|count| count.trim().parse::<u64>().ok())
+                })
+            })
+            .is_some_and(|count| count > 0)
+    }
+
+    /// Peak memory use, when the kernel reports it (Linux 5.19+).
+    pub fn memory_peak(&self) -> Option<u64> {
+        fs::read_to_string(self.path.join("memory.peak"))
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+    }
+
+    /// Waits for the cgroup to become empty and removes it.
+    pub fn remove(&self, wait: Duration) -> Result<()> {
+        let deadline = Instant::now() + wait;
+        loop {
+            match fs::remove_dir(&self.path) {
+                Ok(()) => return Ok(()),
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(error) if Instant::now() >= deadline => {
+                    return Err(error)
+                        .with_context(|| format!("removing cgroup {}", self.path.display()));
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+}
+
+fn apply_limits(path: &Path, controllers: Controllers, limits: &Limits) -> Result<()> {
+    if let Some(memory) = limits.memory_max_bytes {
+        write(&path.join("memory.max"), &memory.to_string())?;
+        // Without this, a job over its limit is swapped out instead of
+        // stopped, and still degrades the machine.
+        let _ = write(&path.join("memory.swap.max"), "0");
+    }
+    if controllers.cpu {
+        if let Some(cpu) = limits.cpu_millicores {
+            let quota = u64::from(cpu) * CPU_PERIOD_US / 1000;
+            write(&path.join("cpu.max"), &format!("{quota} {CPU_PERIOD_US}"))?;
+        }
+    }
+    if controllers.pids {
+        if let Some(pids) = limits.pids_max {
+            write(&path.join("pids.max"), &pids.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn enable_controllers(path: &Path, wanted: Controllers) -> Result<Controllers> {
+    let subtree = path.join("cgroup.subtree_control");
+    let mut enabled = Controllers::default();
+    for (name, want, flag) in [
+        ("memory", wanted.memory, &mut enabled.memory),
+        ("pids", wanted.pids, &mut enabled.pids),
+        ("cpu", wanted.cpu, &mut enabled.cpu),
+    ] {
+        if want && write(&subtree, &format!("+{name}")).is_ok() {
+            *flag = true;
+        }
+    }
+    Ok(enabled)
+}
+
+fn read_controllers(path: &Path) -> Result<Controllers> {
+    let contents =
+        fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let has = |name: &str| contents.split_whitespace().any(|item| item == name);
+    Ok(Controllers {
+        cpu: has("cpu"),
+        memory: has("memory"),
+        pids: has("pids"),
+    })
+}
+
+fn read_pids(path: &Path) -> Result<Vec<u32>> {
+    match fs::read_to_string(path) {
+        Ok(contents) => Ok(contents
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .collect()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+fn create_dir(path: &Path) -> Result<()> {
+    match fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("creating cgroup {}", path.display())),
+    }
+}
+
+fn write(path: &Path, value: &str) -> Result<()> {
+    fs::write(path, value).with_context(|| format!("writing {value:?} to {}", path.display()))
+}
+
+fn parse_meminfo_total(meminfo: &str) -> Option<u64> {
+    meminfo.lines().find_map(|line| {
+        let rest = line.strip_prefix("MemTotal:")?;
+        let kib: u64 = rest.trim().trim_end_matches("kB").trim().parse().ok()?;
+        Some(kib * 1024)
+    })
+}
+
+/// Parses sizes like `512M`, `1.5G`, `2GiB` or a plain number of bytes.
+pub fn parse_size(input: &str) -> Result<u64> {
+    let text = input.trim();
+    let split = text
+        .find(|character: char| character.is_ascii_alphabetic())
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let number: f64 = number
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid size {input:?}"))?;
+    let multiplier: f64 = match unit.trim().to_ascii_uppercase().as_str() {
+        "" | "B" => 1.0,
+        "K" | "KB" | "KIB" => 1024.0,
+        "M" | "MB" | "MIB" => 1024.0 * 1024.0,
+        "G" | "GB" | "GIB" => 1024.0 * 1024.0 * 1024.0,
+        "T" | "TB" | "TIB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        other => bail!("unknown size unit {other:?} in {input:?} (use K, M, G or T)"),
+    };
+    let bytes = number * multiplier;
+    if !bytes.is_finite() || bytes < 1.0 || bytes > u64::MAX as f64 {
+        bail!("size {input:?} is out of range");
+    }
+    Ok(bytes as u64)
+}
+
+/// Parses a CPU amount like `1.5` into millicores.
+pub fn parse_cpus(input: &str) -> Result<u32> {
+    let cpus: f64 = input
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid CPU amount {input:?}"))?;
+    if !cpus.is_finite() || !(0.01..=4096.0).contains(&cpus) {
+        bail!("CPU amount must be between 0.01 and 4096");
+    }
+    Ok((cpus * 1000.0).round() as u32)
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
+pub fn format_cpus(millicores: u32) -> String {
+    format!("{:.2}", f64::from(millicores) / 1000.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Builds a fake cgroup2 tree: regular files stand in for kernel files.
+    fn fake_tree(controllers: &str, procs: &str) -> (tempfile::TempDir, PathBuf) {
+        let root = tempfile::tempdir().expect("tempdir");
+        fs::write(root.path().join("cgroup.controllers"), "cpu memory pids io").expect("write");
+        let own = root.path().join("user.slice/run-u7.scope");
+        fs::create_dir_all(&own).expect("mkdir");
+        fs::write(own.join("cgroup.controllers"), controllers).expect("write");
+        fs::write(own.join("cgroup.procs"), procs).expect("write");
+        (root, own)
+    }
+
+    const SELF_CGROUP: &str = "0::/user.slice/run-u7.scope\n";
+
+    #[test]
+    fn prepares_supervisor_and_jobs_and_applies_limits() -> Result<()> {
+        let (root, own) = fake_tree("cpu memory pids\n", "42\n");
+        let manager = CgroupManager::prepare(root.path(), SELF_CGROUP, 42)?;
+        assert_eq!(
+            fs::read_to_string(own.join("supervisor/cgroup.procs"))?,
+            "42"
+        );
+        assert_eq!(
+            manager.controllers(),
+            Controllers {
+                cpu: true,
+                memory: true,
+                pids: true
+            }
+        );
+        manager.apply_budget(&Budget {
+            memory_max_bytes: 4 << 30,
+            cpu_millicores: 3000,
+            pids_max: 512,
+        })?;
+        assert_eq!(
+            fs::read_to_string(own.join("jobs/memory.max"))?,
+            (4u64 << 30).to_string()
+        );
+        assert_eq!(
+            fs::read_to_string(own.join("jobs/cpu.max"))?,
+            "300000 100000"
+        );
+        assert_eq!(fs::read_to_string(own.join("jobs/memory.swap.max"))?, "0");
+
+        let job = manager.create_job(
+            "job-1",
+            &Limits {
+                memory_max_bytes: Some(1 << 20),
+                cpu_millicores: Some(500),
+                pids_max: Some(64),
+            },
+        )?;
+        assert_eq!(
+            fs::read_to_string(job.path().join("cpu.max"))?,
+            "50000 100000"
+        );
+        assert_eq!(fs::read_to_string(job.path().join("pids.max"))?, "64");
+        assert_eq!(
+            fs::read_to_string(job.path().join("memory.oom.group"))?,
+            "1"
+        );
+        assert!(manager.create_job("../escape", &Limits::default()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_to_share_a_cgroup_with_other_processes() {
+        let (root, own) = fake_tree("cpu memory pids", "42\n1000\n");
+        let error = CgroupManager::prepare(root.path(), SELF_CGROUP, 42)
+            .expect_err("a shared cgroup must be refused")
+            .to_string();
+        assert!(error.contains("systemd-run"), "{error}");
+        assert!(!own.join("supervisor").exists(), "nothing may be moved");
+    }
+
+    #[test]
+    fn memory_controller_is_required_and_cpu_is_optional() -> Result<()> {
+        let (root, _) = fake_tree("pids", "42");
+        assert!(CgroupManager::prepare(root.path(), SELF_CGROUP, 42).is_err());
+        let (root, own) = fake_tree("memory pids", "42");
+        let manager = CgroupManager::prepare(root.path(), SELF_CGROUP, 42)?;
+        assert!(!manager.controllers().cpu);
+        manager.create_job(
+            "j",
+            &Limits {
+                cpu_millicores: Some(500),
+                ..Limits::default()
+            },
+        )?;
+        assert!(!own.join("jobs/j/cpu.max").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn non_unified_hierarchy_is_reported() {
+        let root = tempfile::tempdir().expect("tempdir");
+        assert!(CgroupManager::prepare(root.path(), SELF_CGROUP, 1).is_err());
+    }
+
+    #[test]
+    fn oom_kill_is_detected_from_memory_events() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let job = JobCgroup {
+            path: dir.path().to_path_buf(),
+        };
+        fs::write(
+            dir.path().join("memory.events"),
+            "low 0\nhigh 0\nmax 3\noom 1\noom_kill 0\n",
+        )?;
+        assert!(!job.oom_killed());
+        fs::write(
+            dir.path().join("memory.events"),
+            "max 9\noom 1\noom_kill 1\n",
+        )?;
+        assert!(job.oom_killed());
+        Ok(())
+    }
+
+    #[test]
+    fn budget_defaults_fill_in_and_excess_is_refused() -> Result<()> {
+        let budget = Budget {
+            memory_max_bytes: 2 << 30,
+            cpu_millicores: 2000,
+            pids_max: 100,
+        };
+        let effective = budget.effective(Limits::default())?;
+        assert_eq!(effective.memory_max_bytes, Some(2 << 30));
+        assert_eq!(effective.cpu_millicores, Some(2000));
+        assert_eq!(effective.pids_max, Some(100));
+        let error = budget
+            .effective(Limits {
+                memory_max_bytes: Some(3 << 30),
+                ..Limits::default()
+            })
+            .expect_err("over budget")
+            .to_string();
+        assert!(error.contains("at most 2.0 GiB"), "{error}");
+        assert!(
+            budget
+                .effective(Limits {
+                    cpu_millicores: Some(2500),
+                    ..Limits::default()
+                })
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sizes_and_cpus_parse() -> Result<()> {
+        assert_eq!(parse_size("512M")?, 512 << 20);
+        assert_eq!(parse_size("1.5G")?, 3 << 29);
+        assert_eq!(parse_size("2GiB")?, 2 << 30);
+        assert_eq!(parse_size("4096")?, 4096);
+        assert!(parse_size("12X").is_err());
+        assert!(parse_size("0").is_err());
+        assert_eq!(parse_cpus("1.5")?, 1500);
+        assert!(parse_cpus("0").is_err());
+        assert_eq!(
+            parse_meminfo_total("MemTotal:       16314828 kB\n"),
+            Some(16314828 * 1024)
+        );
+        Ok(())
+    }
+}

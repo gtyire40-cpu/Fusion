@@ -1,4 +1,5 @@
 fn main() {
+    fusion_worker::maybe_run_job_exec_shim();
     if let Err(error) = run() {
         eprintln!("fusion-worker: {error:#}");
         std::process::exit(1);

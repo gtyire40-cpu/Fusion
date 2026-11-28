@@ -1,8 +1,9 @@
 //! Runs authorised jobs as child processes and reports their lifecycle.
 //!
-//! Each job runs in its own process group so that cancellation, timeouts and
-//! losing the Master terminate the whole process tree, not only the direct
-//! child. Resource limits (cgroups v2) are added on top of this in Phase 3b.
+//! Each job runs in its own process group and, when cgroups v2 is available,
+//! in its own cgroup with CPU, memory and process limits. Cancellation,
+//! timeouts and losing the Master terminate the whole process tree; the
+//! cgroup also catches processes that left the process group.
 
 use std::{
     collections::HashMap,
@@ -14,10 +15,11 @@ use std::{
 };
 
 use fusion_proto::v1::{
-    JobAccept, JobCancel, JobComplete, JobFailed, JobFailureKind, JobProgress, JobStart, JobSubmit,
-    MasterJobCommand, OutputStream, WorkerJobEvent, master_job_command::Command,
+    JobAccept, JobCancel, JobComplete, JobFailed, JobFailureKind, JobLimits, JobProgress, JobStart,
+    JobSubmit, MasterJobCommand, OutputStream, WorkerJobEvent, master_job_command::Command,
     worker_job_event::Event,
 };
+use fusion_resources::{Budget, CgroupManager, JobCgroup, Limits, format_bytes};
 use nix::{
     sys::signal::{Signal, killpg},
     unistd::Pid,
@@ -28,17 +30,42 @@ use tokio::{
     task::JoinHandle,
 };
 
-use crate::job_types::JobRegistry;
+use crate::{JOB_EXEC_SHIM_ARG, job_types::JobRegistry};
 
 /// Time a job gets to exit after SIGTERM before the group is killed.
 const TERMINATE_GRACE: Duration = Duration::from_secs(5);
 const OUTPUT_CHUNK_BYTES: usize = 16 * 1024;
 const MAX_CONCURRENT_JOBS: usize = 64;
 
+/// How the Worker contains the jobs it runs.
+#[derive(Clone, Debug)]
+pub struct ExecutionPolicy {
+    /// Prepared cgroup tree, or `None` when cgroups v2 is not usable.
+    pub cgroups: Option<CgroupManager>,
+    /// Why cgroups are not usable, shown when a job is refused.
+    pub cgroups_unavailable_reason: Option<String>,
+    pub budget: Budget,
+    /// Run jobs without limits when cgroups are not usable.
+    pub allow_unlimited: bool,
+}
+
+impl ExecutionPolicy {
+    /// Policy without cgroups that still runs jobs (tests, --allow-unlimited).
+    pub fn unlimited(budget: Budget) -> Self {
+        Self {
+            cgroups: None,
+            cgroups_unavailable_reason: Some("cgroups disabled".to_owned()),
+            budget,
+            allow_unlimited: true,
+        }
+    }
+}
+
 pub struct Executor {
     registry: Arc<JobRegistry>,
     events: mpsc::Sender<WorkerJobEvent>,
     work_root: PathBuf,
+    policy: Arc<ExecutionPolicy>,
     running: HashMap<String, RunningJob>,
 }
 
@@ -47,16 +74,26 @@ struct RunningJob {
     handle: JoinHandle<()>,
 }
 
+struct PreparedJob {
+    program: PathBuf,
+    args: Vec<String>,
+    timeout: Duration,
+    limits: Limits,
+    cgroup: Option<JobCgroup>,
+}
+
 impl Executor {
     pub fn new(
         registry: Arc<JobRegistry>,
         events: mpsc::Sender<WorkerJobEvent>,
         work_root: PathBuf,
+        policy: Arc<ExecutionPolicy>,
     ) -> Self {
         Self {
             registry,
             events,
             work_root,
+            policy,
             running: HashMap::new(),
         }
     }
@@ -77,23 +114,63 @@ impl Executor {
         }
     }
 
+    fn prepare(&self, submit: &JobSubmit) -> Result<PreparedJob, String> {
+        if uuid::Uuid::parse_str(&submit.job_id).is_err() {
+            return Err("job_id must be a UUID".to_owned());
+        }
+        if self.running.contains_key(&submit.job_id) {
+            return Err("job is already running on this Worker".to_owned());
+        }
+        if self.running.len() >= MAX_CONCURRENT_JOBS {
+            return Err(format!(
+                "Worker is already running {MAX_CONCURRENT_JOBS} jobs"
+            ));
+        }
+        let resolved = self
+            .registry
+            .resolve(&submit.job_type, &submit.args, submit.timeout_secs)
+            .map_err(|error| format!("{error:#}"))?;
+        let requested = submit.limits.map_or_else(Limits::default, |limits| Limits {
+            memory_max_bytes: limits.memory_max_bytes,
+            cpu_millicores: limits.cpu_millicores,
+            pids_max: limits.pids_max,
+        });
+        let limits = self
+            .policy
+            .budget
+            .effective(requested)
+            .map_err(|error| format!("{error:#}"))?;
+        let cgroup = match &self.policy.cgroups {
+            Some(manager) => Some(
+                manager
+                    .create_job(&submit.job_id, &limits)
+                    .map_err(|error| format!("creating the job cgroup: {error:#}"))?,
+            ),
+            None if self.policy.allow_unlimited => None,
+            None => {
+                return Err(format!(
+                    "this Worker cannot enforce resource limits ({}); \
+                     it was started without --allow-unlimited",
+                    self.policy
+                        .cgroups_unavailable_reason
+                        .as_deref()
+                        .unwrap_or("cgroups v2 unavailable")
+                ));
+            }
+        };
+        Ok(PreparedJob {
+            program: resolved.program,
+            args: resolved.args,
+            timeout: Duration::from_secs(resolved.timeout_secs),
+            limits,
+            cgroup,
+        })
+    }
+
     async fn submit(&mut self, submit: JobSubmit) {
         let job_id = submit.job_id.clone();
-        let decision = if uuid::Uuid::parse_str(&job_id).is_err() {
-            Err("job_id must be a UUID".to_owned())
-        } else if self.running.contains_key(&job_id) {
-            Err("job is already running on this Worker".to_owned())
-        } else if self.running.len() >= MAX_CONCURRENT_JOBS {
-            Err(format!(
-                "Worker is already running {MAX_CONCURRENT_JOBS} jobs"
-            ))
-        } else {
-            self.registry
-                .resolve(&submit.job_type, &submit.args, submit.timeout_secs)
-                .map_err(|error| format!("{error:#}"))
-        };
-        let resolved = match decision {
-            Ok(resolved) => resolved,
+        let prepared = match self.prepare(&submit) {
+            Ok(prepared) => prepared,
             Err(reason) => {
                 println!("Rejected job {job_id}: {reason}");
                 send(
@@ -118,26 +195,18 @@ impl Executor {
         )
         .await;
         println!(
-            "Running job {job_id} ({}): {} {:?}",
+            "Running job {job_id} ({}): {} {:?} [{}]",
             submit.job_type,
-            resolved.program.display(),
-            resolved.args
+            prepared.program.display(),
+            prepared.args,
+            describe_limits(&prepared.limits, prepared.cgroup.is_some()),
         );
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let events = self.events.clone();
         let work_dir = self.work_root.join(&job_id);
         let task_job_id = job_id.clone();
         let handle = tokio::spawn(async move {
-            let event = run_job(
-                &task_job_id,
-                &resolved.program,
-                &resolved.args,
-                Duration::from_secs(resolved.timeout_secs),
-                &work_dir,
-                cancel_rx,
-                &events,
-            )
-            .await;
+            let event = run_job(&task_job_id, prepared, &work_dir, cancel_rx, &events).await;
             let _ = tokio::fs::remove_dir_all(&work_dir).await;
             match &event {
                 Event::Complete(_) => println!("Job {task_job_id} completed."),
@@ -215,15 +284,63 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
+/// Kills everything in the job cgroup and removes it when dropped, including
+/// on task abort. Runs after the process group guard.
+struct CgroupGuard(Option<JobCgroup>);
+
+impl CgroupGuard {
+    fn kill_all(&self) {
+        if let Some(cgroup) = &self.0 {
+            cgroup.kill_all();
+        }
+    }
+}
+
+impl Drop for CgroupGuard {
+    fn drop(&mut self) {
+        if let Some(cgroup) = self.0.take() {
+            cgroup.kill_all();
+            if let Err(error) = cgroup.remove(Duration::from_secs(2)) {
+                eprintln!("Could not remove job cgroup: {error:#}");
+            }
+        }
+    }
+}
+
+fn describe_limits(limits: &Limits, enforced: bool) -> String {
+    if !enforced {
+        return "no limits: cgroups unavailable".to_owned();
+    }
+    format!(
+        "memory {}, CPU {}, processes {}",
+        limits
+            .memory_max_bytes
+            .map_or_else(|| "unlimited".to_owned(), format_bytes),
+        limits
+            .cpu_millicores
+            .map_or_else(|| "unlimited".to_owned(), fusion_resources::format_cpus),
+        limits
+            .pids_max
+            .map_or_else(|| "unlimited".to_owned(), |pids| pids.to_string()),
+    )
+}
+
 async fn run_job(
     job_id: &str,
-    program: &Path,
-    args: &[String],
-    timeout: Duration,
+    prepared: PreparedJob,
     work_dir: &Path,
     mut cancel: oneshot::Receiver<String>,
     events: &mpsc::Sender<WorkerJobEvent>,
 ) -> Event {
+    let PreparedJob {
+        program,
+        args,
+        timeout,
+        limits,
+        cgroup,
+    } = prepared;
+    let enforced = cgroup.is_some();
+    let cgroup = CgroupGuard(cgroup);
     if let Err(error) = tokio::fs::create_dir_all(work_dir).await {
         return failed(
             job_id,
@@ -232,9 +349,22 @@ async fn run_job(
             None,
         );
     }
-    let mut command = tokio::process::Command::new(program);
+    // With a cgroup, start through the Worker binary itself: the shim joins
+    // the job cgroup and then execs the program, so not even the first
+    // instruction of the job runs outside its limits.
+    let mut command = match &cgroup.0 {
+        Some(job_cgroup) => {
+            let mut command = tokio::process::Command::new("/proc/self/exe");
+            command
+                .arg(JOB_EXEC_SHIM_ARG)
+                .arg(job_cgroup.procs_file())
+                .arg(&program);
+            command
+        }
+        None => tokio::process::Command::new(&program),
+    };
     command
-        .args(args)
+        .args(&args)
         .current_dir(work_dir)
         .env_clear()
         .env("PATH", "/usr/local/bin:/usr/bin:/bin")
@@ -267,6 +397,12 @@ async fn run_job(
         Event::Start(JobStart {
             job_id: job_id.to_owned(),
             started_unix_ms: now_unix_ms(),
+            effective_limits: Some(JobLimits {
+                cpu_millicores: limits.cpu_millicores.filter(|_| enforced),
+                memory_max_bytes: limits.memory_max_bytes.filter(|_| enforced),
+                pids_max: limits.pids_max.filter(|_| enforced),
+            }),
+            limits_enforced: enforced,
         }),
     )
     .await;
@@ -310,13 +446,15 @@ async fn run_job(
                 .is_err()
             {
                 group.signal(Signal::SIGKILL);
+                cgroup.kill_all();
                 let _ = child.wait().await;
             }
             other
         }
     };
-    // Remove any processes the job left behind in its group.
+    // Remove any processes the job left behind, in its group and cgroup.
     drop(group);
+    cgroup.kill_all();
     for reader in readers {
         let abort = reader.abort_handle();
         if tokio::time::timeout(Duration::from_secs(2), reader)
@@ -326,6 +464,13 @@ async fn run_job(
             abort.abort();
         }
     }
+    let oom_killed = cgroup.0.as_ref().is_some_and(JobCgroup::oom_killed);
+    let peak = cgroup.0.as_ref().and_then(JobCgroup::memory_peak);
+    if let Some(peak) = peak {
+        println!("Job {job_id} memory peak: {}", format_bytes(peak));
+    }
+    // Remove the empty cgroup off the async threads.
+    let _ = tokio::task::spawn_blocking(move || drop(cgroup)).await;
 
     match ending {
         Ending::TimedOut => failed(
@@ -335,6 +480,17 @@ async fn run_job(
             None,
         ),
         Ending::Cancelled(reason) => failed(job_id, JobFailureKind::Cancelled, reason, None),
+        Ending::Exited(_) if oom_killed => failed(
+            job_id,
+            JobFailureKind::MemoryLimit,
+            format!(
+                "stopped by the kernel: exceeded its memory limit of {}",
+                limits
+                    .memory_max_bytes
+                    .map_or_else(|| "unknown".to_owned(), format_bytes)
+            ),
+            None,
+        ),
         Ending::Exited(Err(error)) => failed(
             job_id,
             JobFailureKind::Error,
@@ -450,9 +606,104 @@ mod tests {
         }
     }
 
+    fn test_budget() -> Budget {
+        Budget {
+            memory_max_bytes: 1 << 30,
+            cpu_millicores: 2000,
+            pids_max: 128,
+        }
+    }
+
     fn executor(dir: &Path, registry: JobRegistry) -> (Executor, mpsc::Receiver<WorkerJobEvent>) {
+        executor_with_policy(dir, registry, ExecutionPolicy::unlimited(test_budget()))
+    }
+
+    fn executor_with_policy(
+        dir: &Path,
+        registry: JobRegistry,
+        policy: ExecutionPolicy,
+    ) -> (Executor, mpsc::Receiver<WorkerJobEvent>) {
         let (tx, rx) = mpsc::channel(64);
-        (Executor::new(Arc::new(registry), tx, dir.to_path_buf()), rx)
+        (
+            Executor::new(Arc::new(registry), tx, dir.to_path_buf(), Arc::new(policy)),
+            rx,
+        )
+    }
+
+    async fn first_event(events: &mut mpsc::Receiver<WorkerJobEvent>) -> Event {
+        events.recv().await.expect("event").event.expect("set")
+    }
+
+    #[tokio::test]
+    async fn jobs_are_refused_when_limits_cannot_be_enforced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let policy = ExecutionPolicy {
+            cgroups: None,
+            cgroups_unavailable_reason: Some("memory controller not delegated".to_owned()),
+            budget: test_budget(),
+            allow_unlimited: false,
+        };
+        let (mut executor, mut events) =
+            executor_with_policy(dir.path(), JobRegistry::defaults(), policy);
+        executor
+            .handle(submit(
+                &uuid::Uuid::new_v4().to_string(),
+                "echo",
+                &["x"],
+                10,
+            ))
+            .await;
+        match first_event(&mut events).await {
+            Event::Accept(accept) => {
+                assert!(!accept.accepted);
+                assert!(accept.reason.contains("memory controller not delegated"));
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_over_the_worker_budget_are_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut executor, mut events) = executor(dir.path(), JobRegistry::defaults());
+        let mut command = submit(&uuid::Uuid::new_v4().to_string(), "echo", &["x"], 10);
+        if let Some(Command::Submit(submit)) = command.command.as_mut() {
+            submit.limits = Some(JobLimits {
+                memory_max_bytes: Some(8 << 30),
+                ..JobLimits::default()
+            });
+        }
+        executor.handle(command).await;
+        match first_event(&mut events).await {
+            Event::Accept(accept) => {
+                assert!(!accept.accepted);
+                assert!(accept.reason.contains("at most"), "{}", accept.reason);
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn start_reports_that_limits_are_not_enforced_without_cgroups() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut executor, mut events) = executor(dir.path(), JobRegistry::defaults());
+        executor
+            .handle(submit(
+                &uuid::Uuid::new_v4().to_string(),
+                "echo",
+                &["x"],
+                10,
+            ))
+            .await;
+        let (seen, _) = collect_until_terminal(&mut events).await;
+        let start = seen
+            .iter()
+            .find_map(|event| match event {
+                Event::Start(start) => Some(start.clone()),
+                _ => None,
+            })
+            .expect("start event");
+        assert!(!start.limits_enforced);
     }
 
     #[tokio::test]

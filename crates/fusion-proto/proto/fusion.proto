@@ -135,6 +135,7 @@ message JobLimits {
   // CPU quota in thousandths of a core (1000 = one full core).
   optional uint32 cpu_millicores = 1;
   optional uint64 memory_max_bytes = 2;
+  optional uint64 pids_max = 3;
 }
 
 message JobCancel {
@@ -161,6 +162,10 @@ message JobAccept {
 message JobStart {
   string job_id = 1;
   int64 started_unix_ms = 2;
+  // Limits the Worker actually applied (request combined with its budget).
+  JobLimits effective_limits = 3;
+  // False when the Worker runs without cgroups v2 (--allow-unlimited).
+  bool limits_enforced = 4;
 }
 
 enum OutputStream {
@@ -188,6 +193,7 @@ enum JobFailureKind {
   JOB_FAILURE_KIND_TIMEOUT = 3;
   JOB_FAILURE_KIND_CANCELLED = 4;
   JOB_FAILURE_KIND_KILLED = 5;
+  JOB_FAILURE_KIND_MEMORY_LIMIT = 6;
 }
 
 message JobFailed {

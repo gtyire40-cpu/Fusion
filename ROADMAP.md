@@ -96,7 +96,7 @@ Antes de escribir funcionalidad.
 - [ ] Modelo de trabajo: identificador, tipo, requisitos (CPU, RAM, arquitectura), argumentos y estado. *Hecho: identificador, tipo, argumentos, estado, intentos y timeout. Faltan los requisitos.*
 - [x] Registro de tipos de trabajo permitidos en el Worker (nada de comandos arbitrarios por defecto).
 - [x] Ejecución con un usuario sin privilegios (el Worker se niega a correr como root salvo `--allow-root`).
-- [ ] Límites con cgroups v2: CPU (cuota y pesos) y memoria (máximo). *Fase 3b.*
+- [x] Límites con cgroups v2 (Fase 3b): memoria (`memory.max`, sin swap, `oom.group`), CPU (`cpu.max`) y procesos (`pids.max`) por trabajo, más un presupuesto del Worker para todos los trabajos juntos. El trabajo entra en su cgroup antes de ejecutarse y al terminar se mata todo el cgroup. *Pesos (`cpu.weight`) pendientes: el peso relevante frente al escritorio es el del scope del Worker.*
 - [x] Captura de salida estándar, salida de error y código de retorno, enviados en streaming al Master.
 - [x] Cancelación: terminación limpia del proceso y de sus hijos (grupo de procesos: SIGTERM y, tras 5 s, SIGKILL).
 - [x] Tiempo máximo por trabajo (timeout).
@@ -104,12 +104,18 @@ Antes de escribir funcionalidad.
 - [x] Comandos CLI: `fusion job submit`, `fusion job list`, `fusion job show`, `fusion job logs`, `fusion job cancel`.
 - [x] Prueba de integración: ejecución, rechazo, cancelación, timeout y recuperación tras reiniciar el Master.
 - [ ] Validar ejecución, cancelación y corte de red con dos equipos reales (ASUS como Master, T410 como Worker):
-  - [ ] `echo` y `sleep` se ejecutan y `fusion job logs --follow` muestra la salida.
+  - [x] `echo` se ejecuta en el Worker y el Master recupera su salida con `fusion job logs` (28-11-2026, ver Hitos).
+  - [ ] `sleep` largo con `fusion job logs --follow` mostrando la salida en directo.
   - [ ] Un tipo no registrado (`sh`) queda `rejected`.
   - [ ] `fusion job cancel` detiene un `sleep 120` y en el Worker no queda ningún `sleep` (`pgrep -a sleep`).
   - [ ] Desconectar el cable con un `sleep 120 --retries 1` en marcha: el Worker detiene el trabajo y no deja procesos; al reconectar el cable, el Worker se reconecta solo y el trabajo se reintenta.
   - [ ] Reiniciar el Master con un trabajo en marcha: el Worker se reconecta solo.
-- [ ] **Fase 3b:** límites con cgroups v2 (ver la tarea de límites arriba) y limpieza al arrancar de los cgroups de trabajos anteriores.
+- [x] **Fase 3b:** límites con cgroups v2, relanzado automático en un scope delegado de systemd, rechazo de trabajos si no se pueden aplicar límites (salvo `--allow-unlimited`) y limpieza al arrancar de los trabajos de una ejecución anterior.
+- [ ] Validar la Fase 3b en los dos equipos reales con `cargo test -p fusion-cli --test phase3b_limits -- --ignored` y con un trabajo real:
+  - [ ] Comprobar los controladores delegados (`cgroup.controllers` de `user@UID.service`) en el ASUS y el T410; si falta `cpu`, aplicar el drop-in `Delegate=` del README.
+  - [ ] Un trabajo con `--memory 64M` que intenta usar más memoria queda `oom_killed` y el equipo no se resiente.
+  - [ ] Un trabajo con `--cpus 0.5` que hace un bucle infinito no pasa del 50 % de un núcleo (`top`).
+  - [ ] Matar el Worker con `kill -9` durante un trabajo y volver a arrancarlo: informa de que limpia los trabajos de la ejecución anterior y no queda ningún proceso.
 
 **Entregable:** un trabajo se envía, se ejecuta con límites, se puede cancelar y devuelve resultados.
 
@@ -118,7 +124,8 @@ Antes de escribir funcionalidad.
 **Riesgos y decisiones**
 - cgroups v2 requiere permisos: validar la delegación con systemd en Pop!_OS, Mint, Fedora y Debian.
 - Decidir el nivel de aislamiento: usuario sin privilegios + cgroups ahora; contenedores o namespaces después.
-- Si el proceso del Worker muere de golpe (SIGKILL, apagón), sus trabajos pueden quedar huérfanos: el grupo de procesos solo se limpia si el Worker sigue vivo. Con cgroups v2 (Fase 3b) el Worker podrá eliminar al arrancar los cgroups de trabajos anteriores.
+- Si el proceso del Worker muere de golpe (SIGKILL), sus trabajos siguen vivos hasta que el Worker vuelve a arrancar y limpia los cgroups de la ejecución anterior. Con un servicio systemd (Fase 6) el propio systemd los eliminará al morir el servicio.
+- Si systemd no delega `cpu` al usuario (systemd < 252), la CPU no se limita: el Worker lo avisa al arrancar y el README explica cómo activarlo.
 - Si un trabajo termina mientras la red está cortada, su resultado se pierde y cuenta como intento interrumpido.
 
 ---
@@ -267,6 +274,18 @@ Adelanto del descubrimiento mDNS de la Fase 6. Empieza cuando la Fase 3 (incluid
 - La detección de GPU no implica poder ejecutar trabajos en ella: cada adaptador requiere trabajos preparados.
 
 ---
+
+## Hitos
+
+### 28-11-2026: primer trabajo remoto entre dos equipos físicos
+
+- **Master:** ASUS TUF Gaming A16 (AMD) con Pop!_OS. **Worker:** Lenovo ThinkPad T410 (Intel) con Manjaro Linux. Conexión por Ethernet.
+- Emparejamiento completado; el Master reconoce al T410 como Worker conectado.
+- `fusion job submit --node <T410> echo "Hola desde Fusion"`: el Master lo encoló, el T410 lo recibió y ejecutó `/bin/echo` localmente, el trabajo terminó en `completed` con código 0 y el ASUS recuperó la salida `Hola desde Fusion`.
+
+**Demostrado:** un equipo envía un trabajo a otro equipo físico y recupera su resultado a través de la infraestructura propia de Fusion (mTLS, canal de trabajos, cola en SQLite, registro de tipos permitidos).
+
+**Aún no demostrado en equipos reales:** aislamiento con cgroups v2, cancelación y timeout, recuperación tras cortar la red, ejecución simultánea de varios trabajos, reparto automático (Fase 5) y más de un Worker.
 
 ## Fuera del alcance (por diseño)
 

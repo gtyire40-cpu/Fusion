@@ -12,6 +12,7 @@ anyhow.workspace = true
 clap.workspace = true
 fusion-master = { path = "../fusion-master" }
 fusion-worker = { path = "../fusion-worker" }
+fusion-resources = { path = "../fusion-resources" }
 tokio.workspace = true
 
 [dev-dependencies]

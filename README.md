@@ -226,7 +226,7 @@ La estructura puede cambiar a medida que avance el diseño.
 
 ## 9. Estado del proyecto
 
-Fases 0, 1 y 2 completadas. La conexión y la detección de hardware se han validado en dos equipos reales (AMD como Master e Intel como Worker) por Ethernet; la conexión por Wi-Fi aún no se ha probado. En curso: Fase 3 (ejecución remota con límites). La ejecución, cancelación, timeout y recuperación tras desconexiones ya funcionan; faltan los límites con cgroups v2 y la validación en equipos reales. Consulta [ROADMAP.md](ROADMAP.md) para el estado actualizado.
+Fases 0, 1 y 2 completadas. **Hito (28-11-2026):** primer trabajo remoto ejecutado entre dos equipos físicos: un ASUS con Pop!_OS como Master envió un trabajo a un ThinkPad T410 con Manjaro, que lo ejecutó y devolvió su salida. La conexión y la detección de hardware se han validado en dos equipos reales (AMD como Master e Intel como Worker) por Ethernet; la conexión por Wi-Fi aún no se ha probado. En curso: Fase 3 (ejecución remota con límites). La ejecución, cancelación, timeout, recuperación tras desconexiones y los límites con cgroups v2 están implementados; falta validarlos en equipos reales. Consulta [ROADMAP.md](ROADMAP.md) para el estado actualizado.
 
 ### Ejecutar el prototipo de la Fase 1
 
@@ -277,7 +277,7 @@ cargo run -p fusion-cli -- job show <JOB_ID>
 cargo run -p fusion-cli -- job cancel <JOB_ID>
 ```
 
-Opciones de `job submit` (antes del tipo de trabajo, porque todo lo que va detrás se pasa como argumentos): `--timeout <segundos>` (por defecto 3600) y `--retries <n>` (reintentos si el Worker se desconecta a mitad). Los identificadores de trabajo se pueden abreviar con un prefijo único.
+Opciones de `job submit` (antes del tipo de trabajo, porque todo lo que va detrás se pasa como argumentos): `--timeout <segundos>` (por defecto 3600), `--retries <n>` (reintentos si el Worker se desconecta a mitad), `--memory <tamaño>` (p. ej. `512M`) y `--cpus <núcleos>` (p. ej. `1.5`). Los identificadores de trabajo se pueden abreviar con un prefijo único.
 
 **El Worker decide qué puede ejecutar.** El Master solo envía un *tipo de trabajo* y argumentos; el Worker lo traduce a un programa según su lista de tipos permitidos y lo ejecuta directamente, sin shell. Por defecto solo existen `echo` y `sleep`. Para añadir tipos, crea `job-types.json` en el directorio de datos del Worker (`~/.local/share/fusion/` por defecto):
 
@@ -291,7 +291,40 @@ Opciones de `job submit` (antes del tipo de trabajo, porque todo lo que va detr�
 
 `program` debe ser una ruta absoluta; `fixed_args` va siempre delante de los argumentos del Master; con `allow_args: false` el Master no puede añadir argumentos. Si el archivo existe, sustituye a los tipos por defecto. Registra solo programas en los que confíes: un tipo como `/bin/sh` con argumentos permitidos equivale a ejecución arbitraria.
 
-Cada trabajo corre como el usuario del Worker (que se niega a correr como root), en un directorio temporal propio, con un entorno mínimo y en su propio grupo de procesos. Cancelar o superar el timeout envía SIGTERM al grupo y SIGKILL a los 5 s. Si el Worker pierde la conexión con el Master, detiene sus trabajos y reintenta conectar cada 5 s; el Master marca esos trabajos como interrumpidos o los vuelve a encolar según `--retries`. Los límites de CPU y memoria con cgroups v2 llegarán en la Fase 3b.
+Cada trabajo corre como el usuario del Worker (que se niega a correr como root), en un directorio temporal propio, con un entorno mínimo y en su propio grupo de procesos. Cancelar o superar el timeout envía SIGTERM al grupo y SIGKILL a los 5 s. Si el Worker pierde la conexión con el Master, detiene sus trabajos y reintenta conectar cada 5 s; el Master marca esos trabajos como interrumpidos o los vuelve a encolar según `--retries`. 
+### Límites de recursos (Fase 3b)
+
+Cada trabajo corre en su propio cgroup v2 con límites de memoria (`memory.max`, sin swap), CPU (`cpu.max`) y número de procesos (`pids.max`). Un trabajo que supera su memoria lo detiene el kernel y queda en estado `oom_killed`; uno que intenta usar más CPU se frena sin afectar al resto del equipo; y al terminar o cancelarse se elimina todo lo que haya en su cgroup, incluidos procesos que hayan escapado del grupo de procesos (`setsid`).
+
+El propietario del Worker fija un **presupuesto** para todos los trabajos juntos; por defecto, la mitad de la RAM, todos los hilos menos uno y 1024 procesos:
+
+```bash
+fusion worker join <ip> --fingerprint <HUELLA> --max-job-memory 4G --max-job-cpus 2 --max-job-pids 512
+```
+
+Un trabajo sin `--memory`/`--cpus` recibe el presupuesto completo; uno que pide más que el presupuesto se rechaza. `fusion job show <id>` muestra los límites pedidos y los aplicados.
+
+**Requisitos.** El Worker necesita un cgroup delegado solo para él. Si no lo tiene, se relanza automáticamente con `systemd-run --user --scope -p Delegate=yes` (desactivable con `--no-systemd-scope`). Al arrancar indica `Resource limits: cgroups v2 at ...` si todo está bien. Si los límites no se pueden aplicar, **el Worker rechaza los trabajos** salvo que se arranque con `--allow-unlimited` (no recomendado).
+
+Comprueba qué controladores delega systemd a tu usuario:
+
+```bash
+cat /sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers
+```
+
+Hacen falta `memory` y `pids`; `cpu` es necesario para limitar CPU. En systemd anterior a la versión 252 (por ejemplo Ubuntu/Pop!_OS 22.04) `cpu` no se delega por defecto. Para activarlo, una sola vez y como administrador:
+
+```bash
+sudo mkdir -p /etc/systemd/system/user@.service.d
+printf '[Service]\nDelegate=cpu cpuset io memory pids\n' | sudo tee /etc/systemd/system/user@.service.d/delegate.conf
+sudo systemctl daemon-reload   # y cierra y vuelve a abrir la sesión
+```
+
+La prueba con cgroups reales no puede ejecutarse dentro de sandboxes (por ejemplo, VS Code en Flatpak). Desde una terminal normal:
+
+```bash
+cargo test -p fusion-cli --test phase3b_limits -- --ignored --nocapture
+```
 
 ## 10. Contribuir
 

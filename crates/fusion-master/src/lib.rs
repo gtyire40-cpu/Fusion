@@ -1,3 +1,5 @@
+pub mod jobs;
+
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -17,6 +19,7 @@ use fusion_network::{
 use fusion_proto::v1::{
     HeartbeatRequest, NodeRegister, NodeStatus, PairingRequest, PairingResponse, PairingState,
     PairingStatusRequest, PairingStatusResponse,
+    job_service_server::JobServiceServer,
     node_service_server::{NodeService, NodeServiceServer},
     pairing_service_server::{PairingService, PairingServiceServer},
 };
@@ -388,6 +391,11 @@ async fn start(
     let nodes = NodeApi {
         data_dir: data_dir.clone(),
     };
+    let workers = jobs::ConnectedWorkers::default();
+    let job_api = jobs::JobApi {
+        data_dir: data_dir.clone(),
+        workers: workers.clone(),
+    };
 
     let pair_server = Server::builder()
         .tls_config(pair_tls)?
@@ -395,15 +403,21 @@ async fn start(
         .serve_with_incoming(TcpListenerStream::new(pairing_listener));
     let node_server = Server::builder()
         .tls_config(node_tls)?
+        // Detect Workers that vanish without closing their job stream.
+        .http2_keepalive_interval(Some(Duration::from_secs(5)))
+        .http2_keepalive_timeout(Some(Duration::from_secs(10)))
         .add_service(NodeServiceServer::new(nodes))
+        .add_service(JobServiceServer::new(job_api))
         .serve_with_incoming(TcpListenerStream::new(node_listener));
     let ca_server = serve_ca(ca_listener, Arc::new(identity.ca_pem));
-    tokio::pin!(pair_server, node_server, ca_server);
+    let dispatcher = jobs::run_dispatcher(data_dir.clone(), workers);
+    tokio::pin!(pair_server, node_server, ca_server, dispatcher);
 
     tokio::select! {
         result = &mut pair_server => result.context("pairing service stopped"),
         result = &mut node_server => result.context("node service stopped"),
         result = &mut ca_server => result.context("CA download service stopped"),
+        result = &mut dispatcher => result.context("job dispatcher stopped"),
         result = tokio::signal::ctrl_c() => {
             result.context("waiting for shutdown signal")?;
             println!("Stopping Fusion Master.");
@@ -840,6 +854,7 @@ fn initialize_database(data_dir: &Path) -> Result<()> {
          );",
     )?;
     ensure_node_capability_columns(&connection)?;
+    jobs::ensure_schema(&connection)?;
     Ok(())
 }
 
@@ -865,6 +880,7 @@ fn open_database(data_dir: &Path) -> Result<Connection> {
          );",
     )?;
     ensure_node_capability_columns(&connection)?;
+    jobs::ensure_schema(&connection)?;
     Ok(connection)
 }
 

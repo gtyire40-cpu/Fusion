@@ -13,6 +13,12 @@ service NodeService {
   rpc UpdateResources(ResourceUpdate) returns (NodeStatus);
 }
 
+// Long-lived bidirectional channel opened by an authenticated Worker. The
+// Worker always dials out, so the Master never needs to reach the Worker.
+service JobService {
+  rpc JobChannel(stream WorkerJobEvent) returns (stream MasterJobCommand);
+}
+
 message PairingRequest {
   string request_id = 1;
   string node_name = 2;
@@ -106,4 +112,88 @@ enum ConnectionType {
   CONNECTION_TYPE_WIFI = 2;
   CONNECTION_TYPE_LOOPBACK = 3;
   CONNECTION_TYPE_OTHER = 4;
+}
+
+// ---- Phase 3: remote job execution ----
+
+message MasterJobCommand {
+  oneof command {
+    JobSubmit submit = 1;
+    JobCancel cancel = 2;
+  }
+}
+
+message JobSubmit {
+  string job_id = 1;
+  string job_type = 2;
+  repeated string args = 3;
+  uint64 timeout_secs = 4;
+  JobLimits limits = 5;
+}
+
+message JobLimits {
+  // CPU quota in thousandths of a core (1000 = one full core).
+  optional uint32 cpu_millicores = 1;
+  optional uint64 memory_max_bytes = 2;
+}
+
+message JobCancel {
+  string job_id = 1;
+  string reason = 2;
+}
+
+message WorkerJobEvent {
+  oneof event {
+    JobAccept accept = 1;
+    JobStart start = 2;
+    JobProgress progress = 3;
+    JobComplete complete = 4;
+    JobFailed failed = 5;
+  }
+}
+
+message JobAccept {
+  string job_id = 1;
+  bool accepted = 2;
+  string reason = 3;
+}
+
+message JobStart {
+  string job_id = 1;
+  int64 started_unix_ms = 2;
+}
+
+enum OutputStream {
+  OUTPUT_STREAM_UNSPECIFIED = 0;
+  OUTPUT_STREAM_STDOUT = 1;
+  OUTPUT_STREAM_STDERR = 2;
+}
+
+message JobProgress {
+  string job_id = 1;
+  OutputStream stream = 2;
+  bytes data = 3;
+}
+
+message JobComplete {
+  string job_id = 1;
+  int32 exit_code = 2;
+  int64 finished_unix_ms = 3;
+}
+
+enum JobFailureKind {
+  JOB_FAILURE_KIND_UNSPECIFIED = 0;
+  JOB_FAILURE_KIND_ERROR = 1;
+  JOB_FAILURE_KIND_NONZERO_EXIT = 2;
+  JOB_FAILURE_KIND_TIMEOUT = 3;
+  JOB_FAILURE_KIND_CANCELLED = 4;
+  JOB_FAILURE_KIND_KILLED = 5;
+}
+
+message JobFailed {
+  string job_id = 1;
+  JobFailureKind kind = 2;
+  string message = 3;
+  optional int32 exit_code = 4;
+  int64 finished_unix_ms = 5;
 }

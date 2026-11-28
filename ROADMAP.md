@@ -78,7 +78,7 @@ Antes de escribir funcionalidad.
 
 **Entregable:** vista de capacidades y uso en tiempo casi real de todos los nodos.
 
-**Criterio de finalización:** [ ] pendiente de validar la CLI en al menos dos equipos distintos (por ejemplo, Intel y AMD). Se están realizando pruebas con equipos actualemente.
+**Criterio de finalización:** [x] CLI validada en dos equipos distintos: ASUS TUF Gaming A16 (AMD, Master) y ThinkPad T410 (Intel, Worker), conectados por Ethernet. Wi-Fi pendiente de probar.
 
 **Riesgos y decisiones**
 - Muchos valores no están disponibles en todo el hardware: el diseño debe tratar los datos como opcionales.
@@ -91,16 +91,18 @@ Antes de escribir funcionalidad.
 **Objetivo:** ejecutar trabajos en un Worker de forma controlada y segura.
 
 **Tareas**
-- [ ] Mensajes: `JOB_SUBMIT`, `JOB_ACCEPT`, `JOB_START`, `JOB_PROGRESS`, `JOB_COMPLETE`, `JOB_FAILED`, `JOB_CANCEL`.
-- [ ] Modelo de trabajo: identificador, tipo, requisitos (CPU, RAM, arquitectura), argumentos y estado.
-- [ ] Registro de tipos de trabajo permitidos en el Worker (nada de comandos arbitrarios por defecto).
-- [ ] Ejecución con un usuario sin privilegios.
-- [ ] Límites con cgroups v2: CPU (cuota y pesos) y memoria (máximo).
-- [ ] Captura de salida estándar, salida de error y código de retorno, enviados en streaming al Master.
-- [ ] Cancelación: terminación limpia del proceso y de sus hijos.
-- [ ] Tiempo máximo por trabajo (timeout).
-- [ ] Desconexión: si el Worker pierde al Master, qué hace con el trabajo; si el Master pierde al Worker, marcar el trabajo y reintentar.
-- [ ] Comandos CLI: `fusion job submit`, `fusion job list`, `fusion job logs`, `fusion job cancel`.
+- [x] Mensajes: `JOB_SUBMIT`, `JOB_ACCEPT`, `JOB_START`, `JOB_PROGRESS`, `JOB_COMPLETE`, `JOB_FAILED`, `JOB_CANCEL` (canal gRPC bidireccional abierto por el Worker sobre mTLS).
+- [ ] Modelo de trabajo: identificador, tipo, requisitos (CPU, RAM, arquitectura), argumentos y estado. *Hecho: identificador, tipo, argumentos, estado, intentos y timeout. Faltan los requisitos.*
+- [x] Registro de tipos de trabajo permitidos en el Worker (nada de comandos arbitrarios por defecto).
+- [x] Ejecución con un usuario sin privilegios (el Worker se niega a correr como root salvo `--allow-root`).
+- [ ] Límites con cgroups v2: CPU (cuota y pesos) y memoria (máximo). *Fase 3b.*
+- [x] Captura de salida estándar, salida de error y código de retorno, enviados en streaming al Master.
+- [x] Cancelación: terminación limpia del proceso y de sus hijos (grupo de procesos: SIGTERM y, tras 5 s, SIGKILL).
+- [x] Tiempo máximo por trabajo (timeout).
+- [x] Desconexión: si el Worker pierde al Master, detiene sus trabajos y se reconecta; si el Master pierde al Worker, marca el trabajo y lo reintenta según `--retries`.
+- [x] Comandos CLI: `fusion job submit`, `fusion job list`, `fusion job show`, `fusion job logs`, `fusion job cancel`.
+- [x] Prueba de integración: ejecución, rechazo, cancelación, timeout y recuperación tras reiniciar el Master.
+- [ ] Validar ejecución, cancelación y corte de red con dos equipos reales.
 
 **Entregable:** un trabajo se envía, se ejecuta con límites, se puede cancelar y devuelve resultados.
 
@@ -109,6 +111,8 @@ Antes de escribir funcionalidad.
 **Riesgos y decisiones**
 - cgroups v2 requiere permisos: validar la delegación con systemd en Pop!_OS, Mint, Fedora y Debian.
 - Decidir el nivel de aislamiento: usuario sin privilegios + cgroups ahora; contenedores o namespaces después.
+- Si el proceso del Worker muere de golpe (SIGKILL, apagón), sus trabajos pueden quedar huérfanos: el grupo de procesos solo se limpia si el Worker sigue vivo. Con cgroups v2 (Fase 3b) el Worker podrá eliminar al arrancar los cgroups de trabajos anteriores.
+- Si un trabajo termina mientras la red está cortada, su resultado se pierde y cuenta como intento interrumpido.
 
 ---
 

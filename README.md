@@ -226,7 +226,7 @@ La estructura puede cambiar a medida que avance el diseño.
 
 ## 9. Estado del proyecto
 
-Fase 0 completada. La implementación de software de las Fases 1 y 2 y sus pruebas locales están listas. Falta validar la conexión y la detección en dos equipos reales. Consulta [ROADMAP.md](ROADMAP.md) para el estado actualizado.
+Fases 0, 1 y 2 completadas. La conexión y la detección de hardware se han validado en dos equipos reales (AMD como Master e Intel como Worker) por Ethernet; la conexión por Wi-Fi aún no se ha probado. En curso: Fase 3 (ejecución remota con límites). La ejecución, cancelación, timeout y recuperación tras desconexiones ya funcionan; faltan los límites con cgroups v2 y la validación en equipos reales. Consulta [ROADMAP.md](ROADMAP.md) para el estado actualizado.
 
 ### Ejecutar el prototipo de la Fase 1
 
@@ -252,7 +252,7 @@ cargo run -p fusion-cli -- nodes list
 
 También se puede rechazar una solicitud con `fusion master reject <NODE_ID>`. El Worker permanece conectado y envía heartbeats hasta que se interrumpe con Ctrl+C. El prototipo usa los puertos TCP 50051 (emparejamiento), 50052 (mTLS) y 50053 (descarga de la CA); permite esos puertos solo en la red local. Se pueden cambiar con `--pairing-bind`, `--node-bind` y `--ca-bind` en el Master, y con `--pairing-port`, `--node-port` y `--ca-port` en el Worker.
 
-La descarga inicial de la CA se hace por HTTP porque todavía no hay una raíz de confianza en el Worker. La seguridad depende de comparar la huella recibida con la mostrada en la consola del Master por un canal independiente antes de continuar. El Master firma solo solicitudes de certificado aprobadas y valida la prueba de posesión de la clave privada del Worker. Los certificados de nodo duran un año y la CA diez; la renovación y revocación aún no están implementadas. Protege y respalda el directorio de datos del Master: contiene la clave privada de la CA. Este prototipo registra nodos; aún no envía ni ejecuta trabajos.
+La descarga inicial de la CA se hace por HTTP porque todavía no hay una raíz de confianza en el Worker. La seguridad depende de comparar la huella recibida con la mostrada en la consola del Master por un canal independiente antes de continuar. El Master firma solo solicitudes de certificado aprobadas y valida la prueba de posesión de la clave privada del Worker. Los certificados de nodo duran un año y la CA diez; la renovación y revocación aún no están implementadas. Protege y respalda el directorio de datos del Master: contiene la clave privada de la CA. Desde la Fase 3 el prototipo también ejecuta trabajos (ver más abajo).
 
 ### Consultar hardware de un nodo
 
@@ -264,6 +264,34 @@ cargo run -p fusion-cli -- nodes show <NODE_ID> --json
 ```
 
 La detección lee CPU y memoria desde `/proc`, información de enlaces desde `/sys` e interfaces/IP desde el sistema. Temperatura, frecuencia, carga y velocidad del enlace se muestran como no disponibles cuando el equipo o sus permisos no las exponen. La latencia al Master se estima con el tiempo de respuesta del heartbeat. Los valores corresponden al Worker; Fusion no suma memoria entre máquinas.
+
+### Ejecutar trabajos remotos (Fase 3)
+
+Cada Worker abre un canal cifrado con el Master por el que recibe trabajos; el Master nunca se conecta al Worker. Los comandos `fusion job` se ejecutan en el Master:
+
+```bash
+cargo run -p fusion-cli -- job submit --node <NODE_ID_O_NOMBRE> echo hola mundo
+cargo run -p fusion-cli -- job list
+cargo run -p fusion-cli -- job logs <JOB_ID> --follow
+cargo run -p fusion-cli -- job show <JOB_ID>
+cargo run -p fusion-cli -- job cancel <JOB_ID>
+```
+
+Opciones de `job submit` (antes del tipo de trabajo, porque todo lo que va detrás se pasa como argumentos): `--timeout <segundos>` (por defecto 3600) y `--retries <n>` (reintentos si el Worker se desconecta a mitad). Los identificadores de trabajo se pueden abreviar con un prefijo único.
+
+**El Worker decide qué puede ejecutar.** El Master solo envía un *tipo de trabajo* y argumentos; el Worker lo traduce a un programa según su lista de tipos permitidos y lo ejecuta directamente, sin shell. Por defecto solo existen `echo` y `sleep`. Para añadir tipos, crea `job-types.json` en el directorio de datos del Worker (`~/.local/share/fusion/` por defecto):
+
+```json
+{
+  "echo":  { "program": "/bin/echo",  "allow_args": true },
+  "sleep": { "program": "/bin/sleep", "allow_args": true, "max_timeout_secs": 600 },
+  "make-demo": { "program": "/usr/bin/make", "fixed_args": ["-C", "/home/yo/demo"], "allow_args": false }
+}
+```
+
+`program` debe ser una ruta absoluta; `fixed_args` va siempre delante de los argumentos del Master; con `allow_args: false` el Master no puede añadir argumentos. Si el archivo existe, sustituye a los tipos por defecto. Registra solo programas en los que confíes: un tipo como `/bin/sh` con argumentos permitidos equivale a ejecución arbitraria.
+
+Cada trabajo corre como el usuario del Worker (que se niega a correr como root), en un directorio temporal propio, con un entorno mínimo y en su propio grupo de procesos. Cancelar o superar el timeout envía SIGTERM al grupo y SIGKILL a los 5 s. Si el Worker pierde la conexión con el Master, detiene sus trabajos y reintenta conectar cada 5 s; el Master marca esos trabajos como interrumpidos o los vuelve a encolar según `--retries`. Los límites de CPU y memoria con cgroups v2 llegarán en la Fase 3b.
 
 ## 10. Contribuir
 

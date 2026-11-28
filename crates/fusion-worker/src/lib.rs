@@ -1,7 +1,11 @@
+pub mod executor;
+pub mod job_types;
+
 use std::{
     fs,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -14,23 +18,30 @@ use fusion_network::{
 };
 use fusion_proto::v1::{
     ConnectionType as ProtoConnectionType, CpuCapabilities as ProtoCpuCapabilities,
-    HeartbeatRequest, MemoryCapabilities as ProtoMemoryCapabilities,
+    HeartbeatRequest, MasterJobCommand, MemoryCapabilities as ProtoMemoryCapabilities,
     NetworkInterface as ProtoNetworkInterface, NodeCapabilities as ProtoNodeCapabilities,
     NodeRegister, PairingRequest, PairingState, PairingStatusRequest, ResourceUpdate,
-    node_service_client::NodeServiceClient, pairing_service_client::PairingServiceClient,
+    job_service_client::JobServiceClient, node_service_client::NodeServiceClient,
+    pairing_service_client::PairingServiceClient,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
+    sync::mpsc,
     time::Instant,
 };
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use uuid::Uuid;
+
+use crate::{executor::Executor, job_types::JobRegistry};
 
 const PAIRING_PORT: u16 = 50051;
 const NODE_PORT: u16 = 50052;
 const CA_PORT: u16 = 50053;
 const WORKER_IDENTITY_FILE: &str = "worker-identity.json";
+const RECONNECT_DELAY: Duration = Duration::from_secs(5);
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Subcommand)]
 pub enum WorkerCommand {
@@ -54,6 +65,9 @@ pub enum WorkerCommand {
         approval_timeout_secs: u64,
         #[arg(long)]
         data_dir: Option<PathBuf>,
+        /// Allow running as root (not recommended: jobs would run as root).
+        #[arg(long)]
+        allow_root: bool,
     },
 }
 
@@ -88,7 +102,14 @@ pub async fn run(command: WorkerCommand) -> Result<()> {
             recover_node_id,
             approval_timeout_secs,
             data_dir,
+            allow_root,
         } => {
+            if nix::unistd::geteuid().is_root() && !allow_root {
+                bail!(
+                    "refusing to run the Worker as root: jobs would run with full privileges. \
+                     Run it as an unprivileged user (or pass --allow-root)"
+                );
+            }
             let data_dir = match data_dir {
                 Some(path) => path,
                 None => default_data_dir()?,
@@ -249,85 +270,202 @@ async fn join(options: JoinOptions) -> Result<()> {
         (node_id, node_name, certificate_pem, private_key_pem)
     };
 
-    let node_channel = tls_channel(
-        options.master_ip,
-        options.node_port,
-        &ca_pem,
-        Some((&certificate_pem, &private_key_pem)),
-    )
-    .await
-    .context("connecting to the Master node service with mTLS")?;
-    let mut node_client = NodeServiceClient::new(node_channel);
-    node_client
-        .register(NodeRegister {
-            node_id: node_id.clone(),
-            node_name: node_name.clone(),
-            protocol_version: "2".to_owned(),
-        })
-        .await
-        .context("registering Worker with the Master")?;
-    if recovered_legacy_identity {
-        save_worker_identity(
-            &options.data_dir,
-            &WorkerIdentity {
-                node_id: node_id.clone(),
-                node_name,
-                ca_fingerprint: current_ca_fingerprint,
-            },
-        )?;
-    }
+    let pending_identity_save = recovered_legacy_identity.then(|| WorkerIdentity {
+        node_id: node_id.clone(),
+        node_name: node_name.clone(),
+        ca_fingerprint: current_ca_fingerprint.clone(),
+    });
+    let registry =
+        Arc::new(JobRegistry::load(&options.data_dir).context("loading the allowed job types")?);
+    println!(
+        "Allowed job types: {}",
+        registry.names().collect::<Vec<_>>().join(", ")
+    );
+    let mut session = Session {
+        master_ip: options.master_ip,
+        node_port: options.node_port,
+        ca_pem,
+        certificate_pem,
+        private_key_pem,
+        node_id,
+        node_name,
+        data_dir: options.data_dir,
+        registry,
+        probe: HardwareProbe::new(),
+        pending_identity_save,
+    };
 
-    println!("Worker registered and connected. Sending heartbeat every 5 seconds.");
-    let master_addr = SocketAddr::new(options.master_ip, options.node_port);
-    let mut probe = HardwareProbe::new();
-    let initial_snapshot = probe
-        .collect(Some(master_addr), None)
-        .context("collecting initial hardware capabilities")?;
-    node_client
-        .update_resources(ResourceUpdate {
-            capabilities: Some(snapshot_to_proto(&node_id, initial_snapshot)),
-        })
-        .await
-        .context("sending initial hardware capabilities")?;
-
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
-    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    heartbeat.tick().await;
-    let mut telemetry = tokio::time::interval(Duration::from_secs(30));
-    telemetry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    telemetry.tick().await;
-    let mut master_latency_ms = None;
+    let mut connected_once = false;
     loop {
+        let error = match session.run(&mut connected_once).await {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        if !connected_once || is_authorization_error(&error) {
+            return Err(error);
+        }
+        eprintln!("Lost connection to the Master: {error:#}");
+        eprintln!(
+            "Running jobs were stopped. Reconnecting in {} s.",
+            RECONNECT_DELAY.as_secs()
+        );
         tokio::select! {
             result = tokio::signal::ctrl_c() => {
                 result.context("waiting for shutdown signal")?;
                 println!("Stopping Worker.");
-                break;
+                return Ok(());
             }
-            _ = heartbeat.tick() => {
-                let started = Instant::now();
-                node_client
-                    .heartbeat(HeartbeatRequest {
-                        node_id: node_id.clone(),
-                    })
+            () = tokio::time::sleep(RECONNECT_DELAY) => {}
+        }
+    }
+}
+
+struct Session {
+    master_ip: IpAddr,
+    node_port: u16,
+    ca_pem: String,
+    certificate_pem: String,
+    private_key_pem: String,
+    node_id: String,
+    node_name: String,
+    data_dir: PathBuf,
+    registry: Arc<JobRegistry>,
+    probe: HardwareProbe,
+    pending_identity_save: Option<WorkerIdentity>,
+}
+
+impl Session {
+    /// Runs one connection to the Master. Returns `Ok` only on Ctrl+C; any
+    /// connection error stops every running job before returning.
+    async fn run(&mut self, connected_once: &mut bool) -> Result<()> {
+        let node_channel = tls_channel(
+            self.master_ip,
+            self.node_port,
+            &self.ca_pem,
+            Some((&self.certificate_pem, &self.private_key_pem)),
+        )
+        .await
+        .context("connecting to the Master node service with mTLS")?;
+        let mut node_client = NodeServiceClient::new(node_channel.clone());
+        node_client
+            .register(NodeRegister {
+                node_id: self.node_id.clone(),
+                node_name: self.node_name.clone(),
+                protocol_version: "2".to_owned(),
+            })
+            .await
+            .context("registering Worker with the Master")?;
+        if let Some(identity) = self.pending_identity_save.take() {
+            save_worker_identity(&self.data_dir, &identity)?;
+        }
+        *connected_once = true;
+
+        println!("Worker registered and connected. Sending heartbeat every 5 seconds.");
+        let master_addr = SocketAddr::new(self.master_ip, self.node_port);
+        let initial_snapshot = self
+            .probe
+            .collect(Some(master_addr), None)
+            .context("collecting initial hardware capabilities")?;
+        node_client
+            .update_resources(ResourceUpdate {
+                capabilities: Some(snapshot_to_proto(&self.node_id, initial_snapshot)),
+            })
+            .await
+            .context("sending initial hardware capabilities")?;
+
+        let (event_tx, event_rx) = mpsc::channel(256);
+        let mut commands = JobServiceClient::new(node_channel)
+            .job_channel(ReceiverStream::new(event_rx))
+            .await
+            .context("opening the job channel")?
+            .into_inner();
+        println!("Job channel open. Waiting for jobs.");
+        let mut executor = Executor::new(
+            Arc::clone(&self.registry),
+            event_tx,
+            self.data_dir.join("jobs"),
+        );
+
+        let result = self
+            .serve(&mut node_client, &mut commands, &mut executor, master_addr)
+            .await;
+        let reason = match &result {
+            Ok(()) => "Worker is shutting down",
+            Err(_) => "Worker lost the connection to the Master",
+        };
+        if executor.running_jobs() > 0 {
+            println!("Stopping {} running job(s).", executor.running_jobs());
+        }
+        executor.shutdown(reason).await;
+        result
+    }
+
+    async fn serve(
+        &mut self,
+        node_client: &mut NodeServiceClient<Channel>,
+        commands: &mut tonic::Streaming<MasterJobCommand>,
+        executor: &mut Executor,
+        master_addr: SocketAddr,
+    ) -> Result<()> {
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        heartbeat.tick().await;
+        let mut telemetry = tokio::time::interval(Duration::from_secs(30));
+        telemetry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        telemetry.tick().await;
+        let mut master_latency_ms = None;
+        loop {
+            tokio::select! {
+                result = tokio::signal::ctrl_c() => {
+                    result.context("waiting for shutdown signal")?;
+                    println!("Stopping Worker.");
+                    return Ok(());
+                }
+                command = commands.message() => {
+                    match command.context("receiving commands from the Master")? {
+                        Some(command) => executor.handle(command).await,
+                        None => bail!("the Master closed the job channel"),
+                    }
+                }
+                _ = heartbeat.tick() => {
+                    let started = Instant::now();
+                    tokio::time::timeout(
+                        HEARTBEAT_TIMEOUT,
+                        node_client.heartbeat(HeartbeatRequest {
+                            node_id: self.node_id.clone(),
+                        }),
+                    )
                     .await
+                    .context("heartbeat to the Master timed out")?
                     .context("sending heartbeat to the Master")?;
-                master_latency_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
-            }
-            _ = telemetry.tick() => {
-                let snapshot = probe
-                    .collect(Some(master_addr), master_latency_ms)
-                    .context("collecting updated hardware capabilities")?;
-                node_client
-                    .update_resources(ResourceUpdate {
-                        capabilities: Some(snapshot_to_proto(&node_id, snapshot)),
-                    })
-                    .await
-                    .context("updating hardware capabilities on the Master")?;
+                    master_latency_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+                }
+                _ = telemetry.tick() => {
+                    let snapshot = self
+                        .probe
+                        .collect(Some(master_addr), master_latency_ms)
+                        .context("collecting updated hardware capabilities")?;
+                    node_client
+                        .update_resources(ResourceUpdate {
+                            capabilities: Some(snapshot_to_proto(&self.node_id, snapshot)),
+                        })
+                        .await
+                        .context("updating hardware capabilities on the Master")?;
+                }
             }
         }
     }
-    Ok(())
+}
+
+fn is_authorization_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<tonic::Status>().is_some_and(|status| {
+            matches!(
+                status.code(),
+                tonic::Code::PermissionDenied | tonic::Code::Unauthenticated
+            )
+        })
+    })
 }
 
 fn load_worker_identity(data_dir: &Path) -> Result<Option<WorkerIdentity>> {
@@ -496,6 +634,11 @@ async fn tls_channel(
     }
     Ok(Endpoint::from_shared(format!("https://{authority}"))?
         .tls_config(tls)?
+        .connect_timeout(Duration::from_secs(10))
+        // Detect a cut network on the long-lived job stream.
+        .http2_keep_alive_interval(Duration::from_secs(5))
+        .keep_alive_timeout(Duration::from_secs(10))
+        .keep_alive_while_idle(true)
         .connect()
         .await?)
 }

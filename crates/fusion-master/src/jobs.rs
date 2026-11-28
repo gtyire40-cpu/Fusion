@@ -1,0 +1,890 @@
+//! Phase 3: remote jobs.
+//!
+//! The CLI writes jobs and cancellation requests to SQLite. The running Master
+//! dispatches them over the long-lived `JobChannel` stream each Worker opens,
+//! and records every lifecycle event and output chunk the Worker reports.
+//!
+//! Every dispatch is tagged with the Worker session that received it. When a
+//! session ends, only its own jobs are interrupted, so a fast reconnect never
+//! interrupts jobs already sent over the new connection.
+
+use std::{
+    collections::HashMap,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail};
+use fusion_proto::v1::{
+    JobCancel, JobFailureKind, JobSubmit, MasterJobCommand, OutputStream, WorkerJobEvent,
+    job_service_server::JobService, master_job_command::Command, worker_job_event::Event,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::{Request, Response, Status, Streaming};
+
+use crate::{now_unix_ms, open_database, peer_node_id};
+
+const DISPATCH_INTERVAL: Duration = Duration::from_millis(500);
+const MAX_LOG_BYTES_PER_JOB: i64 = 8 * 1024 * 1024;
+const MAX_PROGRESS_CHUNK: usize = 64 * 1024;
+pub const DEFAULT_TIMEOUT_SECS: u64 = 3600;
+
+const ACTIVE_STATES: &str = "('dispatched', 'running')";
+const TERMINAL_STATES: [&str; 6] = [
+    "completed",
+    "failed",
+    "cancelled",
+    "timed_out",
+    "rejected",
+    "interrupted",
+];
+
+pub fn ensure_schema(connection: &Connection) -> Result<()> {
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS jobs (
+             job_id TEXT PRIMARY KEY NOT NULL,
+             node_id TEXT NOT NULL,
+             job_type TEXT NOT NULL,
+             args_json TEXT NOT NULL,
+             timeout_secs INTEGER NOT NULL,
+             state TEXT NOT NULL,
+             attempts INTEGER NOT NULL DEFAULT 0,
+             max_attempts INTEGER NOT NULL DEFAULT 1,
+             dispatch_session TEXT,
+             cancel_requested INTEGER NOT NULL DEFAULT 0,
+             cancel_sent INTEGER NOT NULL DEFAULT 0,
+             exit_code INTEGER,
+             message TEXT,
+             log_bytes INTEGER NOT NULL DEFAULT 0,
+             created_ms INTEGER NOT NULL,
+             started_ms INTEGER,
+             finished_ms INTEGER
+         );
+         CREATE INDEX IF NOT EXISTS jobs_by_node_state ON jobs (node_id, state);
+         CREATE TABLE IF NOT EXISTS job_logs (
+             seq INTEGER PRIMARY KEY AUTOINCREMENT,
+             job_id TEXT NOT NULL,
+             stream TEXT NOT NULL CHECK (stream IN ('stdout', 'stderr', 'system')),
+             data BLOB NOT NULL,
+             received_ms INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS job_logs_by_job ON job_logs (job_id, seq);",
+    )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- CLI side
+
+pub struct SubmitOptions {
+    pub node: String,
+    pub job_type: String,
+    pub args: Vec<String>,
+    pub timeout_secs: u64,
+    pub retries: u32,
+}
+
+pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
+    if options.job_type.is_empty() || options.job_type.len() > 64 {
+        bail!("job type must contain 1 to 64 characters");
+    }
+    if options.timeout_secs == 0 {
+        bail!("--timeout must be greater than zero");
+    }
+    if options.retries > 10 {
+        bail!("--retries must be 10 or less");
+    }
+    let connection = open_database(data_dir)?;
+    let (node_id, node_name) = resolve_node(&connection, &options.node)?;
+    let job_id = uuid::Uuid::new_v4().to_string();
+    connection.execute(
+        "INSERT INTO jobs (job_id, node_id, job_type, args_json, timeout_secs, state, max_attempts, created_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7)",
+        params![
+            job_id,
+            node_id,
+            options.job_type,
+            serde_json::to_string(&options.args)?,
+            i64::try_from(options.timeout_secs).context("--timeout is too large")?,
+            i64::from(options.retries) + 1,
+            now_unix_ms()?,
+        ],
+    )?;
+    println!("Job {job_id} queued on {node_name}.");
+    println!("Follow it with: fusion job logs {job_id} --follow");
+    Ok(job_id)
+}
+
+pub fn list_jobs(data_dir: &Path, limit: u32) -> Result<()> {
+    let connection = open_database(data_dir)?;
+    let mut statement = connection.prepare(
+        "SELECT jobs.job_id, COALESCE(nodes.node_name, jobs.node_id), jobs.job_type, jobs.state,
+                jobs.exit_code, jobs.attempts, jobs.created_ms
+         FROM jobs LEFT JOIN nodes ON nodes.node_id = jobs.node_id
+         ORDER BY jobs.created_ms DESC LIMIT ?1",
+    )?;
+    let rows = statement.query_map([limit], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, Option<i32>>(4)?,
+            row.get::<_, i64>(5)?,
+        ))
+    })?;
+    println!(
+        "{:<36}  {:<16}  {:<12}  {:<11}  {:>4}  ATTEMPTS",
+        "JOB ID", "NODE", "TYPE", "STATE", "EXIT"
+    );
+    for row in rows {
+        let (job_id, node, job_type, state, exit_code, attempts) = row?;
+        println!(
+            "{job_id:<36}  {:<16}  {:<12}  {state:<11}  {:>4}  {attempts}",
+            truncate(&node, 16),
+            truncate(&job_type, 12),
+            exit_code.map_or_else(|| "-".to_owned(), |code| code.to_string()),
+        );
+    }
+    Ok(())
+}
+
+pub fn show_job(data_dir: &Path, job: &str) -> Result<()> {
+    let connection = open_database(data_dir)?;
+    let job_id = resolve_job_id(&connection, job)?;
+    let row = connection.query_row(
+        "SELECT jobs.node_id, COALESCE(nodes.node_name, ''), job_type, args_json, timeout_secs,
+                state, attempts, max_attempts, cancel_requested, exit_code, message,
+                created_ms, started_ms, finished_ms, log_bytes
+         FROM jobs LEFT JOIN nodes ON nodes.node_id = jobs.node_id WHERE job_id = ?1",
+        [&job_id],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, bool>(8)?,
+                row.get::<_, Option<i32>>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, i64>(11)?,
+                row.get::<_, Option<i64>>(12)?,
+                row.get::<_, Option<i64>>(13)?,
+                row.get::<_, i64>(14)?,
+            ))
+        },
+    )?;
+    let args: Vec<String> = serde_json::from_str(&row.3).unwrap_or_default();
+    println!("Job: {job_id}");
+    println!("Node: {} ({})", row.1, row.0);
+    println!("Type: {}  Args: {args:?}", row.2);
+    println!(
+        "State: {}{}",
+        row.5,
+        if row.8 { " (cancel requested)" } else { "" }
+    );
+    println!("Attempts: {}/{}", row.6, row.7);
+    println!("Timeout: {} s", row.4);
+    if let Some(code) = row.9 {
+        println!("Exit code: {code}");
+    }
+    if let Some(message) = row.10.filter(|message| !message.is_empty()) {
+        println!("Message: {message}");
+    }
+    println!("Created: {} ms (Unix)", row.11);
+    if let Some(started) = row.12 {
+        println!("Started: {started} ms (Unix)");
+    }
+    if let (Some(started), Some(finished)) = (row.12, row.13) {
+        println!("Duration: {:.2} s", (finished - started) as f64 / 1000.0);
+    }
+    println!("Output stored: {} bytes", row.14);
+    Ok(())
+}
+
+pub fn cancel_job(data_dir: &Path, job: &str) -> Result<()> {
+    let connection = open_database(data_dir)?;
+    let job_id = resolve_job_id(&connection, job)?;
+    let now = now_unix_ms()?;
+    let queued = connection.execute(
+        "UPDATE jobs SET state = 'cancelled', cancel_requested = 1, finished_ms = ?2,
+                message = 'cancelled before it started'
+         WHERE job_id = ?1 AND state = 'queued'",
+        params![job_id, now],
+    )?;
+    if queued == 1 {
+        println!("Job {job_id} cancelled before it started.");
+        return Ok(());
+    }
+    let active = connection.execute(
+        &format!(
+            "UPDATE jobs SET cancel_requested = 1 WHERE job_id = ?1 AND state IN {ACTIVE_STATES}"
+        ),
+        [&job_id],
+    )?;
+    if active == 1 {
+        println!("Cancellation requested for job {job_id}. The Master will stop it on the Worker.");
+        return Ok(());
+    }
+    let state: String = connection.query_row(
+        "SELECT state FROM jobs WHERE job_id = ?1",
+        [&job_id],
+        |row| row.get(0),
+    )?;
+    bail!("job {job_id} already finished ({state})")
+}
+
+pub async fn job_logs(data_dir: &Path, job: &str, follow: bool) -> Result<()> {
+    let connection = open_database(data_dir)?;
+    let job_id = resolve_job_id(&connection, job)?;
+    let mut last_seq = 0_i64;
+    let stdout = std::io::stdout();
+    let stderr = std::io::stderr();
+    loop {
+        // Read the state first: logs written before a terminal state are then
+        // guaranteed to be printed by the read below.
+        let (state, message): (String, Option<String>) = connection.query_row(
+            "SELECT state, message FROM jobs WHERE job_id = ?1",
+            [&job_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        {
+            let mut statement = connection.prepare_cached(
+                "SELECT seq, stream, data FROM job_logs WHERE job_id = ?1 AND seq > ?2 ORDER BY seq",
+            )?;
+            let mut rows = statement.query(params![job_id, last_seq])?;
+            while let Some(row) = rows.next()? {
+                last_seq = row.get(0)?;
+                let stream: String = row.get(1)?;
+                let data: Vec<u8> = row.get(2)?;
+                match stream.as_str() {
+                    "stdout" => stdout.lock().write_all(&data)?,
+                    "stderr" => stderr.lock().write_all(&data)?,
+                    _ => {
+                        let mut err = stderr.lock();
+                        err.write_all(b"[fusion] ")?;
+                        err.write_all(&data)?;
+                        err.write_all(b"\n")?;
+                    }
+                }
+            }
+            stdout.lock().flush()?;
+        }
+        let terminal = TERMINAL_STATES.contains(&state.as_str());
+        if !follow || terminal {
+            if follow || terminal {
+                eprintln!(
+                    "[fusion] job {state}{}",
+                    message
+                        .filter(|message| !message.is_empty())
+                        .map(|message| format!(": {message}"))
+                        .unwrap_or_default()
+                );
+            }
+            return Ok(());
+        }
+        tokio::select! {
+            () = tokio::time::sleep(DISPATCH_INTERVAL) => {}
+            result = tokio::signal::ctrl_c() => {
+                result?;
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn resolve_node(connection: &Connection, node: &str) -> Result<(String, String)> {
+    let mut statement = connection
+        .prepare("SELECT node_id, node_name FROM nodes WHERE node_id = ?1 OR node_name = ?1")?;
+    let matches = statement
+        .query_map([node], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+    match matches.len() {
+        0 => bail!("unknown node {node:?}; see `fusion nodes list`"),
+        1 => Ok(matches.into_iter().next().expect("one match")),
+        _ => bail!("several nodes are named {node:?}; use the node ID"),
+    }
+}
+
+/// Accepts a full job ID or a unique prefix of at least 4 characters.
+fn resolve_job_id(connection: &Connection, job: &str) -> Result<String> {
+    if job.len() < 4
+        || !job
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+    {
+        bail!("give the job ID or a prefix of at least 4 characters");
+    }
+    let mut statement =
+        connection.prepare("SELECT job_id FROM jobs WHERE job_id LIKE ?1 || '%' LIMIT 2")?;
+    let matches = statement
+        .query_map([job.to_ascii_lowercase()], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    match matches.len() {
+        0 => bail!("unknown job {job}"),
+        1 => Ok(matches.into_iter().next().expect("one match")),
+        _ => bail!("job prefix {job} is ambiguous"),
+    }
+}
+
+fn truncate(value: &str, width: usize) -> String {
+    if value.chars().count() <= width {
+        value.to_owned()
+    } else {
+        let mut short: String = value.chars().take(width - 1).collect();
+        short.push('…');
+        short
+    }
+}
+
+// ------------------------------------------------------------- Master side
+
+type CommandSender = mpsc::Sender<Result<MasterJobCommand, Status>>;
+
+struct WorkerLink {
+    session: String,
+    commands: CommandSender,
+}
+
+/// Workers that currently hold an open job channel.
+#[derive(Clone, Default)]
+pub struct ConnectedWorkers(Arc<Mutex<HashMap<String, WorkerLink>>>);
+
+impl ConnectedWorkers {
+    fn snapshot(&self) -> Vec<(String, String, CommandSender)> {
+        self.0
+            .lock()
+            .expect("worker map lock")
+            .iter()
+            .map(|(node_id, link)| (node_id.clone(), link.session.clone(), link.commands.clone()))
+            .collect()
+    }
+}
+
+#[derive(Clone)]
+pub struct JobApi {
+    pub data_dir: PathBuf,
+    pub workers: ConnectedWorkers,
+}
+
+#[tonic::async_trait]
+impl JobService for JobApi {
+    type JobChannelStream = ReceiverStream<Result<MasterJobCommand, Status>>;
+
+    async fn job_channel(
+        &self,
+        request: Request<Streaming<WorkerJobEvent>>,
+    ) -> Result<Response<Self::JobChannelStream>, Status> {
+        let node_id = peer_node_id(&request)?;
+        let connection = open_database(&self.data_dir)
+            .map_err(|error| Status::internal(format!("opening job database: {error}")))?;
+        let node_name: String = connection
+            .query_row(
+                "SELECT node_name FROM nodes WHERE node_id = ?1",
+                [&node_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| Status::internal(format!("checking registered worker: {error}")))?
+            .ok_or_else(|| Status::permission_denied("worker is not registered"))?;
+
+        let session = uuid::Uuid::new_v4().to_string();
+        // Jobs sent over an earlier connection died with it on the Worker.
+        interrupt_jobs(&connection, &node_id, Some(&session), "Worker reconnected")
+            .map_err(|error| Status::internal(format!("recovering jobs: {error}")))?;
+
+        let (commands, receiver) = mpsc::channel(64);
+        // Replacing an old link drops its sender, which closes that stream.
+        self.workers.0.lock().expect("worker map lock").insert(
+            node_id.clone(),
+            WorkerLink {
+                session: session.clone(),
+                commands,
+            },
+        );
+        println!("Job channel open for {node_name} ({node_id}).");
+
+        let mut events = request.into_inner();
+        let workers = self.workers.clone();
+        tokio::spawn(async move {
+            loop {
+                match events.message().await {
+                    Ok(Some(event)) => {
+                        if let Err(error) = record_event(&connection, &node_id, &session, event) {
+                            eprintln!("Ignoring job event from {node_name}: {error:#}");
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(status) => {
+                        eprintln!("Job channel error for {node_name}: {}", status.message());
+                        break;
+                    }
+                }
+            }
+            {
+                let mut map = workers.0.lock().expect("worker map lock");
+                if map
+                    .get(&node_id)
+                    .is_some_and(|link| link.session == session)
+                {
+                    map.remove(&node_id);
+                }
+            }
+            println!("Job channel closed for {node_name} ({node_id}).");
+            if let Err(error) = interrupt_session(&connection, &session) {
+                eprintln!("Failed to recover jobs of {node_name}: {error:#}");
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(receiver)))
+    }
+}
+
+/// Sends queued jobs and pending cancellations to connected Workers.
+pub async fn run_dispatcher(data_dir: PathBuf, workers: ConnectedWorkers) -> Result<()> {
+    let connection = open_database(&data_dir)?;
+    let mut interval = tokio::time::interval(DISPATCH_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        for (node_id, session, sender) in workers.snapshot() {
+            let commands = match collect_commands(&connection, &node_id, &session) {
+                Ok(commands) => commands,
+                Err(error) => {
+                    eprintln!("Job dispatch failed for {node_id}: {error:#}");
+                    continue;
+                }
+            };
+            for command in commands {
+                // On failure the session is closing; its end handler will
+                // interrupt or requeue the job.
+                if sender.send(Ok(command)).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn collect_commands(
+    connection: &Connection,
+    node_id: &str,
+    session: &str,
+) -> Result<Vec<MasterJobCommand>> {
+    let mut commands = Vec::new();
+    let mut queued = connection.prepare_cached(
+        "SELECT job_id, job_type, args_json, timeout_secs FROM jobs
+         WHERE node_id = ?1 AND state = 'queued' AND cancel_requested = 0
+         ORDER BY created_ms LIMIT 16",
+    )?;
+    let jobs = queued
+        .query_map([node_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (job_id, job_type, args_json, timeout_secs) in jobs {
+        let changed = connection.execute(
+            "UPDATE jobs SET state = 'dispatched', dispatch_session = ?2, attempts = attempts + 1,
+                    cancel_sent = 0
+             WHERE job_id = ?1 AND state = 'queued' AND cancel_requested = 0",
+            params![job_id, session],
+        )?;
+        if changed != 1 {
+            continue;
+        }
+        commands.push(MasterJobCommand {
+            command: Some(Command::Submit(JobSubmit {
+                job_id,
+                job_type,
+                args: serde_json::from_str(&args_json).context("stored job arguments")?,
+                timeout_secs: u64::try_from(timeout_secs).unwrap_or(DEFAULT_TIMEOUT_SECS),
+                limits: None,
+            })),
+        });
+    }
+
+    let mut cancels = connection.prepare_cached(&format!(
+        "SELECT job_id FROM jobs WHERE dispatch_session = ?1 AND cancel_requested = 1
+         AND cancel_sent = 0 AND state IN {ACTIVE_STATES}"
+    ))?;
+    let job_ids = cancels
+        .query_map([session], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for job_id in job_ids {
+        connection.execute(
+            "UPDATE jobs SET cancel_sent = 1 WHERE job_id = ?1",
+            [&job_id],
+        )?;
+        commands.push(MasterJobCommand {
+            command: Some(Command::Cancel(JobCancel {
+                job_id,
+                reason: "cancelled by the user".to_owned(),
+            })),
+        });
+    }
+    Ok(commands)
+}
+
+/// Applies an event reported by a Worker. Events are only accepted for jobs
+/// that were dispatched to that Worker over the same session.
+fn record_event(
+    connection: &Connection,
+    node_id: &str,
+    session: &str,
+    event: WorkerJobEvent,
+) -> Result<()> {
+    let now = now_unix_ms()?;
+    let event = event.event.context("empty job event")?;
+    let job_id = match &event {
+        Event::Accept(e) => &e.job_id,
+        Event::Start(e) => &e.job_id,
+        Event::Progress(e) => &e.job_id,
+        Event::Complete(e) => &e.job_id,
+        Event::Failed(e) => &e.job_id,
+    }
+    .clone();
+    let owned: Option<i64> = connection
+        .query_row(
+            &format!(
+                "SELECT log_bytes FROM jobs WHERE job_id = ?1 AND node_id = ?2
+                 AND dispatch_session = ?3 AND state IN {ACTIVE_STATES}"
+            ),
+            params![job_id, node_id, session],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(log_bytes) = owned else {
+        bail!("job {job_id} is not active on this Worker session");
+    };
+    let finish = |state: &str, exit_code: Option<i32>, message: &str| -> Result<()> {
+        connection.execute(
+            "UPDATE jobs SET state = ?2, exit_code = ?3, message = ?4, finished_ms = ?5
+             WHERE job_id = ?1",
+            params![job_id, state, exit_code, message, now],
+        )?;
+        Ok(())
+    };
+    match event {
+        Event::Accept(accept) if accept.accepted => {}
+        Event::Accept(accept) => {
+            finish("rejected", None, &truncate(&accept.reason, 1024))?;
+        }
+        Event::Start(_) => {
+            connection.execute(
+                "UPDATE jobs SET state = 'running', started_ms = ?2 WHERE job_id = ?1",
+                params![job_id, now],
+            )?;
+        }
+        Event::Progress(progress) => {
+            if progress.data.len() > MAX_PROGRESS_CHUNK {
+                bail!("output chunk exceeds {MAX_PROGRESS_CHUNK} bytes");
+            }
+            let stream = match OutputStream::try_from(progress.stream) {
+                Ok(OutputStream::Stdout) => "stdout",
+                Ok(OutputStream::Stderr) => "stderr",
+                _ => bail!("unknown output stream"),
+            };
+            let size = progress.data.len() as i64;
+            if log_bytes >= MAX_LOG_BYTES_PER_JOB {
+                return Ok(());
+            }
+            if log_bytes + size > MAX_LOG_BYTES_PER_JOB {
+                append_system_log(
+                    connection,
+                    &job_id,
+                    &format!("output truncated at {MAX_LOG_BYTES_PER_JOB} bytes"),
+                )?;
+                connection.execute(
+                    "UPDATE jobs SET log_bytes = ?2 WHERE job_id = ?1",
+                    params![job_id, MAX_LOG_BYTES_PER_JOB],
+                )?;
+                return Ok(());
+            }
+            connection.execute(
+                "INSERT INTO job_logs (job_id, stream, data, received_ms) VALUES (?1, ?2, ?3, ?4)",
+                params![job_id, stream, progress.data, now],
+            )?;
+            connection.execute(
+                "UPDATE jobs SET log_bytes = log_bytes + ?2 WHERE job_id = ?1",
+                params![job_id, size],
+            )?;
+        }
+        Event::Complete(complete) => {
+            finish("completed", Some(complete.exit_code), "")?;
+        }
+        Event::Failed(failed) => {
+            let state = match JobFailureKind::try_from(failed.kind) {
+                Ok(JobFailureKind::Timeout) => "timed_out",
+                Ok(JobFailureKind::Cancelled) => "cancelled",
+                _ => "failed",
+            };
+            finish(state, failed.exit_code, &truncate(&failed.message, 1024))?;
+        }
+    }
+    Ok(())
+}
+
+/// Called when a Worker session ends: its jobs are gone on the Worker.
+fn interrupt_session(connection: &Connection, session: &str) -> Result<()> {
+    let jobs = connection
+        .prepare(&format!(
+            "SELECT job_id FROM jobs WHERE dispatch_session = ?1 AND state IN {ACTIVE_STATES}"
+        ))?
+        .query_map([session], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for job_id in jobs {
+        interrupt_job(connection, &job_id, "Worker disconnected")?;
+    }
+    Ok(())
+}
+
+/// Interrupts active jobs of a node, except those of `keep_session`.
+fn interrupt_jobs(
+    connection: &Connection,
+    node_id: &str,
+    keep_session: Option<&str>,
+    reason: &str,
+) -> Result<()> {
+    let jobs = connection
+        .prepare(&format!(
+            "SELECT job_id FROM jobs WHERE node_id = ?1 AND state IN {ACTIVE_STATES}
+             AND (?2 IS NULL OR dispatch_session IS NOT ?2)"
+        ))?
+        .query_map(params![node_id, keep_session], |row| {
+            row.get::<_, String>(0)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for job_id in jobs {
+        interrupt_job(connection, &job_id, reason)?;
+    }
+    Ok(())
+}
+
+fn interrupt_job(connection: &Connection, job_id: &str, reason: &str) -> Result<()> {
+    let now = now_unix_ms()?;
+    let (attempts, max_attempts, cancel_requested): (i64, i64, bool) = connection.query_row(
+        "SELECT attempts, max_attempts, cancel_requested FROM jobs WHERE job_id = ?1",
+        [job_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    if cancel_requested {
+        connection.execute(
+            &format!(
+                "UPDATE jobs SET state = 'cancelled', finished_ms = ?2, message = ?3
+                 WHERE job_id = ?1 AND state IN {ACTIVE_STATES}"
+            ),
+            params![job_id, now, format!("cancelled ({reason})")],
+        )?;
+    } else if attempts < max_attempts {
+        connection.execute(
+            &format!(
+                "UPDATE jobs SET state = 'queued', dispatch_session = NULL, cancel_sent = 0
+                 WHERE job_id = ?1 AND state IN {ACTIVE_STATES}"
+            ),
+            [job_id],
+        )?;
+        append_system_log(
+            connection,
+            job_id,
+            &format!(
+                "{reason}; retrying (attempt {} of {max_attempts})",
+                attempts + 1
+            ),
+        )?;
+    } else {
+        connection.execute(
+            &format!(
+                "UPDATE jobs SET state = 'interrupted', finished_ms = ?2, message = ?3
+                 WHERE job_id = ?1 AND state IN {ACTIVE_STATES}"
+            ),
+            params![job_id, now, reason],
+        )?;
+    }
+    Ok(())
+}
+
+fn append_system_log(connection: &Connection, job_id: &str, message: &str) -> Result<()> {
+    connection.execute(
+        "INSERT INTO job_logs (job_id, stream, data, received_ms) VALUES (?1, 'system', ?2, ?3)",
+        params![job_id, message.as_bytes(), now_unix_ms()?],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fusion_proto::v1::{JobAccept, JobComplete, JobProgress, JobStart};
+
+    fn setup() -> Result<(tempfile::TempDir, Connection)> {
+        let directory = tempfile::tempdir()?;
+        let connection = open_database(directory.path())?;
+        connection.execute(
+            "INSERT INTO nodes (node_id, node_name, protocol_version, last_seen_ms)
+             VALUES ('node-a', 'worker-a', '2', 0), ('node-b', 'worker-b', '2', 0)",
+            [],
+        )?;
+        Ok((directory, connection))
+    }
+
+    fn submit(dir: &Path, retries: u32) -> Result<String> {
+        submit_job(
+            dir,
+            SubmitOptions {
+                node: "worker-a".to_owned(),
+                job_type: "echo".to_owned(),
+                args: vec!["hi".to_owned()],
+                timeout_secs: 60,
+                retries,
+            },
+        )
+    }
+
+    fn state(connection: &Connection, job_id: &str) -> String {
+        connection
+            .query_row(
+                "SELECT state FROM jobs WHERE job_id = ?1",
+                [job_id],
+                |row| row.get(0),
+            )
+            .expect("job exists")
+    }
+
+    fn event(event: Event) -> WorkerJobEvent {
+        WorkerJobEvent { event: Some(event) }
+    }
+
+    #[test]
+    fn full_lifecycle_is_recorded() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let job_id = submit(dir.path(), 0)?;
+        let commands = collect_commands(&connection, "node-a", "s1")?;
+        assert_eq!(commands.len(), 1);
+        assert_eq!(state(&connection, &job_id), "dispatched");
+        assert!(collect_commands(&connection, "node-a", "s1")?.is_empty());
+
+        record_event(
+            &connection,
+            "node-a",
+            "s1",
+            event(Event::Accept(JobAccept {
+                job_id: job_id.clone(),
+                accepted: true,
+                reason: String::new(),
+            })),
+        )?;
+        record_event(
+            &connection,
+            "node-a",
+            "s1",
+            event(Event::Start(JobStart {
+                job_id: job_id.clone(),
+                started_unix_ms: 1,
+            })),
+        )?;
+        record_event(
+            &connection,
+            "node-a",
+            "s1",
+            event(Event::Progress(JobProgress {
+                job_id: job_id.clone(),
+                stream: OutputStream::Stdout as i32,
+                data: b"hi\n".to_vec(),
+            })),
+        )?;
+        record_event(
+            &connection,
+            "node-a",
+            "s1",
+            event(Event::Complete(JobComplete {
+                job_id: job_id.clone(),
+                exit_code: 0,
+                finished_unix_ms: 2,
+            })),
+        )?;
+        assert_eq!(state(&connection, &job_id), "completed");
+        let log_bytes: i64 = connection.query_row(
+            "SELECT log_bytes FROM jobs WHERE job_id = ?1",
+            [&job_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(log_bytes, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn workers_cannot_report_on_jobs_they_do_not_own() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let job_id = submit(dir.path(), 0)?;
+        collect_commands(&connection, "node-a", "s1")?;
+        let forged = event(Event::Complete(JobComplete {
+            job_id: job_id.clone(),
+            exit_code: 0,
+            finished_unix_ms: 0,
+        }));
+        assert!(record_event(&connection, "node-b", "s9", forged.clone()).is_err());
+        assert!(record_event(&connection, "node-a", "old-session", forged).is_err());
+        assert_eq!(state(&connection, &job_id), "dispatched");
+        Ok(())
+    }
+
+    #[test]
+    fn disconnect_requeues_until_retries_are_exhausted() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let job_id = submit(dir.path(), 1)?;
+        collect_commands(&connection, "node-a", "s1")?;
+        interrupt_session(&connection, "s1")?;
+        assert_eq!(state(&connection, &job_id), "queued");
+
+        collect_commands(&connection, "node-a", "s2")?;
+        interrupt_session(&connection, "s2")?;
+        assert_eq!(state(&connection, &job_id), "interrupted");
+        Ok(())
+    }
+
+    #[test]
+    fn reconnect_only_interrupts_jobs_of_older_sessions() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let old = submit(dir.path(), 0)?;
+        collect_commands(&connection, "node-a", "s1")?;
+        let new = submit(dir.path(), 0)?;
+        collect_commands(&connection, "node-a", "s2")?;
+        interrupt_jobs(&connection, "node-a", Some("s2"), "Worker reconnected")?;
+        assert_eq!(state(&connection, &old), "interrupted");
+        assert_eq!(state(&connection, &new), "dispatched");
+        Ok(())
+    }
+
+    #[test]
+    fn cancel_is_sent_once_and_queued_jobs_cancel_immediately() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let queued = submit(dir.path(), 0)?;
+        cancel_job(dir.path(), &queued)?;
+        assert_eq!(state(&connection, &queued), "cancelled");
+        assert!(collect_commands(&connection, "node-a", "s1")?.is_empty());
+
+        let running = submit(dir.path(), 0)?;
+        collect_commands(&connection, "node-a", "s1")?;
+        cancel_job(dir.path(), &running[..8])?;
+        let commands = collect_commands(&connection, "node-a", "s1")?;
+        assert!(matches!(
+            commands.as_slice(),
+            [MasterJobCommand {
+                command: Some(Command::Cancel(_))
+            }]
+        ));
+        assert!(collect_commands(&connection, "node-a", "s1")?.is_empty());
+        Ok(())
+    }
+}

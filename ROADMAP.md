@@ -13,6 +13,7 @@ Este documento desglosa cada fase en tareas concretas. Se completa una fase ante
 | 1 | Red y emparejamiento seguro | Master y Worker se conectan y se autentican |
 | 2 | Hardware Discovery básico | Se conocen las capacidades de cada nodo |
 | 3 | Ejecución remota con límites | Se ejecutan, limitan y cancelan trabajos remotos |
+| 3.5 | Descubrimiento y emparejamiento sin configuración | Los nodos se encuentran solos y se emparejan con un código corto |
 | 4 | Compilación distribuida | Primer caso de uso real, medido |
 | 5 | Scheduler y Resource Manager | Reparto automático y presupuestos |
 | 6 | Experiencia de uso | mDNS, dashboard, perfiles |
@@ -102,7 +103,13 @@ Antes de escribir funcionalidad.
 - [x] Desconexión: si el Worker pierde al Master, detiene sus trabajos y se reconecta; si el Master pierde al Worker, marca el trabajo y lo reintenta según `--retries`.
 - [x] Comandos CLI: `fusion job submit`, `fusion job list`, `fusion job show`, `fusion job logs`, `fusion job cancel`.
 - [x] Prueba de integración: ejecución, rechazo, cancelación, timeout y recuperación tras reiniciar el Master.
-- [ ] Validar ejecución, cancelación y corte de red con dos equipos reales.
+- [ ] Validar ejecución, cancelación y corte de red con dos equipos reales (ASUS como Master, T410 como Worker):
+  - [ ] `echo` y `sleep` se ejecutan y `fusion job logs --follow` muestra la salida.
+  - [ ] Un tipo no registrado (`sh`) queda `rejected`.
+  - [ ] `fusion job cancel` detiene un `sleep 120` y en el Worker no queda ningún `sleep` (`pgrep -a sleep`).
+  - [ ] Desconectar el cable con un `sleep 120 --retries 1` en marcha: el Worker detiene el trabajo y no deja procesos; al reconectar el cable, el Worker se reconecta solo y el trabajo se reintenta.
+  - [ ] Reiniciar el Master con un trabajo en marcha: el Worker se reconecta solo.
+- [ ] **Fase 3b:** límites con cgroups v2 (ver la tarea de límites arriba) y limpieza al arrancar de los cgroups de trabajos anteriores.
 
 **Entregable:** un trabajo se envía, se ejecuta con límites, se puede cancelar y devuelve resultados.
 
@@ -113,6 +120,42 @@ Antes de escribir funcionalidad.
 - Decidir el nivel de aislamiento: usuario sin privilegios + cgroups ahora; contenedores o namespaces después.
 - Si el proceso del Worker muere de golpe (SIGKILL, apagón), sus trabajos pueden quedar huérfanos: el grupo de procesos solo se limpia si el Worker sigue vivo. Con cgroups v2 (Fase 3b) el Worker podrá eliminar al arrancar los cgroups de trabajos anteriores.
 - Si un trabajo termina mientras la red está cortada, su resultado se pierde y cuenta como intento interrumpido.
+
+---
+
+## Fase 3.5: Descubrimiento y emparejamiento sin configuración
+
+Adelanto del descubrimiento mDNS de la Fase 6. Empieza cuando la Fase 3 (incluida la 3b) cumpla su criterio de finalización. Diseño detallado, riesgos y compatibilidad en [docs/descubrimiento-y-emparejamiento.md](docs/descubrimiento-y-emparejamiento.md).
+
+**Objetivo:** conectar un equipo nuevo sin escribir IPs ni huellas, y que los Workers ya autorizados se reconecten solos, sin que descubrir un Master conceda ningún permiso.
+
+**Tareas**
+- [ ] Certificado del Master con identidad estable: SAN fija `fusion-master` más las IPs locales (compatibilidad); `--advertise-host` opcional.
+- [ ] Anuncio mDNS `_fusion._tcp` del Master en todas las interfaces compatibles (TXT con versión, huella corta de la CA y puerto de emparejamiento); `--no-mdns` y `--mdns-interface`.
+- [ ] Descubrimiento en el Worker con preferencia Ethernet > Wi-Fi e IPv4 > IPv6 global > IPv6 de enlace local; conexión a `fe80::%interfaz` mediante un conector TCP propio.
+- [ ] Emparejamiento por código: `fusion master pair` genera un código de 6 dígitos de un solo uso, con caducidad (10 min) y máximo 3 intentos; intercambio SPAKE2 que autentica la CA y la CSR sin huella larga; límite de 1 sesión/s.
+- [ ] `fusion worker join` sin argumentos: pide el código si no hay identidad; si la hay, reconecta usando la CA guardada (sin `--fingerprint`).
+- [ ] El bucle de reconexión vuelve a descubrir al Master en cada intento y recuerda la última dirección buena.
+- [ ] `fusion worker discover` para diagnóstico.
+- [ ] Revocación básica: `fusion master revoke <nodo>` y rechazo del nodo en todas las RPC.
+- [ ] Límite de peticiones también en el emparejamiento antiguo (`RequestPairing`).
+- [ ] Mantener el flujo antiguo (`worker join <ip> --fingerprint`, puertos 50051/50053) y probar que un nodo emparejado con él reconecta con el binario nuevo.
+- [ ] Pruebas: SPAKE2 con código correcto e incorrecto, agotamiento de intentos, caducidad, código de un solo uso, orden de direcciones e integración con `--no-mdns`.
+- [ ] Documentar cortafuegos (UDP 5353, TCP 50052 y 50054) y qué hacer si NetworkManager no asigna `fe80::` con cable directo.
+
+**Entregable:** `fusion master pair` en el Master y `fusion worker join` en el Worker bastan para unir un equipo.
+
+**Criterio de finalización:**
+- Con el ASUS y el T410 unidos por **cable directo y sin DHCP**, un Worker nuevo se empareja escribiendo solo el código.
+- Tras reiniciar cualquiera de los dos equipos, el Worker se reconecta sin intervención.
+- Un código erróneo tres veces queda invalidado.
+- Un Worker emparejado antes de esta fase sigue funcionando sin volver a emparejarse.
+
+**Riesgos y decisiones**
+- Cortafuegos y Avahi en el puerto 5353; NetworkManager con cable directo sin DHCP; varias interfaces activas.
+- Usar SPAKE2 del crate `spake2` estable (sin criptografía propia); el código vive en la base de datos del Master durante su vigencia.
+- El entorno de desarrollo actual (VS Code en Flatpak) no permite probar multicast: la validación de mDNS será en equipos reales.
+- Los certificados de Worker duran 1 año y aún no se renuevan: planificar la renovación antes de que caduquen los primeros (noviembre de 2027).
 
 ---
 
@@ -168,7 +211,7 @@ Antes de escribir funcionalidad.
 **Objetivo:** que otra persona pueda instalarlo y usarlo sin ayuda.
 
 **Tareas**
-- [ ] Descubrimiento con mDNS: el Master anuncia el servicio y los Workers lo encuentran, siempre con emparejamiento explícito.
+- [ ] ~~Descubrimiento con mDNS~~ → adelantado a la Fase 3.5.
 - [ ] Paquetes de instalación (`.deb`, y otros según distro) y servicio systemd para el Worker.
 - [ ] Dashboard (web local o TUI): nodos, uso, trabajos y registros.
 - [ ] Perfiles de funcionamiento: por ejemplo "modo juego" (Worker en pausa), "modo máximo rendimiento".

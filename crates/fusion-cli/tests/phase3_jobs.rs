@@ -15,7 +15,7 @@ fn jobs_run_cancel_and_recover_after_master_restart() {
     let (master, _master_out, fingerprint) = start_master(data_dir.path(), ports);
     // The test process shares its cgroup with cargo, so limits cannot be
     // enforced here; Phase 3b limits are covered by phase3b_limits.rs.
-    let (_worker, mut worker_lines, _) = start_worker(
+    let (_worker, mut worker_lines, _, _) = start_worker(
         data_dir.path(),
         worker_dir.path(),
         ports,

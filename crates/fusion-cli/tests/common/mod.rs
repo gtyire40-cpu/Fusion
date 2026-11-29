@@ -38,6 +38,23 @@ pub fn read_until<R: BufRead>(reader: &mut R, needle: &str) -> String {
     }
 }
 
+/// Like `read_until`, but returns every line read, including the match.
+pub fn read_until_collect<R: BufRead>(reader: &mut R, needle: &str) -> String {
+    let mut collected = String::new();
+    loop {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).expect("read child output");
+        assert_ne!(
+            read, 0,
+            "process exited before output matching {needle:?}. Output so far:\n{collected}"
+        );
+        collected.push_str(&line);
+        if line.contains(needle) {
+            return collected;
+        }
+    }
+}
+
 pub fn fusion(data_dir: &Path, args: &[&str]) -> String {
     // Options go before positional arguments: `job submit` treats everything
     // after the job type as job arguments.
@@ -119,14 +136,20 @@ pub fn start_master(
 }
 
 /// Starts a Worker, approves it on the Master and waits for its job channel.
-/// Returns the Worker, its stdout and its node ID.
+/// Returns the Worker, its stdout (positioned after "Job channel open."),
+/// its node ID and everything it printed up to that point.
 pub fn start_worker(
     data_dir: &Path,
     worker_dir: &Path,
     ports: [u16; 3],
     fingerprint: &str,
     extra_args: &[&str],
-) -> (ChildGuard, BufReader<std::process::ChildStdout>, String) {
+) -> (
+    ChildGuard,
+    BufReader<std::process::ChildStdout>,
+    String,
+    String,
+) {
     let mut worker = ChildGuard(
         Command::new(BINARY)
             .args([
@@ -154,7 +177,8 @@ pub fn start_worker(
             .expect("start Worker"),
     );
     let mut lines = BufReader::new(worker.0.stdout.take().expect("Worker stdout"));
-    let line = read_until(&mut lines, "Worker ID:");
+    let mut startup = read_until_collect(&mut lines, "Worker ID:");
+    let line = startup.lines().last().unwrap_or_default().to_owned();
     let node_id = line
         .split_once("Worker ID: ")
         .expect("id")
@@ -162,6 +186,6 @@ pub fn start_worker(
         .trim()
         .to_owned();
     fusion(data_dir, &["master", "approve", &node_id]);
-    read_until(&mut lines, "Job channel open.");
-    (worker, lines, node_id)
+    startup.push_str(&read_until_collect(&mut lines, "Job channel open."));
+    (worker, lines, node_id, startup)
 }

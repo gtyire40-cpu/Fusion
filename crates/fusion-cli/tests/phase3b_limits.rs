@@ -10,7 +10,7 @@
 
 mod common;
 
-use std::{io::BufRead, path::Path, time::Duration};
+use std::{path::Path, time::Duration};
 
 use common::{fusion, start_master, start_worker, submit, wait_for_state};
 
@@ -40,7 +40,7 @@ fn jobs_are_contained_by_cgroups() {
     let ports = common::free_ports();
     let (_master, _master_out, fingerprint) = start_master(data_dir.path(), ports);
     // No --no-systemd-scope: the Worker restarts itself in a delegated scope.
-    let (_worker, mut worker_lines, _) = start_worker(
+    let (_worker, _worker_lines, _, startup) = start_worker(
         data_dir.path(),
         worker_dir.path(),
         ports,
@@ -54,8 +54,14 @@ fn jobs_are_contained_by_cgroups() {
             "100",
         ],
     );
-    let mut startup = String::new();
-    let _ = worker_lines.read_line(&mut startup);
+    // The Worker reports at startup whether cgroups are usable. Fail early
+    // with that output instead of later with a less obvious assertion.
+    println!("Worker startup output:\n{startup}");
+    assert!(
+        startup.contains("Resource limits: cgroups v2 at"),
+        "the Worker could not enable cgroups v2 limits; see its WARNING lines on stderr above \
+         and the cgroup delegation section of the README.\nWorker output:\n{startup}"
+    );
 
     // 1. Limits are applied to the job's own cgroup.
     let job = submit(

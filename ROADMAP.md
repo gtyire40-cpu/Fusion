@@ -20,6 +20,8 @@ Este documento desglosa cada fase en tareas concretas. Se completa una fase ante
 | 7 | Nuevos tipos de trabajo | Renderizado, datos y almacenamiento |
 | 8 | GPU, ARM64 y más distribuciones | Adaptadores y compatibilidad amplia |
 
+Además de las fases, hay un bloque transversal de **[Fiabilidad y operación](#fiabilidad-y-operación-transversal)** (resiliencia, despliegue, estado del sistema, prioridades y acceso al dashboard). Sus tareas tienen un identificador (R1, D1…) y se realizan dentro de la fase indicada en cada una, sin cambiar el orden de las fases.
+
 ---
 
 ## Fase 0: Preparación del repositorio
@@ -146,6 +148,7 @@ Adelanto del descubrimiento mDNS de la Fase 6. Empieza cuando la Fase 3 (incluid
 - [ ] `fusion worker discover` para diagnóstico.
 - [ ] Revocación básica: `fusion master revoke <nodo>` y rechazo del nodo en todas las RPC.
 - [ ] Límite de peticiones también en el emparejamiento antiguo (`RequestPairing`).
+- [ ] **D1** (ver Fiabilidad y operación): versionado del protocolo negociado al conectar.
 - [ ] Mantener el flujo antiguo (`worker join <ip> --fingerprint`, puertos 50051/50053) y probar que un nodo emparejado con él reconecta con el binario nuevo.
 - [ ] Pruebas: SPAKE2 con código correcto e incorrecto, agotamiento de intentos, caducidad, código de un solo uso, orden de direcciones e integración con `--no-mdns`.
 - [ ] Documentar cortafuegos (UDP 5353, TCP 50052 y 50054) y qué hacer si NetworkManager no asigna `fe80::` con cable directo.
@@ -172,7 +175,8 @@ Adelanto del descubrimiento mDNS de la Fase 6. Empieza cuando la Fase 3 (incluid
 
 **Tareas**
 - [ ] Estudiar cómo funcionan distcc, icecream y sccache y qué aporta Fusion de distinto.
-- [ ] Elegir el proyecto de referencia (uno en C/C++ y uno en Rust, por ejemplo).
+- [ ] Elegir el proyecto de referencia (uno en C/C++ y uno en Rust, por ejemplo). Valorar añadir un caso de procesamiento de grandes volúmenes de datos como segunda referencia: lo que importa de esta fase es medir si repartir compensa.
+- [ ] Tareas de Fiabilidad y operación de esta fase: **R3** (salidas atómicas), **R5** (no perder resultados durante cortes), **S1** (copia de seguridad del Master), **D2** (trazabilidad de versiones) y **E1** (sobrecoste de Fusion).
 - [ ] Definir el entorno de compilación idéntico: toolchain fijado o imagen de contenedor, y comprobarlo al unirse un nodo.
 - [ ] Tipo de trabajo `compile_unit`: recibe el código ya preprocesado y devuelve el objeto compilado.
 - [ ] Reparto de unidades entre nodos y recogida de resultados.
@@ -197,7 +201,8 @@ Adelanto del descubrimiento mDNS de la Fase 6. Empieza cuando la Fase 3 (incluid
 **Objetivo:** que el Master decida automáticamente y que los usuarios fijen presupuestos.
 
 **Tareas**
-- [ ] Cola de trabajos con prioridades y estados.
+- [ ] Cola de trabajos con prioridades y estados (ver **P1**).
+- [ ] Tareas de Fiabilidad y operación de esta fase: **R1** y **R2** (política de reintentos e idempotencia), **R6** (pruebas de caos), **D3** (modo drenar), **P1** y **P2** (prioridades y expropiación) y **E2** (métricas de eficiencia).
 - [ ] Filtrado de nodos por requisitos (arquitectura, RAM, tipo de trabajo, disponibilidad).
 - [ ] Puntuación de nodos: CPU libre, RAM, latencia y velocidad de red.
 - [ ] Presupuesto de CPU por Worker (hilos) y de memoria (GB) configurables.
@@ -220,7 +225,8 @@ Adelanto del descubrimiento mDNS de la Fase 6. Empieza cuando la Fase 3 (incluid
 **Tareas**
 - [ ] ~~Descubrimiento con mDNS~~ → adelantado a la Fase 3.5.
 - [ ] Paquetes de instalación (`.deb`, y otros según distro) y servicio systemd para el Worker.
-- [ ] Dashboard (web local o TUI): nodos, uso, trabajos y registros.
+- [ ] Dashboard (web local o TUI): máquinas, recursos (presupuesto y uso real), trabajos en curso con su tipo, cola, historial y registros.
+- [ ] Tareas de Fiabilidad y operación de esta fase: **B1** (acceso remoto por VPN), **D4** (distribución de binarios y vuelta atrás) y **S2** (copia del estado fuera del Master).
 - [ ] Perfiles de funcionamiento: por ejemplo "modo juego" (Worker en pausa), "modo máximo rendimiento".
 - [ ] Archivo de configuración documentado y valores por defecto razonables.
 - [ ] Mensajes de error claros y guía de resolución de problemas.
@@ -272,6 +278,49 @@ Adelanto del descubrimiento mDNS de la Fase 6. Empieza cuando la Fase 3 (incluid
 **Riesgos y decisiones**
 - Es la fase que más hardware distinto necesita para probarse.
 - La detección de GPU no implica poder ejecutar trabajos en ella: cada adaptador requiere trabajos preparados.
+
+---
+
+## Fiabilidad y operación (transversal)
+
+Lo que necesita un entorno productivo además de las funcionalidades: qué pasa cuando algo falla, cómo se actualiza el sistema sin perder trabajo ni datos, y cómo se opera. Cada tarea se hace dentro de la fase indicada. Se añadió tras las preguntas de un usuario con experiencia en clústeres de procesamiento en producción.
+
+**Estado actual (tras la Fase 3)**
+- Un trabajo fallido queda `failed`, `timed_out` u `oom_killed` con su motivo, y **no** se reintenta solo. Solo se reintenta si el Worker se desconecta a mitad y se pidió con `--retries` (0 por defecto, porque no sabemos si el trabajo es idempotente).
+- Todo el estado está en SQLite en el Master, **sin copia de seguridad ni réplica**: el Master es un punto único de fallo. Si cae, los Workers detienen sus trabajos y se reconectan cuando vuelve.
+- El despliegue es manual en cada máquina y no hay vuelta atrás. Solo se comprueba la versión del protocolo.
+- No hay prioridades: los trabajos salen por orden de llegada.
+- Solo hay CLI, sin dashboard.
+
+### Resiliencia
+- [ ] **R1 → Fase 5.** Política de reintentos por tipo de fallo (no arranca, código distinto de 0, timeout, límite de memoria, desconexión), con máximo configurable y espera exponencial. Se registra el motivo de cada reintento y de cada renuncia.
+- [ ] **R2 → Fase 5.** Cada tipo de trabajo declara en `job-types.json` si es idempotente. Un trabajo no idempotente nunca se reintenta automáticamente: queda marcado para que el usuario decida.
+- [ ] **R3 → Fase 4.** Salidas atómicas: el trabajo escribe en un directorio temporal y su resultado solo se publica (renombrado) al completarse. Un fallo o un reintento nunca deja ni ve una salida a medias.
+- [ ] **R4 → Fase 7.** Comprobación de integridad (SHA-256) de todos los datos de entrada y salida transferidos (ya prevista en la Fase 7).
+- [ ] **R5 → Fase 4.** Si un trabajo termina durante un corte de red, el Worker conserva su resultado y lo entrega al reconectar, en vez de perderlo y contarlo como intento interrumpido.
+- [ ] **R6 → Fase 5.** Pruebas de caos automatizadas: matar el Worker y el Master, cortar la red y llenar el disco con trabajos en curso. Comprobar que no se pierde ni se corrompe nada.
+
+### Estado del sistema y alta disponibilidad
+- [ ] **S1 → Fase 4.** Copia de seguridad en caliente de la base de datos del Master (API de backup de SQLite): periódica, con rotación y antes de cada migración del esquema. Comando `fusion master backup` y restauración documentada y probada.
+- [ ] **S2 → Fase 6.** Copia del estado en otro equipo, cifrada. La clave privada de la CA nunca se copia en claro.
+- [ ] **S3 → punto de decisión antes de la Fase 7.** Alta disponibilidad del Master: un Master en espera con réplica y conmutación manual, o elección automática de líder (tipo Raft). Debe incluir cómo proteger la clave de la CA, porque replicarla en los Workers amplía la superficie de ataque. Se documenta la decisión antes de implementar nada.
+
+### Despliegue y versiones
+- [ ] **D1 → Fase 3.5.** Versionado del protocolo negociado al conectar, con compatibilidad con la versión anterior y un mensaje claro si no son compatibles.
+- [ ] **D2 → Fase 4.** Cada trabajo registra la versión de Fusion del Worker y la del tipo de trabajo que lo procesó, para saber qué datos se procesaron con versiones anteriores.
+- [ ] **D3 → Fase 5.** Modo drenar (`fusion nodes drain <nodo>`): el nodo deja de recibir trabajos y espera a que terminen los que tiene, para poder actualizarlo sin interrumpir nada.
+- [ ] **D4 → Fase 6.** Distribución de nuevas versiones a los Workers desde el Master, firmadas y verificadas, por tandas (drenar, actualizar y comprobar). Vuelta atrás a la versión anterior, que se conserva.
+
+### Prioridades
+- [ ] **P1 → Fase 5.** Niveles de prioridad en `fusion job submit --priority` y orden de la cola por prioridad y antigüedad.
+- [ ] **P2 → Fase 5.** Expropiación: si no hay recursos para un trabajo urgente, se congelan los de menor prioridad (`cgroup.freeze`, sin perder su progreso) y se reanudan después. Solo se cancelan y reencolan si son idempotentes.
+
+### Dashboard y acceso remoto
+- [ ] **B1 → Fase 6.** Acceso remoto al dashboard solo mediante VPN (WireGuard o Tailscale), con guía documentada. El dashboard escucha solo en la red local o la VPN, con autenticación. Nunca se expone directamente a internet, de acuerdo con el principio de "solo red local".
+
+### Eficiencia
+- [ ] **E1 → Fase 4.** Medir el sobrecoste de Fusion por trabajo (latencia de despacho, CPU y memoria del Master y del Worker, coste de enviar los registros) y fijar objetivos.
+- [ ] **E2 → Fase 5.** Métricas de uso real frente a presupuesto, tiempo en cola y trabajos por minuto, visibles en la CLI y después en el dashboard.
 
 ---
 

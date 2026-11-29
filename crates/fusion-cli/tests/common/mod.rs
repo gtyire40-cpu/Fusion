@@ -56,6 +56,12 @@ pub fn read_until_collect<R: BufRead>(reader: &mut R, needle: &str) -> String {
 }
 
 pub fn fusion(data_dir: &Path, args: &[&str]) -> String {
+    fusion_output(data_dir, args).0
+}
+
+/// Runs `fusion` and returns `(stdout, stderr)`. Needed for `job logs`,
+/// which writes the job's stderr to its own stderr.
+pub fn fusion_output(data_dir: &Path, args: &[&str]) -> (String, String) {
     // Options go before positional arguments: `job submit` treats everything
     // after the job type as job arguments.
     let output = Command::new(BINARY)
@@ -69,7 +75,10 @@ pub fn fusion(data_dir: &Path, args: &[&str]) -> String {
         "fusion {args:?} failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    String::from_utf8(output.stdout).expect("UTF-8 output")
+    (
+        String::from_utf8(output.stdout).expect("UTF-8 output"),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
 }
 
 pub fn submit(data_dir: &Path, args: &[&str]) -> String {

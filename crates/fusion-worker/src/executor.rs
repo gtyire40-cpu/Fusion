@@ -19,7 +19,7 @@ use fusion_proto::v1::{
     JobSubmit, MasterJobCommand, OutputStream, WorkerJobEvent, master_job_command::Command,
     worker_job_event::Event,
 };
-use fusion_resources::{Budget, CgroupManager, JobCgroup, Limits, format_bytes};
+use fusion_resources::{Budget, CgroupManager, Controllers, JobCgroup, Limits, format_bytes};
 use nix::{
     sys::signal::{Signal, killpg},
     unistd::Pid,
@@ -80,6 +80,8 @@ struct PreparedJob {
     timeout: Duration,
     limits: Limits,
     cgroup: Option<JobCgroup>,
+    /// Controllers actually enforcing `limits` (all false without cgroups).
+    controllers: Controllers,
 }
 
 impl Executor {
@@ -140,6 +142,25 @@ impl Executor {
             .budget
             .effective(requested)
             .map_err(|error| format!("{error:#}"))?;
+        if requested.cpu_millicores.is_some()
+            && self
+                .policy
+                .cgroups
+                .as_ref()
+                .is_some_and(|manager| !manager.controllers().cpu)
+        {
+            return Err(
+                "job asks for a CPU limit, but the cpu controller is not delegated on this \
+                 Worker (see the cgroup delegation section of the README)"
+                    .to_owned(),
+            );
+        }
+        let controllers = self
+            .policy
+            .cgroups
+            .as_ref()
+            .map(CgroupManager::controllers)
+            .unwrap_or_default();
         let cgroup = match &self.policy.cgroups {
             Some(manager) => Some(
                 manager
@@ -164,6 +185,7 @@ impl Executor {
             timeout: Duration::from_secs(resolved.timeout_secs),
             limits,
             cgroup,
+            controllers,
         })
     }
 
@@ -199,7 +221,7 @@ impl Executor {
             submit.job_type,
             prepared.program.display(),
             prepared.args,
-            describe_limits(&prepared.limits, prepared.cgroup.is_some()),
+            describe_limits(&prepared.limits, prepared.controllers),
         );
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let events = self.events.clone();
@@ -307,21 +329,31 @@ impl Drop for CgroupGuard {
     }
 }
 
-fn describe_limits(limits: &Limits, enforced: bool) -> String {
-    if !enforced {
+/// Only limits a controller is actually enforcing are reported.
+fn enforced_limits(limits: &Limits, controllers: Controllers) -> Limits {
+    Limits {
+        memory_max_bytes: limits.memory_max_bytes.filter(|_| controllers.memory),
+        cpu_millicores: limits.cpu_millicores.filter(|_| controllers.cpu),
+        pids_max: limits.pids_max.filter(|_| controllers.pids),
+    }
+}
+
+fn describe_limits(limits: &Limits, controllers: Controllers) -> String {
+    if controllers == Controllers::default() {
         return "no limits: cgroups unavailable".to_owned();
     }
+    let limits = enforced_limits(limits, controllers);
     format!(
         "memory {}, CPU {}, processes {}",
         limits
             .memory_max_bytes
-            .map_or_else(|| "unlimited".to_owned(), format_bytes),
+            .map_or_else(|| "not limited".to_owned(), format_bytes),
         limits
             .cpu_millicores
-            .map_or_else(|| "unlimited".to_owned(), fusion_resources::format_cpus),
+            .map_or_else(|| "not limited".to_owned(), fusion_resources::format_cpus),
         limits
             .pids_max
-            .map_or_else(|| "unlimited".to_owned(), |pids| pids.to_string()),
+            .map_or_else(|| "not limited".to_owned(), |pids| pids.to_string()),
     )
 }
 
@@ -338,8 +370,10 @@ async fn run_job(
         timeout,
         limits,
         cgroup,
+        controllers,
     } = prepared;
     let enforced = cgroup.is_some();
+    let reported = enforced_limits(&limits, controllers);
     let cgroup = CgroupGuard(cgroup);
     if let Err(error) = tokio::fs::create_dir_all(work_dir).await {
         return failed(
@@ -398,9 +432,9 @@ async fn run_job(
             job_id: job_id.to_owned(),
             started_unix_ms: now_unix_ms(),
             effective_limits: Some(JobLimits {
-                cpu_millicores: limits.cpu_millicores.filter(|_| enforced),
-                memory_max_bytes: limits.memory_max_bytes.filter(|_| enforced),
-                pids_max: limits.pids_max.filter(|_| enforced),
+                cpu_millicores: reported.cpu_millicores,
+                memory_max_bytes: reported.memory_max_bytes,
+                pids_max: reported.pids_max,
             }),
             limits_enforced: enforced,
         }),
@@ -660,6 +694,65 @@ mod tests {
             }
             other => panic!("unexpected event {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn cpu_requests_are_refused_without_the_cpu_controller() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Fake cgroup tree delegating memory and pids but not cpu.
+        let root = dir.path().join("cgroupfs");
+        let own = root.join("scope");
+        std::fs::create_dir_all(&own).expect("mkdir");
+        std::fs::write(root.join("cgroup.controllers"), "cpu memory pids").expect("write");
+        std::fs::write(own.join("cgroup.controllers"), "memory pids").expect("write");
+        std::fs::write(own.join("cgroup.procs"), "7").expect("write");
+        let manager = CgroupManager::prepare(&root, "0::/scope", 7).expect("prepare");
+        let policy = ExecutionPolicy {
+            cgroups: Some(manager),
+            cgroups_unavailable_reason: None,
+            budget: test_budget(),
+            allow_unlimited: false,
+        };
+        let (mut executor, mut events) =
+            executor_with_policy(dir.path(), JobRegistry::defaults(), policy);
+        let mut command = submit(&uuid::Uuid::new_v4().to_string(), "echo", &["x"], 10);
+        if let Some(Command::Submit(submit)) = command.command.as_mut() {
+            submit.limits = Some(JobLimits {
+                cpu_millicores: Some(500),
+                ..JobLimits::default()
+            });
+        }
+        executor.handle(command).await;
+        match first_event(&mut events).await {
+            Event::Accept(accept) => {
+                assert!(!accept.accepted);
+                assert!(
+                    accept.reason.contains("cpu controller"),
+                    "{}",
+                    accept.reason
+                );
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+
+    #[test]
+    fn only_enforced_limits_are_reported() {
+        let limits = Limits {
+            memory_max_bytes: Some(1 << 20),
+            cpu_millicores: Some(500),
+            pids_max: Some(10),
+        };
+        let without_cpu = Controllers {
+            cpu: false,
+            memory: true,
+            pids: true,
+        };
+        let reported = enforced_limits(&limits, without_cpu);
+        assert_eq!(reported.cpu_millicores, None);
+        assert_eq!(reported.memory_max_bytes, Some(1 << 20));
+        assert!(describe_limits(&limits, without_cpu).contains("CPU not limited"));
+        assert!(describe_limits(&limits, Controllers::default()).contains("cgroups unavailable"));
     }
 
     #[tokio::test]

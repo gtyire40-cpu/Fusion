@@ -111,6 +111,25 @@ pub struct Controllers {
     pub pids: bool,
 }
 
+impl Controllers {
+    /// Human-readable list, e.g. "memory, pids, cpu".
+    pub fn describe(&self) -> String {
+        let names: Vec<&str> = [
+            ("memory", self.memory),
+            ("pids", self.pids),
+            ("cpu", self.cpu),
+        ]
+        .into_iter()
+        .filter_map(|(name, on)| on.then_some(name))
+        .collect();
+        if names.is_empty() {
+            "none".to_owned()
+        } else {
+            names.join(", ")
+        }
+    }
+}
+
 /// A prepared, delegated cgroup tree where jobs can be placed.
 #[derive(Clone, Debug)]
 pub struct CgroupManager {
@@ -156,9 +175,12 @@ impl CgroupManager {
         }
 
         let available = read_controllers(&own.join("cgroup.controllers"))?;
-        if !available.memory {
+        // memory and pids are required: without them a job could exhaust the
+        // machine's RAM or fork without bound. cpu is optional; jobs that
+        // explicitly ask for a CPU limit are refused when it is missing.
+        if !available.memory || !available.pids {
             bail!(
-                "the memory controller is not delegated to {} (available: {})",
+                "the memory and pids controllers must be delegated to {} (available: {:?})",
                 own.display(),
                 fs::read_to_string(own.join("cgroup.controllers"))
                     .unwrap_or_default()
@@ -175,9 +197,6 @@ impl CgroupManager {
         let jobs_dir = own.join("jobs");
         create_dir(&jobs_dir)?;
         let enabled = enable_controllers(&jobs_dir, enabled)?;
-        if !enabled.memory {
-            bail!("could not enable the memory controller for jobs");
-        }
         Ok(Self {
             jobs_dir,
             controllers: enabled,
@@ -337,16 +356,29 @@ fn apply_limits(path: &Path, controllers: Controllers, limits: &Limits) -> Resul
     Ok(())
 }
 
+/// Enables the wanted controllers for the children of `path`. Failing to
+/// enable memory or pids is an error; failing to enable cpu is reported and
+/// leaves `cpu` disabled.
 fn enable_controllers(path: &Path, wanted: Controllers) -> Result<Controllers> {
     let subtree = path.join("cgroup.subtree_control");
     let mut enabled = Controllers::default();
-    for (name, want, flag) in [
-        ("memory", wanted.memory, &mut enabled.memory),
-        ("pids", wanted.pids, &mut enabled.pids),
-        ("cpu", wanted.cpu, &mut enabled.cpu),
+    for (name, want, flag, required) in [
+        ("memory", wanted.memory, &mut enabled.memory, true),
+        ("pids", wanted.pids, &mut enabled.pids, true),
+        ("cpu", wanted.cpu, &mut enabled.cpu, false),
     ] {
-        if want && write(&subtree, &format!("+{name}")).is_ok() {
-            *flag = true;
+        if !want {
+            continue;
+        }
+        match write(&subtree, &format!("+{name}")) {
+            Ok(()) => *flag = true,
+            Err(error) if required => {
+                return Err(error.context(format!(
+                    "enabling the {name} controller in {}",
+                    path.display()
+                )));
+            }
+            Err(error) => eprintln!("WARNING: cpu controller not enabled: {error:#}"),
         }
     }
     Ok(enabled)
@@ -527,9 +559,14 @@ mod tests {
     }
 
     #[test]
-    fn memory_controller_is_required_and_cpu_is_optional() -> Result<()> {
+    fn memory_and_pids_are_required_and_cpu_is_optional() -> Result<()> {
         let (root, _) = fake_tree("pids", "42");
         assert!(CgroupManager::prepare(root.path(), SELF_CGROUP, 42).is_err());
+        let (root, _) = fake_tree("cpu memory", "42");
+        let error = CgroupManager::prepare(root.path(), SELF_CGROUP, 42)
+            .expect_err("pids is required")
+            .to_string();
+        assert!(error.contains("pids"), "{error}");
         let (root, own) = fake_tree("memory pids", "42");
         let manager = CgroupManager::prepare(root.path(), SELF_CGROUP, 42)?;
         assert!(!manager.controllers().cpu);
@@ -541,6 +578,7 @@ mod tests {
             },
         )?;
         assert!(!own.join("jobs/j/cpu.max").exists());
+        assert_eq!(manager.controllers().describe(), "memory, pids");
         Ok(())
     }
 

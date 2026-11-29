@@ -312,7 +312,7 @@ Comprueba qué controladores delega systemd a tu usuario:
 cat /sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers
 ```
 
-Hacen falta `memory` y `pids`; `cpu` es necesario para limitar CPU. En systemd anterior a la versión 252 (por ejemplo Ubuntu/Pop!_OS 22.04) `cpu` no se delega por defecto. Para activarlo, una sola vez y como administrador:
+Hacen falta `memory` y `pids` (sin ellos el Worker no aplica límites y rechaza los trabajos). `cpu` es opcional: sin él la CPU no se limita, el Worker lo avisa al arrancar y rechaza los trabajos que piden `--cpus`, en vez de aceptar un límite que no puede imponer. En systemd anterior a la versión 252 (por ejemplo Ubuntu/Pop!_OS 22.04) `cpu` no se delega por defecto. Para activarlo, una sola vez y como administrador:
 
 ```bash
 sudo mkdir -p /etc/systemd/system/user@.service.d

@@ -84,24 +84,22 @@ pub fn prepare(options: &LimitOptions, data_dir: &Path) -> Result<ExecutionPolic
     cleanup_previous_run(data_dir, manager.jobs_dir());
     let controllers = manager.controllers();
     println!(
-        "Resource limits: cgroups v2 at {} (budget: memory {}, CPU {}, processes {}).",
+        "Resource limits: cgroups v2 at {} (controllers: {}; budget: memory {}, CPU {}, processes {}).",
         manager.jobs_dir().display(),
+        controllers.describe(),
         format_bytes(budget.memory_max_bytes),
         if controllers.cpu {
             format_cpus(budget.cpu_millicores)
         } else {
             "not limited".to_owned()
         },
-        if controllers.pids {
-            budget.pids_max.to_string()
-        } else {
-            "not limited".to_owned()
-        },
+        budget.pids_max,
     );
     if !controllers.cpu {
         eprintln!(
-            "WARNING: the cpu controller is not delegated to this user; CPU use is not limited. \
-             See the README for the systemd Delegate= setting."
+            "WARNING: the cpu controller is not delegated to this user; CPU use is not limited \
+             and jobs that request --cpus will be refused. See the README for the systemd \
+             Delegate= setting."
         );
     }
     Ok(ExecutionPolicy {

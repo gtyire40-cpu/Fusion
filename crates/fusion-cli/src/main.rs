@@ -56,6 +56,15 @@ enum JobCommand {
         /// Maximum number of processes for the job. Default: the Worker budget.
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
         pids: Option<u64>,
+        /// Requirement: the Worker must have at least this many logical CPUs.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+        min_cpus: Option<u32>,
+        /// Requirement: the Worker must have this much memory available (e.g. 4G).
+        #[arg(long, value_name = "SIZE")]
+        min_memory: Option<String>,
+        /// Requirement: accepted CPU architectures, comma-separated (e.g. x86_64,aarch64).
+        #[arg(long, value_name = "ARCH,...", value_delimiter = ',')]
+        architectures: Vec<String>,
         /// Job type registered on the Worker (for example: echo, sleep).
         job_type: String,
         /// Arguments for the job type.
@@ -150,6 +159,9 @@ async fn run_job_command(command: JobCommand) -> Result<()> {
             memory,
             cpus,
             pids,
+            min_cpus,
+            min_memory,
+            architectures,
             job_type,
             args,
             data_dir,
@@ -170,6 +182,12 @@ async fn run_job_command(command: JobCommand) -> Result<()> {
                     .map(fusion_resources::parse_cpus)
                     .transpose()?,
                 pids_max: pids,
+                min_cpus,
+                min_memory_bytes: min_memory
+                    .as_deref()
+                    .map(fusion_resources::parse_size)
+                    .transpose()?,
+                architectures,
             },
         )
         .map(drop),

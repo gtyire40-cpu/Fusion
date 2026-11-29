@@ -104,6 +104,72 @@ impl HardwareProbe {
     }
 }
 
+/// The host facts a job's requirements are checked against. Read fresh from
+/// `/proc` with the same parsers as [`HardwareProbe`], so a Worker judges
+/// requirements by the values it reports to the Master, but current ones.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostFacts {
+    pub architecture: String,
+    pub logical_threads: u32,
+    pub available_memory_bytes: u64,
+}
+
+impl HostFacts {
+    pub fn read() -> Result<Self> {
+        Self::read_from(&SystemPaths::default().proc_root)
+    }
+
+    fn read_from(proc_root: &Path) -> Result<Self> {
+        let read = |name: &str| {
+            let path = proc_root.join(name);
+            fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))
+        };
+        let cpu = parse_cpu_info(&read("cpuinfo")?)?;
+        let memory = parse_memory_info(&read("meminfo")?)?;
+        Ok(Self {
+            architecture: cpu.architecture,
+            logical_threads: cpu.logical_threads,
+            available_memory_bytes: memory.available_bytes,
+        })
+    }
+}
+
+/// CPU architecture names, as Rust reports them (`std::env::consts::ARCH`),
+/// that a job may list as compatible.
+pub const KNOWN_ARCHITECTURES: &[&str] = &[
+    "x86",
+    "x86_64",
+    "arm",
+    "aarch64",
+    "riscv64",
+    "powerpc64",
+    "s390x",
+    "loongarch64",
+];
+
+/// Maps a user-supplied architecture name to the name the Worker reports,
+/// accepting common aliases (`amd64`, `arm64`, `i686`...). Unknown names are
+/// refused so a typo is caught when the job is submitted.
+pub fn normalize_architecture(name: &str) -> Result<String> {
+    let lower = name.trim().to_ascii_lowercase();
+    let canonical = match lower.as_str() {
+        "amd64" | "x64" | "x86-64" => "x86_64",
+        "arm64" | "armv8" => "aarch64",
+        "i386" | "i486" | "i586" | "i686" => "x86",
+        "armv7" | "armv7l" | "armhf" => "arm",
+        "ppc64" | "ppc64le" | "powerpc64le" => "powerpc64",
+        other => other,
+    };
+    if KNOWN_ARCHITECTURES.contains(&canonical) {
+        Ok(canonical.to_owned())
+    } else {
+        bail!(
+            "unknown architecture {name:?}; use one of: {}",
+            KNOWN_ARCHITECTURES.join(", ")
+        )
+    }
+}
+
 fn collect_from_sources(
     paths: &SystemPaths,
     network_interfaces: Vec<NetworkInterface>,
@@ -477,6 +543,35 @@ fn unix_time_ms() -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_facts_come_from_proc() -> Result<()> {
+        let proc_root = tempfile::tempdir()?;
+        fs::write(
+            proc_root.path().join("cpuinfo"),
+            "processor\t: 0\nmodel name\t: Test CPU\n\nprocessor\t: 1\nmodel name\t: Test CPU\n",
+        )?;
+        fs::write(
+            proc_root.path().join("meminfo"),
+            "MemTotal: 2048 kB\nMemFree: 512 kB\nMemAvailable: 1024 kB\n",
+        )?;
+        let facts = HostFacts::read_from(proc_root.path())?;
+        assert_eq!(facts.logical_threads, 2);
+        assert_eq!(facts.available_memory_bytes, 1024 * 1024);
+        assert_eq!(facts.architecture, std::env::consts::ARCH);
+        Ok(())
+    }
+
+    #[test]
+    fn architecture_aliases_are_normalized_and_typos_refused() -> Result<()> {
+        assert_eq!(normalize_architecture("x86_64")?, "x86_64");
+        assert_eq!(normalize_architecture("AMD64")?, "x86_64");
+        assert_eq!(normalize_architecture("arm64")?, "aarch64");
+        assert!(normalize_architecture("x86_46").is_err());
+        assert!(normalize_architecture("").is_err());
+        assert!(KNOWN_ARCHITECTURES.contains(&std::env::consts::ARCH));
+        Ok(())
+    }
 
     #[test]
     fn parses_cpu_ram_and_optional_values_from_simulated_proc_and_sys() -> Result<()> {

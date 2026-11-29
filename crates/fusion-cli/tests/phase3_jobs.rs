@@ -34,6 +34,46 @@ fn jobs_run_cancel_and_recover_after_master_restart() {
     let show = wait_for_state(data_dir.path(), &shell, "rejected");
     assert!(show.contains("not allowed"), "{show}");
 
+    // Hardware requirements: met ones run, unmet ones are refused by the
+    // Worker before the program starts. Shown apart from the limits.
+    let other_arch = if std::env::consts::ARCH == "x86_64" {
+        "aarch64"
+    } else {
+        "x86_64"
+    };
+    let fits = submit(
+        data_dir.path(),
+        &[
+            "--min-cpus",
+            "1",
+            "--min-memory",
+            "1M",
+            "--architectures",
+            &format!("{other_arch},{}", std::env::consts::ARCH),
+            "echo",
+            "fits",
+        ],
+    );
+    let show = wait_for_state(data_dir.path(), &fits, "completed");
+    assert!(
+        show.contains(&format!(
+            "Requirements: at least 1 logical CPUs, at least 1.0 MiB available memory, \
+             architecture {other_arch} or {}",
+            std::env::consts::ARCH
+        )),
+        "{show}"
+    );
+    assert!(show.contains("Requested limits:"), "{show}");
+    let misfit = submit(
+        data_dir.path(),
+        &["--architectures", other_arch, "echo", "never"],
+    );
+    let show = wait_for_state(data_dir.path(), &misfit, "rejected");
+    assert!(show.contains("requirement not met: architecture"), "{show}");
+    assert_eq!(fusion(data_dir.path(), &["job", "logs", &misfit]), "");
+    let plain = fusion(data_dir.path(), &["job", "show", &shell]);
+    assert!(plain.contains("Requirements: none"), "{plain}");
+
     // Running jobs can be cancelled.
     let long = submit(data_dir.path(), &["sleep", "60"]);
     wait_for_state(data_dir.path(), &long, "running");

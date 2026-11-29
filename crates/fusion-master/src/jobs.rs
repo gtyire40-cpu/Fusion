@@ -18,8 +18,8 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use fusion_proto::v1::{
-    JobCancel, JobFailureKind, JobLimits, JobSubmit, MasterJobCommand, OutputStream,
-    WorkerJobEvent, job_service_server::JobService, master_job_command::Command,
+    JobCancel, JobFailureKind, JobLimits, JobRequirements, JobSubmit, MasterJobCommand,
+    OutputStream, WorkerJobEvent, job_service_server::JobService, master_job_command::Command,
     worker_job_event::Event,
 };
 use fusion_resources::{format_bytes, format_cpus};
@@ -83,17 +83,25 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
         .query_map([], |row| row.get::<_, String>(1))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(statement);
-    for column in [
-        "memory_max_bytes",
-        "cpu_millicores",
-        "pids_max",
-        "eff_memory_max_bytes",
-        "eff_cpu_millicores",
-        "eff_pids_max",
-        "limits_enforced",
+    // Requirements (NULL in jobs created before they existed: no requirements).
+    for (column, sql_type) in [
+        ("memory_max_bytes", "INTEGER"),
+        ("cpu_millicores", "INTEGER"),
+        ("pids_max", "INTEGER"),
+        ("eff_memory_max_bytes", "INTEGER"),
+        ("eff_cpu_millicores", "INTEGER"),
+        ("eff_pids_max", "INTEGER"),
+        ("limits_enforced", "INTEGER"),
+        ("req_min_cpus", "INTEGER"),
+        ("req_min_memory_bytes", "INTEGER"),
+        // Comma-separated architecture names, already normalized.
+        ("req_architectures", "TEXT"),
     ] {
         if !columns.iter().any(|existing| existing == column) {
-            connection.execute(&format!("ALTER TABLE jobs ADD COLUMN {column} INTEGER"), [])?;
+            connection.execute(
+                &format!("ALTER TABLE jobs ADD COLUMN {column} {sql_type}"),
+                [],
+            )?;
         }
     }
     Ok(())
@@ -110,6 +118,12 @@ pub struct SubmitOptions {
     pub memory_max_bytes: Option<u64>,
     pub cpu_millicores: Option<u32>,
     pub pids_max: Option<u64>,
+    /// Minimum logical CPUs the Worker must have.
+    pub min_cpus: Option<u32>,
+    /// Minimum memory the Worker must have available when the job arrives.
+    pub min_memory_bytes: Option<u64>,
+    /// Accepted CPU architectures; empty accepts any.
+    pub architectures: Vec<String>,
 }
 
 pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
@@ -125,13 +139,28 @@ pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
     if options.pids_max == Some(0) {
         bail!("--pids must be greater than zero");
     }
+    if options.min_cpus == Some(0) {
+        bail!("--min-cpus must be greater than zero");
+    }
+    if options.min_memory_bytes == Some(0) {
+        bail!("--min-memory must be greater than zero");
+    }
+    let mut architectures = Vec::new();
+    for name in &options.architectures {
+        let architecture =
+            fusion_discovery::normalize_architecture(name).context("--architectures")?;
+        if !architectures.contains(&architecture) {
+            architectures.push(architecture);
+        }
+    }
     let connection = open_database(data_dir)?;
     let (node_id, node_name) = resolve_node(&connection, &options.node)?;
     let job_id = uuid::Uuid::new_v4().to_string();
     connection.execute(
         "INSERT INTO jobs (job_id, node_id, job_type, args_json, timeout_secs, state, max_attempts,
-                           created_ms, memory_max_bytes, cpu_millicores, pids_max)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7, ?8, ?9, ?10)",
+                           created_ms, memory_max_bytes, cpu_millicores, pids_max,
+                           req_min_cpus, req_min_memory_bytes, req_architectures)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             job_id,
             node_id,
@@ -151,6 +180,13 @@ pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
                 .map(i64::try_from)
                 .transpose()
                 .context("--pids is too large")?,
+            options.min_cpus,
+            options
+                .min_memory_bytes
+                .map(i64::try_from)
+                .transpose()
+                .context("--min-memory is too large")?,
+            (!architectures.is_empty()).then(|| architectures.join(",")),
         ],
     )?;
     println!("Job {job_id} queued on {node_name}.");
@@ -246,7 +282,40 @@ pub fn show_job(data_dir: &Path, job: &str) -> Result<()> {
         println!("Duration: {:.2} s", (finished - started) as f64 / 1000.0);
     }
     println!("Output stored: {} bytes", row.14);
+    print_job_requirements(&connection, &job_id)?;
     print_job_limits(&connection, &job_id)?;
+    Ok(())
+}
+
+fn print_job_requirements(connection: &Connection, job_id: &str) -> Result<()> {
+    let (cpus, memory, architectures): (Option<u32>, Option<i64>, Option<String>) = connection
+        .query_row(
+            "SELECT req_min_cpus, req_min_memory_bytes, req_architectures
+             FROM jobs WHERE job_id = ?1",
+            [job_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+    let mut parts = Vec::new();
+    if let Some(cpus) = cpus {
+        parts.push(format!("at least {cpus} logical CPUs"));
+    }
+    if let Some(memory) = memory.and_then(|value| u64::try_from(value).ok()) {
+        parts.push(format!(
+            "at least {} available memory",
+            format_bytes(memory)
+        ));
+    }
+    if let Some(architectures) = architectures.filter(|value| !value.is_empty()) {
+        parts.push(format!(
+            "architecture {}",
+            architectures.replace(',', " or ")
+        ));
+    }
+    if parts.is_empty() {
+        println!("Requirements: none");
+    } else {
+        println!("Requirements: {}", parts.join(", "));
+    }
     Ok(())
 }
 
@@ -574,7 +643,7 @@ fn collect_commands(
     let mut commands = Vec::new();
     let mut queued = connection.prepare_cached(
         "SELECT job_id, job_type, args_json, timeout_secs, memory_max_bytes, cpu_millicores,
-                pids_max
+                pids_max, req_min_cpus, req_min_memory_bytes, req_architectures
          FROM jobs WHERE node_id = ?1 AND state = 'queued' AND cancel_requested = 0
          ORDER BY created_ms LIMIT 16",
     )?;
@@ -588,10 +657,26 @@ fn collect_commands(
                 row.get::<_, Option<i64>>(4)?,
                 row.get::<_, Option<u32>>(5)?,
                 row.get::<_, Option<i64>>(6)?,
+                JobRequirements {
+                    min_logical_cpus: row.get(7)?,
+                    min_available_memory_bytes: row
+                        .get::<_, Option<i64>>(8)?
+                        .and_then(|value| u64::try_from(value).ok()),
+                    architectures: row
+                        .get::<_, Option<String>>(9)?
+                        .map(|value| {
+                            value
+                                .split(',')
+                                .filter(|name| !name.is_empty())
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                },
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (job_id, job_type, args_json, timeout_secs, memory, cpu, pids) in jobs {
+    for (job_id, job_type, args_json, timeout_secs, memory, cpu, pids, requirements) in jobs {
         let changed = connection.execute(
             "UPDATE jobs SET state = 'dispatched', dispatch_session = ?2, attempts = attempts + 1,
                     cancel_sent = 0
@@ -612,6 +697,7 @@ fn collect_commands(
                     memory_max_bytes: memory.and_then(|value| u64::try_from(value).ok()),
                     pids_max: pids.and_then(|value| u64::try_from(value).ok()),
                 }),
+                requirements: Some(requirements),
             })),
         });
     }
@@ -863,11 +949,24 @@ mod tests {
             memory_max_bytes: None,
             cpu_millicores: None,
             pids_max: None,
+            min_cpus: None,
+            min_memory_bytes: None,
+            architectures: Vec::new(),
         }
     }
 
     fn submit(dir: &Path, retries: u32) -> Result<String> {
         submit_job(dir, options(retries))
+    }
+
+    fn dispatched(commands: &[MasterJobCommand]) -> Vec<JobSubmit> {
+        commands
+            .iter()
+            .filter_map(|command| match &command.command {
+                Some(Command::Submit(submit)) => Some(submit.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     fn dispatched_limits(commands: &[MasterJobCommand]) -> Vec<Option<JobLimits>> {
@@ -1083,6 +1182,117 @@ mod tests {
         assert_eq!(stored, None);
         let commands = collect_commands(&connection, "node-a", "s1")?;
         assert_eq!(dispatched_limits(&commands), [Some(JobLimits::default())]);
+        Ok(())
+    }
+
+    fn with_requirements() -> SubmitOptions {
+        SubmitOptions {
+            min_cpus: Some(4),
+            min_memory_bytes: Some(4 << 30),
+            architectures: vec![
+                "amd64".to_owned(),
+                "aarch64".to_owned(),
+                "x86_64".to_owned(),
+            ],
+            cpu_millicores: Some(500),
+            memory_max_bytes: Some(512 << 20),
+            ..options(1)
+        }
+    }
+
+    #[test]
+    fn jobs_without_requirements_dispatch_empty_requirements() -> Result<()> {
+        let (dir, connection) = setup()?;
+        submit(dir.path(), 0)?;
+        let submits = dispatched(&collect_commands(&connection, "node-a", "s1")?);
+        assert_eq!(submits.len(), 1);
+        assert_eq!(submits[0].requirements, Some(JobRequirements::default()));
+        Ok(())
+    }
+
+    #[test]
+    fn requirements_and_limits_are_stored_and_survive_retries() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let job_id = submit_job(dir.path(), with_requirements())?;
+        let expected_requirements = JobRequirements {
+            min_logical_cpus: Some(4),
+            min_available_memory_bytes: Some(4 << 30),
+            // Aliases normalized, duplicates removed, order kept.
+            architectures: vec!["x86_64".to_owned(), "aarch64".to_owned()],
+        };
+        let expected_limits = JobLimits {
+            cpu_millicores: Some(500),
+            memory_max_bytes: Some(512 << 20),
+            pids_max: None,
+        };
+        let first = dispatched(&collect_commands(&connection, "node-a", "s1")?);
+        assert_eq!(first[0].requirements.as_ref(), Some(&expected_requirements));
+        assert_eq!(first[0].limits, Some(expected_limits));
+
+        // The Worker disconnects; the retry carries the same requirements.
+        interrupt_session(&connection, "s1")?;
+        assert_eq!(state(&connection, &job_id), "queued");
+        let retry = dispatched(&collect_commands(&connection, "node-a", "s2")?);
+        assert_eq!(retry[0].job_id, job_id);
+        assert_eq!(retry[0].requirements.as_ref(), Some(&expected_requirements));
+        assert_eq!(retry[0].limits, Some(expected_limits));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_requirements_are_refused() -> Result<()> {
+        let (dir, connection) = setup()?;
+        for (options, flag) in [
+            (
+                SubmitOptions {
+                    min_cpus: Some(0),
+                    ..options(0)
+                },
+                "--min-cpus",
+            ),
+            (
+                SubmitOptions {
+                    min_memory_bytes: Some(0),
+                    ..options(0)
+                },
+                "--min-memory",
+            ),
+            (
+                SubmitOptions {
+                    architectures: vec!["x86_46".to_owned()],
+                    ..options(0)
+                },
+                "--architectures",
+            ),
+        ] {
+            let error = format!("{:#}", submit_job(dir.path(), options).expect_err(flag));
+            assert!(error.contains(flag), "{error}");
+        }
+        let jobs: i64 = connection.query_row("SELECT COUNT(*) FROM jobs", [], |row| row.get(0))?;
+        assert_eq!(jobs, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn databases_without_requirement_columns_are_migrated() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let old_job = submit(dir.path(), 0)?;
+        for column in ["req_min_cpus", "req_min_memory_bytes", "req_architectures"] {
+            connection.execute(&format!("ALTER TABLE jobs DROP COLUMN {column}"), [])?;
+        }
+        drop(connection);
+
+        let connection = open_database(dir.path())?;
+        let submits = dispatched(&collect_commands(&connection, "node-a", "s1")?);
+        assert_eq!(submits[0].job_id, old_job);
+        assert_eq!(submits[0].requirements, Some(JobRequirements::default()));
+        // New jobs on the migrated database keep their requirements.
+        submit_job(dir.path(), with_requirements())?;
+        let submits = dispatched(&collect_commands(&connection, "node-a", "s1")?);
+        assert_eq!(
+            submits[0].requirements.as_ref().map(|r| r.min_logical_cpus),
+            Some(Some(4))
+        );
         Ok(())
     }
 }

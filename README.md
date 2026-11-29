@@ -277,7 +277,7 @@ cargo run -p fusion-cli -- job show <JOB_ID>
 cargo run -p fusion-cli -- job cancel <JOB_ID>
 ```
 
-Opciones de `job submit` (antes del tipo de trabajo, porque todo lo que va detrás se pasa como argumentos): `--timeout <segundos>` (por defecto 3600), `--retries <n>` (reintentos si el Worker se desconecta a mitad), `--memory <tamaño>` (p. ej. `512M`), `--cpus <núcleos>` (p. ej. `1.5`) y `--pids <n>` (máximo de procesos, p. ej. `50`). Los identificadores de trabajo se pueden abreviar con un prefijo único.
+Opciones de `job submit` (antes del tipo de trabajo, porque todo lo que va detrás se pasa como argumentos): `--timeout <segundos>` (por defecto 3600), `--retries <n>` (reintentos si el Worker se desconecta a mitad), `--memory <tamaño>` (p. ej. `512M`), `--cpus <núcleos>` (p. ej. `1.5`) y `--pids <n>` (máximo de procesos, p. ej. `50`). Requisitos de hardware, que el Worker comprueba antes de ejecutar nada y, si no los cumple, rechaza el trabajo: `--min-cpus <n>` (hilos lógicos), `--min-memory <tamaño>` (memoria disponible en ese momento) y `--architectures <lista>` (p. ej. `x86_64,aarch64`; se aceptan alias como `amd64` o `arm64`). Los requisitos dicen dónde puede ejecutarse un trabajo; los límites (`--memory`, `--cpus`, `--pids`), cuánto puede consumir. `fusion job show` muestra ambos por separado. Los identificadores de trabajo se pueden abreviar con un prefijo único.
 
 **El Worker decide qué puede ejecutar.** El Master solo envía un *tipo de trabajo* y argumentos; el Worker lo traduce a un programa según su lista de tipos permitidos y lo ejecuta directamente, sin shell. Por defecto solo existen `echo` y `sleep`. Para añadir tipos, crea `job-types.json` en el directorio de datos del Worker (`~/.local/share/fusion/` por defecto):
 

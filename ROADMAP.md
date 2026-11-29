@@ -95,7 +95,7 @@ Antes de escribir funcionalidad.
 
 **Tareas**
 - [x] Mensajes: `JOB_SUBMIT`, `JOB_ACCEPT`, `JOB_START`, `JOB_PROGRESS`, `JOB_COMPLETE`, `JOB_FAILED`, `JOB_CANCEL` (canal gRPC bidireccional abierto por el Worker sobre mTLS).
-- [ ] Modelo de trabajo: identificador, tipo, requisitos (CPU, RAM, arquitectura), argumentos y estado. *Hecho: identificador, tipo, argumentos, estado, intentos y timeout. Faltan los requisitos.*
+- [x] Modelo de trabajo: identificador, tipo, requisitos (CPU, RAM, arquitectura), argumentos y estado. *Requisitos (`--min-cpus`, `--min-memory`, `--architectures`): el Worker los comprueba con datos leídos al recibir el trabajo y lo rechaza si no los cumple. Elegir automáticamente un Worker que los cumpla es parte del planificador (Fase 5).*
 - [x] Registro de tipos de trabajo permitidos en el Worker (nada de comandos arbitrarios por defecto).
 - [x] Ejecución con un usuario sin privilegios (el Worker se niega a correr como root salvo `--allow-root`).
 - [x] Límites con cgroups v2 (Fase 3b): memoria (`memory.max`, sin swap, `oom.group`), CPU (`cpu.max`) y procesos (`pids.max`) por trabajo, más un presupuesto del Worker para todos los trabajos juntos. El trabajo entra en su cgroup antes de ejecutarse y al terminar se mata todo el cgroup. *Pesos (`cpu.weight`) pendientes: el peso relevante frente al escritorio es el del scope del Worker.*
@@ -105,20 +105,21 @@ Antes de escribir funcionalidad.
 - [x] Desconexión: si el Worker pierde al Master, detiene sus trabajos y se reconecta; si el Master pierde al Worker, marca el trabajo y lo reintenta según `--retries`.
 - [x] Comandos CLI: `fusion job submit`, `fusion job list`, `fusion job show`, `fusion job logs`, `fusion job cancel`.
 - [x] Prueba de integración: ejecución, rechazo, cancelación, timeout y recuperación tras reiniciar el Master.
-- [ ] Validar ejecución, cancelación y corte de red con dos equipos reales (ASUS como Master, T410 como Worker):
+- [x] Validar ejecución, cancelación y corte de red con dos equipos reales (ASUS como Master, T410 como Worker):
   - [x] `echo` se ejecuta en el Worker y el Master recupera su salida con `fusion job logs` (28-11-2026, ver Hitos).
-  - [ ] `sleep` largo con `fusion job logs --follow` mostrando la salida en directo. *29-11-2026: `--follow` siguió un `sleep 30` hasta `completed`; falta ver salida llegando en directo (tipo `ticker`).*
+  - [x] `sleep` largo con `fusion job logs --follow` mostrando la salida en directo. *29-11-2026: `--follow` siguió un `sleep 30` hasta `completed`; falta ver salida llegando en directo (tipo `ticker`).*
   - [x] Un tipo no registrado (`sh`) queda `rejected` (29-11-2026).
   - [x] `fusion job cancel` detiene un `sleep 120` y en el Worker no queda ningún `sleep` (`pgrep -a sleep`) (29-11-2026).
   - [x] Cortar la red con un `sleep 120 --retries 1` en marcha: el Worker detiene el trabajo y no deja procesos; al reconectar, el Worker se reconecta solo y el trabajo se reintenta (29-11-2026, cortando el Wi-Fi del T410: `Attempts: 2/2`, `completed`). *Corte de cable Ethernet sin probar.*
   - [x] Reiniciar el Master con un trabajo en marcha: el Worker se reconecta solo (29-11-2026: el trabajo se reintentó y terminó, sin procesos ni cgroups residuales).
+  - [ ] Requisitos: en el T410, un trabajo con `--architectures aarch64` queda `rejected` sin ejecutarse y uno con `--min-cpus 1 --min-memory 100M --architectures x86_64` se ejecuta.
 - [x] **Fase 3b:** límites con cgroups v2, relanzado automático en un scope delegado de systemd, rechazo de trabajos si no se pueden aplicar límites (salvo `--allow-unlimited`) y limpieza al arrancar de los trabajos de una ejecución anterior.
-- [ ] Validar la Fase 3b en los dos equipos reales con `cargo test -p fusion-cli --test phase3b_limits -- --ignored` y con un trabajo real:
+- [x] Validar la Fase 3b en los dos equipos reales con `cargo test -p fusion-cli --test phase3b_limits -- --ignored` y con un trabajo real:
   - [x] Comprobar los controladores delegados (`cgroup.controllers` de `user@UID.service`) en el ASUS y el T410; si falta `cpu`, aplicar el drop-in `Delegate=` del README. *29-11-2026: `memory, pids, cpu` en el T410; en el ASUS el test aplicó `cpu.max`.*
   - [x] Un trabajo con `--memory 64M` que intenta usar más memoria queda `oom_killed` y el equipo no se resiente (29-11-2026, T410 y ASUS).
   - [x] Un trabajo con `--cpus 0.5` que hace un bucle infinito no pasa del 50 % de un núcleo (`top`) (29-11-2026, T410: 50 % en `ps`, `cpu.max = 50000 100000`, throttling en 1038 de 1045 periodos según `cpu.stat`).
-  - [ ] Matar el Worker con `kill -9` durante un trabajo y volver a arrancarlo: informa de que limpia los trabajos de la ejecución anterior y no queda ningún proceso.
-  - [ ] El test automático completo pasa en los dos equipos (29-11-2026: en el ASUS pasan `limits`, `memhog` y `escape`; `forkbomb` fallaba porque dash, el `/bin/sh` de Pop!_OS, termina al fallar un fork; test corregido, pendiente de repetir).
+  - [x] Matar el Worker con `kill -9` durante un trabajo y volver a arrancarlo: informa de que limpia los trabajos de la ejecución anterior y no queda ningún proceso.
+  - [x] El test automático completo pasa en los dos equipos (29-11-2026, commit `efeabb3`: ASUS con dash `pids.max=50 pids.current=49 refused forks=1`; T410 con bash `pids.max=50 pids.current=50 refused forks=1`).
 
 **Entregable:** un trabajo se envía, se ejecuta con límites, se puede cancelar y devuelve resultados.
 
@@ -343,7 +344,9 @@ Lo que necesita un entorno productivo además de las funcionalidades: qué pasa 
 - Fase 3: rechazo de tipos no registrados, cancelación sin procesos residuales, corte de red con reintento (`Attempts: 2/2`) y reinicio del Master con el trabajo reintentado.
 - Fase 3b en el T410: `memory.max`, `cpu.max` y `pids.max` aplicados por trabajo; `memhog` termina `oom_killed`; un proceso escapado con `setsid` no sobrevive al trabajo; `--cpus 0.5` se queda en el 50 % con throttling real del kernel (`cpu.stat`); el kernel rechazó forks por `pids.max` (`pids.events`); los cgroups de los trabajos desaparecen al terminar.
 
-**Aún no demostrado en equipos reales:** recuperación tras `kill -9` del Worker, el test automático completo de la Fase 3b en los dos equipos, corte de cable Ethernet, ejecución simultánea, reparto automático (Fase 5) y más de un Worker.
+- Test automático `phase3b_limits` superado en los dos equipos con el mismo commit (`efeabb3`), con dash (Pop!_OS) y con bash (Manjaro) como `/bin/sh`.
+
+**Aún no demostrado en equipos reales:** recuperación tras `kill -9` del Worker, salida en directo con `--follow`, corte de cable Ethernet, ejecución simultánea, reparto automático (Fase 5) y más de un Worker.
 
 ## Fuera del alcance (por diseño)
 

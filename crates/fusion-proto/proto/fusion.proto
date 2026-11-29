@@ -129,6 +129,18 @@ message JobSubmit {
   repeated string args = 3;
   uint64 timeout_secs = 4;
   JobLimits limits = 5;
+  // Hardware the Worker must have to accept the job (checked before it runs).
+  // Absent in messages from older Masters: no requirements.
+  JobRequirements requirements = 6;
+}
+
+// Minimum hardware a job needs, unlike JobLimits (the most it may use).
+message JobRequirements {
+  optional uint32 min_logical_cpus = 1;
+  // Compared with MemAvailable read when the job arrives.
+  optional uint64 min_available_memory_bytes = 2;
+  // Accepted architectures as Rust names them (x86_64, aarch64...). Empty: any.
+  repeated string architectures = 3;
 }
 
 message JobLimits {

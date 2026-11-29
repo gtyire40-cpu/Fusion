@@ -14,10 +14,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use fusion_discovery::HostFacts;
 use fusion_proto::v1::{
-    JobAccept, JobCancel, JobComplete, JobFailed, JobFailureKind, JobLimits, JobProgress, JobStart,
-    JobSubmit, MasterJobCommand, OutputStream, WorkerJobEvent, master_job_command::Command,
-    worker_job_event::Event,
+    JobAccept, JobCancel, JobComplete, JobFailed, JobFailureKind, JobLimits, JobProgress,
+    JobRequirements, JobStart, JobSubmit, MasterJobCommand, OutputStream, WorkerJobEvent,
+    master_job_command::Command, worker_job_event::Event,
 };
 use fusion_resources::{Budget, CgroupManager, Controllers, JobCgroup, Limits, format_bytes};
 use nix::{
@@ -132,6 +133,13 @@ impl Executor {
             .registry
             .resolve(&submit.job_type, &submit.args, submit.timeout_secs)
             .map_err(|error| format!("{error:#}"))?;
+        // Requirements are checked before anything is created or run, with
+        // values read now (not the capabilities the Master last saw).
+        if let Some(requirements) = submit.requirements.as_ref().filter(|r| has_requirements(r)) {
+            let host = HostFacts::read()
+                .map_err(|error| format!("cannot check the job's requirements: {error:#}"))?;
+            check_requirements(requirements, &host)?;
+        }
         let requested = submit.limits.map_or_else(Limits::default, |limits| Limits {
             memory_max_bytes: limits.memory_max_bytes,
             cpu_millicores: limits.cpu_millicores,
@@ -330,6 +338,47 @@ impl Drop for CgroupGuard {
 }
 
 /// Only limits a controller is actually enforcing are reported.
+fn has_requirements(requirements: &JobRequirements) -> bool {
+    requirements.min_logical_cpus.is_some()
+        || requirements.min_available_memory_bytes.is_some()
+        || !requirements.architectures.is_empty()
+}
+
+/// Refuses the job, naming the first requirement this host does not meet.
+fn check_requirements(requirements: &JobRequirements, host: &HostFacts) -> Result<(), String> {
+    if !requirements.architectures.is_empty()
+        && !requirements
+            .architectures
+            .iter()
+            .any(|architecture| *architecture == host.architecture)
+    {
+        return Err(format!(
+            "requirement not met: architecture must be {}; this Worker is {}",
+            requirements.architectures.join(" or "),
+            host.architecture
+        ));
+    }
+    if let Some(cpus) = requirements.min_logical_cpus {
+        if host.logical_threads < cpus {
+            return Err(format!(
+                "requirement not met: at least {cpus} logical CPUs; this Worker has {}",
+                host.logical_threads
+            ));
+        }
+    }
+    if let Some(memory) = requirements.min_available_memory_bytes {
+        if host.available_memory_bytes < memory {
+            return Err(format!(
+                "requirement not met: at least {} of available memory; this Worker has {} \
+                 available now",
+                format_bytes(memory),
+                format_bytes(host.available_memory_bytes)
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn enforced_limits(limits: &Limits, controllers: Controllers) -> Limits {
     Limits {
         memory_max_bytes: limits.memory_max_bytes.filter(|_| controllers.memory),
@@ -636,6 +685,7 @@ mod tests {
                 args: args.iter().map(|arg| (*arg).to_owned()).collect(),
                 timeout_secs,
                 limits: None,
+                requirements: None,
             })),
         }
     }
@@ -903,5 +953,123 @@ mod tests {
             .await;
         let (_, terminal) = collect_until_terminal(&mut events).await;
         assert!(matches!(terminal, Event::Failed(failed) if failed.exit_code == Some(1)));
+    }
+
+    fn host() -> HostFacts {
+        HostFacts {
+            architecture: "x86_64".to_owned(),
+            logical_threads: 4,
+            available_memory_bytes: 2 << 30,
+        }
+    }
+
+    #[test]
+    fn requirements_are_checked_against_the_host() {
+        let none = JobRequirements::default();
+        assert!(!has_requirements(&none));
+        assert_eq!(check_requirements(&none, &host()), Ok(()));
+
+        let cpus = |n| JobRequirements {
+            min_logical_cpus: Some(n),
+            ..JobRequirements::default()
+        };
+        assert_eq!(check_requirements(&cpus(4), &host()), Ok(()));
+        let error = check_requirements(&cpus(8), &host()).expect_err("too few CPUs");
+        assert!(
+            error.contains("at least 8 logical CPUs") && error.contains("has 4"),
+            "{error}"
+        );
+
+        let memory = |bytes| JobRequirements {
+            min_available_memory_bytes: Some(bytes),
+            ..JobRequirements::default()
+        };
+        assert_eq!(check_requirements(&memory(1 << 30), &host()), Ok(()));
+        let error = check_requirements(&memory(4 << 30), &host()).expect_err("too little memory");
+        assert!(error.contains("4.0 GiB of available memory"), "{error}");
+
+        let arch = |names: &[&str]| JobRequirements {
+            architectures: names.iter().map(|name| (*name).to_owned()).collect(),
+            ..JobRequirements::default()
+        };
+        assert_eq!(
+            check_requirements(&arch(&["aarch64", "x86_64"]), &host()),
+            Ok(())
+        );
+        let error = check_requirements(&arch(&["aarch64"]), &host()).expect_err("wrong arch");
+        assert!(
+            error.contains("must be aarch64; this Worker is x86_64"),
+            "{error}"
+        );
+    }
+
+    fn submit_with_requirements(job_type: &str, requirements: JobRequirements) -> MasterJobCommand {
+        let mut command = submit(&uuid::Uuid::new_v4().to_string(), job_type, &[], 10);
+        if let Some(Command::Submit(submit)) = command.command.as_mut() {
+            submit.requirements = Some(requirements);
+        }
+        command
+    }
+
+    #[tokio::test]
+    async fn jobs_that_fail_requirements_never_run() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("ran");
+        let registry = JobRegistry::from_json(&format!(
+            r#"{{"touch": {{"program": "/usr/bin/touch", "fixed_args": ["{}"]}}}}"#,
+            marker.display()
+        ))
+        .expect("registry");
+        let (mut executor, mut events) = executor(dir.path(), registry);
+        executor
+            .handle(submit_with_requirements(
+                "touch",
+                JobRequirements {
+                    min_logical_cpus: Some(u32::MAX),
+                    ..JobRequirements::default()
+                },
+            ))
+            .await;
+        match first_event(&mut events).await {
+            Event::Accept(accept) => {
+                assert!(!accept.accepted);
+                assert!(
+                    accept.reason.contains("requirement not met"),
+                    "{}",
+                    accept.reason
+                );
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !marker.exists(),
+            "the program ran despite failing requirements"
+        );
+        assert_eq!(executor.running_jobs(), 0);
+    }
+
+    #[tokio::test]
+    async fn jobs_that_meet_requirements_run() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut executor, mut events) = executor(dir.path(), JobRegistry::defaults());
+        let mut command = submit_with_requirements(
+            "echo",
+            JobRequirements {
+                min_logical_cpus: Some(1),
+                min_available_memory_bytes: Some(1),
+                architectures: vec![std::env::consts::ARCH.to_owned()],
+            },
+        );
+        if let Some(Command::Submit(submit)) = command.command.as_mut() {
+            submit.args = vec!["ok".to_owned()];
+        }
+        executor.handle(command).await;
+        match first_event(&mut events).await {
+            Event::Accept(accept) => assert!(accept.accepted, "{}", accept.reason),
+            other => panic!("unexpected event {other:?}"),
+        }
+        let (_, terminal) = collect_until_terminal(&mut events).await;
+        assert!(matches!(terminal, Event::Complete(_)), "{terminal:?}");
     }
 }

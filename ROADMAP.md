@@ -81,7 +81,7 @@ Antes de escribir funcionalidad.
 
 **Entregable:** vista de capacidades y uso en tiempo casi real de todos los nodos.
 
-**Criterio de finalización:** [x] CLI validada en dos equipos distintos: ASUS TUF Gaming A16 (AMD, Master) y ThinkPad T410 (Intel, Worker), conectados por Ethernet. Wi-Fi pendiente de probar.
+**Criterio de finalización:** [x] CLI validada en dos equipos distintos: ASUS TUF Gaming A16 (AMD, Master) y ThinkPad T410 (Intel, Worker), conectados por Ethernet; el 29-11-2026 también por Wi-Fi (T410 en `192.168.1.12`, Master en `192.168.1.13`).
 
 **Riesgos y decisiones**
 - Muchos valores no están disponibles en todo el hardware: el diseño debe tratar los datos como opcionales.
@@ -90,6 +90,8 @@ Antes de escribir funcionalidad.
 ---
 
 ## Fase 3: Ejecución remota con límites
+
+**Estado (29-11-2026): funcionalmente completada.** El flujo principal (enviar, ejecutar con límites cgroups v2, cancelar, recuperar tras cortes y devolver resultados) está probado entre el ASUS y el T410. Quedan abiertas las verificaciones marcadas `[ ]` más abajo; no bloquean el flujo principal, pero no se dan por superadas.
 
 **Objetivo:** ejecutar trabajos en un Worker de forma controlada y segura.
 
@@ -107,7 +109,7 @@ Antes de escribir funcionalidad.
 - [x] Prueba de integración: ejecución, rechazo, cancelación, timeout y recuperación tras reiniciar el Master.
 - [x] Validar ejecución, cancelación y corte de red con dos equipos reales (ASUS como Master, T410 como Worker):
   - [x] `echo` se ejecuta en el Worker y el Master recupera su salida con `fusion job logs` (28-11-2026, ver Hitos).
-  - [x] `sleep` largo con `fusion job logs --follow` mostrando la salida en directo. *29-11-2026: `--follow` siguió un `sleep 30` hasta `completed`; falta ver salida llegando en directo (tipo `ticker`).*
+  - [ ] `sleep` largo con `fusion job logs --follow` mostrando la salida en directo. *29-11-2026: `--follow` siguió un `sleep 30` hasta `completed`; falta ver salida llegando en directo (tipo `ticker`).*
   - [x] Un tipo no registrado (`sh`) queda `rejected` (29-11-2026).
   - [x] `fusion job cancel` detiene un `sleep 120` y en el Worker no queda ningún `sleep` (`pgrep -a sleep`) (29-11-2026).
   - [x] Cortar la red con un `sleep 120 --retries 1` en marcha: el Worker detiene el trabajo y no deja procesos; al reconectar, el Worker se reconecta solo y el trabajo se reintenta (29-11-2026, cortando el Wi-Fi del T410: `Attempts: 2/2`, `completed`). *Corte de cable Ethernet sin probar.*
@@ -118,12 +120,13 @@ Antes de escribir funcionalidad.
   - [x] Comprobar los controladores delegados (`cgroup.controllers` de `user@UID.service`) en el ASUS y el T410; si falta `cpu`, aplicar el drop-in `Delegate=` del README. *29-11-2026: `memory, pids, cpu` en el T410; en el ASUS el test aplicó `cpu.max`.*
   - [x] Un trabajo con `--memory 64M` que intenta usar más memoria queda `oom_killed` y el equipo no se resiente (29-11-2026, T410 y ASUS).
   - [x] Un trabajo con `--cpus 0.5` que hace un bucle infinito no pasa del 50 % de un núcleo (`top`) (29-11-2026, T410: 50 % en `ps`, `cpu.max = 50000 100000`, throttling en 1038 de 1045 periodos según `cpu.stat`).
-  - [x] Matar el Worker con `kill -9` durante un trabajo y volver a arrancarlo: informa de que limpia los trabajos de la ejecución anterior y no queda ningún proceso.
+  - [ ] Matar el Worker con `kill -9` durante un trabajo y volver a arrancarlo: informa de que limpia los trabajos de la ejecución anterior y no queda ningún proceso. *29-11-2026: el Master marcó el trabajo `interrupted` y no quedaron procesos, pero no se vio el mensaje de limpieza y el `sleep 120` pudo terminar solo; repetir con `sleep 600` comprobando justo después del `kill -9`.*
   - [x] El test automático completo pasa en los dos equipos (29-11-2026, commit `efeabb3`: ASUS con dash `pids.max=50 pids.current=49 refused forks=1`; T410 con bash `pids.max=50 pids.current=50 refused forks=1`).
+  - [ ] Repetir `phase3b_limits` (incluida la prueba `forkbomb`) en los dos equipos con el commit actual. Después de `efeabb3` se añadieron los requisitos de hardware y la validación de `--advertise-host`; aunque no tocan cgroups, la prueba de estrés de procesos no se da por superada hasta repetirla.
 
 **Entregable:** un trabajo se envía, se ejecuta con límites, se puede cancelar y devuelve resultados.
 
-**Criterio de finalización:** un trabajo que intenta consumir toda la RAM o CPU queda contenido; cortar la red a mitad no deja procesos huérfanos ni trabajos "fantasma".
+**Criterio de finalización:** [x] un trabajo que intenta consumir toda la RAM o CPU queda contenido; cortar la red a mitad no deja procesos huérfanos ni trabajos "fantasma". *Cumplido el 29-11-2026: `memhog` termina `oom_killed`, `--cpus 0.5` queda limitado con throttling del kernel y el corte de red no dejó procesos ni cgroups.*
 
 **Riesgos y decisiones**
 - cgroups v2 requiere permisos: validar la delegación con systemd en Pop!_OS, Mint, Fedora y Debian.
@@ -345,8 +348,11 @@ Lo que necesita un entorno productivo además de las funcionalidades: qué pasa 
 - Fase 3b en el T410: `memory.max`, `cpu.max` y `pids.max` aplicados por trabajo; `memhog` termina `oom_killed`; un proceso escapado con `setsid` no sobrevive al trabajo; `--cpus 0.5` se queda en el 50 % con throttling real del kernel (`cpu.stat`); el kernel rechazó forks por `pids.max` (`pids.events`); los cgroups de los trabajos desaparecen al terminar.
 
 - Test automático `phase3b_limits` superado en los dos equipos con el mismo commit (`efeabb3`), con dash (Pop!_OS) y con bash (Manjaro) como `/bin/sh`.
+- Certificado del Master: una `--advertise-host` mal escrita (`192.168.1.13~`) generaba un certificado con un nombre DNS inválido; ahora se rechaza al arrancar. Con el commit `4cf9fb4`, el Master anunció `192.168.1.13` con la misma CA, el T410 se reconectó por mTLS reutilizando su identidad y ejecutó un `echo` (`Fusion Fase 3 OK`, `job completed`).
 
-**Aún no demostrado en equipos reales:** recuperación tras `kill -9` del Worker, salida en directo con `--follow`, corte de cable Ethernet, ejecución simultánea, reparto automático (Fase 5) y más de un Worker.
+**Fase 3 funcionalmente completada.**
+
+**Aún no demostrado en equipos reales:** repetir `phase3b_limits`/`forkbomb` con el commit actual, recuperación tras `kill -9` del Worker, salida en directo con `--follow`, requisitos de hardware, corte de cable Ethernet, ejecución simultánea, reparto automático (Fase 5) y más de un Worker.
 
 ## Fuera del alcance (por diseño)
 

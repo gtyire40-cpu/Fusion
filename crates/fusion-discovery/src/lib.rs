@@ -104,6 +104,20 @@ impl HardwareProbe {
     }
 }
 
+/// Every IP address assigned to this host's interfaces, loopback included,
+/// sorted and without duplicates. IPv6 link-local addresses come without
+/// their zone, which a certificate cannot hold anyway.
+pub fn local_ip_addresses() -> Result<Vec<IpAddr>> {
+    let mut addresses: Vec<IpAddr> = if_addrs::get_if_addrs()
+        .context("enumerating network interfaces")?
+        .iter()
+        .map(if_addrs::Interface::ip)
+        .collect();
+    addresses.sort();
+    addresses.dedup();
+    Ok(addresses)
+}
+
 /// The host facts a job's requirements are checked against. Read fresh from
 /// `/proc` with the same parsers as [`HardwareProbe`], so a Worker judges
 /// requirements by the values it reports to the Master, but current ones.

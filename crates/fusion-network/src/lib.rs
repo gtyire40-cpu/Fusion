@@ -1,3 +1,5 @@
+pub mod code_pairing;
+
 use std::{
     fs::{self, OpenOptions},
     io::Write,
@@ -14,10 +16,18 @@ use sha2::{Digest, Sha256};
 use tonic::transport::{Certificate as TonicCertificate, Identity};
 use x509_parser::prelude::{FromDer, X509CertificationRequest};
 
+/// Name every Master certificate carries and new Workers verify. The name
+/// is not what makes the Master trusted: only a certificate signed by the
+/// CA the Worker saved when pairing is accepted, so any number of clusters
+/// may use the same name. It lets Workers find the Master at any address.
+pub const MASTER_SERVER_NAME: &str = "fusion-master";
+
 pub struct MasterIdentity {
     pub ca_pem: String,
     pub server_cert_pem: String,
     pub server_key_pem: String,
+    /// Names and addresses the TLS certificate is valid for, for display.
+    pub certificate_names: Vec<String>,
 }
 
 pub fn default_data_dir() -> Result<PathBuf> {
@@ -30,7 +40,38 @@ pub fn default_data_dir() -> Result<PathBuf> {
     Ok(base.join("fusion"))
 }
 
-pub fn master_identity(data_dir: &Path, advertise_host: &str) -> Result<MasterIdentity> {
+/// Loads (or creates on first use) the Master's CA and issues a fresh TLS
+/// certificate valid for [`MASTER_SERVER_NAME`], `advertise_host` if given
+/// and `local_ips` (Workers paired before the stable name existed verify the
+/// Master by the IP address they were given).
+pub fn master_identity(
+    data_dir: &Path,
+    advertise_host: Option<&str>,
+    local_ips: &[IpAddr],
+) -> Result<MasterIdentity> {
+    // Validate before touching the data directory.
+    let mut names = vec![SanType::DnsName(
+        MASTER_SERVER_NAME
+            .try_into()
+            .context("invalid built-in Master name")?,
+    )];
+    if let Some(host) = advertise_host {
+        names.push(advertised_host_san(host)?);
+    }
+    for ip in local_ips {
+        let san = SanType::IpAddress(*ip);
+        if !names.contains(&san) {
+            names.push(san);
+        }
+    }
+    let certificate_names = names
+        .iter()
+        .map(|name| match name {
+            SanType::DnsName(name) => name.as_str().to_owned(),
+            SanType::IpAddress(ip) => ip.to_string(),
+            other => format!("{other:?}"),
+        })
+        .collect();
     fs::create_dir_all(data_dir)
         .with_context(|| format!("creating data directory {}", data_dir.display()))?;
     let ca_path = data_dir.join("ca.pem");
@@ -69,7 +110,7 @@ pub fn master_identity(data_dir: &Path, advertise_host: &str) -> Result<MasterId
 
     let server_key = KeyPair::generate().context("generating the Master TLS key")?;
     let mut server_params = CertificateParams::default();
-    server_params.subject_alt_names = vec![advertised_host_san(advertise_host)?];
+    server_params.subject_alt_names = names;
     set_validity(&mut server_params, 365);
     server_params.is_ca = IsCa::NoCa;
     server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
@@ -81,6 +122,7 @@ pub fn master_identity(data_dir: &Path, advertise_host: &str) -> Result<MasterId
         ca_pem: fs::read_to_string(ca_path)?,
         server_cert_pem: server_cert.pem(),
         server_key_pem: server_key.serialize_pem(),
+        certificate_names,
     })
 }
 
@@ -259,7 +301,7 @@ mod tests {
     #[test]
     fn approved_worker_certificate_is_limited_to_client_auth() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let identity = master_identity(directory.path(), "127.0.0.1")?;
+        let identity = master_identity(directory.path(), Some("127.0.0.1"), &[])?;
         let node_id = "1a9e3fd7-39cf-4fc6-93c0-862326fa1a6c";
         let (csr, _) = create_worker_csr(node_id, "test-worker")?;
         let certificate_pem = sign_worker_csr(directory.path(), node_id, &csr)?;
@@ -284,8 +326,8 @@ mod tests {
     #[test]
     fn master_reuses_the_local_ca_between_restarts() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let first = master_identity(directory.path(), "localhost")?;
-        let second = master_identity(directory.path(), "localhost")?;
+        let first = master_identity(directory.path(), Some("localhost"), &[])?;
+        let second = master_identity(directory.path(), Some("localhost"), &[])?;
 
         assert_eq!(
             ca_fingerprint(&first.ca_pem)?,
@@ -350,8 +392,11 @@ mod tests {
     #[test]
     fn ipv4_hosts_get_an_ip_san_that_workers_accept() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let identity = master_identity(directory.path(), "192.168.1.13")?;
-        assert_eq!(server_sans(&identity), ["ip:192.168.1.13"]);
+        let identity = master_identity(directory.path(), Some("192.168.1.13"), &[])?;
+        assert_eq!(
+            server_sans(&identity),
+            ["dns:fusion-master", "ip:192.168.1.13"]
+        );
         assert!(worker_accepts(&identity, "192.168.1.13"));
         assert!(!worker_accepts(&identity, "192.168.1.14"));
         assert!(!worker_accepts(&identity, "10.10.10.1"));
@@ -362,20 +407,27 @@ mod tests {
     fn ipv6_hosts_get_an_ip_san_that_workers_accept() -> Result<()> {
         let directory = tempfile::tempdir()?;
         for host in ["fe80::1", "[fe80::1]", " FE80::1 "] {
-            let identity = master_identity(directory.path(), host)?;
-            assert_eq!(server_sans(&identity), ["ip:fe80::1"], "{host}");
+            let identity = master_identity(directory.path(), Some(host), &[])?;
+            assert_eq!(
+                server_sans(&identity),
+                ["dns:fusion-master", "ip:fe80::1"],
+                "{host}"
+            );
             assert!(worker_accepts(&identity, "fe80::1"), "{host}");
             assert!(!worker_accepts(&identity, "fe80::2"), "{host}");
         }
-        assert!(master_identity(directory.path(), "fe80::1%eth0").is_err());
+        assert!(master_identity(directory.path(), Some("fe80::1%eth0"), &[]).is_err());
         Ok(())
     }
 
     #[test]
     fn hostnames_get_a_dns_san_that_workers_accept() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let identity = master_identity(directory.path(), "Fusion-Master.local")?;
-        assert_eq!(server_sans(&identity), ["dns:fusion-master.local"]);
+        let identity = master_identity(directory.path(), Some("Fusion-Master.local"), &[])?;
+        assert_eq!(
+            server_sans(&identity),
+            ["dns:fusion-master", "dns:fusion-master.local"]
+        );
         assert!(worker_accepts(&identity, "fusion-master.local"));
         assert!(!worker_accepts(&identity, "other.local"));
         // An IP-named Worker connection does not match a hostname certificate.
@@ -386,7 +438,7 @@ mod tests {
     #[test]
     fn mistyped_hosts_are_refused_without_touching_the_ca() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let original = master_identity(directory.path(), "192.168.1.13")?;
+        let original = master_identity(directory.path(), Some("192.168.1.13"), &[])?;
         for host in [
             "192.168.1.13~",
             "192.168.1.300",
@@ -395,7 +447,7 @@ mod tests {
             "bad host",
             "-x.local",
         ] {
-            let error = master_identity(directory.path(), host)
+            let error = master_identity(directory.path(), Some(host), &[])
                 .err()
                 .unwrap_or_else(|| panic!("{host:?} accepted"));
             assert!(
@@ -403,7 +455,7 @@ mod tests {
                 "{error:#}"
             );
         }
-        let after = master_identity(directory.path(), "192.168.1.13")?;
+        let after = master_identity(directory.path(), Some("192.168.1.13"), &[])?;
         assert_eq!(after.ca_pem, original.ca_pem);
         Ok(())
     }
@@ -411,15 +463,62 @@ mod tests {
     #[test]
     fn the_ca_survives_restarts_with_a_different_advertised_host() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let first = master_identity(directory.path(), "10.10.10.1")?;
+        let first = master_identity(directory.path(), Some("10.10.10.1"), &[])?;
         let key_before = fs::read(directory.path().join("ca-key.pem"))?;
-        let second = master_identity(directory.path(), "192.168.1.13")?;
+        let second = master_identity(directory.path(), Some("192.168.1.13"), &[])?;
         assert_eq!(first.ca_pem, second.ca_pem);
         assert_eq!(fs::read(directory.path().join("ca-key.pem"))?, key_before);
         // The new server certificate is signed by the same CA, so Workers that
         // paired before keep trusting it, now under the new address.
         assert!(worker_accepts(&second, "192.168.1.13"));
         assert!(!worker_accepts(&second, "10.10.10.1"));
+        Ok(())
+    }
+
+    #[test]
+    fn the_master_is_verifiable_by_its_stable_name_at_any_address() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let local_ips: Vec<IpAddr> = vec![
+            "127.0.0.1".parse()?,
+            "192.168.1.13".parse()?,
+            "fe80::1".parse()?,
+            "192.168.1.13".parse()?,
+        ];
+        let identity = master_identity(directory.path(), None, &local_ips)?;
+        assert_eq!(
+            server_sans(&identity),
+            [
+                "dns:fusion-master",
+                "ip:127.0.0.1",
+                "ip:192.168.1.13",
+                "ip:fe80::1"
+            ]
+        );
+        assert_eq!(
+            identity.certificate_names,
+            ["fusion-master", "127.0.0.1", "192.168.1.13", "fe80::1"]
+        );
+        // New Workers: stable name. Workers paired earlier: by IP address.
+        assert!(worker_accepts(&identity, MASTER_SERVER_NAME));
+        assert!(worker_accepts(&identity, "192.168.1.13"));
+        assert!(worker_accepts(&identity, "fe80::1"));
+        assert!(!worker_accepts(&identity, "10.10.10.1"));
+        assert!(!worker_accepts(&identity, "other-master"));
+        Ok(())
+    }
+
+    #[test]
+    fn another_clusters_master_is_rejected_despite_the_shared_name() -> Result<()> {
+        let ours = tempfile::tempdir()?;
+        let theirs = tempfile::tempdir()?;
+        let our_master = master_identity(ours.path(), None, &[])?;
+        let their_master = master_identity(theirs.path(), None, &[])?;
+        let impostor = MasterIdentity {
+            ca_pem: our_master.ca_pem.clone(),
+            ..their_master
+        };
+        assert!(worker_accepts(&our_master, MASTER_SERVER_NAME));
+        assert!(!worker_accepts(&impostor, MASTER_SERVER_NAME));
         Ok(())
     }
 }

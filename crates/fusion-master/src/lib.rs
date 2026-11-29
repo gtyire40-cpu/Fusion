@@ -1,10 +1,11 @@
+pub mod code_pairing;
 pub mod jobs;
 
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
@@ -19,6 +20,7 @@ use fusion_network::{
 use fusion_proto::v1::{
     HeartbeatRequest, NodeRegister, NodeStatus, PairingRequest, PairingResponse, PairingState,
     PairingStatusRequest, PairingStatusResponse,
+    code_pairing_service_server::CodePairingServiceServer,
     job_service_server::JobServiceServer,
     node_service_server::{NodeService, NodeServiceServer},
     pairing_service_server::{PairingService, PairingServiceServer},
@@ -36,19 +38,41 @@ use tonic::{
 use x509_parser::prelude::*;
 
 const OFFLINE_AFTER_MS: i64 = 15_000;
+/// Pairing requests accepted at most this often across the whole Master.
+const PAIRING_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
+/// Pending pairing requests kept at once; more are refused until the
+/// operator approves or rejects some.
+const MAX_PENDING_PAIRING_REQUESTS: i64 = 32;
 
 #[derive(Debug, Subcommand)]
 pub enum MasterCommand {
     /// Start the Fusion Master services.
     Start {
-        #[arg(long, default_value = "127.0.0.1")]
-        advertise_host: String,
+        /// Extra address or hostname for the TLS certificate. Optional: the
+        /// certificate is always valid for the name "fusion-master" and for
+        /// every local IP address.
+        #[arg(long)]
+        advertise_host: Option<String>,
         #[arg(long, default_value = "0.0.0.0:50051")]
         pairing_bind: SocketAddr,
         #[arg(long, default_value = "0.0.0.0:50052")]
         node_bind: SocketAddr,
         #[arg(long, default_value = "0.0.0.0:50053")]
         ca_bind: SocketAddr,
+        /// Address of the code pairing service (`fusion master pair`).
+        #[arg(long, default_value = "0.0.0.0:50054")]
+        pairing_code_bind: SocketAddr,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Show a one-time code that pairs a new Worker, and wait for it.
+    Pair {
+        /// How long the code stays valid (e.g. 10m, 90s, 1h).
+        #[arg(long, default_value = "10m", value_parser = code_pairing::parse_ttl)]
+        ttl: std::time::Duration,
+        /// Still require `fusion master approve` after the code is used.
+        #[arg(long)]
+        require_approval: bool,
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
@@ -66,6 +90,14 @@ pub enum MasterCommand {
     /// Reject a worker's pairing request.
     Reject {
         node_id: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Revoke a paired Worker: it is refused on every connection from now on,
+    /// its open job channel is closed and its unfinished jobs are cancelled.
+    Revoke {
+        /// Worker node ID or name.
+        node: String,
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
@@ -91,17 +123,26 @@ pub async fn run(command: MasterCommand) -> Result<()> {
             pairing_bind,
             node_bind,
             ca_bind,
+            pairing_code_bind,
             data_dir,
         } => {
             start(
-                &advertise_host,
-                pairing_bind,
-                node_bind,
-                ca_bind,
+                advertise_host.as_deref(),
+                Binds {
+                    pairing: pairing_bind,
+                    node: node_bind,
+                    ca: ca_bind,
+                    pairing_code: pairing_code_bind,
+                },
                 resolve_data_dir(data_dir)?,
             )
             .await
         }
+        MasterCommand::Pair {
+            ttl,
+            require_approval,
+            data_dir,
+        } => code_pairing::pair_command(&resolve_data_dir(data_dir)?, ttl, require_approval).await,
         MasterCommand::Pending { data_dir } => list_pending(&resolve_data_dir(data_dir)?),
         MasterCommand::Approve { node_id, data_dir } => {
             approve(&resolve_data_dir(data_dir)?, &node_id)
@@ -109,6 +150,7 @@ pub async fn run(command: MasterCommand) -> Result<()> {
         MasterCommand::Reject { node_id, data_dir } => {
             reject(&resolve_data_dir(data_dir)?, &node_id)
         }
+        MasterCommand::Revoke { node, data_dir } => revoke(&resolve_data_dir(data_dir)?, &node),
         MasterCommand::Nodes { data_dir } => list_nodes(&resolve_data_dir(data_dir)?),
         MasterCommand::Show {
             node_id,
@@ -125,7 +167,9 @@ pub fn resolve_data_dir(data_dir: Option<PathBuf>) -> Result<PathBuf> {
 pub fn list_nodes(data_dir: &Path) -> Result<()> {
     let connection = open_database(data_dir)?;
     let mut statement = connection.prepare(
-        "SELECT node_id, node_name, last_seen_ms FROM nodes ORDER BY node_name, node_id",
+        "SELECT node_id, node_name, last_seen_ms,
+                EXISTS (SELECT 1 FROM revoked_nodes WHERE revoked_nodes.node_id = nodes.node_id)
+         FROM nodes ORDER BY node_name, node_id",
     )?;
     let now = now_unix_ms()?;
     let rows = statement.query_map([], |row| {
@@ -133,12 +177,15 @@ pub fn list_nodes(data_dir: &Path) -> Result<()> {
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, i64>(2)?,
+            row.get::<_, bool>(3)?,
         ))
     })?;
     println!("{:<36}  {:<20}  STATUS", "NODE ID", "NAME");
     for row in rows {
-        let (node_id, node_name, last_seen_ms) = row?;
-        let status = if now.saturating_sub(last_seen_ms) <= OFFLINE_AFTER_MS {
+        let (node_id, node_name, last_seen_ms, revoked) = row?;
+        let status = if revoked {
+            "revoked"
+        } else if now.saturating_sub(last_seen_ms) <= OFFLINE_AFTER_MS {
             "online"
         } else {
             "offline"
@@ -322,6 +369,9 @@ fn approve(data_dir: &Path, node_id: &str) -> Result<()> {
         )
         .optional()?;
     let csr = csr.with_context(|| format!("no pending pairing request for {node_id}"))?;
+    if is_revoked(&connection, node_id)? {
+        bail!("{node_id} has been revoked and cannot be approved again");
+    }
     let cert_pem = sign_worker_csr(data_dir, node_id, &csr)?;
     let changed = connection.execute(
         "UPDATE pairing_requests SET state = 2, certificate_pem = ?2 WHERE node_id = ?1 AND state = 1",
@@ -332,6 +382,110 @@ fn approve(data_dir: &Path, node_id: &str) -> Result<()> {
     }
     println!("Approved worker {node_id}. It can now connect to the Master.");
     Ok(())
+}
+
+fn revoke(data_dir: &Path, node: &str) -> Result<()> {
+    let connection = open_database(data_dir)?;
+    // Registered Workers by ID or name; approved ones that never connected
+    // by ID.
+    let (node_id, node_name) = match jobs::resolve_node(&connection, node) {
+        Ok(found) => found,
+        Err(error) => connection
+            .query_row(
+                "SELECT node_id, node_name FROM pairing_requests WHERE node_id = ?1 AND state = 2",
+                [node],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?
+            .ok_or(error)?,
+    };
+    if is_revoked(&connection, &node_id)? {
+        println!("{node_name} ({node_id}) was already revoked.");
+        return Ok(());
+    }
+    let cancelled = revoke_node(&connection, &node_id, &node_name, now_unix_ms()?)?;
+    println!("Revoked {node_name} ({node_id}).");
+    println!(
+        "It is refused on every connection from now on; a running Master closes its job \
+         channel within a second. Unfinished jobs cancelled: {cancelled}."
+    );
+    println!(
+        "To use that machine again, pair it again as a new Worker (move its \
+         worker-identity.json and worker-{node_id} directory aside first)."
+    );
+    Ok(())
+}
+
+/// Records the revocation and cancels the node's unfinished jobs. Returns
+/// how many jobs were cancelled or marked for cancellation.
+fn revoke_node(connection: &Connection, node_id: &str, node_name: &str, now: i64) -> Result<usize> {
+    let transaction = connection.unchecked_transaction()?;
+    transaction.execute(
+        "INSERT OR IGNORE INTO revoked_nodes (node_id, node_name, revoked_ms) VALUES (?1, ?2, ?3)",
+        params![node_id, node_name, now],
+    )?;
+    let queued = transaction.execute(
+        "UPDATE jobs SET state = 'cancelled', cancel_requested = 1, finished_ms = ?2,
+                message = 'cancelled: the node was revoked'
+         WHERE node_id = ?1 AND state = 'queued'",
+        params![node_id, now],
+    )?;
+    // Running jobs become "cancelled" when their channel closes.
+    let running = transaction.execute(
+        &format!(
+            "UPDATE jobs SET cancel_requested = 1
+             WHERE node_id = ?1 AND state IN {}",
+            jobs::ACTIVE_STATES
+        ),
+        [node_id],
+    )?;
+    transaction.commit()?;
+    Ok(queued + running)
+}
+
+pub(crate) fn is_revoked(connection: &Connection, node_id: &str) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM revoked_nodes WHERE node_id = ?1)",
+        [node_id],
+        |row| row.get(0),
+    )
+}
+
+/// Refuses a revoked node on any RPC. Permission denied makes the Worker
+/// stop instead of retrying.
+pub(crate) fn reject_revoked(connection: &Connection, node_id: &str) -> Result<(), Status> {
+    match is_revoked(connection, node_id) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(Status::permission_denied(REVOKED_MESSAGE)),
+        Err(error) => Err(Status::internal(format!("checking revocation: {error}"))),
+    }
+}
+
+pub(crate) const REVOKED_MESSAGE: &str =
+    "this Worker has been revoked on the Master; pair it again as a new Worker to rejoin";
+
+/// Allows one event per interval, for every caller together.
+pub(crate) struct RateLimiter {
+    interval: Duration,
+    last: Mutex<Option<Instant>>,
+}
+
+impl RateLimiter {
+    pub(crate) fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn try_acquire_at(&self, now: Instant) -> bool {
+        let mut last = self.last.lock().expect("rate limiter lock");
+        if last.is_some_and(|previous| now.saturating_duration_since(previous) < self.interval) {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
 }
 
 fn reject(data_dir: &Path, node_id: &str) -> Result<()> {
@@ -347,14 +501,25 @@ fn reject(data_dir: &Path, node_id: &str) -> Result<()> {
     Ok(())
 }
 
-async fn start(
-    advertise_host: &str,
-    pairing_bind: SocketAddr,
-    node_bind: SocketAddr,
-    ca_bind: SocketAddr,
-    data_dir: PathBuf,
-) -> Result<()> {
-    let identity = master_identity(&data_dir, advertise_host)?;
+struct Binds {
+    pairing: SocketAddr,
+    node: SocketAddr,
+    ca: SocketAddr,
+    pairing_code: SocketAddr,
+}
+
+async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) -> Result<()> {
+    let Binds {
+        pairing: pairing_bind,
+        node: node_bind,
+        ca: ca_bind,
+        pairing_code: pairing_code_bind,
+    } = binds;
+    let local_ips = fusion_discovery::local_ip_addresses().unwrap_or_else(|error| {
+        eprintln!("WARNING: could not list local IP addresses ({error:#}); Workers that verify this Master by IP address (older versions) may fail to connect.");
+        Vec::new()
+    });
+    let identity = master_identity(&data_dir, advertise_host, &local_ips)?;
     initialize_database(&data_dir)?;
     let pairing_listener = TcpListener::bind(pairing_bind)
         .await
@@ -365,17 +530,21 @@ async fn start(
     let ca_listener = TcpListener::bind(ca_bind)
         .await
         .with_context(|| format!("binding CA endpoint at {ca_bind}"))?;
+    let pairing_code_listener = TcpListener::bind(pairing_code_bind)
+        .await
+        .with_context(|| format!("binding code pairing service at {pairing_code_bind}"))?;
 
     let fingerprint = ca_fingerprint(&identity.ca_pem)?;
     println!("Fusion Master starting.");
     println!("Master CA SHA-256 fingerprint: {fingerprint}");
     println!(
-        "TLS certificate valid for: {} (Workers must join using this address)",
-        advertise_host.trim()
+        "TLS certificate valid for: {}",
+        identity.certificate_names.join(", ")
     );
     println!("Pairing TLS: {pairing_bind}");
     println!("Node mTLS:   {node_bind}");
     println!("CA download: http://{ca_bind}/ca.pem");
+    println!("Code pairing: {pairing_code_bind} (create a code with: fusion master pair)");
     println!("Approve requests with: fusion master pending / fusion master approve <node-id>");
     println!("Data directory: {}", data_dir.display());
 
@@ -391,6 +560,7 @@ async fn start(
         .client_ca_root(tonic_ca_certificate(&identity.ca_pem));
     let pairing = PairingApi {
         data_dir: data_dir.clone(),
+        limiter: Arc::new(RateLimiter::new(PAIRING_REQUEST_INTERVAL)),
     };
     let nodes = NodeApi {
         data_dir: data_dir.clone(),
@@ -413,13 +583,21 @@ async fn start(
         .add_service(NodeServiceServer::new(nodes))
         .add_service(JobServiceServer::new(job_api))
         .serve_with_incoming(TcpListenerStream::new(node_listener));
+    // No TLS: SPAKE2 authenticates the exchange (see code_pairing).
+    let code_server = Server::builder()
+        .timeout(code_pairing::SESSION_TIMEOUT)
+        .add_service(CodePairingServiceServer::new(
+            code_pairing::CodePairingApi::new(data_dir.clone(), identity.ca_pem.clone()),
+        ))
+        .serve_with_incoming(TcpListenerStream::new(pairing_code_listener));
     let ca_server = serve_ca(ca_listener, Arc::new(identity.ca_pem));
     let dispatcher = jobs::run_dispatcher(data_dir.clone(), workers);
-    tokio::pin!(pair_server, node_server, ca_server, dispatcher);
+    tokio::pin!(pair_server, node_server, code_server, ca_server, dispatcher);
 
     tokio::select! {
         result = &mut pair_server => result.context("pairing service stopped"),
         result = &mut node_server => result.context("node service stopped"),
+        result = &mut code_server => result.context("code pairing service stopped"),
         result = &mut ca_server => result.context("CA download service stopped"),
         result = &mut dispatcher => result.context("job dispatcher stopped"),
         result = tokio::signal::ctrl_c() => {
@@ -464,6 +642,7 @@ async fn handle_ca_request(mut stream: TcpStream, ca_pem: &str) -> Result<()> {
 #[derive(Clone)]
 struct PairingApi {
     data_dir: PathBuf,
+    limiter: Arc<RateLimiter>,
 }
 
 #[tonic::async_trait]
@@ -484,9 +663,27 @@ impl PairingService for PairingApi {
             .map_err(|_| Status::invalid_argument("invalid Worker certificate signing request"))?;
         uuid::Uuid::parse_str(&request.request_id)
             .map_err(|_| Status::invalid_argument("request_id must be a UUID"))?;
+        if !self.limiter.try_acquire_at(Instant::now()) {
+            return Err(Status::resource_exhausted(
+                "too many pairing requests; try again in a few seconds",
+            ));
+        }
 
         let connection = open_database(&self.data_dir)
             .map_err(|error| Status::internal(format!("opening pairing database: {error}")))?;
+        let pending: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM pairing_requests WHERE state = 1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| Status::internal(format!("counting pairing requests: {error}")))?;
+        if pending >= MAX_PENDING_PAIRING_REQUESTS {
+            return Err(Status::resource_exhausted(format!(
+                "the Master already has {pending} pending pairing requests; ask its operator \
+                 to approve or reject them (fusion master pending)"
+            )));
+        }
         connection
             .execute(
                 "INSERT INTO pairing_requests (node_id, node_name, csr_pem, state, certificate_pem) VALUES (?1, ?2, ?3, 1, '')",
@@ -560,6 +757,7 @@ impl NodeService for NodeApi {
 
         let connection = open_database(&self.data_dir)
             .map_err(|error| Status::internal(format!("opening node database: {error}")))?;
+        reject_revoked(&connection, &cert_node_id)?;
         let paired_name = connection
             .query_row(
                 "SELECT node_name FROM pairing_requests WHERE node_id = ?1 AND state = 2",
@@ -603,6 +801,7 @@ impl NodeService for NodeApi {
         }
         let connection = open_database(&self.data_dir)
             .map_err(|error| Status::internal(format!("opening node database: {error}")))?;
+        reject_revoked(&connection, &cert_node_id)?;
         let node_name = connection
             .query_row(
                 "SELECT node_name FROM nodes WHERE node_id = ?1",
@@ -644,6 +843,7 @@ impl NodeService for NodeApi {
         validate_capabilities(&capabilities)?;
         let connection = open_database(&self.data_dir)
             .map_err(|error| Status::internal(format!("opening node database: {error}")))?;
+        reject_revoked(&connection, &cert_node_id)?;
         let node_name = connection
             .query_row(
                 "SELECT node_name FROM nodes WHERE node_id = ?1",
@@ -855,10 +1055,16 @@ fn initialize_database(data_dir: &Path) -> Result<()> {
              last_seen_ms INTEGER NOT NULL,
              capabilities_json TEXT,
              capabilities_updated_ms INTEGER
+         );
+         CREATE TABLE IF NOT EXISTS revoked_nodes (
+             node_id TEXT PRIMARY KEY NOT NULL,
+             node_name TEXT NOT NULL,
+             revoked_ms INTEGER NOT NULL
          );",
     )?;
     ensure_node_capability_columns(&connection)?;
     jobs::ensure_schema(&connection)?;
+    code_pairing::ensure_schema(&connection)?;
     Ok(())
 }
 
@@ -881,10 +1087,16 @@ fn open_database(data_dir: &Path) -> Result<Connection> {
              last_seen_ms INTEGER NOT NULL,
              capabilities_json TEXT,
              capabilities_updated_ms INTEGER
+         );
+         CREATE TABLE IF NOT EXISTS revoked_nodes (
+             node_id TEXT PRIMARY KEY NOT NULL,
+             node_name TEXT NOT NULL,
+             revoked_ms INTEGER NOT NULL
          );",
     )?;
     ensure_node_capability_columns(&connection)?;
     jobs::ensure_schema(&connection)?;
+    code_pairing::ensure_schema(&connection)?;
     Ok(connection)
 }
 
@@ -954,5 +1166,143 @@ mod tests {
     fn resource_updates_require_cpu_and_memory_capabilities() {
         let empty = fusion_proto::v1::NodeCapabilities::default();
         assert!(validate_capabilities(&empty).is_err());
+    }
+
+    #[test]
+    fn pairing_requests_are_rate_limited() {
+        let limiter = RateLimiter::new(Duration::from_secs(1));
+        let start = Instant::now();
+        assert!(limiter.try_acquire_at(start));
+        assert!(!limiter.try_acquire_at(start + Duration::from_millis(500)));
+        assert!(limiter.try_acquire_at(start + Duration::from_millis(1000)));
+        assert!(!limiter.try_acquire_at(start + Duration::from_millis(1999)));
+    }
+
+    #[test]
+    fn revoking_refuses_the_node_and_cancels_its_jobs() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let connection = open_database(directory.path())?;
+        connection.execute(
+            "INSERT INTO nodes (node_id, node_name, protocol_version, last_seen_ms)
+             VALUES ('node-a', 'worker-a', '2', 0), ('node-b', 'worker-b', '2', 0)",
+            [],
+        )?;
+        let submit = |node: &str| {
+            jobs::submit_job(
+                directory.path(),
+                jobs::SubmitOptions {
+                    node: node.to_owned(),
+                    job_type: "echo".to_owned(),
+                    args: Vec::new(),
+                    timeout_secs: 60,
+                    retries: 3,
+                    memory_max_bytes: None,
+                    cpu_millicores: None,
+                    pids_max: None,
+                    min_cpus: None,
+                    min_memory_bytes: None,
+                    architectures: Vec::new(),
+                },
+            )
+        };
+        let queued = submit("worker-a")?;
+        let running = submit("worker-a")?;
+        let other = submit("worker-b")?;
+        connection.execute(
+            "UPDATE jobs SET state = 'running', attempts = 1 WHERE job_id = ?1",
+            [&running],
+        )?;
+
+        assert_eq!(revoke_node(&connection, "node-a", "worker-a", 1)?, 2);
+        assert!(is_revoked(&connection, "node-a")?);
+        assert!(!is_revoked(&connection, "node-b")?);
+        let status = reject_revoked(&connection, "node-a").expect_err("revoked");
+        assert_eq!(status.code(), tonic::Code::PermissionDenied);
+        assert!(reject_revoked(&connection, "node-b").is_ok());
+
+        let job = |id: &str| -> Result<(String, bool)> {
+            Ok(connection.query_row(
+                "SELECT state, cancel_requested FROM jobs WHERE job_id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        };
+        assert_eq!(job(&queued)?, ("cancelled".to_owned(), true));
+        // Cancelled (not retried) once its channel closes.
+        assert_eq!(job(&running)?, ("running".to_owned(), true));
+        assert_eq!(job(&other)?, ("queued".to_owned(), false));
+
+        let error = submit("worker-a").expect_err("revoked node").to_string();
+        assert!(error.contains("revoked"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn revoked_nodes_cannot_be_approved_again() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        fusion_network::master_identity(directory.path(), None, &[])?;
+        let connection = open_database(directory.path())?;
+        let node_id = "1a9e3fd7-39cf-4fc6-93c0-862326fa1a6c";
+        let (csr, _) = fusion_network::create_worker_csr(node_id, "worker-a")?;
+        connection.execute(
+            "INSERT INTO pairing_requests (node_id, node_name, csr_pem, state, certificate_pem)
+             VALUES (?1, 'worker-a', ?2, 1, '')",
+            params![node_id, csr],
+        )?;
+        revoke_node(&connection, node_id, "worker-a", 1)?;
+        let error = approve(directory.path(), node_id).expect_err("revoked");
+        assert!(error.to_string().contains("revoked"), "{error}");
+        Ok(())
+    }
+
+    fn pairing_request() -> Request<PairingRequest> {
+        let node_id = uuid::Uuid::new_v4().to_string();
+        let (csr, _) = fusion_network::create_worker_csr(&node_id, "worker").expect("csr");
+        Request::new(PairingRequest {
+            request_id: node_id,
+            node_name: "worker".to_owned(),
+            certificate_signing_request_pem: csr,
+        })
+    }
+
+    #[tokio::test]
+    async fn legacy_pairing_is_rate_limited_and_capped() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let api = PairingApi {
+            data_dir: directory.path().to_path_buf(),
+            limiter: Arc::new(RateLimiter::new(Duration::from_secs(60))),
+        };
+        api.request_pairing(pairing_request()).await?;
+        let status = api
+            .request_pairing(pairing_request())
+            .await
+            .expect_err("second request within the interval");
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+        assert!(status.message().starts_with("too many"), "{status}");
+
+        // With the table full of pending requests, even a well-timed
+        // request is refused.
+        let connection = open_database(directory.path())?;
+        for index in 1..MAX_PENDING_PAIRING_REQUESTS {
+            connection.execute(
+                "INSERT INTO pairing_requests (node_id, node_name, csr_pem, state, certificate_pem)
+                 VALUES (?1, 'filler', '', 1, '')",
+                [format!("filler-{index}")],
+            )?;
+        }
+        let api = PairingApi {
+            data_dir: directory.path().to_path_buf(),
+            limiter: Arc::new(RateLimiter::new(Duration::from_secs(60))),
+        };
+        let status = api
+            .request_pairing(pairing_request())
+            .await
+            .expect_err("pending table full");
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+        assert!(
+            status.message().contains("pending pairing requests"),
+            "{status}"
+        );
+        Ok(())
     }
 }

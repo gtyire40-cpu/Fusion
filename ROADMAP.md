@@ -144,15 +144,15 @@ Adelanto del descubrimiento mDNS de la Fase 6. Empieza cuando la Fase 3 (incluid
 **Objetivo:** conectar un equipo nuevo sin escribir IPs ni huellas, y que los Workers ya autorizados se reconecten solos, sin que descubrir un Master conceda ningún permiso.
 
 **Tareas**
-- [ ] Certificado del Master con identidad estable: SAN fija `fusion-master` más las IPs locales (compatibilidad); `--advertise-host` opcional.
+- [x] Certificado del Master con identidad estable: SAN fija `fusion-master` más las IPs locales (compatibilidad); `--advertise-host` opcional. *Los Workers verifican al Master por `fusion-master`. Pendiente de validar en el ASUS y el T410.*
 - [ ] Anuncio mDNS `_fusion._tcp` del Master en todas las interfaces compatibles (TXT con versión, huella corta de la CA y puerto de emparejamiento); `--no-mdns` y `--mdns-interface`.
 - [ ] Descubrimiento en el Worker con preferencia Ethernet > Wi-Fi e IPv4 > IPv6 global > IPv6 de enlace local; conexión a `fe80::%interfaz` mediante un conector TCP propio.
-- [ ] Emparejamiento por código: `fusion master pair` genera un código de 6 dígitos de un solo uso, con caducidad (10 min) y máximo 3 intentos; intercambio SPAKE2 que autentica la CA y la CSR sin huella larga; límite de 1 sesión/s.
-- [ ] `fusion worker join` sin argumentos: pide el código si no hay identidad; si la hay, reconecta usando la CA guardada (sin `--fingerprint`).
+- [x] Emparejamiento por código: `fusion master pair` genera un código de 6 dígitos de un solo uso, con caducidad (10 min) y máximo 3 intentos; intercambio SPAKE2 que autentica la CA y la CSR sin huella larga; límite de 1 sesión/s. *Servicio en TCP 50054; `--require-approval` opcional. Pendiente de validar en el ASUS y el T410.*
+- [ ] `fusion worker join` sin argumentos: pide el código si no hay identidad; si la hay, reconecta usando la CA guardada (sin `--fingerprint`). *Hecho con la IP del Master: `worker join <IP>` pide el código o reutiliza la CA guardada. Falta prescindir de la IP (mDNS).*
 - [ ] El bucle de reconexión vuelve a descubrir al Master en cada intento y recuerda la última dirección buena.
 - [ ] `fusion worker discover` para diagnóstico.
-- [ ] Revocación básica: `fusion master revoke <nodo>` y rechazo del nodo en todas las RPC.
-- [ ] Límite de peticiones también en el emparejamiento antiguo (`RequestPairing`).
+- [x] Revocación básica: `fusion master revoke <nodo>` y rechazo del nodo en todas las RPC. *También cierra su canal de trabajos y cancela sus trabajos. Pendiente de validar en el ASUS y el T410.*
+- [x] Límite de peticiones también en el emparejamiento antiguo (`RequestPairing`): 1 por segundo y 32 pendientes como máximo.
 - [ ] **D1** (ver Fiabilidad y operación): versionado del protocolo negociado al conectar.
 - [ ] Mantener el flujo antiguo (`worker join <ip> --fingerprint`, puertos 50051/50053) y probar que un nodo emparejado con él reconecta con el binario nuevo.
 - [ ] Pruebas: SPAKE2 con código correcto e incorrecto, agotamiento de intentos, caducidad, código de un solo uso, orden de direcciones e integración con `--no-mdns`.

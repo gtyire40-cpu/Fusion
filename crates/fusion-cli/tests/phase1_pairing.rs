@@ -55,6 +55,8 @@ fn worker_requires_approval_then_registers_with_mtls() -> Result<(), Box<dyn std
                 &format!("127.0.0.1:{node_port}"),
                 "--ca-bind",
                 &format!("127.0.0.1:{ca_port}"),
+                "--pairing-code-bind",
+                &format!("127.0.0.1:{}", free_ports()[0]),
                 "--data-dir",
                 data_dir.path().to_str().expect("UTF-8 temp path"),
             ])

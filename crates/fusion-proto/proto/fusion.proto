@@ -7,6 +7,14 @@ service PairingService {
   rpc GetPairingStatus(PairingStatusRequest) returns (PairingStatusResponse);
 }
 
+// Pairing with a short one-time code (Phase 3.5). Plain gRPC without TLS:
+// the SPAKE2 exchange authenticates both sides and the CA; see
+// fusion-network/src/code_pairing.rs.
+service CodePairingService {
+  rpc StartCodePairing(CodePairingStart) returns (CodePairingChallenge);
+  rpc FinishCodePairing(CodePairingFinish) returns (CodePairingResult);
+}
+
 service NodeService {
   rpc Register(NodeRegister) returns (NodeStatus);
   rpc Heartbeat(HeartbeatRequest) returns (NodeStatus);
@@ -37,6 +45,34 @@ message PairingStatusResponse {
   PairingState state = 1;
   string certificate_pem = 2;
   string message = 3;
+}
+
+message CodePairingStart {
+  bytes spake_message = 1;
+}
+
+message CodePairingChallenge {
+  string session_id = 1;
+  bytes spake_message = 2;
+  string ca_pem = 3;
+  // MAC proving the Master knows the code; covers the CA.
+  bytes ca_mac = 4;
+}
+
+message CodePairingFinish {
+  string session_id = 1;
+  string node_id = 2;
+  string node_name = 3;
+  string certificate_signing_request_pem = 4;
+  bytes request_mac = 5;
+}
+
+message CodePairingResult {
+  // APPROVED with a certificate, or PENDING when the Master requires manual
+  // approval (then poll PairingService.GetPairingStatus over TLS).
+  PairingState state = 1;
+  string certificate_pem = 2;
+  bytes result_mac = 3;
 }
 
 enum PairingState {

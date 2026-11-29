@@ -230,13 +230,31 @@ Fases 0, 1 y 2 completadas. **Hito (28-11-2026):** primer trabajo remoto ejecuta
 
 ### Ejecutar el prototipo de la Fase 1
 
-El Master debe anunciar una dirección IP alcanzable por los Workers: su certificado TLS solo es válido para esa dirección, y el Worker debe usar exactamente la misma en `worker join`. Si el Master cambia de red (por ejemplo de un cable directo `10.10.10.1` al Wi-Fi `192.168.1.13`), reinícialo con la nueva `--advertise-host`; la CA se conserva, así que los Workers ya emparejados siguen confiando en él. Una dirección mal escrita se rechaza al arrancar. Su huella de CA se muestra al iniciar:
+El certificado TLS del Master es válido siempre para el nombre fijo `fusion-master` y para todas sus IPs locales, y los Workers lo verifican por ese nombre con la CA que guardaron al emparejarse. Por eso no hace falta indicar ninguna dirección al arrancar, y un cambio de red (por ejemplo de un cable directo `10.10.10.1` al Wi-Fi `192.168.1.13`) no rompe la conexión. `--advertise-host` es opcional y añade un nombre o IP extra al certificado; una dirección mal escrita se rechaza al arrancar. Actualiza el Master antes que los Workers: un Worker nuevo no puede verificar a un Master antiguo. Arranca el Master:
 
 ```bash
-cargo run -p fusion-cli -- master start --advertise-host 192.168.1.10
+cargo run -p fusion-cli -- master start
 ```
 
-En otro equipo, compara la huella indicada por el Master y solicita el emparejamiento:
+#### Emparejar con un código (recomendado)
+
+En otra terminal del Master, genera un código de un solo uso:
+
+```bash
+cargo run -p fusion-cli -- master pair          # muestra p. ej. "Pairing code: 482-913" y espera
+```
+
+En el Worker nuevo, indica la IP del Master y escribe el código cuando lo pida (o pásalo con `--code 482-913`):
+
+```bash
+cargo run -p fusion-cli -- worker join 192.168.1.10
+```
+
+No hace falta comparar huellas: el intercambio SPAKE2 demuestra a los dos lados que conocen el mismo código y autentica la CA del Master. El código vale 10 minutos (`--ttl`), para un solo Worker y con 3 intentos; cada intento con un código erróneo gasta uno, y al tercero el código queda invalidado. Generar otro código invalida el anterior. Con `fusion master pair --require-approval`, el Worker además queda pendiente de `fusion master approve`. Las siguientes veces basta `worker join <IP>`: el Worker usa la CA y la identidad guardadas, sin código ni huella.
+
+#### Emparejar con la huella (flujo original)
+
+Sigue funcionando igual. La huella de la CA se muestra al arrancar el Master. En otro equipo, compárala y solicita el emparejamiento:
 
 ```bash
 cargo run -p fusion-cli -- worker join 192.168.1.10 --fingerprint <HUELLA_SHA256>
@@ -250,9 +268,9 @@ cargo run -p fusion-cli -- master approve <NODE_ID>
 cargo run -p fusion-cli -- nodes list
 ```
 
-También se puede rechazar una solicitud con `fusion master reject <NODE_ID>`. El Worker permanece conectado y envía heartbeats hasta que se interrumpe con Ctrl+C. El prototipo usa los puertos TCP 50051 (emparejamiento), 50052 (mTLS) y 50053 (descarga de la CA); permite esos puertos solo en la red local. Se pueden cambiar con `--pairing-bind`, `--node-bind` y `--ca-bind` en el Master, y con `--pairing-port`, `--node-port` y `--ca-port` en el Worker.
+También se puede rechazar una solicitud con `fusion master reject <NODE_ID>`. Para expulsar un Worker ya emparejado: `fusion master revoke <NODE_ID o nombre>`. Desde ese momento el Master lo rechaza en todas las conexiones, cierra su canal de trabajos en menos de un segundo (el Worker se detiene con un mensaje que lo explica), cancela sus trabajos pendientes y en curso, y `nodes list` lo muestra como `revoked`. La revocación no se deshace: para volver a usar ese equipo hay que emparejarlo de nuevo como un Worker nuevo. El Master acepta como mucho una solicitud de emparejamiento por segundo y 32 pendientes a la vez. El Worker permanece conectado y envía heartbeats hasta que se interrumpe con Ctrl+C. El prototipo usa los puertos TCP 50051 (emparejamiento con huella), 50052 (mTLS), 50053 (descarga de la CA) y 50054 (emparejamiento con código); permite esos puertos solo en la red local. Se pueden cambiar con `--pairing-bind`, `--node-bind`, `--ca-bind` y `--pairing-code-bind` en el Master, y con `--pairing-port`, `--node-port`, `--ca-port` y `--code-port` en el Worker.
 
-La descarga inicial de la CA se hace por HTTP porque todavía no hay una raíz de confianza en el Worker. La seguridad depende de comparar la huella recibida con la mostrada en la consola del Master por un canal independiente antes de continuar. El Master firma solo solicitudes de certificado aprobadas y valida la prueba de posesión de la clave privada del Worker. Los certificados de nodo duran un año y la CA diez; la renovación y revocación aún no están implementadas. Protege y respalda el directorio de datos del Master: contiene la clave privada de la CA. Desde la Fase 3 el prototipo también ejecuta trabajos (ver más abajo).
+La descarga inicial de la CA se hace por HTTP porque todavía no hay una raíz de confianza en el Worker. La seguridad depende de comparar la huella recibida con la mostrada en la consola del Master por un canal independiente antes de continuar. El Master firma solo solicitudes de certificado aprobadas y valida la prueba de posesión de la clave privada del Worker. Los certificados de nodo duran un año y la CA diez; la renovación aún no está implementada. Protege y respalda el directorio de datos del Master: contiene la clave privada de la CA. Desde la Fase 3 el prototipo también ejecuta trabajos (ver más abajo).
 
 ### Consultar hardware de un nodo
 

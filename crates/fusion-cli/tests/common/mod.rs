@@ -20,11 +20,12 @@ impl Drop for ChildGuard {
 
 pub const BINARY: &str = env!("CARGO_BIN_EXE_fusion");
 
-pub fn free_ports() -> [u16; 3] {
-    let listeners = (0..3)
+/// Pairing (TLS), node (mTLS), CA download and code pairing ports.
+pub fn free_ports() -> [u16; 4] {
+    let listeners = (0..4)
         .map(|_| TcpListener::bind("127.0.0.1:0").expect("reserve a local port"))
         .collect::<Vec<_>>();
-    [0, 1, 2].map(|index| listeners[index].local_addr().expect("local port").port())
+    [0, 1, 2, 3].map(|index| listeners[index].local_addr().expect("local port").port())
 }
 
 pub fn read_until<R: BufRead>(reader: &mut R, needle: &str) -> String {
@@ -111,21 +112,23 @@ pub fn wait_for_state(data_dir: &Path, job_id: &str, state: &str) -> String {
 /// and the CA fingerprint.
 pub fn start_master(
     data_dir: &Path,
-    ports: [u16; 3],
+    ports: [u16; 4],
 ) -> (ChildGuard, BufReader<std::process::ChildStdout>, String) {
     let mut master = ChildGuard(
         Command::new(BINARY)
             .args([
+                // No --advertise-host: the certificate's stable name and
+                // local addresses must be enough for Workers.
                 "master",
                 "start",
-                "--advertise-host",
-                "127.0.0.1",
                 "--pairing-bind",
                 &format!("127.0.0.1:{}", ports[0]),
                 "--node-bind",
                 &format!("127.0.0.1:{}", ports[1]),
                 "--ca-bind",
                 &format!("127.0.0.1:{}", ports[2]),
+                "--pairing-code-bind",
+                &format!("127.0.0.1:{}", ports[3]),
                 "--data-dir",
                 data_dir.to_str().expect("UTF-8 path"),
             ])
@@ -150,7 +153,7 @@ pub fn start_master(
 pub fn start_worker(
     data_dir: &Path,
     worker_dir: &Path,
-    ports: [u16; 3],
+    ports: [u16; 4],
     fingerprint: &str,
     extra_args: &[&str],
 ) -> (

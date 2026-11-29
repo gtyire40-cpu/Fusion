@@ -1,6 +1,6 @@
 # Descubrimiento y emparejamiento sin configuración
 
-Estado: **propuesta** (Fase 3.5, adelanto de la Fase 6). No hay código todavía.
+Estado: **en curso** (Fase 3.5, adelanto de la Fase 6). Implementado: identidad estable del Master (sección 3.1), revocación básica (3.5), límite de peticiones en el emparejamiento antiguo y emparejamiento por código con SPAKE2 (3.3; de momento con la IP del Master). Diferencia con el diseño: el intercambio son dos llamadas gRPC (`StartCodePairing` y `FinishCodePairing`) y el Master guarda la sesión en memoria durante 10 s como máximo.
 
 ## 1. Situación actual
 

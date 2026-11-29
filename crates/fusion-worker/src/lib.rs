@@ -14,14 +14,15 @@ use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use fusion_discovery::{ConnectionType, HardwareProbe, HardwareSnapshot};
 use fusion_network::{
-    create_worker_csr, default_data_dir, tonic_ca_certificate, tonic_identity, verify_fingerprint,
-    write_private_file,
+    MASTER_SERVER_NAME, code_pairing, create_worker_csr, default_data_dir, tonic_ca_certificate,
+    tonic_identity, verify_fingerprint, write_private_file,
 };
 use fusion_proto::v1::{
-    ConnectionType as ProtoConnectionType, CpuCapabilities as ProtoCpuCapabilities,
-    HeartbeatRequest, MasterJobCommand, MemoryCapabilities as ProtoMemoryCapabilities,
-    NetworkInterface as ProtoNetworkInterface, NodeCapabilities as ProtoNodeCapabilities,
-    NodeRegister, PairingRequest, PairingState, PairingStatusRequest, ResourceUpdate,
+    CodePairingFinish, CodePairingStart, ConnectionType as ProtoConnectionType,
+    CpuCapabilities as ProtoCpuCapabilities, HeartbeatRequest, MasterJobCommand,
+    MemoryCapabilities as ProtoMemoryCapabilities, NetworkInterface as ProtoNetworkInterface,
+    NodeCapabilities as ProtoNodeCapabilities, NodeRegister, PairingRequest, PairingState,
+    PairingStatusRequest, ResourceUpdate, code_pairing_service_client::CodePairingServiceClient,
     job_service_client::JobServiceClient, node_service_client::NodeServiceClient,
     pairing_service_client::PairingServiceClient,
 };
@@ -78,6 +79,7 @@ pub fn maybe_run_job_exec_shim() {
 const PAIRING_PORT: u16 = 50051;
 const NODE_PORT: u16 = 50052;
 const CA_PORT: u16 = 50053;
+const CODE_PAIRING_PORT: u16 = 50054;
 const WORKER_IDENTITY_FILE: &str = "worker-identity.json";
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -87,10 +89,18 @@ pub enum WorkerCommand {
     /// Pair on first run, then reuse the saved identity and send heartbeats.
     Join {
         master_ip: IpAddr,
+        /// SHA-256 fingerprint of the Master CA (pairing with manual approval,
+        /// the original flow). Without it, a new Worker pairs with a code
+        /// from `fusion master pair` and a paired one uses its saved CA.
         #[arg(long)]
-        fingerprint: String,
+        fingerprint: Option<String>,
+        /// Pairing code shown by `fusion master pair` (asked for if missing).
+        #[arg(long, conflicts_with = "fingerprint")]
+        code: Option<String>,
         #[arg(long, default_value_t = PAIRING_PORT)]
         pairing_port: u16,
+        #[arg(long, default_value_t = CODE_PAIRING_PORT)]
+        code_port: u16,
         #[arg(long, default_value_t = NODE_PORT)]
         node_port: u16,
         #[arg(long, default_value_t = CA_PORT)]
@@ -114,8 +124,10 @@ pub enum WorkerCommand {
 
 struct JoinOptions {
     master_ip: IpAddr,
-    expected_fingerprint: String,
+    expected_fingerprint: Option<String>,
+    code: Option<String>,
     pairing_port: u16,
+    code_port: u16,
     node_port: u16,
     ca_port: u16,
     node_name: Option<String>,
@@ -137,7 +149,9 @@ pub async fn run(command: WorkerCommand) -> Result<()> {
         WorkerCommand::Join {
             master_ip,
             fingerprint,
+            code,
             pairing_port,
+            code_port,
             node_port,
             ca_port,
             name,
@@ -161,7 +175,9 @@ pub async fn run(command: WorkerCommand) -> Result<()> {
             join(JoinOptions {
                 master_ip,
                 expected_fingerprint: fingerprint,
+                code,
                 pairing_port,
+                code_port,
                 node_port,
                 ca_port,
                 node_name: name,
@@ -175,27 +191,27 @@ pub async fn run(command: WorkerCommand) -> Result<()> {
     }
 }
 
-async fn join(options: JoinOptions) -> Result<()> {
-    if options
-        .node_name
-        .as_ref()
-        .is_some_and(|name| name.trim().is_empty() || name.len() > 128)
-    {
-        bail!("Worker name must contain 1 to 128 characters");
-    }
-    let recover_node_id = options
-        .recover_node_id
-        .as_deref()
-        .map(|node_id| {
-            Uuid::parse_str(node_id)
-                .map(|node_id| node_id.to_string())
-                .context("--recover-node-id must be a UUID")
-        })
-        .transpose()?;
+/// What `join` needs to connect, however the identity was obtained.
+struct Resolved {
+    ca_pem: String,
+    node_id: String,
+    node_name: String,
+    certificate_pem: String,
+    private_key_pem: String,
+    pending_identity_save: Option<WorkerIdentity>,
+}
+
+/// The original flow: download the CA, check it against `--fingerprint`,
+/// then reuse the saved identity or pair with manual approval.
+async fn legacy_identity(
+    options: &JoinOptions,
+    recover_node_id: Option<String>,
+    fingerprint: &str,
+) -> Result<Resolved> {
     let ca_pem = download_ca(options.master_ip, options.ca_port)
         .await
         .context("ensure `fusion master start` is running and reachable")?;
-    verify_fingerprint(&ca_pem, &options.expected_fingerprint)?;
+    verify_fingerprint(&ca_pem, fingerprint)?;
     let current_ca_fingerprint = fusion_network::ca_fingerprint(&ca_pem)?;
 
     let (identity, recovered_legacy_identity) = match load_worker_identity(&options.data_dir)? {
@@ -251,66 +267,49 @@ async fn join(options: JoinOptions) -> Result<()> {
             private_key_pem,
         )
     } else {
-        let node_name = options.node_name.unwrap_or_else(default_node_name);
+        let node_name = options.node_name.clone().unwrap_or_else(default_node_name);
         let node_id = Uuid::new_v4().to_string();
         let (csr_pem, private_key_pem) = create_worker_csr(&node_id, &node_name)?;
         let pairing_channel = tls_channel(options.master_ip, options.pairing_port, &ca_pem, None)
             .await
             .context("connecting to the Master pairing service")?;
         let mut pairing_client = PairingServiceClient::new(pairing_channel);
-        pairing_client
-            .request_pairing(PairingRequest {
-                request_id: node_id.clone(),
-                node_name: node_name.clone(),
-                certificate_signing_request_pem: csr_pem,
-            })
-            .await
-            .context("requesting Worker approval")?;
+        // The Master accepts about one pairing request per second; if another
+        // machine got there first, wait and try again a few times.
+        let mut attempt = 1;
+        loop {
+            let result = pairing_client
+                .request_pairing(PairingRequest {
+                    request_id: node_id.clone(),
+                    node_name: node_name.clone(),
+                    certificate_signing_request_pem: csr_pem.clone(),
+                })
+                .await;
+            match result {
+                Ok(_) => break,
+                Err(status)
+                    if status.code() == tonic::Code::ResourceExhausted
+                        && status.message().starts_with("too many")
+                        && attempt < 5 =>
+                {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                Err(status) => return Err(status).context("requesting Worker approval"),
+            }
+        }
 
         println!("Pairing request sent. Worker ID: {node_id}");
         println!("Approve it on the Master with: fusion master approve {node_id}");
-        let deadline = Instant::now() + Duration::from_secs(options.approval_timeout_secs);
-        let certificate_pem = loop {
-            if Instant::now() >= deadline {
-                bail!("timed out waiting for Master approval");
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            let response = pairing_client
-                .get_pairing_status(PairingStatusRequest {
-                    request_id: node_id.clone(),
-                })
-                .await
-                .context("checking pairing approval")?
-                .into_inner();
-            match response.state {
-                value if value == PairingState::Pending as i32 => {}
-                value if value == PairingState::Approved as i32 => {
-                    if response.certificate_pem.is_empty() {
-                        bail!("Master approved the request but returned no certificate");
-                    }
-                    break response.certificate_pem;
-                }
-                value if value == PairingState::Rejected as i32 => {
-                    bail!("Master rejected the pairing request");
-                }
-                _ => bail!("Master returned an unknown pairing state"),
-            }
-        };
-        let worker_dir = options.data_dir.join(format!("worker-{node_id}"));
-        fs::create_dir_all(&worker_dir)?;
-        write_private_file(
-            &worker_dir.join("worker-key.pem"),
-            private_key_pem.as_bytes(),
-        )?;
-        fs::write(worker_dir.join("worker-cert.pem"), &certificate_pem)?;
-        fs::write(worker_dir.join("ca.pem"), &ca_pem)?;
-        save_worker_identity(
+        let certificate_pem =
+            wait_for_approval(&mut pairing_client, &node_id, options.approval_timeout_secs).await?;
+        store_new_identity(
             &options.data_dir,
-            &WorkerIdentity {
-                node_id: node_id.clone(),
-                node_name: node_name.clone(),
-                ca_fingerprint: current_ca_fingerprint.clone(),
-            },
+            &node_id,
+            &node_name,
+            &ca_pem,
+            &certificate_pem,
+            &private_key_pem,
         )?;
         (node_id, node_name, certificate_pem, private_key_pem)
     };
@@ -320,6 +319,263 @@ async fn join(options: JoinOptions) -> Result<()> {
         node_name: node_name.clone(),
         ca_fingerprint: current_ca_fingerprint.clone(),
     });
+    Ok(Resolved {
+        ca_pem,
+        node_id,
+        node_name,
+        certificate_pem,
+        private_key_pem,
+        pending_identity_save,
+    })
+}
+
+/// Without `--fingerprint`: reuse the saved identity and the CA saved with
+/// it, or pair a new Worker with a one-time code.
+async fn saved_or_code_identity(options: &JoinOptions) -> Result<Resolved> {
+    if let Some(identity) = load_worker_identity(&options.data_dir)? {
+        if options.code.is_some() {
+            bail!(
+                "this Worker is already paired as {} ({}); --code is only for new Workers",
+                identity.node_name,
+                identity.node_id
+            );
+        }
+        if options
+            .node_name
+            .as_ref()
+            .is_some_and(|name| name != &identity.node_name)
+        {
+            bail!(
+                "saved Worker identity is named {:?}; use that name or the original data directory",
+                identity.node_name
+            );
+        }
+        let worker_dir = options
+            .data_dir
+            .join(format!("worker-{}", identity.node_id));
+        let ca_pem = fs::read_to_string(worker_dir.join("ca.pem"))
+            .context("reading the Master CA saved when this Worker paired")?;
+        // The identity file and the CA must belong together.
+        verify_fingerprint(&ca_pem, &identity.ca_fingerprint)
+            .context("the saved Master CA does not match the saved Worker identity")?;
+        let certificate_pem = fs::read_to_string(worker_dir.join("worker-cert.pem"))
+            .context("reading saved Worker certificate")?;
+        let private_key_pem = fs::read_to_string(worker_dir.join("worker-key.pem"))
+            .context("reading saved Worker private key")?;
+        println!("Reusing Worker ID: {}", identity.node_id);
+        return Ok(Resolved {
+            ca_pem,
+            node_id: identity.node_id,
+            node_name: identity.node_name,
+            certificate_pem,
+            private_key_pem,
+            pending_identity_save: None,
+        });
+    }
+    code_pairing_identity(options).await
+}
+
+/// Pairs a new Worker with a code from `fusion master pair`. The CA comes
+/// authenticated by the SPAKE2 exchange, so no fingerprint is needed.
+async fn code_pairing_identity(options: &JoinOptions) -> Result<Resolved> {
+    let code = match &options.code {
+        Some(code) => code.clone(),
+        None => prompt_for_code().await?,
+    };
+    let code = code_pairing::normalize_code(&code)?;
+    let node_name = options.node_name.clone().unwrap_or_else(default_node_name);
+    let node_id = Uuid::new_v4().to_string();
+
+    let address = SocketAddr::new(options.master_ip, options.code_port);
+    let channel = Endpoint::from_shared(format!("http://{address}"))?
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(10))
+        .connect()
+        .await
+        .with_context(|| {
+            format!(
+                "connecting to the Master's code pairing service at {address}; \
+                 is `fusion master start` running there?"
+            )
+        })?;
+    let mut client = CodePairingServiceClient::new(channel);
+    let handshake = code_pairing::WorkerHandshake::start(&code)?;
+    let challenge = client
+        .start_code_pairing(CodePairingStart {
+            spake_message: handshake.message().to_vec(),
+        })
+        .await
+        .context("starting code pairing")?
+        .into_inner();
+    let key = handshake.finish(&challenge.spake_message)?;
+    key.verify_ca(&challenge.ca_pem, &challenge.ca_mac)?;
+    let ca_pem = challenge.ca_pem;
+    let ca_fingerprint = fusion_network::ca_fingerprint(&ca_pem)?;
+    println!("Code accepted. Master CA SHA-256 fingerprint: {ca_fingerprint}");
+
+    let (csr_pem, private_key_pem) = create_worker_csr(&node_id, &node_name)?;
+    let result = client
+        .finish_code_pairing(CodePairingFinish {
+            session_id: challenge.session_id,
+            node_id: node_id.clone(),
+            node_name: node_name.clone(),
+            request_mac: key.sign_request(&node_id, &node_name, &csr_pem),
+            certificate_signing_request_pem: csr_pem,
+        })
+        .await
+        .context("finishing code pairing")?
+        .into_inner();
+    let approved = result.state == PairingState::Approved as i32;
+    key.verify_result(approved, &result.certificate_pem, &result.result_mac)?;
+    println!("Paired with a code. Worker ID: {node_id}");
+    let certificate_pem = if approved {
+        if result.certificate_pem.is_empty() {
+            bail!("the Master accepted the code but returned no certificate");
+        }
+        result.certificate_pem
+    } else if result.state == PairingState::Pending as i32 {
+        println!("Approve it on the Master with: fusion master approve {node_id}");
+        let channel = tls_channel(options.master_ip, options.pairing_port, &ca_pem, None)
+            .await
+            .context("connecting to the Master pairing service")?;
+        let mut pairing_client = PairingServiceClient::new(channel);
+        wait_for_approval(&mut pairing_client, &node_id, options.approval_timeout_secs).await?
+    } else {
+        bail!("the Master returned an unexpected pairing state");
+    };
+    store_new_identity(
+        &options.data_dir,
+        &node_id,
+        &node_name,
+        &ca_pem,
+        &certificate_pem,
+        &private_key_pem,
+    )?;
+    Ok(Resolved {
+        ca_pem,
+        node_id,
+        node_name,
+        certificate_pem,
+        private_key_pem,
+        pending_identity_save: None,
+    })
+}
+
+async fn prompt_for_code() -> Result<String> {
+    tokio::task::spawn_blocking(|| -> Result<String> {
+        use std::io::Write as _;
+        print!("Pairing code shown by `fusion master pair` on the Master: ");
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .context("reading the pairing code")?;
+        if line.trim().is_empty() {
+            bail!(
+                "no pairing code given. Run `fusion master pair` on the Master and type the \
+                 code here, pass it with --code, or use --fingerprint for manual approval"
+            );
+        }
+        Ok(line)
+    })
+    .await
+    .context("reading the pairing code")?
+}
+
+/// Polls the pairing service until the operator approves or rejects.
+async fn wait_for_approval(
+    pairing_client: &mut PairingServiceClient<Channel>,
+    node_id: &str,
+    timeout_secs: u64,
+) -> Result<String> {
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+        if Instant::now() >= deadline {
+            bail!("timed out waiting for Master approval");
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let response = pairing_client
+            .get_pairing_status(PairingStatusRequest {
+                request_id: node_id.to_owned(),
+            })
+            .await
+            .context("checking pairing approval")?
+            .into_inner();
+        match response.state {
+            value if value == PairingState::Pending as i32 => {}
+            value if value == PairingState::Approved as i32 => {
+                if response.certificate_pem.is_empty() {
+                    bail!("Master approved the request but returned no certificate");
+                }
+                return Ok(response.certificate_pem);
+            }
+            value if value == PairingState::Rejected as i32 => {
+                bail!("Master rejected the pairing request");
+            }
+            _ => bail!("Master returned an unknown pairing state"),
+        }
+    }
+}
+
+fn store_new_identity(
+    data_dir: &Path,
+    node_id: &str,
+    node_name: &str,
+    ca_pem: &str,
+    certificate_pem: &str,
+    private_key_pem: &str,
+) -> Result<()> {
+    let worker_dir = data_dir.join(format!("worker-{node_id}"));
+    fs::create_dir_all(&worker_dir)?;
+    write_private_file(
+        &worker_dir.join("worker-key.pem"),
+        private_key_pem.as_bytes(),
+    )?;
+    fs::write(worker_dir.join("worker-cert.pem"), certificate_pem)?;
+    fs::write(worker_dir.join("ca.pem"), ca_pem)?;
+    save_worker_identity(
+        data_dir,
+        &WorkerIdentity {
+            node_id: node_id.to_owned(),
+            node_name: node_name.to_owned(),
+            ca_fingerprint: fusion_network::ca_fingerprint(ca_pem)?,
+        },
+    )
+}
+
+async fn join(options: JoinOptions) -> Result<()> {
+    if options
+        .node_name
+        .as_ref()
+        .is_some_and(|name| name.trim().is_empty() || name.len() > 128)
+    {
+        bail!("Worker name must contain 1 to 128 characters");
+    }
+    let recover_node_id = options
+        .recover_node_id
+        .as_deref()
+        .map(|node_id| {
+            Uuid::parse_str(node_id)
+                .map(|node_id| node_id.to_string())
+                .context("--recover-node-id must be a UUID")
+        })
+        .transpose()?;
+    let Resolved {
+        ca_pem,
+        node_id,
+        node_name,
+        certificate_pem,
+        private_key_pem,
+        pending_identity_save,
+    } = match options.expected_fingerprint.as_deref() {
+        Some(fingerprint) => legacy_identity(&options, recover_node_id, fingerprint).await?,
+        None => {
+            if recover_node_id.is_some() {
+                bail!("--recover-node-id needs --fingerprint");
+            }
+            saved_or_code_identity(&options).await?
+        }
+    };
     let registry =
         Arc::new(JobRegistry::load(&options.data_dir).context("loading the allowed job types")?);
     println!(
@@ -674,13 +930,15 @@ async fn tls_channel(
     identity: Option<(&str, &str)>,
 ) -> Result<Channel> {
     let authority = SocketAddr::new(master_ip, port);
+    // The Master is verified by its stable name, whatever address it has
+    // now; only a certificate signed by the saved Fusion CA is accepted.
     let mut tls = ClientTlsConfig::new()
         .ca_certificate(tonic_ca_certificate(ca_pem))
-        .domain_name(master_ip.to_string());
+        .domain_name(MASTER_SERVER_NAME);
     if let Some((certificate_pem, key_pem)) = identity {
         tls = tls.identity(tonic_identity(certificate_pem, key_pem));
     }
-    Ok(Endpoint::from_shared(format!("https://{authority}"))?
+    Endpoint::from_shared(format!("https://{authority}"))?
         .tls_config(tls)?
         .connect_timeout(Duration::from_secs(10))
         // Detect a cut network on the long-lived job stream.
@@ -688,7 +946,19 @@ async fn tls_channel(
         .keep_alive_timeout(Duration::from_secs(10))
         .keep_alive_while_idle(true)
         .connect()
-        .await?)
+        .await
+        .map_err(|error| {
+            let error = anyhow::Error::new(error);
+            let detail = format!("{error:#} {error:?}");
+            if detail.contains("NotValidForName") || detail.contains("not valid for name") {
+                error.context(format!(
+                    "the Master's certificate is not valid for \"{MASTER_SERVER_NAME}\"; \
+                     the Master is probably running an older Fusion version: update it"
+                ))
+            } else {
+                error
+            }
+        })
 }
 
 async fn download_ca(master_ip: IpAddr, ca_port: u16) -> Result<String> {

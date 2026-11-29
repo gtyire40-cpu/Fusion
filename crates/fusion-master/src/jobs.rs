@@ -28,14 +28,16 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::{now_unix_ms, open_database, peer_node_id};
+use crate::{
+    REVOKED_MESSAGE, is_revoked, now_unix_ms, open_database, peer_node_id, reject_revoked,
+};
 
 const DISPATCH_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_LOG_BYTES_PER_JOB: i64 = 8 * 1024 * 1024;
 const MAX_PROGRESS_CHUNK: usize = 64 * 1024;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 3600;
 
-const ACTIVE_STATES: &str = "('dispatched', 'running')";
+pub(crate) const ACTIVE_STATES: &str = "('dispatched', 'running')";
 const TERMINAL_STATES: [&str; 7] = [
     "completed",
     "oom_killed",
@@ -155,6 +157,9 @@ pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
     }
     let connection = open_database(data_dir)?;
     let (node_id, node_name) = resolve_node(&connection, &options.node)?;
+    if is_revoked(&connection, &node_id)? {
+        bail!("{node_name} ({node_id}) has been revoked; it cannot receive jobs");
+    }
     let job_id = uuid::Uuid::new_v4().to_string();
     connection.execute(
         "INSERT INTO jobs (job_id, node_id, job_type, args_json, timeout_secs, state, max_attempts,
@@ -463,7 +468,7 @@ pub async fn job_logs(data_dir: &Path, job: &str, follow: bool) -> Result<()> {
     }
 }
 
-fn resolve_node(connection: &Connection, node: &str) -> Result<(String, String)> {
+pub(crate) fn resolve_node(connection: &Connection, node: &str) -> Result<(String, String)> {
     let mut statement = connection
         .prepare("SELECT node_id, node_name FROM nodes WHERE node_id = ?1 OR node_name = ?1")?;
     let matches = statement
@@ -521,6 +526,14 @@ struct WorkerLink {
 pub struct ConnectedWorkers(Arc<Mutex<HashMap<String, WorkerLink>>>);
 
 impl ConnectedWorkers {
+    /// Drops the link only if it still belongs to `session`.
+    fn remove_session(&self, node_id: &str, session: &str) {
+        let mut map = self.0.lock().expect("worker map lock");
+        if map.get(node_id).is_some_and(|link| link.session == session) {
+            map.remove(node_id);
+        }
+    }
+
     fn snapshot(&self) -> Vec<(String, String, CommandSender)> {
         self.0
             .lock()
@@ -548,6 +561,7 @@ impl JobService for JobApi {
         let node_id = peer_node_id(&request)?;
         let connection = open_database(&self.data_dir)
             .map_err(|error| Status::internal(format!("opening job database: {error}")))?;
+        reject_revoked(&connection, &node_id)?;
         let node_name: String = connection
             .query_row(
                 "SELECT node_name FROM nodes WHERE node_id = ?1",
@@ -591,15 +605,7 @@ impl JobService for JobApi {
                     }
                 }
             }
-            {
-                let mut map = workers.0.lock().expect("worker map lock");
-                if map
-                    .get(&node_id)
-                    .is_some_and(|link| link.session == session)
-                {
-                    map.remove(&node_id);
-                }
-            }
+            workers.remove_session(&node_id, &session);
             println!("Job channel closed for {node_name} ({node_id}).");
             if let Err(error) = interrupt_session(&connection, &session) {
                 eprintln!("Failed to recover jobs of {node_name}: {error:#}");
@@ -617,6 +623,17 @@ pub async fn run_dispatcher(data_dir: PathBuf, workers: ConnectedWorkers) -> Res
     loop {
         interval.tick().await;
         for (node_id, session, sender) in workers.snapshot() {
+            if is_revoked(&connection, &node_id).unwrap_or(false) {
+                // Revoked while connected: tell the Worker why (it stops
+                // instead of reconnecting) and close its channel. The
+                // session end handler then cancels its running jobs.
+                let _ = sender
+                    .send(Err(Status::permission_denied(REVOKED_MESSAGE)))
+                    .await;
+                workers.remove_session(&node_id, &session);
+                println!("Closed the job channel of revoked node {node_id}.");
+                continue;
+            }
             let commands = match collect_commands(&connection, &node_id, &session) {
                 Ok(commands) => commands,
                 Err(error) => {

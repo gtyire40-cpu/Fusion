@@ -1,13 +1,14 @@
 use std::{
     fs::{self, OpenOptions},
     io::Write,
+    net::IpAddr,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail};
 use rcgen::{
     CertificateParams, CertificateSigningRequestParams, DistinguishedName, DnType,
-    ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
+    ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SanType,
 };
 use sha2::{Digest, Sha256};
 use tonic::transport::{Certificate as TonicCertificate, Identity};
@@ -67,8 +68,8 @@ pub fn master_identity(data_dir: &Path, advertise_host: &str) -> Result<MasterId
     };
 
     let server_key = KeyPair::generate().context("generating the Master TLS key")?;
-    let mut server_params = CertificateParams::new(vec![advertise_host.to_owned()])
-        .context("invalid advertised host for the TLS certificate")?;
+    let mut server_params = CertificateParams::default();
+    server_params.subject_alt_names = vec![advertised_host_san(advertise_host)?];
     set_validity(&mut server_params, 365);
     server_params.is_ca = IsCa::NoCa;
     server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
@@ -81,6 +82,57 @@ pub fn master_identity(data_dir: &Path, advertise_host: &str) -> Result<MasterId
         server_cert_pem: server_cert.pem(),
         server_key_pem: server_key.serialize_pem(),
     })
+}
+
+/// The certificate name for `--advertise-host`: an IP address (what Workers
+/// connect to and verify) or a DNS hostname. Anything else is refused, so a
+/// typo such as `192.168.1.13~` fails at startup instead of producing a
+/// certificate no Worker can verify.
+pub fn advertised_host_san(advertise_host: &str) -> Result<SanType> {
+    let host = advertise_host.trim();
+    // Accept the bracketed IPv6 form used in URLs ([fe80::1]).
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return Ok(SanType::IpAddress(ip));
+    }
+    if unbracketed.contains('%') {
+        bail!(
+            "--advertise-host {advertise_host:?}: an IPv6 zone (%interface) cannot go in a \
+             certificate; use the address without it"
+        );
+    }
+    if !is_valid_hostname(host) {
+        bail!(
+            "--advertise-host {advertise_host:?} is neither an IP address nor a valid hostname; \
+             pass the IP address Workers use to reach this Master (for example 192.168.1.13)"
+        );
+    }
+    Ok(SanType::DnsName(
+        host.to_ascii_lowercase()
+            .try_into()
+            .context("invalid hostname for the TLS certificate")?,
+    ))
+}
+
+/// RFC 1123 hostname: dot-separated labels of letters, digits and inner
+/// hyphens. A name that only has digits and dots is a mistyped IP address.
+fn is_valid_hostname(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && !host.bytes().all(|b| b.is_ascii_digit() || b == b'.')
 }
 
 pub fn create_worker_csr(node_id: &str, node_name: &str) -> Result<(String, String)> {
@@ -240,6 +292,134 @@ mod tests {
             ca_fingerprint(&second.ca_pem)?
         );
         assert_ne!(first.server_cert_pem, second.server_cert_pem);
+        Ok(())
+    }
+
+    fn server_sans(identity: &MasterIdentity) -> Vec<String> {
+        let (_, pem) = x509_parser::pem::parse_x509_pem(identity.server_cert_pem.as_bytes())
+            .expect("server certificate PEM");
+        let (_, certificate) =
+            x509_parser::parse_x509_certificate(&pem.contents).expect("server certificate DER");
+        certificate
+            .subject_alternative_name()
+            .expect("valid SAN extension")
+            .expect("SAN extension present")
+            .value
+            .general_names
+            .iter()
+            .map(|name| match name {
+                x509_parser::extensions::GeneralName::IPAddress(bytes) => {
+                    let ip: IpAddr = match bytes.len() {
+                        4 => <[u8; 4]>::try_from(*bytes).expect("v4").into(),
+                        16 => <[u8; 16]>::try_from(*bytes).expect("v6").into(),
+                        _ => panic!("bad IP SAN"),
+                    };
+                    format!("ip:{ip}")
+                }
+                x509_parser::extensions::GeneralName::DNSName(name) => format!("dns:{name}"),
+                other => format!("other:{other:?}"),
+            })
+            .collect()
+    }
+
+    /// Verifies the Master certificate exactly as a Worker does: rustls with
+    /// only the Fusion CA as trust root and the given server name.
+    fn worker_accepts(identity: &MasterIdentity, server_name: &str) -> bool {
+        use rustls::{
+            client::{WebPkiServerVerifier, danger::ServerCertVerifier},
+            pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject},
+        };
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_slice(identity.ca_pem.as_bytes()).expect("CA PEM"))
+            .expect("CA accepted as root");
+        let verifier = WebPkiServerVerifier::builder_with_provider(
+            std::sync::Arc::new(roots),
+            std::sync::Arc::new(rustls::crypto::ring::default_provider()),
+        )
+        .build()
+        .expect("verifier");
+        let server =
+            CertificateDer::from_pem_slice(identity.server_cert_pem.as_bytes()).expect("cert");
+        let name = ServerName::try_from(server_name.to_owned()).expect("server name");
+        verifier
+            .verify_server_cert(&server, &[], &name, &[], UnixTime::now())
+            .is_ok()
+    }
+
+    #[test]
+    fn ipv4_hosts_get_an_ip_san_that_workers_accept() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let identity = master_identity(directory.path(), "192.168.1.13")?;
+        assert_eq!(server_sans(&identity), ["ip:192.168.1.13"]);
+        assert!(worker_accepts(&identity, "192.168.1.13"));
+        assert!(!worker_accepts(&identity, "192.168.1.14"));
+        assert!(!worker_accepts(&identity, "10.10.10.1"));
+        Ok(())
+    }
+
+    #[test]
+    fn ipv6_hosts_get_an_ip_san_that_workers_accept() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        for host in ["fe80::1", "[fe80::1]", " FE80::1 "] {
+            let identity = master_identity(directory.path(), host)?;
+            assert_eq!(server_sans(&identity), ["ip:fe80::1"], "{host}");
+            assert!(worker_accepts(&identity, "fe80::1"), "{host}");
+            assert!(!worker_accepts(&identity, "fe80::2"), "{host}");
+        }
+        assert!(master_identity(directory.path(), "fe80::1%eth0").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn hostnames_get_a_dns_san_that_workers_accept() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let identity = master_identity(directory.path(), "Fusion-Master.local")?;
+        assert_eq!(server_sans(&identity), ["dns:fusion-master.local"]);
+        assert!(worker_accepts(&identity, "fusion-master.local"));
+        assert!(!worker_accepts(&identity, "other.local"));
+        // An IP-named Worker connection does not match a hostname certificate.
+        assert!(!worker_accepts(&identity, "192.168.1.13"));
+        Ok(())
+    }
+
+    #[test]
+    fn mistyped_hosts_are_refused_without_touching_the_ca() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let original = master_identity(directory.path(), "192.168.1.13")?;
+        for host in [
+            "192.168.1.13~",
+            "192.168.1.300",
+            "192.168.1",
+            "",
+            "bad host",
+            "-x.local",
+        ] {
+            let error = master_identity(directory.path(), host)
+                .err()
+                .unwrap_or_else(|| panic!("{host:?} accepted"));
+            assert!(
+                format!("{error:#}").contains("--advertise-host"),
+                "{error:#}"
+            );
+        }
+        let after = master_identity(directory.path(), "192.168.1.13")?;
+        assert_eq!(after.ca_pem, original.ca_pem);
+        Ok(())
+    }
+
+    #[test]
+    fn the_ca_survives_restarts_with_a_different_advertised_host() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let first = master_identity(directory.path(), "10.10.10.1")?;
+        let key_before = fs::read(directory.path().join("ca-key.pem"))?;
+        let second = master_identity(directory.path(), "192.168.1.13")?;
+        assert_eq!(first.ca_pem, second.ca_pem);
+        assert_eq!(fs::read(directory.path().join("ca-key.pem"))?, key_before);
+        // The new server certificate is signed by the same CA, so Workers that
+        // paired before keep trusting it, now under the new address.
+        assert!(worker_accepts(&second, "192.168.1.13"));
+        assert!(!worker_accepts(&second, "10.10.10.1"));
         Ok(())
     }
 }

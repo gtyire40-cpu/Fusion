@@ -493,6 +493,7 @@ dependencies = [
  "anyhow",
  "hex",
  "rcgen",
+ "rustls",
  "sha2",
  "tempfile",
  "time",

@@ -230,7 +230,7 @@ Fases 0, 1 y 2 completadas. **Hito (28-11-2026):** primer trabajo remoto ejecuta
 
 ### Ejecutar el prototipo de la Fase 1
 
-El Master debe anunciar una dirección IP alcanzable por los Workers. Su huella de CA se muestra al iniciar:
+El Master debe anunciar una dirección IP alcanzable por los Workers: su certificado TLS solo es válido para esa dirección, y el Worker debe usar exactamente la misma en `worker join`. Si el Master cambia de red (por ejemplo de un cable directo `10.10.10.1` al Wi-Fi `192.168.1.13`), reinícialo con la nueva `--advertise-host`; la CA se conserva, así que los Workers ya emparejados siguen confiando en él. Una dirección mal escrita se rechaza al arrancar. Su huella de CA se muestra al iniciar:
 
 ```bash
 cargo run -p fusion-cli -- master start --advertise-host 192.168.1.10

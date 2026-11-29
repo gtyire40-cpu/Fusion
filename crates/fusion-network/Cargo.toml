@@ -17,4 +17,6 @@ tonic.workspace = true
 x509-parser.workspace = true
 
 [dev-dependencies]
+# Same rustls that tonic uses, to verify certificates as a Worker would.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tempfile = "3"

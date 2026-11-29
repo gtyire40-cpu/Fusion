@@ -369,6 +369,10 @@ async fn start(
     let fingerprint = ca_fingerprint(&identity.ca_pem)?;
     println!("Fusion Master starting.");
     println!("Master CA SHA-256 fingerprint: {fingerprint}");
+    println!(
+        "TLS certificate valid for: {} (Workers must join using this address)",
+        advertise_host.trim()
+    );
     println!("Pairing TLS: {pairing_bind}");
     println!("Node mTLS:   {node_bind}");
     println!("CA download: http://{ca_bind}/ca.pem");

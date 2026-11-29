@@ -86,6 +86,7 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
     for column in [
         "memory_max_bytes",
         "cpu_millicores",
+        "pids_max",
         "eff_memory_max_bytes",
         "eff_cpu_millicores",
         "eff_pids_max",
@@ -108,6 +109,7 @@ pub struct SubmitOptions {
     pub retries: u32,
     pub memory_max_bytes: Option<u64>,
     pub cpu_millicores: Option<u32>,
+    pub pids_max: Option<u64>,
 }
 
 pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
@@ -120,13 +122,16 @@ pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
     if options.retries > 10 {
         bail!("--retries must be 10 or less");
     }
+    if options.pids_max == Some(0) {
+        bail!("--pids must be greater than zero");
+    }
     let connection = open_database(data_dir)?;
     let (node_id, node_name) = resolve_node(&connection, &options.node)?;
     let job_id = uuid::Uuid::new_v4().to_string();
     connection.execute(
         "INSERT INTO jobs (job_id, node_id, job_type, args_json, timeout_secs, state, max_attempts,
-                           created_ms, memory_max_bytes, cpu_millicores)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7, ?8, ?9)",
+                           created_ms, memory_max_bytes, cpu_millicores, pids_max)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7, ?8, ?9, ?10)",
         params![
             job_id,
             node_id,
@@ -141,6 +146,11 @@ pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
                 .transpose()
                 .context("--memory is too large")?,
             options.cpu_millicores,
+            options
+                .pids_max
+                .map(i64::try_from)
+                .transpose()
+                .context("--pids is too large")?,
         ],
     )?;
     println!("Job {job_id} queued on {node_name}.");
@@ -245,12 +255,14 @@ fn print_job_limits(connection: &Connection, job_id: &str) -> Result<()> {
         Option<i64>,
         Option<u32>,
         Option<i64>,
+        Option<i64>,
         Option<u32>,
         Option<i64>,
         Option<bool>,
     );
-    let (memory, cpu, eff_memory, eff_cpu, eff_pids, enforced): LimitRow = connection.query_row(
-        "SELECT memory_max_bytes, cpu_millicores, eff_memory_max_bytes, eff_cpu_millicores,
+    let (memory, cpu, pids, eff_memory, eff_cpu, eff_pids, enforced): LimitRow = connection
+        .query_row(
+        "SELECT memory_max_bytes, cpu_millicores, pids_max, eff_memory_max_bytes, eff_cpu_millicores,
                 eff_pids_max, limits_enforced
          FROM jobs WHERE job_id = ?1",
         [job_id],
@@ -262,6 +274,7 @@ fn print_job_limits(connection: &Connection, job_id: &str) -> Result<()> {
                 row.get(3)?,
                 row.get(4)?,
                 row.get(5)?,
+                row.get(6)?,
             ))
         },
     )?;
@@ -272,9 +285,10 @@ fn print_job_limits(connection: &Connection, job_id: &str) -> Result<()> {
     };
     let cpus = |value: Option<u32>| value.map_or_else(|| "Worker default".to_owned(), format_cpus);
     println!(
-        "Requested limits: memory {}, CPU {}",
+        "Requested limits: memory {}, CPU {}, processes {}",
         bytes(memory),
-        cpus(cpu)
+        cpus(cpu),
+        pids.map_or_else(|| "Worker default".to_owned(), |pids| pids.to_string()),
     );
     match enforced {
         None => println!("Applied limits: (job has not started)"),
@@ -559,7 +573,8 @@ fn collect_commands(
 ) -> Result<Vec<MasterJobCommand>> {
     let mut commands = Vec::new();
     let mut queued = connection.prepare_cached(
-        "SELECT job_id, job_type, args_json, timeout_secs, memory_max_bytes, cpu_millicores
+        "SELECT job_id, job_type, args_json, timeout_secs, memory_max_bytes, cpu_millicores,
+                pids_max
          FROM jobs WHERE node_id = ?1 AND state = 'queued' AND cancel_requested = 0
          ORDER BY created_ms LIMIT 16",
     )?;
@@ -572,10 +587,11 @@ fn collect_commands(
                 row.get::<_, i64>(3)?,
                 row.get::<_, Option<i64>>(4)?,
                 row.get::<_, Option<u32>>(5)?,
+                row.get::<_, Option<i64>>(6)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (job_id, job_type, args_json, timeout_secs, memory, cpu) in jobs {
+    for (job_id, job_type, args_json, timeout_secs, memory, cpu, pids) in jobs {
         let changed = connection.execute(
             "UPDATE jobs SET state = 'dispatched', dispatch_session = ?2, attempts = attempts + 1,
                     cancel_sent = 0
@@ -594,7 +610,7 @@ fn collect_commands(
                 limits: Some(JobLimits {
                     cpu_millicores: cpu,
                     memory_max_bytes: memory.and_then(|value| u64::try_from(value).ok()),
-                    pids_max: None,
+                    pids_max: pids.and_then(|value| u64::try_from(value).ok()),
                 }),
             })),
         });
@@ -837,19 +853,31 @@ mod tests {
         Ok((directory, connection))
     }
 
+    fn options(retries: u32) -> SubmitOptions {
+        SubmitOptions {
+            node: "worker-a".to_owned(),
+            job_type: "echo".to_owned(),
+            args: vec!["hi".to_owned()],
+            timeout_secs: 60,
+            retries,
+            memory_max_bytes: None,
+            cpu_millicores: None,
+            pids_max: None,
+        }
+    }
+
     fn submit(dir: &Path, retries: u32) -> Result<String> {
-        submit_job(
-            dir,
-            SubmitOptions {
-                node: "worker-a".to_owned(),
-                job_type: "echo".to_owned(),
-                args: vec!["hi".to_owned()],
-                timeout_secs: 60,
-                retries,
-                memory_max_bytes: None,
-                cpu_millicores: None,
-            },
-        )
+        submit_job(dir, options(retries))
+    }
+
+    fn dispatched_limits(commands: &[MasterJobCommand]) -> Vec<Option<JobLimits>> {
+        commands
+            .iter()
+            .filter_map(|command| match &command.command {
+                Some(Command::Submit(submit)) => Some(submit.limits),
+                _ => None,
+            })
+            .collect()
     }
 
     fn state(connection: &Connection, job_id: &str) -> String {
@@ -987,6 +1015,74 @@ mod tests {
             }]
         ));
         assert!(collect_commands(&connection, "node-a", "s1")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn process_limits_are_stored_and_dispatched() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let limited = submit_job(
+            dir.path(),
+            SubmitOptions {
+                pids_max: Some(50),
+                ..options(0)
+            },
+        )?;
+        let commands = collect_commands(&connection, "node-a", "s1")?;
+        assert_eq!(
+            dispatched_limits(&commands),
+            [Some(JobLimits {
+                pids_max: Some(50),
+                ..JobLimits::default()
+            })]
+        );
+        let stored: Option<i64> = connection.query_row(
+            "SELECT pids_max FROM jobs WHERE job_id = ?1",
+            [&limited],
+            |row| row.get(0),
+        )?;
+        assert_eq!(stored, Some(50));
+
+        submit(dir.path(), 0)?;
+        let commands = collect_commands(&connection, "node-a", "s1")?;
+        assert_eq!(dispatched_limits(&commands), [Some(JobLimits::default())]);
+        Ok(())
+    }
+
+    #[test]
+    fn zero_processes_is_refused() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let error = submit_job(
+            dir.path(),
+            SubmitOptions {
+                pids_max: Some(0),
+                ..options(0)
+            },
+        )
+        .expect_err("zero is not a limit")
+        .to_string();
+        assert!(error.contains("--pids"), "{error}");
+        let jobs: i64 = connection.query_row("SELECT COUNT(*) FROM jobs", [], |row| row.get(0))?;
+        assert_eq!(jobs, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn databases_without_the_pids_column_are_migrated() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let old_job = submit(dir.path(), 0)?;
+        connection.execute("ALTER TABLE jobs DROP COLUMN pids_max", [])?;
+        drop(connection);
+
+        let connection = open_database(dir.path())?;
+        let stored: Option<i64> = connection.query_row(
+            "SELECT pids_max FROM jobs WHERE job_id = ?1",
+            [&old_job],
+            |row| row.get(0),
+        )?;
+        assert_eq!(stored, None);
+        let commands = collect_commands(&connection, "node-a", "s1")?;
+        assert_eq!(dispatched_limits(&commands), [Some(JobLimits::default())]);
         Ok(())
     }
 }

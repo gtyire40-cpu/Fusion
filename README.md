@@ -277,7 +277,7 @@ cargo run -p fusion-cli -- job show <JOB_ID>
 cargo run -p fusion-cli -- job cancel <JOB_ID>
 ```
 
-Opciones de `job submit` (antes del tipo de trabajo, porque todo lo que va detrás se pasa como argumentos): `--timeout <segundos>` (por defecto 3600), `--retries <n>` (reintentos si el Worker se desconecta a mitad), `--memory <tamaño>` (p. ej. `512M`) y `--cpus <núcleos>` (p. ej. `1.5`). Los identificadores de trabajo se pueden abreviar con un prefijo único.
+Opciones de `job submit` (antes del tipo de trabajo, porque todo lo que va detrás se pasa como argumentos): `--timeout <segundos>` (por defecto 3600), `--retries <n>` (reintentos si el Worker se desconecta a mitad), `--memory <tamaño>` (p. ej. `512M`), `--cpus <núcleos>` (p. ej. `1.5`) y `--pids <n>` (máximo de procesos, p. ej. `50`). Los identificadores de trabajo se pueden abreviar con un prefijo único.
 
 **El Worker decide qué puede ejecutar.** El Master solo envía un *tipo de trabajo* y argumentos; el Worker lo traduce a un programa según su lista de tipos permitidos y lo ejecuta directamente, sin shell. Por defecto solo existen `echo` y `sleep`. Para añadir tipos, crea `job-types.json` en el directorio de datos del Worker (`~/.local/share/fusion/` por defecto):
 
@@ -302,7 +302,7 @@ El propietario del Worker fija un **presupuesto** para todos los trabajos juntos
 fusion worker join <ip> --fingerprint <HUELLA> --max-job-memory 4G --max-job-cpus 2 --max-job-pids 512
 ```
 
-Un trabajo sin `--memory`/`--cpus` recibe el presupuesto completo; uno que pide más que el presupuesto se rechaza. `fusion job show <id>` muestra los límites pedidos y los aplicados.
+Un trabajo sin `--memory`/`--cpus`/`--pids` recibe el presupuesto completo; uno que pide más que el presupuesto se rechaza (nunca se reduce en silencio). `fusion job show <id>` muestra los límites pedidos y los aplicados.
 
 **Requisitos.** El Worker necesita un cgroup delegado solo para él. Si no lo tiene, se relanza automáticamente con `systemd-run --user --scope -p Delegate=yes` (desactivable con `--no-systemd-scope`). Al arrancar indica `Resource limits: cgroups v2 at ...` si todo está bien. Si los límites no se pueden aplicar, **el Worker rechaza los trabajos** salvo que se arranque con `--allow-unlimited` (no recomendado).
 

@@ -66,7 +66,9 @@ fn jobs_are_contained_by_cgroups() {
     // 1. Limits are applied to the job's own cgroup.
     let job = submit(
         data_dir.path(),
-        &["--memory", "128M", "--cpus", "0.25", "limits"],
+        &[
+            "--memory", "128M", "--cpus", "0.25", "--pids", "50", "limits",
+        ],
     );
     let show = wait_for_state(data_dir.path(), &job, "completed");
     let output = logs(data_dir.path(), &job);
@@ -77,8 +79,12 @@ fn jobs_are_contained_by_cgroups() {
     );
     assert!(output.contains("memory=134217728"), "{output}");
     assert!(
-        output.contains("pids=100"),
-        "pids.max not applied:\n{output}"
+        output.contains("pids=50"),
+        "the job's --pids was not applied to pids.max:\n{output}"
+    );
+    assert!(
+        show.contains("processes 50"),
+        "requested/applied process limit missing from job show:\n{show}"
     );
     assert!(
         output.contains(&format!("/jobs/{job}")),
@@ -109,7 +115,12 @@ fn jobs_are_contained_by_cgroups() {
 
     // 4. The process limit stops fork bombs. Verified with the kernel's own
     //    counters while the job is still running, not with shell messages.
-    let bomb = submit(data_dir.path(), &["--timeout", "60", "forkbomb"]);
+    //    The job asks for 50 processes, below the Worker budget of 100, so the
+    //    refusals must be recorded on the job's own cgroup.
+    let bomb = submit(
+        data_dir.path(),
+        &["--timeout", "60", "--pids", "50", "forkbomb"],
+    );
     wait_for_state(data_dir.path(), &bomb, "running");
     let cgroup = wait_for(Duration::from_secs(10), || {
         logs(data_dir.path(), &bomb)
@@ -123,13 +134,10 @@ fn jobs_are_contained_by_cgroups() {
         std::fs::read_to_string(cgroup.join(file))
             .unwrap_or_else(|error| panic!("reading {file} of {}: {error}", cgroup.display()))
     };
-    // pids.events "max N" counts forks the kernel refused because of pids.max.
-    // The job limit and the Worker budget are both 100 here, so the refusal
-    // may be recorded on the job cgroup or on its parent (jobs/).
-    let parent_events = cgroup.parent().expect("jobs dir").join("pids.events");
+    // pids.events "max N" counts forks the kernel refused because this
+    // cgroup reached its pids.max.
     let refused = wait_for(Duration::from_secs(10), || {
-        let refused = pids_events_max(&read("pids.events"))
-            + pids_events_max(&std::fs::read_to_string(&parent_events).unwrap_or_default());
+        let refused = pids_events_max(&read("pids.events"));
         (refused > 0).then_some(refused)
     })
     .unwrap_or_else(|| {
@@ -146,7 +154,7 @@ fn jobs_are_contained_by_cgroups() {
         .parse()
         .expect("numeric pids.current");
     println!("forkbomb: pids.max={max} pids.current={current} refused forks={refused}");
-    assert_eq!(max, 100);
+    assert_eq!(max, 50);
     assert!(
         current <= max,
         "pids.current {current} exceeds pids.max {max}"
@@ -168,10 +176,13 @@ fn jobs_are_contained_by_cgroups() {
         cgroup.display()
     );
 
-    // 5. Requests above the Worker budget are refused.
+    // 5. Requests above the Worker budget are refused, never reduced.
     let greedy = submit(data_dir.path(), &["--memory", "4G", "limits"]);
     let show = wait_for_state(data_dir.path(), &greedy, "rejected");
     assert!(show.contains("at most"), "{show}");
+    let greedy = submit(data_dir.path(), &["--pids", "1000", "limits"]);
+    let show = wait_for_state(data_dir.path(), &greedy, "rejected");
+    assert!(show.contains("at most 100"), "{show}");
 }
 
 /// Polls `check` until it returns `Some` or `timeout` passes.

@@ -91,15 +91,21 @@ impl Budget {
                 );
             }
         }
+        if let Some(pids) = requested.pids_max {
+            if pids == 0 {
+                bail!("process limit must be greater than zero");
+            }
+            if pids > self.pids_max {
+                bail!(
+                    "job asks for {pids} processes; this Worker allows at most {}",
+                    self.pids_max
+                );
+            }
+        }
         Ok(Limits {
             memory_max_bytes: Some(requested.memory_max_bytes.unwrap_or(self.memory_max_bytes)),
             cpu_millicores: Some(requested.cpu_millicores.unwrap_or(self.cpu_millicores)),
-            pids_max: Some(
-                requested
-                    .pids_max
-                    .unwrap_or(self.pids_max)
-                    .min(self.pids_max),
-            ),
+            pids_max: Some(requested.pids_max.unwrap_or(self.pids_max)),
         })
     }
 }
@@ -634,6 +640,29 @@ mod tests {
                 })
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn process_requests_are_kept_or_refused_never_reduced() -> Result<()> {
+        let budget = Budget {
+            memory_max_bytes: 2 << 30,
+            cpu_millicores: 2000,
+            pids_max: 100,
+        };
+        let pids = |value| Limits {
+            pids_max: Some(value),
+            ..Limits::default()
+        };
+        assert_eq!(budget.effective(pids(50))?.pids_max, Some(50));
+        assert_eq!(budget.effective(pids(100))?.pids_max, Some(100));
+        let error = budget
+            .effective(pids(101))
+            .expect_err("over budget")
+            .to_string();
+        assert!(error.contains("at most 100"), "{error}");
+        let error = budget.effective(pids(0)).expect_err("zero").to_string();
+        assert!(error.contains("greater than zero"), "{error}");
         Ok(())
     }
 

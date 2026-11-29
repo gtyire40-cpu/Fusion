@@ -53,6 +53,9 @@ enum JobCommand {
         /// CPU limit for the job in cores (e.g. 1.5). Default: the Worker budget.
         #[arg(long, value_name = "CPUS")]
         cpus: Option<String>,
+        /// Maximum number of processes for the job. Default: the Worker budget.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        pids: Option<u64>,
         /// Job type registered on the Worker (for example: echo, sleep).
         job_type: String,
         /// Arguments for the job type.
@@ -146,6 +149,7 @@ async fn run_job_command(command: JobCommand) -> Result<()> {
             retries,
             memory,
             cpus,
+            pids,
             job_type,
             args,
             data_dir,
@@ -165,6 +169,7 @@ async fn run_job_command(command: JobCommand) -> Result<()> {
                     .as_deref()
                     .map(fusion_resources::parse_cpus)
                     .transpose()?,
+                pids_max: pids,
             },
         )
         .map(drop),

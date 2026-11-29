@@ -14,6 +14,11 @@ use std::{path::Path, time::Duration};
 
 use common::{fusion, fusion_output, start_master, start_worker, submit, wait_for_state};
 
+// forkbomb: the forks run in a background subshell while the main shell
+// waits on a long `sleep`. dash (/bin/sh on Debian, Ubuntu and Pop!_OS)
+// exits as soon as a fork fails, and bash only gives up after retrying; in
+// both cases the job must stay alive, holding its processes, so the test can
+// read the kernel counters and then cancel it.
 const JOB_TYPES: &str = r#"{
   "limits": {
     "program": "/bin/sh",
@@ -23,7 +28,7 @@ const JOB_TYPES: &str = r#"{
   "escape": { "program": "/bin/sh", "fixed_args": ["-c", "setsid sleep 300 > /dev/null 2>&1 & echo $!"] },
   "forkbomb": {
     "program": "/bin/sh",
-    "fixed_args": ["-c", "echo \"cgroup=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)\"; i=0; while [ $i -lt 200 ]; do sleep 30 & i=$((i+1)); done; wait"]
+    "fixed_args": ["-c", "echo \"cgroup=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)\"; sleep 300 & keeper=$!; (i=0; while [ $i -lt 200 ]; do sleep 30 & i=$((i+1)); done; wait) & wait $keeper"]
   }
 }"#;
 
@@ -160,6 +165,8 @@ fn jobs_are_contained_by_cgroups() {
         "pids.current {current} exceeds pids.max {max}"
     );
 
+    // Reaching "cancelled" (not "failed") proves the job was still alive
+    // while the counters above were read.
     fusion(data_dir.path(), &["job", "cancel", &bomb]);
     wait_for_state(data_dir.path(), &bomb, "cancelled");
     // The job's stderr (the shell reporting the failed forks) is kept too.

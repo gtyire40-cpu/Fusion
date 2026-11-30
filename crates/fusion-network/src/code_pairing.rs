@@ -48,11 +48,12 @@ pub fn generate_code() -> Result<String> {
     }
 }
 
-/// Accepts `482913`, `482-913` or `482 913`.
+/// Accepts `482913`, `482-913` or `482 913`, with any surrounding
+/// whitespace (a typed line ends with a newline).
 pub fn normalize_code(input: &str) -> Result<String> {
     let digits: String = input
         .chars()
-        .filter(|character| !matches!(character, ' ' | '-'))
+        .filter(|character| !character.is_whitespace() && *character != '-')
         .collect();
     ensure!(
         digits.len() == CODE_DIGITS && digits.bytes().all(|byte| byte.is_ascii_digit()),
@@ -299,6 +300,10 @@ mod tests {
         );
         assert!(codes.iter().any(|code| code != &codes[0]));
         assert_eq!(normalize_code(" 482-913 ")?, "482913");
+        // What `read_line` returns when the code is typed.
+        assert_eq!(normalize_code("118-612\n")?, "118612");
+        assert_eq!(normalize_code("118612\r\n")?, "118612");
+        assert_eq!(normalize_code("\t118 612\n")?, "118612");
         assert_eq!(format_code("482913"), "482-913");
         for bad in ["48291", "4829134", "48a913", ""] {
             assert!(normalize_code(bad).is_err(), "{bad:?}");

@@ -493,7 +493,7 @@ async fn prompt_for_code() -> Result<String> {
                  code here, pass it with --code, or use --fingerprint for manual approval"
             );
         }
-        Ok(line)
+        Ok(line.trim().to_owned())
     })
     .await
     .context("reading the pairing code")?

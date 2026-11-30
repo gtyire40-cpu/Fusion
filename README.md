@@ -267,7 +267,7 @@ En otra terminal del Master, genera un código de un solo uso:
 cargo run -p fusion-cli -- master pair          # muestra p. ej. "Pairing code: 482-913" y espera
 ```
 
-En el Worker nuevo, indica la IP del Master y escribe el código cuando lo pida (o pásalo con `--code 482-913`):
+En el Worker nuevo, indica la IP del Master y escribe el código cuando lo pida, con o sin guion (o pásalo con `--code 482-913`, útil en scripts):
 
 ```bash
 cargo run -p fusion-cli -- worker join 192.168.1.10
@@ -313,6 +313,14 @@ cargo run -p fusion-cli -- master revoke <NODE_ID o nombre>
 ```
 
 Desde ese momento el Master lo rechaza en todas las conexiones, cierra su canal de trabajos en menos de un segundo (el Worker se detiene con un mensaje que lo explica), cancela sus trabajos pendientes y en curso, y `nodes list` lo muestra como `revoked`. La revocación no se deshace: para volver a usar ese equipo hay que emparejarlo de nuevo como un Worker nuevo (apartando antes su `worker-identity.json` y su directorio `worker-<id>`).
+
+Un Worker revocado sigue apareciendo en `nodes list` como `revoked`. Para borrarlo del todo:
+
+```bash
+cargo run -p fusion-cli -- master forget <NODE_ID o nombre>
+```
+
+`forget` solo acepta Workers ya revocados (así no se puede borrar por error uno autorizado) y se niega si el nombre es ambiguo: usa entonces el ID. Borra su registro, su solicitud de emparejamiento y sus trabajos con sus registros. Su identidad sigue bloqueada: si algún día intenta conectarse con ella, el Master la rechaza. Revocar bloquea el acceso; olvidar borra los datos.
 
 #### Puertos y cortafuegos
 

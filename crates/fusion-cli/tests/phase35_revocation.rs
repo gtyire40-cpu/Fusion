@@ -54,6 +54,37 @@ fn revoked_workers_are_disconnected_and_refused() {
     );
 
     // Its saved identity is refused on the next start.
+    let stderr = rejoin_stderr(worker_dir.path(), &fingerprint, ports);
+    assert!(stderr.contains("revoked"), "{stderr}");
+
+    // And no job can be sent to it.
+    let refused = Command::new(BINARY)
+        .args(["job", "submit", "--data-dir"])
+        .arg(data_dir.path())
+        .args(["--node", "e2e-worker", "echo", "x"])
+        .output()
+        .expect("run fusion");
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("revoked"));
+
+    // Forgetting removes it from the list, but its identity stays refused.
+    let output = fusion(data_dir.path(), &["master", "forget", "e2e-worker"]);
+    assert!(
+        output.contains(&format!("Forgot e2e-worker ({node_id})")),
+        "{output}"
+    );
+    assert!(output.contains("1 job(s)"), "{output}");
+    let nodes = fusion(data_dir.path(), &["nodes", "list"]);
+    assert!(!nodes.contains(&node_id), "{nodes}");
+    let stderr = rejoin_stderr(worker_dir.path(), &fingerprint, ports);
+    assert!(stderr.contains("revoked"), "{stderr}");
+}
+
+/// Starts the Worker with its saved identity and returns its error output
+/// once it stops (it must stop: the identity is refused).
+fn rejoin_stderr(worker_dir: &std::path::Path, fingerprint: &str, ports: [u16; 4]) -> String {
+    let worker_dir = worker_dir.to_path_buf();
+    let fingerprint = fingerprint.to_owned();
     let mut rejoin = ChildGuard(
         Command::new(BINARY)
             .args([
@@ -71,7 +102,7 @@ fn revoked_workers_are_disconnected_and_refused() {
                 "--allow-unlimited",
                 "--no-systemd-scope",
                 "--data-dir",
-                worker_dir.path().to_str().expect("UTF-8 path"),
+                worker_dir.as_path().to_str().expect("UTF-8 path"),
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -90,16 +121,7 @@ fn revoked_workers_are_disconnected_and_refused() {
         .read_to_string(&mut stderr)
         .expect("read stderr");
     assert!(stderr.contains("revoked"), "{stderr}");
-
-    // And no job can be sent to it.
-    let refused = Command::new(BINARY)
-        .args(["job", "submit", "--data-dir"])
-        .arg(data_dir.path())
-        .args(["--node", "e2e-worker", "echo", "x"])
-        .output()
-        .expect("run fusion");
-    assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("revoked"));
+    stderr
 }
 
 fn wait_for_exit(child: &mut ChildGuard, timeout: Duration) -> Option<std::process::ExitStatus> {

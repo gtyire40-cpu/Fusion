@@ -101,6 +101,14 @@ pub enum MasterCommand {
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
+    /// Delete a revoked Worker's records (node, pairing request, jobs and
+    /// logs). Its identity stays blocked. Revoke it first.
+    Forget {
+        /// Worker node ID or name.
+        node: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
     /// List paired workers and their current status.
     Nodes {
         #[arg(long)]
@@ -151,6 +159,9 @@ pub async fn run(command: MasterCommand) -> Result<()> {
             reject(&resolve_data_dir(data_dir)?, &node_id)
         }
         MasterCommand::Revoke { node, data_dir } => revoke(&resolve_data_dir(data_dir)?, &node),
+        MasterCommand::Forget { node, data_dir } => {
+            forget(&resolve_data_dir(data_dir)?, &node).map(|outcome| println!("{outcome}"))
+        }
         MasterCommand::Nodes { data_dir } => list_nodes(&resolve_data_dir(data_dir)?),
         MasterCommand::Show {
             node_id,
@@ -414,6 +425,99 @@ fn revoke(data_dir: &Path, node: &str) -> Result<()> {
          worker-identity.json and worker-{node_id} directory aside first)."
     );
     Ok(())
+}
+
+/// Finds a node to forget: registered ones by ID or name, otherwise any
+/// known ID (approved but never connected, or already forgotten).
+fn resolve_known_node(connection: &Connection, node: &str) -> Result<(String, String)> {
+    let not_registered = match jobs::resolve_node(connection, node) {
+        Ok(found) => return Ok(found),
+        Err(error) => error,
+    };
+    if not_registered.to_string().contains("several nodes") {
+        return Err(not_registered);
+    }
+    connection
+        .query_row(
+            "SELECT node_id, node_name FROM pairing_requests WHERE node_id = ?1
+             UNION ALL
+             SELECT node_id, node_name FROM revoked_nodes WHERE node_id = ?1
+             LIMIT 1",
+            [node],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?
+        .ok_or(not_registered)
+}
+
+/// What `forget` removed.
+#[derive(Debug, PartialEq, Eq)]
+struct Forgotten {
+    node_id: String,
+    node_name: String,
+    node_record: bool,
+    pairing_request: bool,
+    jobs: usize,
+    log_entries: usize,
+}
+
+impl std::fmt::Display for Forgotten {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            node_id,
+            node_name,
+            node_record,
+            pairing_request,
+            jobs,
+            log_entries,
+        } = self;
+        if !node_record && !pairing_request && *jobs == 0 {
+            return write!(f, "{node_name} ({node_id}) was already forgotten.");
+        }
+        writeln!(
+            f,
+            "Forgot {node_name} ({node_id}): removed its node record, its pairing request and \
+             {jobs} job(s) with {log_entries} log entries."
+        )?;
+        write!(
+            f,
+            "Its identity stays blocked: the Master keeps refusing it if it tries to connect."
+        )
+    }
+}
+
+/// Deletes a revoked node's records. Refuses nodes that are not revoked,
+/// so an authorised Worker is never removed by mistake. The revocation
+/// itself is kept, so the old identity stays refused.
+fn forget(data_dir: &Path, node: &str) -> Result<Forgotten> {
+    let connection = open_database(data_dir)?;
+    let (node_id, node_name) = resolve_known_node(&connection, node)?;
+    if !is_revoked(&connection, &node_id)? {
+        bail!(
+            "{node_name} ({node_id}) is not revoked, so it is not forgotten. If that Worker \
+             must go, run `fusion master revoke {node_id}` first and then forget it"
+        );
+    }
+    let transaction = connection.unchecked_transaction()?;
+    let log_entries = transaction.execute(
+        "DELETE FROM job_logs WHERE job_id IN (SELECT job_id FROM jobs WHERE node_id = ?1)",
+        [&node_id],
+    )?;
+    let jobs = transaction.execute("DELETE FROM jobs WHERE node_id = ?1", [&node_id])?;
+    let node_record = transaction.execute("DELETE FROM nodes WHERE node_id = ?1", [&node_id])? > 0;
+    let pairing_request = transaction.execute(
+        "DELETE FROM pairing_requests WHERE node_id = ?1",
+        [&node_id],
+    )? > 0;
+    transaction.commit()?;
+    Ok(Forgotten {
+        node_id,
+        node_name,
+        node_record,
+        pairing_request,
+        jobs,
+        log_entries,
+    })
 }
 
 /// Records the revocation and cancels the node's unfinished jobs. Returns
@@ -1302,6 +1406,134 @@ mod tests {
         assert!(
             status.message().contains("pending pairing requests"),
             "{status}"
+        );
+        Ok(())
+    }
+
+    fn forget_fixture() -> Result<(tempfile::TempDir, Connection)> {
+        let directory = tempfile::tempdir()?;
+        let connection = open_database(directory.path())?;
+        for (node_id, name) in [
+            ("node-a", "worker-a"),
+            ("node-b", "worker-b"),
+            ("node-c", "twin"),
+            ("node-d", "twin"),
+        ] {
+            connection.execute(
+                "INSERT INTO nodes (node_id, node_name, protocol_version, last_seen_ms)
+                 VALUES (?1, ?2, '2', 0)",
+                params![node_id, name],
+            )?;
+            connection.execute(
+                "INSERT INTO pairing_requests (node_id, node_name, csr_pem, state, certificate_pem)
+                 VALUES (?1, ?2, '', 2, 'cert')",
+                params![node_id, name],
+            )?;
+        }
+        for node in ["worker-a", "worker-b"] {
+            let job = jobs::submit_job(
+                directory.path(),
+                jobs::SubmitOptions {
+                    node: node.to_owned(),
+                    job_type: "echo".to_owned(),
+                    args: Vec::new(),
+                    timeout_secs: 60,
+                    retries: 0,
+                    memory_max_bytes: None,
+                    cpu_millicores: None,
+                    pids_max: None,
+                    min_cpus: None,
+                    min_memory_bytes: None,
+                    architectures: Vec::new(),
+                },
+            )?;
+            connection.execute(
+                "INSERT INTO job_logs (job_id, stream, data, received_ms) VALUES (?1, 'stdout', x'00', 0)",
+                [&job],
+            )?;
+        }
+        Ok((directory, connection))
+    }
+
+    fn count(connection: &Connection, sql: &str, node_id: &str) -> Result<i64> {
+        Ok(connection.query_row(sql, [node_id], |row| row.get(0))?)
+    }
+
+    #[test]
+    fn only_revoked_nodes_are_forgotten() -> Result<()> {
+        let (directory, connection) = forget_fixture()?;
+        let error = forget(directory.path(), "worker-a").expect_err("not revoked");
+        assert!(error.to_string().contains("is not revoked"), "{error}");
+        assert_eq!(
+            count(
+                &connection,
+                "SELECT COUNT(*) FROM nodes WHERE node_id = ?1",
+                "node-a"
+            )?,
+            1
+        );
+
+        revoke_node(&connection, "node-a", "worker-a", 1)?;
+        let outcome = forget(directory.path(), "worker-a")?;
+        assert_eq!(
+            outcome,
+            Forgotten {
+                node_id: "node-a".to_owned(),
+                node_name: "worker-a".to_owned(),
+                node_record: true,
+                pairing_request: true,
+                jobs: 1,
+                log_entries: 1,
+            }
+        );
+        for sql in [
+            "SELECT COUNT(*) FROM nodes WHERE node_id = ?1",
+            "SELECT COUNT(*) FROM pairing_requests WHERE node_id = ?1",
+            "SELECT COUNT(*) FROM jobs WHERE node_id = ?1",
+        ] {
+            assert_eq!(count(&connection, sql, "node-a")?, 0, "{sql}");
+        }
+        assert_eq!(
+            count(
+                &connection,
+                "SELECT COUNT(*) FROM job_logs WHERE job_id IN (SELECT job_id FROM jobs WHERE node_id = ?1)",
+                "node-b"
+            )?,
+            1
+        );
+        // The other Worker is untouched.
+        for sql in [
+            "SELECT COUNT(*) FROM nodes WHERE node_id = ?1",
+            "SELECT COUNT(*) FROM pairing_requests WHERE node_id = ?1",
+            "SELECT COUNT(*) FROM jobs WHERE node_id = ?1",
+        ] {
+            assert_eq!(count(&connection, sql, "node-b")?, 1, "{sql}");
+        }
+        // The forgotten identity is still refused.
+        let status = reject_revoked(&connection, "node-a").expect_err("still blocked");
+        assert_eq!(status.code(), tonic::Code::PermissionDenied);
+        // Forgetting again by ID is harmless and says so.
+        let again = forget(directory.path(), "node-a")?;
+        assert!(again.to_string().contains("already forgotten"), "{again}");
+        Ok(())
+    }
+
+    #[test]
+    fn forget_refuses_unknown_and_ambiguous_nodes() -> Result<()> {
+        let (directory, connection) = forget_fixture()?;
+        revoke_node(&connection, "node-c", "twin", 1)?;
+        let error = forget(directory.path(), "twin").expect_err("ambiguous");
+        assert!(error.to_string().contains("several nodes"), "{error}");
+        let error = forget(directory.path(), "nobody").expect_err("unknown");
+        assert!(error.to_string().contains("unknown node"), "{error}");
+        assert!(forget(directory.path(), "node-c")?.node_record);
+        assert_eq!(
+            count(
+                &connection,
+                "SELECT COUNT(*) FROM nodes WHERE node_id = ?1",
+                "node-d"
+            )?,
+            1
         );
         Ok(())
     }

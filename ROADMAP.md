@@ -146,21 +146,25 @@ Adelanto del descubrimiento mDNS de la Fase 6. Empieza cuando la Fase 3 (incluid
 **Estado (30-11-2026): en curso.** Implementadas y probadas automáticamente las partes que no necesitan multicast; falta el mDNS y validar todo en el ASUS y el T410.
 
 **Tareas**
-- [x] Certificado del Master con identidad estable: SAN fija `fusion-master` más las IPs locales (compatibilidad); `--advertise-host` opcional. *Los Workers verifican al Master por `fusion-master`.*
-- [x] Revocación básica: `fusion master revoke <nodo>` y rechazo del nodo en todas las RPC. *También cierra su canal de trabajos, cancela sus trabajos y no permite volver a aprobarlo.*
+- [x] Certificado del Master con identidad estable: SAN fija `fusion-master` más las IPs locales (compatibilidad); `--advertise-host` opcional. *Los Workers verifican al Master por `fusion-master`. Validado el 30-11-2026: Master sin `--advertise-host`, huella estable y conexión por Wi-Fi y por cable directo `10.10.10.x`.*
+- [x] Revocación básica: `fusion master revoke <nodo>` y rechazo del nodo en todas las RPC. *También cierra su canal de trabajos, cancela sus trabajos y no permite volver a aprobarlo. Validado el 30-11-2026 con tres Workers de prueba.*
+- [x] `fusion master forget <nodo>`: borra el registro, la solicitud de emparejamiento y los trabajos de un Worker **ya revocado**; la identidad sigue bloqueada. Rechaza nodos no revocados y nombres ambiguos. *Pendiente de validar en el ASUS.*
 - [x] Límite de peticiones también en el emparejamiento antiguo (`RequestPairing`): 1 por segundo y 32 pendientes como máximo.
-- [x] Emparejamiento por código: `fusion master pair` genera un código de 6 dígitos de un solo uso, con caducidad (10 min) y máximo 3 intentos; intercambio SPAKE2 que autentica la CA y la CSR sin huella larga; límite de 1 sesión/s. *Servicio `CodePairingService` en TCP 50054; `--require-approval` opcional.*
-- [x] El Worker recuerda las últimas direcciones donde encontró a su Master (`last_master_addresses` en `worker-identity.json`, campo opcional compatible con ficheros antiguos) y las prueba en cada intento de reconexión, después de la IP indicada.
-- [x] Un Worker ya emparejado sigue reintentando si el Master no está accesible al arrancar (reinicio de los dos equipos); uno nuevo se detiene en el primer error.
+- [x] Emparejamiento por código: `fusion master pair` genera un código de 6 dígitos de un solo uso, con caducidad (10 min) y máximo 3 intentos; intercambio SPAKE2 que autentica la CA y la CSR sin huella larga; límite de 1 sesión/s. *Servicio `CodePairingService` en TCP 50054; `--require-approval` opcional. Validado el 30-11-2026 con `--code` (tres emparejamientos correctos).*
+  - [ ] Código escrito en la pregunta interactiva. *Fallaba en el T410 (30-11-2026): el salto de línea del Intro se contaba como un carácter más. Corregido y cubierto por un test de extremo a extremo que escribe el código por la entrada estándar; pendiente de repetir en el T410.*
+  - [ ] Código erróneo rechazado e invalidado tras tres intentos, en equipos reales. *Automatizado (unitario y de extremo a extremo); pendiente en el T410.*
+  - [ ] Caducidad del código, en equipos reales (`--ttl 1m`). *Automatizado a nivel de servicio; pendiente en los equipos.*
+- [x] El Worker recuerda las últimas direcciones donde encontró a su Master (`last_master_addresses` en `worker-identity.json`, campo opcional compatible con ficheros antiguos) y las prueba en cada intento de reconexión, después de la IP indicada. *Validado el 30-11-2026: `worker join` sin IP ni huella.*
+- [x] Un Worker ya emparejado sigue reintentando si el Master no está accesible al arrancar (reinicio de los dos equipos); uno nuevo se detiene en el primer error. *Validado el 30-11-2026: reconexión automática tras reiniciar el Master.*
 - [ ] `fusion worker join` sin argumentos: pide el código si no hay identidad; si la hay, reconecta usando la CA guardada (sin `--fingerprint`). *Hecho para Workers ya emparejados: `worker join` sin IP usa la CA y las direcciones guardadas. Un Worker nuevo todavía necesita la IP del Master hasta que haya mDNS.*
 - [ ] Anuncio mDNS `_fusion._tcp` del Master en todas las interfaces compatibles (TXT con versión, huella corta de la CA y puerto de emparejamiento); `--no-mdns` y `--mdns-interface`.
 - [ ] Descubrimiento en el Worker con preferencia Ethernet > Wi-Fi e IPv4 > IPv6 global > IPv6 de enlace local; conexión a `fe80::%interfaz` mediante un conector TCP propio. Las direcciones descubiertas se suman en cada intento a las recordadas.
 - [ ] `fusion worker discover` para diagnóstico.
 - [ ] **D1** (ver Fiabilidad y operación): versionado del protocolo negociado al conectar.
-- [ ] Mantener el flujo antiguo (`worker join <ip> --fingerprint`, puertos 50051/50053) y probar que un nodo emparejado con él reconecta con el binario nuevo. *Automatizado: `phase1_pairing` sigue pasando con el flujo con huella y la recuperación de identidades antiguas. Pendiente: el T410, emparejado con versiones anteriores, debe reconectar con el binario nuevo sin volver a emparejarse.*
+- [x] Mantener el flujo antiguo (`worker join <ip> --fingerprint`, puertos 50051/50053) y probar que un nodo emparejado con él reconecta con el binario nuevo. *Automatizado en `phase1_pairing`; validado el 30-11-2026: el T410 (`e33becfe…`), emparejado con versiones anteriores, reconecta con el binario nuevo con huella, sin huella y sin IP, conservando su ID.*
 - [ ] Pruebas: SPAKE2 con código correcto e incorrecto, agotamiento de intentos, caducidad, código de un solo uso, orden de direcciones e integración con `--no-mdns`. *Hechas todas menos `--no-mdns`: unitarias en `fusion-network` y `fusion-master`, y de extremo a extremo en `phase35_code_pairing` y `phase35_revocation`.*
 - [ ] Documentar cortafuegos (UDP 5353, TCP 50052 y 50054) y qué hacer si NetworkManager no asigna `fe80::` con cable directo. *Puertos TCP documentados en el README; faltan UDP 5353 y NetworkManager, que dependen del mDNS.*
-- [ ] Validar en el ASUS y el T410: identidad estable (cambiar de red sin reiniciar el Master), emparejamiento con código, tres códigos erróneos, revocación de un Worker de prueba y `worker join` sin IP.
+- [ ] Validar en el ASUS y el T410 lo que falta: código escrito en la pregunta, tres códigos erróneos, caducidad, `master forget` y mDNS. *Ya validado el 30-11-2026: identidad estable, cable directo sin DHCP con IPs fijas, emparejamiento con `--code`, revocación, `worker join` sin IP y reconexión tras reiniciar el Master.*
 
 **Entregable:** `fusion master pair` en el Master y `fusion worker join` en el Worker bastan para unir un equipo.
 
@@ -357,6 +361,17 @@ Lo que necesita un entorno productivo además de las funcionalidades: qué pasa 
 **Fase 3 funcionalmente completada.**
 
 **Aún no demostrado en equipos reales:** repetir `phase3b_limits`/`forkbomb` con el commit actual, recuperación tras `kill -9` del Worker, salida en directo con `--follow`, requisitos de hardware, corte de cable Ethernet, ejecución simultánea, reparto automático (Fase 5) y más de un Worker.
+
+### 30-11-2026: emparejamiento por código, revocación y cable directo
+
+- Mismos equipos, unidos por un cable Ethernet directo sin router ni DHCP (ASUS `10.10.10.1`, T410 `10.10.10.2`, IPs fijas), commit `e952b81`.
+- Master sin `--advertise-host`, con la huella de siempre; su certificado incluía la IP del cable.
+- El T410 real (`e33becfe…`) reconectó con el binario nuevo con huella, sin huella y sin IP, conservando su ID. Ejecutó `echo "Fusion Ethernet OK"` por el cable.
+- Tres Workers de prueba emparejados con un código de 6 dígitos (`--code`), revocados después y mostrados como `revoked`.
+- Al reiniciar el Master, el Worker se reconectó solo.
+- Encontrado un fallo: el código escrito en la pregunta interactiva se rechazaba (el salto de línea contaba como carácter). Corregido después.
+
+**Aún no demostrado en equipos reales:** código escrito en la pregunta, tres códigos erróneos, caducidad del código, `master forget`, mDNS y emparejar sin escribir la IP.
 
 ## Fuera del alcance (por diseño)
 

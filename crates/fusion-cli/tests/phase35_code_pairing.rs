@@ -4,7 +4,7 @@
 mod common;
 
 use std::{
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read, Write},
     path::Path,
     process::{Command, Output, Stdio},
     time::{Duration, Instant},
@@ -269,4 +269,36 @@ fn three_wrong_codes_invalidate_the_code() {
         pending.contains("No pending pairing requests."),
         "{pending}"
     );
+}
+
+/// The code typed at the prompt, as a person does: digits with a dash,
+/// then Enter. Regression test: the newline used to make it invalid.
+#[test]
+fn the_code_can_be_typed_at_the_prompt() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let worker_dir = tempfile::tempdir().expect("tempdir");
+    let ports = common::free_ports();
+    let port_strings = ports.map(|port| port.to_string());
+    let (_master, _master_out, _) = start_master(data_dir.path(), ports);
+    let (_pair, _pair_lines, code) = start_pair(data_dir.path());
+
+    let mut worker = ChildGuard(
+        Command::new(BINARY)
+            .args(worker_args(&port_strings, worker_dir.path()))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start Worker"),
+    );
+    let mut stdin = worker.0.stdin.take().expect("stdin");
+    writeln!(stdin, "{code}").expect("type the code");
+    drop(stdin);
+    let mut out = BufReader::new(worker.0.stdout.take().expect("stdout"));
+    let startup = read_until_collect(&mut out, "Job channel open.");
+    assert!(
+        startup.contains("Pairing code shown by `fusion master pair`"),
+        "{startup}"
+    );
+    assert!(startup.contains("Code accepted."), "{startup}");
 }

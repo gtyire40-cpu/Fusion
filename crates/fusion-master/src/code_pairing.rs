@@ -701,6 +701,54 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn an_expired_code_cannot_pair() -> Result<()> {
+        let f = fixture()?;
+        // Created 11 minutes ago with the default 10-minute lifetime.
+        let created = now_unix_ms()? - 11 * 60 * 1000;
+        let (id, code) = create_code(&f.connection, DEFAULT_TTL, false, created)?;
+        let status = start(&f.api, &code).await.err().expect("expired code");
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            status.message().contains("expired") && status.message().contains("fusion master pair"),
+            "{status}"
+        );
+        assert_eq!(
+            code_state(&f.connection, id, now_unix_ms()?)?,
+            CodeState::Expired
+        );
+        // It stays unusable and no attempt was spent on it.
+        let status = start(&f.api, &code).await.err().expect("still expired");
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        let pairings: i64 =
+            f.connection
+                .query_row("SELECT COUNT(*) FROM pairing_requests", [], |row| {
+                    row.get(0)
+                })?;
+        assert_eq!(pairings, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_exchange_started_in_time_may_finish_after_expiry() -> Result<()> {
+        let f = fixture()?;
+        let (id, code) = create_code(
+            &f.connection,
+            Duration::from_secs(60),
+            false,
+            now_unix_ms()?,
+        )?;
+        let started = start(&f.api, &code).await?;
+        // The code expires while the Worker is finishing (within 10 s).
+        f.connection.execute(
+            "UPDATE pairing_codes SET expires_ms = ?2 WHERE id = ?1",
+            params![id, now_unix_ms()? - 1],
+        )?;
+        let result = finish(&f.api, &started, &new_node_id()).await?;
+        assert_eq!(result.state, PairingState::Approved as i32);
+        Ok(())
+    }
+
     #[test]
     fn codes_expire_and_are_replaced() -> Result<()> {
         let directory = tempfile::tempdir()?;

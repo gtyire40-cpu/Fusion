@@ -1,10 +1,10 @@
 # Descubrimiento y emparejamiento sin configuración
 
-Estado: **en curso** (Fase 3.5, adelanto de la Fase 6). Implementado: identidad estable del Master (sección 3.1), revocación básica (3.5), límite de peticiones en el emparejamiento antiguo y emparejamiento por código con SPAKE2 (3.3; de momento con la IP del Master). Diferencia con el diseño: el intercambio son dos llamadas gRPC (`StartCodePairing` y `FinishCodePairing`) y el Master guarda la sesión en memoria durante 10 s como máximo.
+Estado: **en curso** (Fase 3.5, adelanto de la Fase 6). Implementado: identidad estable del Master (sección 3.1), emparejamiento por código con SPAKE2 (3.3, de momento con la IP del Master), direcciones recordadas y reintentos del Worker (3.4, sin mDNS), revocación básica (3.5) y límite de peticiones en el emparejamiento antiguo. Pendiente: mDNS (3.2), `worker join` sin IP para Workers nuevos y `worker discover`. Diferencia con el diseño: el intercambio SPAKE2 son dos llamadas gRPC (`StartCodePairing` y `FinishCodePairing`) y el Master guarda la sesión en memoria durante 10 s como máximo.
 
 ## 1. Situación actual
 
-Revisión de la implementación tras la Fase 3a.
+Revisión de la implementación tras la Fase 3a, antes de esta fase (se conserva como referencia).
 
 ### Certificados (`fusion-network`)
 

@@ -59,7 +59,7 @@ Antes de escribir funcionalidad.
 **Criterio de finalización:** un Worker no emparejado es rechazado; uno emparejado aparece como "en línea" en el Master y pasa a "desconectado" si se corta la red.
 
 **Riesgos y decisiones**
-- Elegir cómo se renuevan o revocan certificados (aunque la implementación completa llegue después).
+- Elegir cómo se renuevan o revocan certificados (aunque la implementación completa llegue después). *La revocación llegó en la Fase 3.5; la renovación sigue pendiente.*
 - Decidir la base de datos (SQLite es lo más simple para empezar).
 
 ---
@@ -104,7 +104,7 @@ Antes de escribir funcionalidad.
 - [x] Captura de salida estándar, salida de error y código de retorno, enviados en streaming al Master.
 - [x] Cancelación: terminación limpia del proceso y de sus hijos (grupo de procesos: SIGTERM y, tras 5 s, SIGKILL).
 - [x] Tiempo máximo por trabajo (timeout).
-- [x] Desconexión: si el Worker pierde al Master, detiene sus trabajos y se reconecta; si el Master pierde al Worker, marca el trabajo y lo reintenta según `--retries`.
+- [x] Desconexión: si el Worker pierde al Master, detiene sus trabajos y se reconecta; si el Master pierde al Worker, marca el trabajo y lo reintenta según `--retries`. *Desde la Fase 3.5, un Worker ya emparejado también reintenta si el Master no está accesible al arrancar.*
 - [x] Comandos CLI: `fusion job submit`, `fusion job list`, `fusion job show`, `fusion job logs`, `fusion job cancel`.
 - [x] Prueba de integración: ejecución, rechazo, cancelación, timeout y recuperación tras reiniciar el Master.
 - [x] Validar ejecución, cancelación y corte de red con dos equipos reales (ASUS como Master, T410 como Worker):
@@ -143,20 +143,24 @@ Adelanto del descubrimiento mDNS de la Fase 6. Empieza cuando la Fase 3 (incluid
 
 **Objetivo:** conectar un equipo nuevo sin escribir IPs ni huellas, y que los Workers ya autorizados se reconecten solos, sin que descubrir un Master conceda ningún permiso.
 
+**Estado (30-11-2026): en curso.** Implementadas y probadas automáticamente las partes que no necesitan multicast; falta el mDNS y validar todo en el ASUS y el T410.
+
 **Tareas**
-- [x] Certificado del Master con identidad estable: SAN fija `fusion-master` más las IPs locales (compatibilidad); `--advertise-host` opcional. *Los Workers verifican al Master por `fusion-master`. Pendiente de validar en el ASUS y el T410.*
-- [ ] Anuncio mDNS `_fusion._tcp` del Master en todas las interfaces compatibles (TXT con versión, huella corta de la CA y puerto de emparejamiento); `--no-mdns` y `--mdns-interface`.
-- [ ] Descubrimiento en el Worker con preferencia Ethernet > Wi-Fi e IPv4 > IPv6 global > IPv6 de enlace local; conexión a `fe80::%interfaz` mediante un conector TCP propio.
-- [x] Emparejamiento por código: `fusion master pair` genera un código de 6 dígitos de un solo uso, con caducidad (10 min) y máximo 3 intentos; intercambio SPAKE2 que autentica la CA y la CSR sin huella larga; límite de 1 sesión/s. *Servicio en TCP 50054; `--require-approval` opcional. Pendiente de validar en el ASUS y el T410.*
-- [ ] `fusion worker join` sin argumentos: pide el código si no hay identidad; si la hay, reconecta usando la CA guardada (sin `--fingerprint`). *Hecho con la IP del Master: `worker join <IP>` pide el código o reutiliza la CA guardada. Falta prescindir de la IP (mDNS).*
-- [ ] El bucle de reconexión vuelve a descubrir al Master en cada intento y recuerda la última dirección buena.
-- [ ] `fusion worker discover` para diagnóstico.
-- [x] Revocación básica: `fusion master revoke <nodo>` y rechazo del nodo en todas las RPC. *También cierra su canal de trabajos y cancela sus trabajos. Pendiente de validar en el ASUS y el T410.*
+- [x] Certificado del Master con identidad estable: SAN fija `fusion-master` más las IPs locales (compatibilidad); `--advertise-host` opcional. *Los Workers verifican al Master por `fusion-master`.*
+- [x] Revocación básica: `fusion master revoke <nodo>` y rechazo del nodo en todas las RPC. *También cierra su canal de trabajos, cancela sus trabajos y no permite volver a aprobarlo.*
 - [x] Límite de peticiones también en el emparejamiento antiguo (`RequestPairing`): 1 por segundo y 32 pendientes como máximo.
+- [x] Emparejamiento por código: `fusion master pair` genera un código de 6 dígitos de un solo uso, con caducidad (10 min) y máximo 3 intentos; intercambio SPAKE2 que autentica la CA y la CSR sin huella larga; límite de 1 sesión/s. *Servicio `CodePairingService` en TCP 50054; `--require-approval` opcional.*
+- [x] El Worker recuerda las últimas direcciones donde encontró a su Master (`last_master_addresses` en `worker-identity.json`, campo opcional compatible con ficheros antiguos) y las prueba en cada intento de reconexión, después de la IP indicada.
+- [x] Un Worker ya emparejado sigue reintentando si el Master no está accesible al arrancar (reinicio de los dos equipos); uno nuevo se detiene en el primer error.
+- [ ] `fusion worker join` sin argumentos: pide el código si no hay identidad; si la hay, reconecta usando la CA guardada (sin `--fingerprint`). *Hecho para Workers ya emparejados: `worker join` sin IP usa la CA y las direcciones guardadas. Un Worker nuevo todavía necesita la IP del Master hasta que haya mDNS.*
+- [ ] Anuncio mDNS `_fusion._tcp` del Master en todas las interfaces compatibles (TXT con versión, huella corta de la CA y puerto de emparejamiento); `--no-mdns` y `--mdns-interface`.
+- [ ] Descubrimiento en el Worker con preferencia Ethernet > Wi-Fi e IPv4 > IPv6 global > IPv6 de enlace local; conexión a `fe80::%interfaz` mediante un conector TCP propio. Las direcciones descubiertas se suman en cada intento a las recordadas.
+- [ ] `fusion worker discover` para diagnóstico.
 - [ ] **D1** (ver Fiabilidad y operación): versionado del protocolo negociado al conectar.
-- [ ] Mantener el flujo antiguo (`worker join <ip> --fingerprint`, puertos 50051/50053) y probar que un nodo emparejado con él reconecta con el binario nuevo.
-- [ ] Pruebas: SPAKE2 con código correcto e incorrecto, agotamiento de intentos, caducidad, código de un solo uso, orden de direcciones e integración con `--no-mdns`.
-- [ ] Documentar cortafuegos (UDP 5353, TCP 50052 y 50054) y qué hacer si NetworkManager no asigna `fe80::` con cable directo.
+- [ ] Mantener el flujo antiguo (`worker join <ip> --fingerprint`, puertos 50051/50053) y probar que un nodo emparejado con él reconecta con el binario nuevo. *Automatizado: `phase1_pairing` sigue pasando con el flujo con huella y la recuperación de identidades antiguas. Pendiente: el T410, emparejado con versiones anteriores, debe reconectar con el binario nuevo sin volver a emparejarse.*
+- [ ] Pruebas: SPAKE2 con código correcto e incorrecto, agotamiento de intentos, caducidad, código de un solo uso, orden de direcciones e integración con `--no-mdns`. *Hechas todas menos `--no-mdns`: unitarias en `fusion-network` y `fusion-master`, y de extremo a extremo en `phase35_code_pairing` y `phase35_revocation`.*
+- [ ] Documentar cortafuegos (UDP 5353, TCP 50052 y 50054) y qué hacer si NetworkManager no asigna `fe80::` con cable directo. *Puertos TCP documentados en el README; faltan UDP 5353 y NetworkManager, que dependen del mDNS.*
+- [ ] Validar en el ASUS y el T410: identidad estable (cambiar de red sin reiniciar el Master), emparejamiento con código, tres códigos erróneos, revocación de un Worker de prueba y `worker join` sin IP.
 
 **Entregable:** `fusion master pair` en el Master y `fusion worker join` en el Worker bastan para unir un equipo.
 
@@ -293,7 +297,7 @@ Lo que necesita un entorno productivo además de las funcionalidades: qué pasa 
 **Estado actual (tras la Fase 3)**
 - Un trabajo fallido queda `failed`, `timed_out` u `oom_killed` con su motivo, y **no** se reintenta solo. Solo se reintenta si el Worker se desconecta a mitad y se pidió con `--retries` (0 por defecto, porque no sabemos si el trabajo es idempotente).
 - Todo el estado está en SQLite en el Master, **sin copia de seguridad ni réplica**: el Master es un punto único de fallo. Si cae, los Workers detienen sus trabajos y se reconectan cuando vuelve.
-- El despliegue es manual en cada máquina y no hay vuelta atrás. Solo se comprueba la versión del protocolo.
+- El despliegue es manual en cada máquina y no hay vuelta atrás. Solo se comprueba la versión del protocolo (fija, sin negociar; ver D1).
 - No hay prioridades: los trabajos salen por orden de llegada.
 - Solo hay CLI, sin dashboard.
 

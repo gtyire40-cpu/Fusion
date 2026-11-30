@@ -101,7 +101,7 @@ fn a_worker_pairs_with_only_the_code_and_then_reconnects_alone() {
     let worker_dir = tempfile::tempdir().expect("tempdir");
     let ports = common::free_ports();
     let port_strings = ports.map(|port| port.to_string());
-    let (_master, _master_out, _) = start_master(data_dir.path(), ports);
+    let (master, master_out, _) = start_master(data_dir.path(), ports);
     let (pair, mut pair_lines, code) = start_pair(data_dir.path());
 
     let args = worker_args(&port_strings, worker_dir.path());
@@ -147,14 +147,59 @@ fn a_worker_pairs_with_only_the_code_and_then_reconnects_alone() {
         "paired by code\n"
     );
 
-    // Next start: no code and no fingerprint, the saved CA is enough.
+    // Next start: no code, no fingerprint and not even the IP. The saved CA
+    // and the remembered address are enough.
     drop(worker_out);
     drop(worker);
-    let mut again = spawn_worker(&args, &[]);
+    let without_ip: Vec<&str> = args
+        .iter()
+        .copied()
+        .filter(|arg| *arg != "127.0.0.1")
+        .collect();
+    let mut again = spawn_worker(&without_ip, &[]);
     let mut again_out = BufReader::new(again.0.stdout.take().expect("stdout"));
     let startup = read_until_collect(&mut again_out, "Job channel open.");
     assert!(startup.contains("Reusing Worker ID: "), "{startup}");
+    assert!(startup.contains("Master address: 127.0.0.1"), "{startup}");
+    drop(again_out);
     drop(again);
+
+    // A stale address on the command line (nothing listens on 127.0.0.2):
+    // the Worker falls back to the address that worked last time.
+    let stale: Vec<&str> = without_ip
+        .iter()
+        .copied()
+        .flat_map(|arg| {
+            if arg == "join" {
+                vec!["join", "127.0.0.2"]
+            } else {
+                vec![arg]
+            }
+        })
+        .collect();
+    let mut fallback = spawn_worker(&stale, &[]);
+    let mut fallback_out = BufReader::new(fallback.0.stdout.take().expect("stdout"));
+    let startup = read_until_collect(&mut fallback_out, "Job channel open.");
+    assert!(startup.contains("Master address: 127.0.0.1"), "{startup}");
+    drop(fallback_out);
+    drop(fallback);
+
+    // A paired Worker that starts while its Master is down keeps trying and
+    // connects as soon as the Master is back (both machines restarting).
+    drop(master_out);
+    drop(master);
+    let mut early = spawn_worker(&without_ip, &[]);
+    let mut early_out = BufReader::new(early.0.stdout.take().expect("stdout"));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(
+        early.0.try_wait().expect("check Worker").is_none(),
+        "the Worker gave up while the Master was down"
+    );
+    let (_master, _master_out, _) = start_master(data_dir.path(), ports);
+    let startup = read_until_collect(&mut early_out, "Job channel open.");
+    assert!(startup.contains("Master address: 127.0.0.1"), "{startup}");
+    drop(early_out);
+    drop(early);
 
     // The code was single use.
     let other_dir = tempfile::tempdir().expect("tempdir");

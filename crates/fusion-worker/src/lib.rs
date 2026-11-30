@@ -694,9 +694,6 @@ impl Session {
         }
         *connected_once = true;
 
-        // Keep this line as it is: scripts and tests wait for it.
-        println!("Worker registered and connected. Sending heartbeat every 5 seconds.");
-        println!("Master address: {master_ip}");
         let master_addr = SocketAddr::new(master_ip, self.node_port);
         let initial_snapshot = self
             .probe
@@ -708,6 +705,10 @@ impl Session {
             })
             .await
             .context("sending initial hardware capabilities")?;
+        // Printed once the Master has stored the capabilities, so the line
+        // means "ready". Keep its text: scripts and tests wait for it.
+        println!("Worker registered and connected. Sending heartbeat every 5 seconds.");
+        println!("Master address: {master_ip}");
 
         let (event_tx, event_rx) = mpsc::channel(256);
         let mut commands = JobServiceClient::new(node_channel)

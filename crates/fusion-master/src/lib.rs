@@ -62,6 +62,16 @@ pub enum MasterCommand {
         /// Address of the code pairing service (`fusion master pair`).
         #[arg(long, default_value = "0.0.0.0:50054")]
         pairing_code_bind: SocketAddr,
+        /// Do not announce this Master on the local network (mDNS).
+        #[arg(long)]
+        no_mdns: bool,
+        /// Announce only on this interface (repeatable), e.g. to skip docker0.
+        #[arg(
+            long = "mdns-interface",
+            value_name = "NAME",
+            conflicts_with = "no_mdns"
+        )]
+        mdns_interfaces: Vec<String>,
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
@@ -132,6 +142,8 @@ pub async fn run(command: MasterCommand) -> Result<()> {
             node_bind,
             ca_bind,
             pairing_code_bind,
+            no_mdns,
+            mdns_interfaces,
             data_dir,
         } => {
             start(
@@ -141,6 +153,7 @@ pub async fn run(command: MasterCommand) -> Result<()> {
                     node: node_bind,
                     ca: ca_bind,
                     pairing_code: pairing_code_bind,
+                    mdns: (!no_mdns).then_some(mdns_interfaces),
                 },
                 resolve_data_dir(data_dir)?,
             )
@@ -610,6 +623,8 @@ struct Binds {
     node: SocketAddr,
     ca: SocketAddr,
     pairing_code: SocketAddr,
+    /// Interfaces to announce on (empty: all), or `None` without mDNS.
+    mdns: Option<Vec<String>>,
 }
 
 async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) -> Result<()> {
@@ -618,6 +633,7 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
         node: node_bind,
         ca: ca_bind,
         pairing_code: pairing_code_bind,
+        mdns,
     } = binds;
     let local_ips = fusion_discovery::local_ip_addresses().unwrap_or_else(|error| {
         eprintln!("WARNING: could not list local IP addresses ({error:#}); Workers that verify this Master by IP address (older versions) may fail to connect.");
@@ -649,6 +665,48 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
     println!("Node mTLS:   {node_bind}");
     println!("CA download: http://{ca_bind}/ca.pem");
     println!("Code pairing: {pairing_code_bind} (create a code with: fusion master pair)");
+    // Kept while the Master runs and withdrawn when it stops. Being found
+    // grants nothing: Workers still need a code or the CA they saved when
+    // pairing.
+    let announcement = match &mdns {
+        None => {
+            println!("mDNS: disabled (--no-mdns); Workers must be given this Master's IP.");
+            None
+        }
+        Some(interfaces) => {
+            match fusion_discovery::mdns::announce(&fusion_discovery::mdns::AnnounceOptions {
+                ca_fingerprint: &fingerprint,
+                // The ports really bound (a configured port 0 means "any").
+                node_port: node_listener.local_addr()?.port(),
+                pairing_port: pairing_code_listener.local_addr()?.port(),
+                approval_port: pairing_listener.local_addr()?.port(),
+                interfaces,
+                // Bound to one address: announce only that one.
+                address: Some(node_bind.ip()).filter(|ip| !ip.is_unspecified()),
+            }) {
+                Ok(announcement) => {
+                    println!(
+                        "mDNS: announcing {} ({}) on {}.",
+                        announcement.instance,
+                        fusion_discovery::mdns::SERVICE_TYPE,
+                        if interfaces.is_empty() {
+                            "all interfaces".to_owned()
+                        } else {
+                            interfaces.join(", ")
+                        }
+                    );
+                    Some(announcement)
+                }
+                Err(error) => {
+                    eprintln!(
+                        "WARNING: mDNS announcement failed ({error:#}); Workers must be given \
+                     this Master's IP. Check that UDP 5353 is allowed."
+                    );
+                    None
+                }
+            }
+        }
+    };
     println!("Approve requests with: fusion master pending / fusion master approve <node-id>");
     println!("Data directory: {}", data_dir.display());
 
@@ -698,7 +756,7 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
     let dispatcher = jobs::run_dispatcher(data_dir.clone(), workers);
     tokio::pin!(pair_server, node_server, code_server, ca_server, dispatcher);
 
-    tokio::select! {
+    let result = tokio::select! {
         result = &mut pair_server => result.context("pairing service stopped"),
         result = &mut node_server => result.context("node service stopped"),
         result = &mut code_server => result.context("code pairing service stopped"),
@@ -709,7 +767,12 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
             println!("Stopping Fusion Master.");
             Ok(())
         }
+    };
+    // Withdrawing waits for the goodbye packet: keep it off the async threads.
+    if let Some(announcement) = announcement {
+        let _ = tokio::task::spawn_blocking(move || announcement.withdraw()).await;
     }
+    result
 }
 
 async fn serve_ca(listener: TcpListener, ca_pem: Arc<String>) -> Result<()> {

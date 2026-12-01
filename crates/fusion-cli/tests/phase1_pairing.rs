@@ -49,6 +49,7 @@ fn worker_requires_approval_then_registers_with_mtls() -> Result<(), Box<dyn std
             .args([
                 "master",
                 "start",
+                "--no-mdns",
                 "--advertise-host",
                 "127.0.0.1",
                 "--pairing-bind",
@@ -80,6 +81,7 @@ fn worker_requires_approval_then_registers_with_mtls() -> Result<(), Box<dyn std
             .args([
                 "worker",
                 "join",
+                "--no-mdns",
                 "127.0.0.1",
                 "--fingerprint",
                 &fingerprint,
@@ -209,6 +211,7 @@ fn worker_requires_approval_then_registers_with_mtls() -> Result<(), Box<dyn std
             .args([
                 "worker",
                 "join",
+                "--no-mdns",
                 "127.0.0.1",
                 "--fingerprint",
                 &fingerprint,
@@ -258,6 +261,7 @@ fn worker_requires_approval_then_registers_with_mtls() -> Result<(), Box<dyn std
             .args([
                 "worker",
                 "join",
+                "--no-mdns",
                 "127.0.0.1",
                 "--fingerprint",
                 &fingerprint,

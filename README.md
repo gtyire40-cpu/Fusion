@@ -62,7 +62,7 @@ Es una característica inherente a la computación distribuida: funciona bien co
 | SPAKE2 | Emparejamiento con un código corto, sin comparar huellas |
 | SQLite | Estado del Master (nodos, trabajos, códigos) |
 | Serde | Serialización interna |
-| mDNS | Descubrimiento local, sin nube (en desarrollo, Fase 3.5) |
+| mDNS / DNS-SD | Descubrimiento del Master en la red local, sin nube (crate `mdns-sd`) |
 | cgroups v2 | Límites de CPU, memoria y procesos |
 
 ### Principios de diseño
@@ -247,7 +247,7 @@ La estructura puede cambiar a medida que avance el diseño.
 
 - **Fases 0, 1, 2 y 3 completadas** y validadas en dos equipos físicos: un ASUS TUF Gaming A16 con Pop!_OS como Master y un ThinkPad T410 con Manjaro como Worker, por Ethernet y por Wi-Fi.
 - **Fase 3:** ejecución remota, cancelación, timeout, recuperación tras cortes de red y reinicios del Master, y límites con cgroups v2 (memoria, CPU y procesos), probados en los dos equipos. Quedan algunas comprobaciones menores en equipos reales, listadas en el ROADMAP.
-- **En curso: Fase 3.5** (descubrimiento y emparejamiento sin configuración). Ya implementados: identidad estable del Master, emparejamiento con un código corto (SPAKE2), revocación de Workers, límite de peticiones, y reconexión sin IP usando las direcciones recordadas. Falta el descubrimiento mDNS y validar todo en los dos equipos.
+- **En curso: Fase 3.5** (descubrimiento y emparejamiento sin configuración). Implementado todo lo previsto excepto la negociación de versión del protocolo: identidad estable del Master, emparejamiento con un código corto (SPAKE2), descubrimiento mDNS, reconexión sin IP, revocación y borrado de Workers. Gran parte ya está validada en los dos equipos; falta validar el mDNS y cerrar el criterio con cable directo sin DHCP.
 
 Consulta [ROADMAP.md](ROADMAP.md) para el detalle y las pruebas pendientes.
 
@@ -267,11 +267,14 @@ En otra terminal del Master, genera un código de un solo uso:
 cargo run -p fusion-cli -- master pair          # muestra p. ej. "Pairing code: 482-913" y espera
 ```
 
-En el Worker nuevo, indica la IP del Master y escribe el código cuando lo pida, con o sin guion (o pásalo con `--code 482-913`, útil en scripts):
+En el Worker nuevo, escribe el código cuando lo pida, con o sin guion (o pásalo con `--code 482-913`, útil en scripts):
 
 ```bash
-cargo run -p fusion-cli -- worker join 192.168.1.10
+cargo run -p fusion-cli -- worker join                 # busca el Master en la red (mDNS)
+cargo run -p fusion-cli -- worker join 192.168.1.10    # o indica su IP
 ```
+
+Sin IP, el Worker escucha unos segundos los anuncios mDNS del Master (`_fusion._tcp`) y se conecta a la mejor dirección: Ethernet antes que Wi-Fi e IPv4 antes que IPv6, también direcciones IPv6 de enlace local (`fe80::`), que existen aunque no haya router ni DHCP. Si ve varios Masters, los nombra y pide elegir con `--master <nombre>`. `fusion worker discover` muestra lo que se ve en la red.
 
 No hace falta comparar huellas: el intercambio SPAKE2 demuestra a los dos lados que conocen el mismo código y autentica la CA del Master. El código vale 10 minutos (`--ttl`), para un solo Worker y con 3 intentos; cada intento con un código erróneo gasta uno, y al tercero el código queda invalidado. Generar otro código invalida el anterior. Con `fusion master pair --require-approval`, el Worker además queda pendiente de `fusion master approve`.
 
@@ -284,7 +287,7 @@ cargo run -p fusion-cli -- worker join            # sin IP, código ni huella
 cargo run -p fusion-cli -- worker join 10.10.10.1 # o con una dirección nueva, que se prueba primero
 ```
 
-En cada intento de conexión prueba la IP indicada y después las recordadas, y se queda con la primera que demuestra ser su Master. Si el Master no está accesible (por ejemplo, al reiniciar los dos equipos), un Worker ya emparejado sigue reintentando cada 5 s hasta que vuelve; uno nuevo se detiene en el primer error para avisar de una dirección mal escrita.
+En cada intento de conexión prueba la IP indicada y después las recordadas; si ninguna responde, busca por mDNS el Master con su CA. Se queda con la primera dirección que demuestra, por TLS, ser su Master: un anuncio falso no sirve de nada. Si el Master no está accesible (por ejemplo, al reiniciar los dos equipos), un Worker ya emparejado sigue reintentando cada 5 s hasta que vuelve; uno nuevo se detiene en el primer error para avisar de una dirección mal escrita.
 
 El certificado TLS del Master es válido siempre para el nombre fijo `fusion-master` y para todas sus IPs locales, y los Workers lo verifican por ese nombre con la CA que guardaron. Por eso un cambio de red (por ejemplo de un cable directo `10.10.10.1` al Wi-Fi `192.168.1.13`) no rompe la conexión ni exige reiniciar el Master. `--advertise-host` es opcional y añade un nombre o IP extra al certificado; una dirección mal escrita se rechaza al arrancar. Actualiza el Master antes que los Workers: un Worker nuevo no puede verificar a un Master antiguo.
 
@@ -329,8 +332,13 @@ cargo run -p fusion-cli -- master forget <NODE_ID o nombre>
 | TCP 50052 | Conexión mTLS de los Workers (siempre necesario). |
 | TCP 50054 | Emparejamiento con código. |
 | TCP 50051 y 50053 | Emparejamiento con huella (flujo original). |
+| UDP 5353 | Anuncio y búsqueda mDNS (opcional: sin él, indica la IP del Master). |
 
-Abre esos puertos solo a la red local. Por ejemplo, con ufw en el Master: `sudo ufw allow from 192.168.1.0/24 to any port 50051:50054 proto tcp`. Se pueden cambiar con `--pairing-bind`, `--node-bind`, `--ca-bind` y `--pairing-code-bind` en el Master, y con `--pairing-port`, `--node-port`, `--ca-port` y `--code-port` en el Worker. Cuando llegue el descubrimiento mDNS hará falta además UDP 5353.
+Abre esos puertos solo a la red local. Por ejemplo, con ufw en el Master: `sudo ufw allow from 192.168.1.0/24 to any port 50051:50054 proto tcp`. Se pueden cambiar con `--pairing-bind`, `--node-bind`, `--ca-bind` y `--pairing-code-bind` en el Master, y con `--pairing-port`, `--node-port`, `--ca-port` y `--code-port` en el Worker. Con ufw, mDNS se permite con `sudo ufw allow from 192.168.1.0/24 to any port 5353 proto udp`; con firewalld, `sudo firewall-cmd --add-service=mdns --permanent`. Avahi puede seguir funcionando: comparten el puerto.
+
+El Master se anuncia en todas las interfaces; `--mdns-interface <nombre>` (repetible) lo limita, por ejemplo para no anunciarse en `docker0`, y `--no-mdns` lo desactiva. El Worker también acepta `--no-mdns`. Descubrir un Master no autoriza nada: un Worker nuevo sigue necesitando el código, y uno emparejado solo acepta al Master que demuestra tener su CA.
+
+**Cable directo sin router ni DHCP.** Linux da una dirección `fe80::` a cada interfaz Ethernet activa, y con ella mDNS y Fusion funcionan sin configurar IPs. Si NetworkManager desactiva la conexión por cable al no recibir DHCP, compruébalo con `ip -6 addr` y deja la conexión solo en enlace local: `nmcli connection modify "<conexión>" ipv4.method link-local ipv6.method link-local` (o asigna IPs fijas, por ejemplo `10.10.10.1/24` y `10.10.10.2/24`).
 
 Los certificados de nodo duran un año y la CA diez; la renovación aún no está implementada. Protege y respalda el directorio de datos del Master (`~/.local/share/fusion/` por defecto): contiene la clave privada de la CA y la base de datos.
 

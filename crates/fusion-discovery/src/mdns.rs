@@ -1,0 +1,516 @@
+//! Finding the Master on the local network with mDNS / DNS-SD.
+//!
+//! The Master announces `_fusion._tcp.local.`; Workers browse for it. Being
+//! found grants nothing: a new Worker still needs a pairing code, and a
+//! paired one only accepts a Master that proves, over TLS, that it holds the
+//! CA the Worker saved when pairing. The `ca` TXT value only helps a Worker
+//! pick its own Master when several are visible.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+    net::{IpAddr, SocketAddr, SocketAddrV6},
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result};
+use mdns_sd::{IfKind, ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo};
+
+use crate::{ConnectionType, classify_interface};
+
+/// DNS-SD service type of a Fusion Master.
+pub const SERVICE_TYPE: &str = "_fusion._tcp.local.";
+/// Version of the announcement format (TXT `v`).
+pub const ANNOUNCEMENT_VERSION: &str = "1";
+/// Hex characters of the CA fingerprint published in TXT `ca`.
+pub const CA_PREFIX_LEN: usize = 16;
+/// How long a Worker listens for announcements.
+pub const BROWSE_TIME: Duration = Duration::from_secs(3);
+/// After the wanted Master answers, how long to keep listening for the rest
+/// of its addresses (they arrive in several answers, one per interface).
+const GRACE_AFTER_MATCH: Duration = Duration::from_millis(700);
+
+/// One address where a Master was seen, with what is needed to connect to
+/// it: the interface (and its index, the scope of an IPv6 link-local
+/// address) and the kind of link, used to prefer Ethernet.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MasterAddress {
+    pub ip: IpAddr,
+    pub interface: Option<String>,
+    pub scope_id: u32,
+    pub connection: ConnectionType,
+}
+
+impl MasterAddress {
+    /// The socket address for `port`, with the scope a link-local IPv6
+    /// address needs (`fe80::1%eth0`).
+    pub fn socket_addr(&self, port: u16) -> SocketAddr {
+        match self.ip {
+            IpAddr::V6(ip) if is_link_local_v6(&self.ip) => {
+                SocketAddr::V6(SocketAddrV6::new(ip, port, 0, self.scope_id))
+            }
+            ip => SocketAddr::new(ip, port),
+        }
+    }
+
+    /// Link-local IPv6 addresses only work with their interface, which can
+    /// change across reboots, so they are rediscovered instead of saved.
+    pub fn is_link_local(&self) -> bool {
+        is_link_local_v6(&self.ip)
+    }
+
+    /// Sort key: Ethernet before Wi-Fi before anything else, then IPv4,
+    /// global IPv6 and link-local IPv6; loopback last.
+    fn preference(&self) -> (u8, u8) {
+        let link = match self.connection {
+            ConnectionType::Ethernet => 0,
+            ConnectionType::Wifi => 1,
+            ConnectionType::Loopback => 3,
+            _ => 2,
+        };
+        let family = if self.ip.is_loopback() {
+            3
+        } else if self.ip.is_ipv4() {
+            0
+        } else if self.is_link_local() {
+            2
+        } else {
+            1
+        };
+        (link, family)
+    }
+}
+
+impl From<IpAddr> for MasterAddress {
+    /// An address typed by the user or remembered from an earlier run.
+    fn from(ip: IpAddr) -> Self {
+        Self {
+            ip,
+            interface: None,
+            scope_id: 0,
+            connection: ConnectionType::Other,
+        }
+    }
+}
+
+impl fmt::Display for MasterAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (&self.interface, self.is_link_local()) {
+            (Some(interface), true) => write!(f, "{}%{interface}", self.ip),
+            _ => write!(f, "{}", self.ip),
+        }
+    }
+}
+
+fn is_link_local_v6(ip: &IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80)
+}
+
+/// A Master found on the network.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredMaster {
+    /// Instance name, for example `pop-os-177d`.
+    pub instance: String,
+    /// First [`CA_PREFIX_LEN`] hex characters of its CA fingerprint.
+    pub ca_prefix: String,
+    /// Port of the node (mTLS) service.
+    pub node_port: u16,
+    /// Port of the code pairing service, if announced.
+    pub pairing_port: Option<u16>,
+    /// Port of the TLS pairing service (status of manual approvals).
+    pub approval_port: Option<u16>,
+    /// Where it can be reached, most preferred first.
+    pub addresses: Vec<MasterAddress>,
+}
+
+impl DiscoveredMaster {
+    /// Whether this Master's CA can be the one with `fingerprint` (the full
+    /// SHA-256 in hex). Only a hint: TLS decides.
+    pub fn matches_ca(&self, fingerprint: &str) -> bool {
+        self.ca_prefix.len() == CA_PREFIX_LEN
+            && fingerprint
+                .get(..CA_PREFIX_LEN)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&self.ca_prefix))
+    }
+}
+
+/// What the Master publishes.
+pub struct AnnounceOptions<'a> {
+    pub ca_fingerprint: &'a str,
+    pub node_port: u16,
+    pub pairing_port: u16,
+    pub approval_port: u16,
+    /// Interfaces to announce on; empty means all of them.
+    pub interfaces: &'a [String],
+    /// When the node service listens on one address only, announce just
+    /// that one; `None` announces every address of the host.
+    pub address: Option<IpAddr>,
+}
+
+/// A running announcement; dropping it withdraws it from the network.
+pub struct Announcement {
+    daemon: ServiceDaemon,
+    fullname: String,
+    pub instance: String,
+}
+
+impl Announcement {
+    /// Withdraws the announcement, waiting up to a second for the goodbye
+    /// to be sent. Blocking: from async code, call it in `spawn_blocking`.
+    pub fn withdraw(self) {
+        if let Ok(receiver) = self.daemon.unregister(&self.fullname) {
+            let _ = receiver.recv_timeout(Duration::from_secs(1));
+        }
+        let _ = self.daemon.shutdown();
+    }
+}
+
+/// Starts announcing this Master on the local network.
+pub fn announce(options: &AnnounceOptions<'_>) -> Result<Announcement> {
+    let host = host_label();
+    let ca_prefix: String = options
+        .ca_fingerprint
+        .chars()
+        .take(CA_PREFIX_LEN)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let instance = format!("{host}-{}", &ca_prefix[..4.min(ca_prefix.len())]);
+    let pairing_port = options.pairing_port.to_string();
+    let approval_port = options.approval_port.to_string();
+    let properties = [
+        ("v", ANNOUNCEMENT_VERSION),
+        ("ca", ca_prefix.as_str()),
+        ("pair", pairing_port.as_str()),
+        ("approve", approval_port.as_str()),
+    ];
+    if !options.interfaces.is_empty() {
+        // A mistyped name would silently announce nowhere.
+        let existing: Vec<String> = if_addrs::get_if_addrs()
+            .context("listing network interfaces")?
+            .into_iter()
+            .map(|interface| interface.name)
+            .collect();
+        for interface in options.interfaces {
+            anyhow::ensure!(
+                existing.contains(interface),
+                "there is no network interface named {interface:?} with an address \
+                 (available: {})",
+                {
+                    let mut names = existing.clone();
+                    names.sort();
+                    names.dedup();
+                    names.join(", ")
+                }
+            );
+        }
+    }
+    let daemon = ServiceDaemon::new().context("starting the mDNS service")?;
+    if !options.interfaces.is_empty() {
+        daemon
+            .disable_interface(IfKind::All)
+            .context("limiting mDNS to the chosen interfaces")?;
+        for interface in options.interfaces {
+            daemon
+                .enable_interface(IfKind::Name(interface.clone()))
+                .with_context(|| format!("enabling mDNS on {interface}"))?;
+        }
+    }
+    let address = options.address.map(|ip| ip.to_string()).unwrap_or_default();
+    let info = ServiceInfo::new(
+        SERVICE_TYPE,
+        &instance,
+        &format!("{host}.local."),
+        address.as_str(),
+        options.node_port,
+        &properties[..],
+    )
+    .context("building the mDNS announcement")?;
+    // Without a fixed address, follow the host's addresses as they change.
+    let info = if options.address.is_none() {
+        info.enable_addr_auto()
+    } else {
+        info
+    };
+    let fullname = info.get_fullname().to_owned();
+    daemon
+        .register(info)
+        .context("publishing the mDNS announcement")?;
+    Ok(Announcement {
+        daemon,
+        fullname,
+        instance,
+    })
+}
+
+/// A DNS label from the host name: lowercase letters, digits and dashes.
+fn host_label() -> String {
+    let raw = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+    let label: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let label = label.trim_matches('-');
+    if label.is_empty() {
+        "fusion-master".to_owned()
+    } else {
+        label.chars().take(40).collect()
+    }
+}
+
+/// Listens for Masters for up to `timeout`. With `wanted_ca`, returns as
+/// soon as a Master with that CA fingerprint answers.
+pub fn browse(timeout: Duration, wanted_ca: Option<&str>) -> Result<Vec<DiscoveredMaster>> {
+    let daemon = ServiceDaemon::new().context("starting the mDNS service")?;
+    let receiver = daemon
+        .browse(SERVICE_TYPE)
+        .context("searching for Fusion Masters with mDNS")?;
+    let interface_types = interface_types();
+    let mut deadline = Instant::now() + timeout;
+    let mut found: BTreeMap<String, DiscoveredMaster> = BTreeMap::new();
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        let Ok(event) = receiver.recv_timeout(left) else {
+            break;
+        };
+        let ServiceEvent::ServiceResolved(service) = event else {
+            continue;
+        };
+        let addresses = service.addresses.iter().map(scoped_address).collect();
+        let master = master_from_parts(
+            &service.fullname,
+            service.port,
+            |key| service.get_property_val_str(key).map(str::to_owned),
+            addresses,
+            &interface_types,
+        );
+        let Some(master) = master else { continue };
+        let done = wanted_ca.is_some_and(|ca| master.matches_ca(ca));
+        match found.get_mut(&master.instance) {
+            Some(known) => merge(known, master),
+            None => {
+                found.insert(master.instance.clone(), master);
+            }
+        }
+        if done {
+            // Its other addresses come in further answers: wait a moment.
+            deadline = deadline.min(Instant::now() + GRACE_AFTER_MATCH);
+        }
+    }
+    let _ = daemon.stop_browse(SERVICE_TYPE);
+    let _ = daemon.shutdown();
+    Ok(found.into_values().collect())
+}
+
+fn merge(known: &mut DiscoveredMaster, update: DiscoveredMaster) {
+    for address in update.addresses {
+        if !known.addresses.contains(&address) {
+            known.addresses.push(address);
+        }
+    }
+    known.addresses.sort_by_key(MasterAddress::preference);
+}
+
+/// (address, interface name, interface index) as mDNS reported it.
+type RawAddress = (IpAddr, Option<String>, u32);
+
+fn scoped_address(address: &ScopedIp) -> RawAddress {
+    match address {
+        ScopedIp::V4(v4) => {
+            let interface = v4.interface_ids().first();
+            (
+                IpAddr::V4(*v4.addr()),
+                interface.map(|id| id.name.clone()),
+                interface.map_or(0, |id| id.index),
+            )
+        }
+        ScopedIp::V6(v6) => (
+            IpAddr::V6(*v6.addr()),
+            Some(v6.scope_id().name.clone()).filter(|name| !name.is_empty()),
+            v6.scope_id().index,
+        ),
+        other => (other.to_ip_addr(), None, 0),
+    }
+}
+
+/// Builds a [`DiscoveredMaster`] from an announcement, or `None` if it is
+/// not one this version understands.
+fn master_from_parts(
+    fullname: &str,
+    port: u16,
+    txt: impl Fn(&str) -> Option<String>,
+    addresses: Vec<RawAddress>,
+    interface_types: &HashMap<String, ConnectionType>,
+) -> Option<DiscoveredMaster> {
+    if txt("v").as_deref() != Some(ANNOUNCEMENT_VERSION) || port == 0 {
+        return None;
+    }
+    let ca_prefix = txt("ca")?.to_ascii_lowercase();
+    if ca_prefix.len() != CA_PREFIX_LEN || !ca_prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let instance = mdns_sd::instance_name_unescaped(fullname);
+    let mut addresses: Vec<MasterAddress> = addresses
+        .into_iter()
+        .filter(|(ip, _, scope)| !(is_link_local_v6(ip) && *scope == 0))
+        .map(|(ip, interface, scope_id)| MasterAddress {
+            connection: interface
+                .as_ref()
+                .and_then(|name| interface_types.get(name).copied())
+                .unwrap_or(ConnectionType::Other),
+            ip,
+            interface,
+            scope_id,
+        })
+        .collect();
+    addresses.sort_by_key(MasterAddress::preference);
+    addresses.dedup();
+    Some(DiscoveredMaster {
+        instance,
+        ca_prefix,
+        node_port: port,
+        pairing_port: txt("pair").and_then(|value| value.parse().ok()),
+        approval_port: txt("approve").and_then(|value| value.parse().ok()),
+        addresses,
+    })
+}
+
+fn interface_types() -> HashMap<String, ConnectionType> {
+    let class_net = Path::new("/sys/class/net");
+    std::fs::read_dir(class_net)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .map(|name| {
+                    let kind = classify_interface(&name, class_net);
+                    (name, kind)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CA: &str = "177d172987ec9e6e35545d14d4f62829f71dddf99601d95e16cada01c9141ec5";
+
+    fn types() -> HashMap<String, ConnectionType> {
+        HashMap::from([
+            ("eno1".to_owned(), ConnectionType::Ethernet),
+            ("wlp2s0".to_owned(), ConnectionType::Wifi),
+            ("lo".to_owned(), ConnectionType::Loopback),
+        ])
+    }
+
+    fn txt(values: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |key| {
+            values
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| (*value).to_owned())
+        }
+    }
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().expect("IP")
+    }
+
+    #[test]
+    fn addresses_prefer_ethernet_then_ipv4_then_link_local() {
+        let master = master_from_parts(
+            "pop-os-177d._fusion._tcp.local.",
+            50052,
+            txt(&[
+                ("v", "1"),
+                ("ca", "177d172987ec9e6e"),
+                ("pair", "50054"),
+                ("approve", "50051"),
+            ]),
+            vec![
+                (ip("192.168.1.13"), Some("wlp2s0".to_owned()), 3),
+                (ip("fe80::1"), Some("eno1".to_owned()), 2),
+                (ip("10.10.10.1"), Some("eno1".to_owned()), 2),
+                (ip("2001:db8::1"), Some("eno1".to_owned()), 2),
+                (ip("127.0.0.1"), Some("lo".to_owned()), 1),
+                (ip("fe80::9"), None, 0),
+            ],
+            &types(),
+        )
+        .expect("valid announcement");
+        assert_eq!(master.instance, "pop-os-177d");
+        assert_eq!(master.node_port, 50052);
+        assert_eq!(master.pairing_port, Some(50054));
+        assert_eq!(master.approval_port, Some(50051));
+        let order: Vec<String> = master.addresses.iter().map(ToString::to_string).collect();
+        // fe80::9 without an interface cannot be used and is dropped.
+        assert_eq!(
+            order,
+            [
+                "10.10.10.1",
+                "2001:db8::1",
+                "fe80::1%eno1",
+                "192.168.1.13",
+                "127.0.0.1"
+            ]
+        );
+        let link_local = &master.addresses[2];
+        assert_eq!(
+            link_local.socket_addr(50052).to_string(),
+            "[fe80::1%2]:50052"
+        );
+        assert!(link_local.is_link_local());
+        assert!(master.matches_ca(CA));
+        assert!(master.matches_ca(&CA.to_ascii_uppercase()));
+        assert!(!master.matches_ca("277d172987ec9e6e35"));
+    }
+
+    #[test]
+    fn unknown_or_incomplete_announcements_are_ignored() {
+        let addresses = || vec![(ip("10.0.0.1"), Some("eno1".to_owned()), 2)];
+        let parse = |values: &'static [(&'static str, &'static str)]| {
+            master_from_parts(
+                "x._fusion._tcp.local.",
+                50052,
+                txt(values),
+                addresses(),
+                &types(),
+            )
+        };
+        assert!(parse(&[("v", "2"), ("ca", "177d172987ec9e6e")]).is_none());
+        assert!(parse(&[("ca", "177d172987ec9e6e")]).is_none());
+        assert!(parse(&[("v", "1"), ("ca", "177d")]).is_none());
+        assert!(parse(&[("v", "1"), ("ca", "zzzzzzzzzzzzzzzz")]).is_none());
+        let master = parse(&[("v", "1"), ("ca", "177D172987EC9E6E")]).expect("valid");
+        assert_eq!(master.ca_prefix, "177d172987ec9e6e");
+        assert_eq!(master.pairing_port, None);
+    }
+
+    #[test]
+    fn typed_addresses_connect_without_a_scope() {
+        let address = MasterAddress::from(ip("192.168.1.13"));
+        assert_eq!(address.socket_addr(50052).to_string(), "192.168.1.13:50052");
+        assert_eq!(address.to_string(), "192.168.1.13");
+        assert!(!address.is_link_local());
+    }
+
+    #[test]
+    fn a_mistyped_interface_is_refused_instead_of_announcing_nowhere() {
+        let error = announce(&AnnounceOptions {
+            ca_fingerprint: CA,
+            node_port: 50052,
+            pairing_port: 50054,
+            approval_port: 50051,
+            interfaces: &["no-such-interface0".to_owned()],
+            address: None,
+        })
+        .err()
+        .expect("unknown interface");
+        let message = error.to_string();
+        assert!(message.contains("no-such-interface0"), "{message}");
+        assert!(message.contains("available:"), "{message}");
+    }
+}

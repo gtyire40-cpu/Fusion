@@ -1,3 +1,5 @@
+pub mod mdns;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -51,7 +53,7 @@ pub struct NetworkInterface {
     pub is_up: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConnectionType {
     Ethernet,

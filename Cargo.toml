@@ -41,6 +41,11 @@ sha2 = "0.10"
 spake2 = "0.4"
 hmac = "0.12"
 getrandom = "0.2"
+# Phase 3.5: Master announcement and discovery on the local network.
+mdns-sd = "0.22"
+# Custom TCP connector for tonic (IPv6 link-local addresses need a scope).
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower = { version = "0.4", features = ["util"] }
 tokio = { version = "1.43", features = ["macros", "rt-multi-thread", "signal", "time", "net", "io-util", "process", "sync", "fs"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 time = "0.3"

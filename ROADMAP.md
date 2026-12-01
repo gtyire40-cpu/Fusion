@@ -143,7 +143,7 @@ Adelanto del descubrimiento mDNS de la Fase 6. Empieza cuando la Fase 3 (incluid
 
 **Objetivo:** conectar un equipo nuevo sin escribir IPs ni huellas, y que los Workers ya autorizados se reconecten solos, sin que descubrir un Master conceda ningún permiso.
 
-**Estado (30-11-2026): en curso.** Implementadas y probadas automáticamente las partes que no necesitan multicast; falta el mDNS y validar todo en el ASUS y el T410.
+**Estado (01-12-2026): en curso.** Implementado todo excepto D1 (versión del protocolo). Validado en los equipos el 30-11 lo que no necesita mDNS; falta validar el mDNS y el criterio con cable directo sin DHCP.
 
 **Tareas**
 - [x] Certificado del Master con identidad estable: SAN fija `fusion-master` más las IPs locales (compatibilidad); `--advertise-host` opcional. *Los Workers verifican al Master por `fusion-master`. Validado el 30-11-2026: Master sin `--advertise-host`, huella estable y conexión por Wi-Fi y por cable directo `10.10.10.x`.*
@@ -156,15 +156,15 @@ Adelanto del descubrimiento mDNS de la Fase 6. Empieza cuando la Fase 3 (incluid
   - [ ] Caducidad del código, en equipos reales (`--ttl 1m`). *Automatizado a nivel de servicio; pendiente en los equipos.*
 - [x] El Worker recuerda las últimas direcciones donde encontró a su Master (`last_master_addresses` en `worker-identity.json`, campo opcional compatible con ficheros antiguos) y las prueba en cada intento de reconexión, después de la IP indicada. *Validado el 30-11-2026: `worker join` sin IP ni huella.*
 - [x] Un Worker ya emparejado sigue reintentando si el Master no está accesible al arrancar (reinicio de los dos equipos); uno nuevo se detiene en el primer error. *Validado el 30-11-2026: reconexión automática tras reiniciar el Master.*
-- [ ] `fusion worker join` sin argumentos: pide el código si no hay identidad; si la hay, reconecta usando la CA guardada (sin `--fingerprint`). *Hecho para Workers ya emparejados: `worker join` sin IP usa la CA y las direcciones guardadas. Un Worker nuevo todavía necesita la IP del Master hasta que haya mDNS.*
-- [ ] Anuncio mDNS `_fusion._tcp` del Master en todas las interfaces compatibles (TXT con versión, huella corta de la CA y puerto de emparejamiento); `--no-mdns` y `--mdns-interface`.
-- [ ] Descubrimiento en el Worker con preferencia Ethernet > Wi-Fi e IPv4 > IPv6 global > IPv6 de enlace local; conexión a `fe80::%interfaz` mediante un conector TCP propio. Las direcciones descubiertas se suman en cada intento a las recordadas.
-- [ ] `fusion worker discover` para diagnóstico.
+- [x] `fusion worker join` sin argumentos: pide el código si no hay identidad; si la hay, reconecta usando la CA guardada (sin `--fingerprint`). *Un Worker nuevo busca el Master por mDNS; con varios, pide `--master <nombre>`. Pendiente de validar en los equipos.*
+- [x] Anuncio mDNS `_fusion._tcp` del Master en todas las interfaces compatibles (TXT con versión, huella corta de la CA y puerto de emparejamiento); `--no-mdns` y `--mdns-interface`. *Instancia `<host>-<4 hex de la huella>`; si el anuncio falla, el Master arranca igual y lo avisa. Pendiente de validar en los equipos.*
+- [x] Descubrimiento en el Worker con preferencia Ethernet > Wi-Fi e IPv4 > IPv6 global > IPv6 de enlace local; conexión a `fe80::%interfaz` mediante un conector TCP propio. Las direcciones descubiertas se suman en cada intento a las recordadas. *Un Worker emparejado solo busca la instancia con su CA, y solo cuando no responde ninguna dirección conocida. Las `fe80::` no se guardan (su interfaz puede cambiar): se redescubren. Probado aquí con el Master en la misma máquina; pendiente entre los dos equipos.*
+- [x] `fusion worker discover` para diagnóstico.
 - [ ] **D1** (ver Fiabilidad y operación): versionado del protocolo negociado al conectar.
 - [x] Mantener el flujo antiguo (`worker join <ip> --fingerprint`, puertos 50051/50053) y probar que un nodo emparejado con él reconecta con el binario nuevo. *Automatizado en `phase1_pairing`; validado el 30-11-2026: el T410 (`e33becfe…`), emparejado con versiones anteriores, reconecta con el binario nuevo con huella, sin huella y sin IP, conservando su ID.*
-- [ ] Pruebas: SPAKE2 con código correcto e incorrecto, agotamiento de intentos, caducidad, código de un solo uso, orden de direcciones e integración con `--no-mdns`. *Hechas todas menos `--no-mdns`: unitarias en `fusion-network` y `fusion-master`, y de extremo a extremo en `phase35_code_pairing` y `phase35_revocation`.*
-- [ ] Documentar cortafuegos (UDP 5353, TCP 50052 y 50054) y qué hacer si NetworkManager no asigna `fe80::` con cable directo. *Puertos TCP documentados en el README; faltan UDP 5353 y NetworkManager, que dependen del mDNS.*
-- [ ] Validar en el ASUS y el T410 lo que falta: código escrito en la pregunta, tres códigos erróneos, caducidad, `master forget` y mDNS. *Ya validado el 30-11-2026: identidad estable, cable directo sin DHCP con IPs fijas, emparejamiento con `--code`, revocación, `worker join` sin IP y reconexión tras reiniciar el Master.*
+- [x] Pruebas: SPAKE2 con código correcto e incorrecto, agotamiento de intentos, caducidad, código de un solo uso, orden de direcciones e integración con `--no-mdns`. *Unitarias en `fusion-network`, `fusion-master`, `fusion-discovery` y `fusion-worker`; de extremo a extremo en `phase35_code_pairing`, `phase35_revocation` y `phase35_mdns` (el descubrimiento real va marcado `#[ignore]`: necesita multicast).*
+- [x] Documentar cortafuegos (UDP 5353, TCP 50052 y 50054) y qué hacer si NetworkManager no asigna `fe80::` con cable directo.
+- [ ] Validar en el ASUS y el T410 lo que falta: código escrito en la pregunta, tres códigos erróneos, caducidad, `master forget`, `cargo test -p fusion-cli --test phase35_mdns -- --ignored` en el ASUS, emparejar sin IP desde el T410, reconexión por mDNS y el criterio con cable directo **sin IPs fijas** (solo `fe80::`). *Ya validado el 30-11-2026: identidad estable, cable directo sin DHCP con IPs fijas, emparejamiento con `--code`, revocación, `worker join` sin IP y reconexión tras reiniciar el Master.*
 
 **Entregable:** `fusion master pair` en el Master y `fusion worker join` en el Worker bastan para unir un equipo.
 

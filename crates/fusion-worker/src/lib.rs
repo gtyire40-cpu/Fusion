@@ -12,7 +12,10 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
-use fusion_discovery::{ConnectionType, HardwareProbe, HardwareSnapshot};
+use fusion_discovery::{
+    ConnectionType, HardwareProbe, HardwareSnapshot,
+    mdns::{self, DiscoveredMaster, MasterAddress},
+};
 use fusion_network::{
     MASTER_SERVER_NAME, code_pairing, create_worker_csr, default_data_dir, tonic_ca_certificate,
     tonic_identity, verify_fingerprint, write_private_file,
@@ -84,6 +87,8 @@ const WORKER_IDENTITY_FILE: &str = "worker-identity.json";
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
 
+// Parsed once at startup; the size of the variants does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
 pub enum WorkerCommand {
     /// Pair on first run, then reuse the saved identity and send heartbeats.
@@ -99,6 +104,13 @@ pub enum WorkerCommand {
         /// Pairing code shown by `fusion master pair` (asked for if missing).
         #[arg(long, conflicts_with = "fingerprint")]
         code: Option<String>,
+        /// Master to pair with when several are found on the network
+        /// (instance name as `fusion worker discover` shows it).
+        #[arg(long = "master", value_name = "NAME")]
+        master_name: Option<String>,
+        /// Do not look for the Master on the local network (mDNS).
+        #[arg(long)]
+        no_mdns: bool,
         #[arg(long, default_value_t = PAIRING_PORT)]
         pairing_port: u16,
         #[arg(long, default_value_t = CODE_PAIRING_PORT)]
@@ -122,10 +134,20 @@ pub enum WorkerCommand {
         #[command(flatten)]
         limits: LimitOptions,
     },
+    /// List the Fusion Masters announced on the local network (mDNS).
+    Discover {
+        /// Seconds to listen for announcements.
+        #[arg(long, default_value_t = 3)]
+        seconds: u64,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
 }
 
 struct JoinOptions {
     master_ip: Option<IpAddr>,
+    master_name: Option<String>,
+    mdns: bool,
     expected_fingerprint: Option<String>,
     code: Option<String>,
     pairing_port: u16,
@@ -159,6 +181,8 @@ pub async fn run(command: WorkerCommand) -> Result<()> {
             master_ip,
             fingerprint,
             code,
+            master_name,
+            no_mdns,
             pairing_port,
             code_port,
             node_port,
@@ -183,6 +207,8 @@ pub async fn run(command: WorkerCommand) -> Result<()> {
             let policy = limits::prepare(&limits, &data_dir)?;
             join(JoinOptions {
                 master_ip,
+                master_name,
+                mdns: !no_mdns,
                 expected_fingerprint: fingerprint,
                 code,
                 pairing_port,
@@ -197,6 +223,122 @@ pub async fn run(command: WorkerCommand) -> Result<()> {
             })
             .await
         }
+        WorkerCommand::Discover { seconds, data_dir } => {
+            let data_dir = match data_dir {
+                Some(path) => path,
+                None => default_data_dir()?,
+            };
+            discover(Duration::from_secs(seconds.clamp(1, 30)), &data_dir).await
+        }
+    }
+}
+
+/// `fusion worker discover`: what this machine sees on the network.
+async fn discover(listen: Duration, data_dir: &Path) -> Result<()> {
+    println!(
+        "Listening for Fusion Masters ({}) for {} s...",
+        mdns::SERVICE_TYPE,
+        listen.as_secs()
+    );
+    let masters = browse_masters(listen, None).await?;
+    let saved_ca = load_worker_identity(data_dir)?.map(|identity| identity.ca_fingerprint);
+    if masters.is_empty() {
+        println!("No Master found.");
+        println!(
+            "Check that `fusion master start` is running without --no-mdns, that both \
+             machines share a network link, and that UDP port 5353 is allowed by the firewall."
+        );
+        return Ok(());
+    }
+    for master in &masters {
+        let ours = saved_ca
+            .as_deref()
+            .is_some_and(|fingerprint| master.matches_ca(fingerprint));
+        println!(
+            "{}{}",
+            master.instance,
+            if ours { "  (this Worker's Master)" } else { "" }
+        );
+        println!("  CA fingerprint starts with: {}", master.ca_prefix);
+        println!(
+            "  node port {}, code pairing port {}",
+            master.node_port,
+            master
+                .pairing_port
+                .map_or_else(|| "not announced".to_owned(), |port| port.to_string())
+        );
+        if master.addresses.is_empty() {
+            println!("  no usable address announced");
+        }
+        for address in &master.addresses {
+            println!(
+                "  {address} ({})",
+                address.interface.as_deref().unwrap_or("unknown interface")
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Runs an mDNS search off the async runtime.
+async fn browse_masters(
+    listen: Duration,
+    wanted_ca: Option<String>,
+) -> Result<Vec<DiscoveredMaster>> {
+    tokio::task::spawn_blocking(move || mdns::browse(listen, wanted_ca.as_deref()))
+        .await
+        .context("searching for Masters")?
+}
+
+/// Picks the Master to pair with among those found.
+fn select_master(masters: Vec<DiscoveredMaster>, wanted: Option<&str>) -> Result<DiscoveredMaster> {
+    if masters.is_empty() {
+        bail!(
+            "no Fusion Master found on the local network. Check that `fusion master start` is \
+             running there, that UDP port 5353 is allowed, or pass its IP address: \
+             fusion worker join <IP>"
+        );
+    }
+    let names = |masters: &[DiscoveredMaster]| {
+        masters
+            .iter()
+            .map(|master| master.instance.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let named: Vec<DiscoveredMaster> = match wanted {
+        None => masters,
+        Some(name) => {
+            let found: Vec<_> = masters
+                .iter()
+                .filter(|master| master.instance.eq_ignore_ascii_case(name))
+                .cloned()
+                .collect();
+            if found.is_empty() {
+                bail!(
+                    "no Master named {name:?} was found (found: {}); run `fusion worker \
+                     discover` to see their names",
+                    names(&masters)
+                );
+            }
+            found
+        }
+    };
+    let (mut usable, unusable): (Vec<_>, Vec<_>) = named
+        .into_iter()
+        .partition(|master| !master.addresses.is_empty());
+    match usable.len() {
+        1 => Ok(usable.remove(0)),
+        0 => bail!(
+            "found {} but it announced no address this machine can use; pass its IP address: \
+             fusion worker join <IP>",
+            names(&unusable)
+        ),
+        _ => bail!(
+            "several Fusion Masters were found: {}. Choose one with --master <NAME> or pass \
+             its IP address",
+            names(&usable)
+        ),
     }
 }
 
@@ -208,6 +350,8 @@ struct Resolved {
     certificate_pem: String,
     private_key_pem: String,
     pending_identity_save: Option<WorkerIdentity>,
+    /// Address and node port used to pair, tried first when connecting.
+    pairing_address: Option<(MasterAddress, u16)>,
 }
 
 /// The original flow: download the CA, check it against `--fingerprint`,
@@ -282,9 +426,13 @@ async fn legacy_identity(
         let node_name = options.node_name.clone().unwrap_or_else(default_node_name);
         let node_id = Uuid::new_v4().to_string();
         let (csr_pem, private_key_pem) = create_worker_csr(&node_id, &node_name)?;
-        let pairing_channel = tls_channel(master_ip, options.pairing_port, &ca_pem, None)
-            .await
-            .context("connecting to the Master pairing service")?;
+        let pairing_channel = tls_channel(
+            SocketAddr::new(master_ip, options.pairing_port),
+            &ca_pem,
+            None,
+        )
+        .await
+        .context("connecting to the Master pairing service")?;
         let mut pairing_client = PairingServiceClient::new(pairing_channel);
         // The Master accepts about one pairing request per second; if another
         // machine got there first, wait and try again a few times.
@@ -339,6 +487,7 @@ async fn legacy_identity(
         certificate_pem,
         private_key_pem,
         pending_identity_save,
+        pairing_address: None,
     })
 }
 
@@ -383,6 +532,7 @@ async fn saved_or_code_identity(options: &JoinOptions) -> Result<Resolved> {
             certificate_pem,
             private_key_pem,
             pending_identity_save: None,
+            pairing_address: None,
         });
     }
     code_pairing_identity(options).await
@@ -391,10 +541,38 @@ async fn saved_or_code_identity(options: &JoinOptions) -> Result<Resolved> {
 /// Pairs a new Worker with a code from `fusion master pair`. The CA comes
 /// authenticated by the SPAKE2 exchange, so no fingerprint is needed.
 async fn code_pairing_identity(options: &JoinOptions) -> Result<Resolved> {
-    let master_ip = options.master_ip.context(
-        "this Worker is not paired yet: pass the Master IP address the first time \
-         (fusion worker join <IP>) and type the code from `fusion master pair`",
-    )?;
+    // Where to pair: the address given, or the Master found with mDNS.
+    let (targets, ports) = match options.master_ip {
+        Some(ip) => (
+            vec![MasterAddress::from(ip)],
+            AnnouncedPorts {
+                code: options.code_port,
+                node: options.node_port,
+                approval: options.pairing_port,
+            },
+        ),
+        None if !options.mdns => bail!(
+            "this Worker is not paired yet: pass the Master IP address \
+             (fusion worker join <IP>) or allow mDNS discovery (remove --no-mdns)"
+        ),
+        None => {
+            println!("Looking for Fusion Masters on the local network (mDNS)...");
+            let masters = browse_masters(mdns::BROWSE_TIME, None).await?;
+            let master = select_master(masters, options.master_name.as_deref())?;
+            println!(
+                "Found Master {} (CA fingerprint starts with {}).",
+                master.instance, master.ca_prefix
+            );
+            // Ports as the Master announced them; the options are fallbacks.
+            let ports = AnnouncedPorts {
+                code: master.pairing_port.unwrap_or(options.code_port),
+                node: master.node_port,
+                approval: master.approval_port.unwrap_or(options.pairing_port),
+            };
+            (master.addresses, ports)
+        }
+    };
+    let code_port = ports.code;
     let code = match &options.code {
         Some(code) => code.clone(),
         None => prompt_for_code().await?,
@@ -403,18 +581,28 @@ async fn code_pairing_identity(options: &JoinOptions) -> Result<Resolved> {
     let node_name = options.node_name.clone().unwrap_or_else(default_node_name);
     let node_id = Uuid::new_v4().to_string();
 
-    let address = SocketAddr::new(master_ip, options.code_port);
-    let channel = Endpoint::from_shared(format!("http://{address}"))?
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(10))
-        .connect()
-        .await
-        .with_context(|| {
-            format!(
-                "connecting to the Master's code pairing service at {address}; \
-                 is `fusion master start` running there?"
-            )
-        })?;
+    let mut failures = Vec::new();
+    let mut connected = None;
+    for target in &targets {
+        let address = target.socket_addr(code_port);
+        let endpoint = Endpoint::from_shared(format!("http://{MASTER_SERVER_NAME}:{code_port}"))?
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10));
+        match connect_to(endpoint, address).await {
+            Ok(channel) => {
+                connected = Some((target.clone(), channel));
+                break;
+            }
+            Err(error) => failures.push(format!("{target}: {error}")),
+        }
+    }
+    let Some((pairing_address, channel)) = connected else {
+        bail!(
+            "could not reach the Master's code pairing service (port {code_port}); is \
+             `fusion master start` running and the port allowed?\n  {}",
+            failures.join("\n  ")
+        );
+    };
     let mut client = CodePairingServiceClient::new(channel);
     let handshake = code_pairing::WorkerHandshake::start(&code)?;
     let challenge = client
@@ -452,7 +640,7 @@ async fn code_pairing_identity(options: &JoinOptions) -> Result<Resolved> {
         result.certificate_pem
     } else if result.state == PairingState::Pending as i32 {
         println!("Approve it on the Master with: fusion master approve {node_id}");
-        let channel = tls_channel(master_ip, options.pairing_port, &ca_pem, None)
+        let channel = tls_channel(pairing_address.socket_addr(ports.approval), &ca_pem, None)
             .await
             .context("connecting to the Master pairing service")?;
         let mut pairing_client = PairingServiceClient::new(channel);
@@ -475,7 +663,15 @@ async fn code_pairing_identity(options: &JoinOptions) -> Result<Resolved> {
         certificate_pem,
         private_key_pem,
         pending_identity_save: None,
+        pairing_address: Some((pairing_address, ports.node)),
     })
+}
+
+/// Ports of the Master's services, from its announcement or the options.
+struct AnnouncedPorts {
+    code: u16,
+    node: u16,
+    approval: u16,
 }
 
 async fn prompt_for_code() -> Result<String> {
@@ -589,6 +785,7 @@ async fn join(options: JoinOptions) -> Result<()> {
         certificate_pem,
         private_key_pem,
         pending_identity_save,
+        pairing_address,
     } = match options.expected_fingerprint.as_deref() {
         Some(fingerprint) => legacy_identity(&options, recover_node_id, fingerprint).await?,
         None => {
@@ -604,9 +801,22 @@ async fn join(options: JoinOptions) -> Result<()> {
         "Allowed job types: {}",
         registry.names().collect::<Vec<_>>().join(", ")
     );
+    let first_addresses: Vec<(MasterAddress, u16)> = options
+        .master_ip
+        .map(|ip| (MasterAddress::from(ip), options.node_port))
+        .into_iter()
+        .chain(pairing_address)
+        .collect();
+    // Fails now, instead of retrying forever, if there is nowhere to look.
+    master_candidates(
+        &first_addresses,
+        &options.data_dir,
+        options.mdns,
+        options.node_port,
+    )?;
     let mut session = Session {
-        master_candidates: master_candidates(options.master_ip, &options.data_dir)?,
-        master_ip: None,
+        first_addresses,
+        mdns: options.mdns,
         node_port: options.node_port,
         ca_pem,
         certificate_pem,
@@ -654,10 +864,11 @@ async fn join(options: JoinOptions) -> Result<()> {
 }
 
 struct Session {
-    /// Addresses tried in order on every connection attempt.
-    master_candidates: Vec<IpAddr>,
-    /// Address of the current (or last) connection.
-    master_ip: Option<IpAddr>,
+    /// Addresses tried first on every attempt: the one given on the command
+    /// line and the one used to pair. Remembered ones follow, then mDNS.
+    first_addresses: Vec<(MasterAddress, u16)>,
+    /// Look for the Master with mDNS when no known address answers.
+    mdns: bool,
     node_port: u16,
     ca_pem: String,
     certificate_pem: String,
@@ -675,8 +886,7 @@ impl Session {
     /// Runs one connection to the Master. Returns `Ok` only on Ctrl+C; any
     /// connection error stops every running job before returning.
     async fn run(&mut self, connected_once: &mut bool) -> Result<()> {
-        let (master_ip, node_channel) = self.connect().await?;
-        self.master_ip = Some(master_ip);
+        let (master, master_addr, node_channel) = self.connect().await?;
         let mut node_client = NodeServiceClient::new(node_channel.clone());
         node_client
             .register(NodeRegister {
@@ -689,12 +899,15 @@ impl Session {
         if let Some(identity) = self.pending_identity_save.take() {
             save_worker_identity(&self.data_dir, &identity)?;
         }
-        if let Err(error) = remember_master_address(&self.data_dir, &self.node_id, master_ip) {
-            eprintln!("Could not remember the Master address: {error:#}");
+        // Link-local IPv6 needs its interface, which can change: those are
+        // found again with mDNS instead of being saved.
+        if !master.is_link_local() {
+            if let Err(error) = remember_master_address(&self.data_dir, &self.node_id, master.ip) {
+                eprintln!("Could not remember the Master address: {error:#}");
+            }
         }
         *connected_once = true;
 
-        let master_addr = SocketAddr::new(master_ip, self.node_port);
         let initial_snapshot = self
             .probe
             .collect(Some(master_addr), None)
@@ -708,7 +921,7 @@ impl Session {
         // Printed once the Master has stored the capabilities, so the line
         // means "ready". Keep its text: scripts and tests wait for it.
         println!("Worker registered and connected. Sending heartbeat every 5 seconds.");
-        println!("Master address: {master_ip}");
+        println!("Master address: {master}");
 
         let (event_tx, event_rx) = mpsc::channel(256);
         let mut commands = JobServiceClient::new(node_channel)
@@ -738,28 +951,58 @@ impl Session {
         result
     }
 
-    /// Tries every candidate address in order and returns the first that
-    /// completes the mTLS handshake with the saved CA. A host that answers
-    /// but cannot prove it is our Master is skipped like an unreachable one.
-    async fn connect(&self) -> Result<(IpAddr, Channel)> {
+    /// Tries the known addresses in order, then (with mDNS) the addresses
+    /// where this Worker's own Master is announced, and returns the first
+    /// that completes the mTLS handshake with the saved CA. A host that
+    /// answers but cannot prove it is our Master is skipped like an
+    /// unreachable one, so a fake announcement gets nowhere.
+    async fn connect(&self) -> Result<(MasterAddress, SocketAddr, Channel)> {
         let mut failures = Vec::new();
-        for &ip in &self.master_candidates {
-            match tls_channel(
-                ip,
-                self.node_port,
-                &self.ca_pem,
-                Some((&self.certificate_pem, &self.private_key_pem)),
-            )
-            .await
-            {
-                Ok(channel) => return Ok((ip, channel)),
-                Err(error) => failures.push(format!("{ip}: {error:#}")),
+        let mut tried = Vec::new();
+        let identity = Some((self.certificate_pem.as_str(), self.private_key_pem.as_str()));
+        let known = master_candidates(
+            &self.first_addresses,
+            &self.data_dir,
+            self.mdns,
+            self.node_port,
+        )?;
+        for (address, port) in known {
+            let socket = address.socket_addr(port);
+            tried.push(socket);
+            match tls_channel(socket, &self.ca_pem, identity).await {
+                Ok(channel) => return Ok((address, socket, channel)),
+                Err(error) => failures.push(format!("{address}: {error:#}")),
             }
         }
-        bail!(
-            "could not reach the Master at any known address:\n  {}",
-            failures.join("\n  ")
-        )
+        if self.mdns {
+            let fingerprint = fusion_network::ca_fingerprint(&self.ca_pem)?;
+            match browse_masters(mdns::BROWSE_TIME, Some(fingerprint.clone())).await {
+                Ok(masters) => {
+                    let ours: Vec<_> = masters
+                        .into_iter()
+                        .filter(|master| master.matches_ca(&fingerprint))
+                        .collect();
+                    if ours.is_empty() {
+                        failures.push("mDNS: this Worker's Master is not announced".to_owned());
+                    }
+                    for master in ours {
+                        for address in master.addresses {
+                            let socket = address.socket_addr(master.node_port);
+                            if tried.contains(&socket) {
+                                continue;
+                            }
+                            tried.push(socket);
+                            match tls_channel(socket, &self.ca_pem, identity).await {
+                                Ok(channel) => return Ok((address, socket, channel)),
+                                Err(error) => failures.push(format!("{address}: {error:#}")),
+                            }
+                        }
+                    }
+                }
+                Err(error) => failures.push(format!("mDNS: {error:#}")),
+            }
+        }
+        bail!("could not reach the Master:\n  {}", failures.join("\n  "))
     }
 
     async fn serve(
@@ -940,22 +1183,37 @@ fn save_worker_identity(data_dir: &Path, identity: &WorkerIdentity) -> Result<()
     fs::rename(&temporary, &path).context("saving Worker identity")
 }
 
-/// Addresses to try, in order: the one given on the command line, then
-/// those where this Worker last reached its Master.
-fn master_candidates(explicit: Option<IpAddr>, data_dir: &Path) -> Result<Vec<IpAddr>> {
+/// Known addresses and node ports to try, in order, without repeats:
+/// `first` (given on the command line or used to pair, with their port),
+/// then those where this Worker last reached its Master, with `node_port`.
+/// Without mDNS, at least one is needed.
+fn master_candidates(
+    first: &[(MasterAddress, u16)],
+    data_dir: &Path,
+    mdns: bool,
+    node_port: u16,
+) -> Result<Vec<(MasterAddress, u16)>> {
     let remembered = load_worker_identity(data_dir)?
         .map(|identity| identity.last_master_addresses)
         .unwrap_or_default();
-    let mut candidates: Vec<IpAddr> = explicit.into_iter().collect();
-    for ip in remembered {
-        if !candidates.contains(&ip) {
-            candidates.push(ip);
+    let mut candidates: Vec<(MasterAddress, u16)> = Vec::new();
+    let all = first.iter().cloned().chain(
+        remembered
+            .into_iter()
+            .map(|ip| (MasterAddress::from(ip), node_port)),
+    );
+    for (address, port) in all {
+        if !candidates
+            .iter()
+            .any(|(known, known_port)| known.ip == address.ip && *known_port == port)
+        {
+            candidates.push((address, port));
         }
     }
-    if candidates.is_empty() {
+    if candidates.is_empty() && !mdns {
         bail!(
             "this Worker does not know where its Master is yet: run it once with the Master \
-             IP address (fusion worker join <IP>); it remembers it for the next time"
+             IP address (fusion worker join <IP>), or allow mDNS discovery (remove --no-mdns)"
         );
     }
     Ok(candidates)
@@ -1021,13 +1279,31 @@ fn snapshot_to_proto(node_id: &str, snapshot: HardwareSnapshot) -> ProtoNodeCapa
     }
 }
 
+/// Connects to exactly `address`, scope included: a URI cannot carry the
+/// interface of an IPv6 link-local address (`fe80::1%eth0`), so tonic is
+/// given its own TCP connector. TLS, for https endpoints, is added on top.
+async fn connect_to(
+    endpoint: Endpoint,
+    address: SocketAddr,
+) -> Result<Channel, tonic::transport::Error> {
+    endpoint
+        .connect_with_connector(tower::service_fn(
+            move |_: tonic::transport::Uri| async move {
+                let stream = TcpStream::connect(address).await?;
+                // As tonic's own connector does: small gRPC frames
+                // (heartbeats, job events) must not wait for Nagle.
+                stream.set_nodelay(true)?;
+                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
+            },
+        ))
+        .await
+}
+
 async fn tls_channel(
-    master_ip: IpAddr,
-    port: u16,
+    address: SocketAddr,
     ca_pem: &str,
     identity: Option<(&str, &str)>,
 ) -> Result<Channel> {
-    let authority = SocketAddr::new(master_ip, port);
     // The Master is verified by its stable name, whatever address it has
     // now; only a certificate signed by the saved Fusion CA is accepted.
     let mut tls = ClientTlsConfig::new()
@@ -1036,27 +1312,26 @@ async fn tls_channel(
     if let Some((certificate_pem, key_pem)) = identity {
         tls = tls.identity(tonic_identity(certificate_pem, key_pem));
     }
-    Endpoint::from_shared(format!("https://{authority}"))?
-        .tls_config(tls)?
-        .connect_timeout(Duration::from_secs(10))
-        // Detect a cut network on the long-lived job stream.
-        .http2_keep_alive_interval(Duration::from_secs(5))
-        .keep_alive_timeout(Duration::from_secs(10))
-        .keep_alive_while_idle(true)
-        .connect()
-        .await
-        .map_err(|error| {
-            let error = anyhow::Error::new(error);
-            let detail = format!("{error:#} {error:?}");
-            if detail.contains("NotValidForName") || detail.contains("not valid for name") {
-                error.context(format!(
-                    "the Master's certificate is not valid for \"{MASTER_SERVER_NAME}\"; \
-                     the Master is probably running an older Fusion version: update it"
-                ))
-            } else {
-                error
-            }
-        })
+    let endpoint =
+        Endpoint::from_shared(format!("https://{MASTER_SERVER_NAME}:{}", address.port()))?
+            .tls_config(tls)?
+            .connect_timeout(Duration::from_secs(10))
+            // Detect a cut network on the long-lived job stream.
+            .http2_keep_alive_interval(Duration::from_secs(5))
+            .keep_alive_timeout(Duration::from_secs(10))
+            .keep_alive_while_idle(true);
+    connect_to(endpoint, address).await.map_err(|error| {
+        let error = anyhow::Error::new(error);
+        let detail = format!("{error:#} {error:?}");
+        if detail.contains("NotValidForName") || detail.contains("not valid for name") {
+            error.context(format!(
+                "the Master's certificate is not valid for \"{MASTER_SERVER_NAME}\"; \
+                 the Master is probably running an older Fusion version: update it"
+            ))
+        } else {
+            error
+        }
+    })
 }
 
 async fn download_ca(master_ip: IpAddr, ca_port: u16) -> Result<String> {
@@ -1100,9 +1375,21 @@ fn default_node_name() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        WorkerIdentity, load_worker_identity, master_candidates, remember_master_address,
-        save_worker_identity, select_recovery_candidate,
+        DiscoveredMaster, MasterAddress, WorkerIdentity, load_worker_identity, master_candidates,
+        remember_master_address, save_worker_identity, select_master, select_recovery_candidate,
     };
+
+    fn candidates(first: Option<&str>, dir: &std::path::Path) -> Vec<IpAddr> {
+        let first: Vec<(MasterAddress, u16)> = first
+            .map(|text| (MasterAddress::from(ip(text)), 50052))
+            .into_iter()
+            .collect();
+        master_candidates(&first, dir, false, 50052)
+            .expect("candidates")
+            .into_iter()
+            .map(|(address, _)| address.ip)
+            .collect()
+    }
     use std::net::IpAddr;
 
     const NODE: &str = "1a9e3fd7-39cf-4fc6-93c0-862326fa1a6c";
@@ -1124,10 +1411,16 @@ mod tests {
             .expect("identity");
         assert!(identity.last_master_addresses.is_empty());
         // Without a remembered address, the IP is required.
-        let error = master_candidates(None, dir.path()).expect_err("no address");
+        let error = master_candidates(&[], dir.path(), false, 50052).expect_err("no address");
         assert!(
             error.to_string().contains("fusion worker join <IP>"),
             "{error}"
+        );
+        // With mDNS there is still somewhere to look.
+        assert!(
+            master_candidates(&[], dir.path(), true, 50052)
+                .expect("mDNS")
+                .is_empty()
         );
     }
 
@@ -1148,27 +1441,24 @@ mod tests {
             remember_master_address(dir.path(), NODE, ip(address)).expect("remember");
         }
         assert_eq!(
-            master_candidates(None, dir.path()).expect("candidates"),
+            candidates(None, dir.path()),
             [ip("10.10.10.1"), ip("192.168.1.13")]
         );
         // An address on the command line is tried first, without duplicates.
         assert_eq!(
-            master_candidates(Some(ip("192.168.1.13")), dir.path()).expect("candidates"),
+            candidates(Some("192.168.1.13"), dir.path()),
             [ip("192.168.1.13"), ip("10.10.10.1")]
         );
         for index in 0..10 {
             remember_master_address(dir.path(), NODE, ip(&format!("10.0.0.{index}")))
                 .expect("remember");
         }
-        let candidates = master_candidates(None, dir.path()).expect("candidates");
-        assert_eq!(candidates.len(), super::REMEMBERED_MASTER_ADDRESSES);
-        assert_eq!(candidates[0], ip("10.0.0.9"));
+        let remembered = candidates(None, dir.path());
+        assert_eq!(remembered.len(), super::REMEMBERED_MASTER_ADDRESSES);
+        assert_eq!(remembered[0], ip("10.0.0.9"));
         // Another Worker's identity is never modified.
         remember_master_address(dir.path(), "other", ip("10.9.9.9")).expect("remember");
-        assert_eq!(
-            master_candidates(None, dir.path()).expect("candidates")[0],
-            ip("10.0.0.9")
-        );
+        assert_eq!(candidates(None, dir.path())[0], ip("10.0.0.9"));
         assert!(!dir.path().join("worker-identity.json.tmp").exists());
     }
 
@@ -1204,5 +1494,86 @@ mod tests {
             selected.as_deref(),
             Some("e33becfe-ee3f-4b7d-918c-8a5a5139f92c")
         );
+    }
+
+    fn found(instance: &str, addresses: &[&str]) -> DiscoveredMaster {
+        DiscoveredMaster {
+            instance: instance.to_owned(),
+            ca_prefix: "177d172987ec9e6e".to_owned(),
+            node_port: 50052,
+            pairing_port: Some(50054),
+            approval_port: Some(50051),
+            addresses: addresses
+                .iter()
+                .map(|text| MasterAddress::from(ip(text)))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_single_master_is_chosen_and_several_need_a_name() {
+        let one = select_master(vec![found("asus-177d", &["10.10.10.1"])], None).expect("one");
+        assert_eq!(one.instance, "asus-177d");
+
+        let error = select_master(Vec::new(), None).expect_err("none");
+        assert!(
+            error.to_string().contains("no Fusion Master found"),
+            "{error}"
+        );
+
+        let two = || {
+            vec![
+                found("asus-177d", &["10.10.10.1"]),
+                found("lab-9a3c", &["192.168.1.50"]),
+            ]
+        };
+        let error = select_master(two(), None).expect_err("several");
+        let message = error.to_string();
+        assert!(
+            message.contains("asus-177d") && message.contains("lab-9a3c"),
+            "{message}"
+        );
+        assert!(message.contains("--master"), "{message}");
+        assert_eq!(
+            select_master(two(), Some("LAB-9A3C"))
+                .expect("by name")
+                .instance,
+            "lab-9a3c"
+        );
+        let error = select_master(two(), Some("other")).expect_err("unknown name");
+        assert!(error.to_string().contains("worker discover"), "{error}");
+        // An announcement without a usable address cannot be paired with.
+        assert!(select_master(vec![found("empty-0000", &[])], None).is_err());
+    }
+
+    #[test]
+    fn the_same_address_and_port_is_tried_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let typed = (MasterAddress::from(ip("10.0.0.5")), 50052);
+        // Typed on the command line and used to pair: one attempt.
+        let first = [
+            typed.clone(),
+            typed.clone(),
+            (MasterAddress::from(ip("10.0.0.5")), 6000),
+        ];
+        let known = master_candidates(&first, dir.path(), false, 50052).expect("candidates");
+        let ports: Vec<u16> = known.iter().map(|(_, port)| *port).collect();
+        assert_eq!(ports, [50052, 6000]);
+    }
+
+    #[test]
+    fn masters_without_usable_addresses_are_explained() {
+        let error = select_master(vec![found("asus-177d", &[])], None).expect_err("unusable");
+        let message = error.to_string();
+        assert!(
+            message.contains("asus-177d") && message.contains("no address"),
+            "{message}"
+        );
+        let error =
+            select_master(vec![found("asus-177d", &[])], Some("asus-177d")).expect_err("unusable");
+        assert!(error.to_string().contains("no address"), "{error}");
+        let error = select_master(vec![found("asus-177d", &["10.0.0.1"])], Some("other"))
+            .expect_err("unknown");
+        assert!(error.to_string().contains("found: asus-177d"), "{error}");
     }
 }

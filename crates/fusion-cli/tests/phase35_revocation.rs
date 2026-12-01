@@ -90,6 +90,7 @@ fn rejoin_stderr(worker_dir: &std::path::Path, fingerprint: &str, ports: [u16; 4
             .args([
                 "worker",
                 "join",
+                "--no-mdns",
                 "127.0.0.1",
                 "--fingerprint",
                 &fingerprint,

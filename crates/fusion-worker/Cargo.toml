@@ -23,6 +23,8 @@ tonic.workspace = true
 uuid.workspace = true
 nix.workspace = true
 tokio-stream.workspace = true
+hyper-util.workspace = true
+tower.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

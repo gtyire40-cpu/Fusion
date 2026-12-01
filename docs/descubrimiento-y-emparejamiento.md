@@ -1,6 +1,6 @@
 # Descubrimiento y emparejamiento sin configuración
 
-Estado: **en curso** (Fase 3.5, adelanto de la Fase 6). Implementado: identidad estable del Master (sección 3.1), emparejamiento por código con SPAKE2 (3.3, de momento con la IP del Master), direcciones recordadas y reintentos del Worker (3.4, sin mDNS), revocación básica (3.5) y límite de peticiones en el emparejamiento antiguo. Pendiente: mDNS (3.2), `worker join` sin IP para Workers nuevos y `worker discover`. Diferencia con el diseño: el intercambio SPAKE2 son dos llamadas gRPC (`StartCodePairing` y `FinishCodePairing`) y el Master guarda la sesión en memoria durante 10 s como máximo.
+Estado: **en curso** (Fase 3.5, adelanto de la Fase 6). Implementado: todas las secciones (3.1 identidad estable, 3.2 mDNS, 3.3 código con SPAKE2, 3.4 reconexión, 3.5 revocación y además `master forget`). Pendiente: D1 (versión del protocolo) y la validación de mDNS en los equipos. Diferencias con el diseño: el intercambio SPAKE2 son dos llamadas gRPC (`StartCodePairing` y `FinishCodePairing`) y el Master guarda la sesión en memoria durante 10 s como máximo; un Worker emparejado solo busca por mDNS cuando no responde ninguna dirección conocida (las recordadas se prueban antes, porque es más rápido).
 
 ## 1. Situación actual
 
@@ -62,7 +62,7 @@ Requisitos:
 - Anuncia `_fusion._tcp.local.` en todas las interfaces activas excepto loopback.
 - Nombre de instancia: `<hostname>-<4 primeros hex de la huella de la CA>`.
 - SRV: puerto de nodos (50052).
-- TXT: `v=1`, `ca=<16 primeros hex de la huella de la CA>`, `pair=<puerto de emparejamiento por código>`.
+- TXT: `v=1`, `ca=<16 primeros hex de la huella de la CA>`, `pair=<puerto de emparejamiento por código>` y `approve=<puerto TLS de emparejamiento>` (para esperar la aprobación con `--require-approval`). Se anuncian los puertos realmente abiertos y, si el servicio de nodos escucha en una sola IP, solo esa dirección.
 - Opciones: `--no-mdns`, y `--mdns-interface <nombre>` (repetible) para limitarlo, por ejemplo para excluir `docker0`.
 
 **Worker:**

@@ -121,6 +121,7 @@ pub fn start_master(
                 // local addresses must be enough for Workers.
                 "master",
                 "start",
+                "--no-mdns",
                 "--pairing-bind",
                 &format!("127.0.0.1:{}", ports[0]),
                 "--node-bind",
@@ -167,6 +168,7 @@ pub fn start_worker(
             .args([
                 "worker",
                 "join",
+                "--no-mdns",
                 "127.0.0.1",
                 "--fingerprint",
                 fingerprint,

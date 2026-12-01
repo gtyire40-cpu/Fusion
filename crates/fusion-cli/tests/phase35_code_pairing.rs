@@ -39,6 +39,7 @@ fn worker_args<'a>(ports: &'a [String; 4], worker_dir: &'a Path) -> Vec<&'a str>
     vec![
         "worker",
         "join",
+        "--no-mdns",
         "127.0.0.1",
         "--pairing-port",
         &ports[0],

@@ -139,18 +139,23 @@ impl DiscoveredMaster {
 pub struct AnnounceOptions<'a> {
     pub ca_fingerprint: &'a str,
     pub node_port: u16,
-    pub pairing_port: u16,
-    pub approval_port: u16,
-    /// Interfaces to announce on; empty means all of them.
+    /// Code pairing port; `None` when that service is not reachable at the
+    /// announced addresses (bound to another address).
+    pub pairing_port: Option<u16>,
+    /// TLS pairing port (approval status); `None` as above.
+    pub approval_port: Option<u16>,
+    /// Interfaces to announce on; empty means all but loopback.
     pub interfaces: &'a [String],
-    /// When the node service listens on one address only, announce just
-    /// that one; `None` announces every address of the host.
-    pub address: Option<IpAddr>,
+    /// Where the node service listens: one address is announced alone; an
+    /// unspecified IPv4 address (`0.0.0.0`, no IPv6) announces only IPv4;
+    /// `[::]` (both families) announces every address.
+    pub listen: IpAddr,
 }
 
-/// A running announcement; dropping it withdraws it from the network.
+/// A running announcement. [`Announcement::withdraw`] removes it from the
+/// network; dropping it stops the mDNS thread without waiting.
 pub struct Announcement {
-    daemon: ServiceDaemon,
+    daemon: Option<ServiceDaemon>,
     fullname: String,
     pub instance: String,
 }
@@ -158,11 +163,22 @@ pub struct Announcement {
 impl Announcement {
     /// Withdraws the announcement, waiting up to a second for the goodbye
     /// to be sent. Blocking: from async code, call it in `spawn_blocking`.
-    pub fn withdraw(self) {
-        if let Ok(receiver) = self.daemon.unregister(&self.fullname) {
-            let _ = receiver.recv_timeout(Duration::from_secs(1));
+    pub fn withdraw(mut self) {
+        if let Some(daemon) = self.daemon.take() {
+            if let Ok(receiver) = daemon.unregister(&self.fullname) {
+                let _ = receiver.recv_timeout(Duration::from_secs(1));
+            }
+            let _ = daemon.shutdown();
         }
-        let _ = self.daemon.shutdown();
+    }
+}
+
+impl Drop for Announcement {
+    fn drop(&mut self) {
+        if let Some(daemon) = self.daemon.take() {
+            let _ = daemon.unregister(&self.fullname);
+            let _ = daemon.shutdown();
+        }
     }
 }
 
@@ -176,14 +192,6 @@ pub fn announce(options: &AnnounceOptions<'_>) -> Result<Announcement> {
         .collect::<String>()
         .to_ascii_lowercase();
     let instance = format!("{host}-{}", &ca_prefix[..4.min(ca_prefix.len())]);
-    let pairing_port = options.pairing_port.to_string();
-    let approval_port = options.approval_port.to_string();
-    let properties = [
-        ("v", ANNOUNCEMENT_VERSION),
-        ("ca", ca_prefix.as_str()),
-        ("pair", pairing_port.as_str()),
-        ("approve", approval_port.as_str()),
-    ];
     if !options.interfaces.is_empty() {
         // A mistyped name would silently announce nowhere.
         let existing: Vec<String> = if_addrs::get_if_addrs()
@@ -206,7 +214,32 @@ pub fn announce(options: &AnnounceOptions<'_>) -> Result<Announcement> {
         }
     }
     let daemon = ServiceDaemon::new().context("starting the mDNS service")?;
-    if !options.interfaces.is_empty() {
+    match register(&daemon, options, &instance, &ca_prefix) {
+        Ok(fullname) => Ok(Announcement {
+            daemon: Some(daemon),
+            fullname,
+            instance,
+        }),
+        Err(error) => {
+            // Do not leave the mDNS thread and its sockets behind.
+            let _ = daemon.shutdown();
+            Err(error)
+        }
+    }
+}
+
+fn register(
+    daemon: &ServiceDaemon,
+    options: &AnnounceOptions<'_>,
+    instance: &str,
+    ca_prefix: &str,
+) -> Result<String> {
+    if options.interfaces.is_empty() {
+        // Loopback addresses mean nothing to other machines.
+        daemon
+            .disable_interface(vec![IfKind::LoopbackV4, IfKind::LoopbackV6])
+            .context("excluding loopback from mDNS")?;
+    } else {
         daemon
             .disable_interface(IfKind::All)
             .context("limiting mDNS to the chosen interfaces")?;
@@ -216,18 +249,38 @@ pub fn announce(options: &AnnounceOptions<'_>) -> Result<Announcement> {
                 .with_context(|| format!("enabling mDNS on {interface}"))?;
         }
     }
-    let address = options.address.map(|ip| ip.to_string()).unwrap_or_default();
+    let ipv4_only = options.listen == IpAddr::from([0, 0, 0, 0]);
+    if ipv4_only {
+        // Nothing listens on IPv6: announcing those addresses would only
+        // send Workers to closed ports.
+        daemon
+            .disable_interface(IfKind::IPv6)
+            .context("excluding IPv6 from mDNS")?;
+    }
+    let pairing_port = options.pairing_port.map(|port| port.to_string());
+    let approval_port = options.approval_port.map(|port| port.to_string());
+    let mut properties = vec![("v", ANNOUNCEMENT_VERSION), ("ca", ca_prefix)];
+    if let Some(port) = &pairing_port {
+        properties.push(("pair", port.as_str()));
+    }
+    if let Some(port) = &approval_port {
+        properties.push(("approve", port.as_str()));
+    }
+    let fixed_address = (!options.listen.is_unspecified()).then(|| options.listen.to_string());
+    // The SRV target is this instance's own name, not the machine's: two
+    // machines with the same host name (e.g. "pop-os") must not mix their
+    // addresses.
     let info = ServiceInfo::new(
         SERVICE_TYPE,
-        &instance,
-        &format!("{host}.local."),
-        address.as_str(),
+        instance,
+        &format!("{instance}.local."),
+        fixed_address.clone().unwrap_or_default().as_str(),
         options.node_port,
         &properties[..],
     )
     .context("building the mDNS announcement")?;
     // Without a fixed address, follow the host's addresses as they change.
-    let info = if options.address.is_none() {
+    let info = if fixed_address.is_none() {
         info.enable_addr_auto()
     } else {
         info
@@ -236,11 +289,7 @@ pub fn announce(options: &AnnounceOptions<'_>) -> Result<Announcement> {
     daemon
         .register(info)
         .context("publishing the mDNS announcement")?;
-    Ok(Announcement {
-        daemon,
-        fullname,
-        instance,
-    })
+    Ok(fullname)
 }
 
 /// A DNS label from the host name: lowercase letters, digits and dashes.
@@ -264,9 +313,13 @@ fn host_label() -> String {
 /// soon as a Master with that CA fingerprint answers.
 pub fn browse(timeout: Duration, wanted_ca: Option<&str>) -> Result<Vec<DiscoveredMaster>> {
     let daemon = ServiceDaemon::new().context("starting the mDNS service")?;
-    let receiver = daemon
-        .browse(SERVICE_TYPE)
-        .context("searching for Fusion Masters with mDNS")?;
+    let receiver = match daemon.browse(SERVICE_TYPE) {
+        Ok(receiver) => receiver,
+        Err(error) => {
+            let _ = daemon.shutdown();
+            return Err(error).context("searching for Fusion Masters with mDNS");
+        }
+    };
     let interface_types = interface_types();
     let mut deadline = Instant::now() + timeout;
     let mut found: BTreeMap<String, DiscoveredMaster> = BTreeMap::new();
@@ -287,10 +340,16 @@ pub fn browse(timeout: Duration, wanted_ca: Option<&str>) -> Result<Vec<Discover
         );
         let Some(master) = master else { continue };
         let done = wanted_ca.is_some_and(|ca| master.matches_ca(ca));
-        match found.get_mut(&master.instance) {
+        // Same name but another CA or port is another Master (or a fake
+        // one): kept apart, never mixed.
+        let key = format!(
+            "{} {} {}",
+            master.instance, master.ca_prefix, master.node_port
+        );
+        match found.get_mut(&key) {
             Some(known) => merge(known, master),
             None => {
-                found.insert(master.instance.clone(), master);
+                found.insert(key, master);
             }
         }
         if done {
@@ -502,10 +561,10 @@ mod tests {
         let error = announce(&AnnounceOptions {
             ca_fingerprint: CA,
             node_port: 50052,
-            pairing_port: 50054,
-            approval_port: 50051,
+            pairing_port: Some(50054),
+            approval_port: Some(50051),
             interfaces: &["no-such-interface0".to_owned()],
-            address: None,
+            listen: IpAddr::from([0, 0, 0, 0]),
         })
         .err()
         .expect("unknown interface");

@@ -46,6 +46,8 @@ mdns-sd = "0.22"
 # Custom TCP connector for tonic (IPv6 link-local addresses need a scope).
 hyper-util = { version = "0.1", features = ["tokio"] }
 tower = { version = "0.4", features = ["util"] }
+# Dual-stack (IPv4 + IPv6) listening sockets for the Master.
+socket2 = "0.5"
 tokio = { version = "1.43", features = ["macros", "rt-multi-thread", "signal", "time", "net", "io-util", "process", "sync", "fs"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 time = "0.3"

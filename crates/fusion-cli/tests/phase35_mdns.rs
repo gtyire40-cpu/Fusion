@@ -48,10 +48,10 @@ fn a_worker_finds_its_master_with_mdns() {
     let mut master = ChildGuard(
         Command::new(BINARY)
             .args(["master", "start"])
-            .args(["--pairing-bind", &format!("0.0.0.0:{}", ports[0])])
-            .args(["--node-bind", &format!("0.0.0.0:{}", ports[1])])
-            .args(["--ca-bind", &format!("0.0.0.0:{}", ports[2])])
-            .args(["--pairing-code-bind", &format!("0.0.0.0:{}", ports[3])])
+            .args(["--pairing-bind", &format!("[::]:{}", ports[0])])
+            .args(["--node-bind", &format!("[::]:{}", ports[1])])
+            .args(["--ca-bind", &format!("[::]:{}", ports[2])])
+            .args(["--pairing-code-bind", &format!("[::]:{}", ports[3])])
             .arg("--data-dir")
             .arg(data_dir.path())
             .stdout(Stdio::piped())
@@ -72,7 +72,12 @@ fn a_worker_finds_its_master_with_mdns() {
         .to_owned();
 
     // The test Master may share the network with a real one: pick ours.
-    let discover = fusion_plain(&["worker", "discover"]);
+    let discover = fusion_plain(&[
+        "worker",
+        "discover",
+        "--data-dir",
+        worker_dir.path().to_str().expect("UTF-8 path"),
+    ]);
     println!("{discover}");
     assert!(discover.contains(&instance), "{discover}");
 
@@ -139,6 +144,66 @@ fn a_worker_finds_its_master_with_mdns() {
     assert!(startup.contains("Reusing Worker ID: "), "{startup}");
     let nodes = fusion(data_dir.path(), &["nodes", "list"]);
     assert!(nodes.contains("mdns-worker"), "{nodes}");
+}
+
+/// The Master listens on `[::]` by default, so a Worker can pair and
+/// connect over IPv6 only: what a direct cable without DHCP offers
+/// (`fe80::` addresses). Uses `::1`, the IPv6 address every host has.
+#[test]
+fn a_worker_pairs_and_connects_over_ipv6_only() {
+    if std::net::TcpListener::bind("[::1]:0").is_err() {
+        eprintln!("skipped: this machine has no IPv6 loopback");
+        return;
+    }
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let worker_dir = tempfile::tempdir().expect("tempdir");
+    let ports = common::free_ports().map(|port| port.to_string());
+    let mut master = ChildGuard(
+        Command::new(BINARY)
+            .args(["master", "start", "--no-mdns"])
+            .args(["--pairing-bind", &format!("[::]:{}", ports[0])])
+            .args(["--node-bind", &format!("[::]:{}", ports[1])])
+            .args(["--ca-bind", &format!("[::]:{}", ports[2])])
+            .args(["--pairing-code-bind", &format!("[::]:{}", ports[3])])
+            .arg("--data-dir")
+            .arg(data_dir.path())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start Master"),
+    );
+    let mut master_out = BufReader::new(master.0.stdout.take().expect("stdout"));
+    read_until_collect(&mut master_out, "Data directory:");
+    let mut pair = ChildGuard(
+        Command::new(BINARY)
+            .args(["master", "pair", "--data-dir"])
+            .arg(data_dir.path())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start pair"),
+    );
+    let mut pair_out = BufReader::new(pair.0.stdout.take().expect("stdout"));
+    let code = read_until_collect(&mut pair_out, "Pairing code: ")
+        .lines()
+        .find_map(|line| line.strip_prefix("Pairing code: "))
+        .expect("code")
+        .trim()
+        .to_owned();
+    let mut worker = ChildGuard(
+        Command::new(BINARY)
+            .args(["worker", "join", "::1", "--no-mdns", "--code", &code])
+            .args(["--node-port", &ports[1], "--code-port", &ports[3]])
+            .args(["--pairing-port", &ports[0], "--name", "ipv6-worker"])
+            .args(["--allow-unlimited", "--no-systemd-scope", "--data-dir"])
+            .arg(worker_dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start Worker"),
+    );
+    let mut worker_out = BufReader::new(worker.0.stdout.take().expect("stdout"));
+    let startup = read_until_collect(&mut worker_out, "Job channel open.");
+    assert!(startup.contains("Code accepted."), "{startup}");
+    assert!(startup.contains("Master address: ::1"), "{startup}");
 }
 
 fn fusion_plain(args: &[&str]) -> String {

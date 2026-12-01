@@ -53,14 +53,14 @@ pub enum MasterCommand {
         /// every local IP address.
         #[arg(long)]
         advertise_host: Option<String>,
-        #[arg(long, default_value = "0.0.0.0:50051")]
+        #[arg(long, default_value = "[::]:50051")]
         pairing_bind: SocketAddr,
-        #[arg(long, default_value = "0.0.0.0:50052")]
+        #[arg(long, default_value = "[::]:50052")]
         node_bind: SocketAddr,
-        #[arg(long, default_value = "0.0.0.0:50053")]
+        #[arg(long, default_value = "[::]:50053")]
         ca_bind: SocketAddr,
         /// Address of the code pairing service (`fusion master pair`).
-        #[arg(long, default_value = "0.0.0.0:50054")]
+        #[arg(long, default_value = "[::]:50054")]
         pairing_code_bind: SocketAddr,
         /// Do not announce this Master on the local network (mDNS).
         #[arg(long)]
@@ -641,17 +641,13 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
     });
     let identity = master_identity(&data_dir, advertise_host, &local_ips)?;
     initialize_database(&data_dir)?;
-    let pairing_listener = TcpListener::bind(pairing_bind)
-        .await
+    let pairing_listener = bind_listener(pairing_bind)
         .with_context(|| format!("binding pairing service at {pairing_bind}"))?;
-    let node_listener = TcpListener::bind(node_bind)
-        .await
-        .with_context(|| format!("binding node service at {node_bind}"))?;
-    let ca_listener = TcpListener::bind(ca_bind)
-        .await
-        .with_context(|| format!("binding CA endpoint at {ca_bind}"))?;
-    let pairing_code_listener = TcpListener::bind(pairing_code_bind)
-        .await
+    let node_listener =
+        bind_listener(node_bind).with_context(|| format!("binding node service at {node_bind}"))?;
+    let ca_listener =
+        bind_listener(ca_bind).with_context(|| format!("binding CA endpoint at {ca_bind}"))?;
+    let pairing_code_listener = bind_listener(pairing_code_bind)
         .with_context(|| format!("binding code pairing service at {pairing_code_bind}"))?;
 
     let fingerprint = ca_fingerprint(&identity.ca_pem)?;
@@ -674,15 +670,20 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
             None
         }
         Some(interfaces) => {
+            // What is really bound (a configured port 0 means "any", and
+            // [::] may have fallen back to 0.0.0.0).
+            let node = node_listener.local_addr()?;
+            let reachable_port = |listener: &TcpListener| -> Result<Option<u16>> {
+                let address = listener.local_addr()?;
+                Ok(serves_announced_addresses(address.ip(), node.ip()).then_some(address.port()))
+            };
             match fusion_discovery::mdns::announce(&fusion_discovery::mdns::AnnounceOptions {
                 ca_fingerprint: &fingerprint,
-                // The ports really bound (a configured port 0 means "any").
-                node_port: node_listener.local_addr()?.port(),
-                pairing_port: pairing_code_listener.local_addr()?.port(),
-                approval_port: pairing_listener.local_addr()?.port(),
+                node_port: node.port(),
+                pairing_port: reachable_port(&pairing_code_listener)?,
+                approval_port: reachable_port(&pairing_listener)?,
                 interfaces,
-                // Bound to one address: announce only that one.
-                address: Some(node_bind.ip()).filter(|ip| !ip.is_unspecified()),
+                listen: node.ip(),
             }) {
                 Ok(announcement) => {
                     println!(
@@ -698,9 +699,10 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
                     Some(announcement)
                 }
                 Err(error) => {
+                    println!("mDNS: not announced; Workers must be given this Master's IP.");
                     eprintln!(
-                        "WARNING: mDNS announcement failed ({error:#}); Workers must be given \
-                     this Master's IP. Check that UDP 5353 is allowed."
+                        "WARNING: mDNS announcement failed ({error:#}). Check that UDP 5353 is \
+                         allowed."
                     );
                     None
                 }
@@ -773,6 +775,58 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
         let _ = tokio::task::spawn_blocking(move || announcement.withdraw()).await;
     }
     result
+}
+
+/// Binds a listening socket. The unspecified IPv6 address `[::]` (the
+/// default) accepts IPv4 and IPv6, whatever `net.ipv6.bindv6only` says: a
+/// direct cable without DHCP only has IPv6 link-local addresses. On a host
+/// without IPv6 it falls back to `0.0.0.0`.
+fn bind_listener(address: SocketAddr) -> Result<TcpListener> {
+    if address.ip() == std::net::IpAddr::from(std::net::Ipv6Addr::UNSPECIFIED) {
+        match dual_stack_listener(address) {
+            Ok(listener) => return Ok(listener),
+            Err(error) => {
+                let fallback = SocketAddr::from(([0, 0, 0, 0], address.port()));
+                eprintln!(
+                    "WARNING: cannot listen on IPv6 ({error}); using {fallback} (IPv4 only)."
+                );
+                return std_listener(fallback);
+            }
+        }
+    }
+    std_listener(address)
+}
+
+fn dual_stack_listener(address: SocketAddr) -> std::io::Result<TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_only_v6(false)?;
+    socket.set_reuse_address(true)?;
+    socket.bind(&address.into())?;
+    socket.listen(1024)?;
+    socket.set_nonblocking(true)?;
+    TcpListener::from_std(socket.into())
+}
+
+fn std_listener(address: SocketAddr) -> Result<TcpListener> {
+    let listener = std::net::TcpListener::bind(address)?;
+    listener.set_nonblocking(true)?;
+    Ok(TcpListener::from_std(listener)?)
+}
+
+/// Whether a service bound to `bind` can be reached at the addresses
+/// announced for a node service bound to `node`.
+fn serves_announced_addresses(bind: std::net::IpAddr, node: std::net::IpAddr) -> bool {
+    if bind == node {
+        return true;
+    }
+    match bind {
+        // [::] (dual-stack) serves every address.
+        std::net::IpAddr::V6(v6) if v6.is_unspecified() => true,
+        // 0.0.0.0 serves every IPv4 address; enough when IPv4 is announced.
+        std::net::IpAddr::V4(v4) if v4.is_unspecified() => node.is_ipv4(),
+        _ => false,
+    }
 }
 
 async fn serve_ca(listener: TcpListener, ca_pem: Arc<String>) -> Result<()> {
@@ -1599,5 +1653,34 @@ mod tests {
             1
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_default_bind_accepts_ipv4_and_ipv6() -> Result<()> {
+        let listener = bind_listener("[::]:0".parse()?)?;
+        let port = listener.local_addr()?.port();
+        if listener.local_addr()?.is_ipv6() {
+            tokio::net::TcpStream::connect(("::1", port)).await?;
+        }
+        // IPv4 clients reach the same [::] listener (or the 0.0.0.0 fallback).
+        tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+        Ok(())
+    }
+
+    #[test]
+    fn pairing_ports_are_announced_only_where_reachable() {
+        let any6: std::net::IpAddr = "::".parse().expect("ip");
+        let any4: std::net::IpAddr = "0.0.0.0".parse().expect("ip");
+        let lan: std::net::IpAddr = "10.10.10.1".parse().expect("ip");
+        let local: std::net::IpAddr = "127.0.0.1".parse().expect("ip");
+        assert!(serves_announced_addresses(any6, any6));
+        assert!(serves_announced_addresses(any6, lan));
+        assert!(serves_announced_addresses(any4, any4));
+        assert!(serves_announced_addresses(any4, lan));
+        // IPv6 addresses are announced but 0.0.0.0 does not serve them.
+        assert!(!serves_announced_addresses(any4, any6));
+        assert!(serves_announced_addresses(lan, lan));
+        assert!(!serves_announced_addresses(local, any6));
+        assert!(!serves_announced_addresses(local, lan));
     }
 }

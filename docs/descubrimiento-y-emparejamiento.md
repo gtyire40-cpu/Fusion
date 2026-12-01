@@ -59,14 +59,16 @@ Requisitos:
 ### 3.2 Anuncio y descubrimiento mDNS (crate `mdns-sd`)
 
 **Master:**
-- Anuncia `_fusion._tcp.local.` en todas las interfaces activas excepto loopback.
+- Anuncia `_fusion._tcp.local.` en todas las interfaces activas excepto loopback. El SRV apunta a `<instancia>.local.`, no al nombre del equipo, para que dos equipos con el mismo nombre (p. ej. `pop-os`) no mezclen direcciones.
+- Escucha por defecto en `[::]` (IPv4 e IPv6 a la vez): con un cable directo sin DHCP solo hay direcciones `fe80::`. Si se le obliga a `0.0.0.0`, no anuncia direcciones IPv6.
 - Nombre de instancia: `<hostname>-<4 primeros hex de la huella de la CA>`.
 - SRV: puerto de nodos (50052).
 - TXT: `v=1`, `ca=<16 primeros hex de la huella de la CA>`, `pair=<puerto de emparejamiento por código>` y `approve=<puerto TLS de emparejamiento>` (para esperar la aprobación con `--require-approval`). Se anuncian los puertos realmente abiertos y, si el servicio de nodos escucha en una sola IP, solo esa dirección.
 - Opciones: `--no-mdns`, y `--mdns-interface <nombre>` (repetible) para limitarlo, por ejemplo para excluir `docker0`.
 
 **Worker:**
-- Busca durante unos 3 s y agrupa las direcciones por instancia. `mdns-sd` devuelve las IPv6 con su `scope_id`.
+- Busca durante unos 3 s y agrupa las direcciones por instancia, CA y puerto (dos anuncios con el mismo nombre y distinta CA no se mezclan). `mdns-sd` devuelve las IPv6 con su `scope_id`.
+- Un Worker emparejado recuerda las direcciones y el puerto que funcionaron; prueba cada dirección con un tiempo máximo de 4 s y como mucho 8 direcciones por anuncio, para que un anuncio falso no bloquee la reconexión.
 - Prueba las direcciones por orden:
   1. Ethernet antes que Wi-Fi, usando la clasificación de interfaces que ya tiene `fusion-discovery`.
   2. Dentro de cada interfaz: IPv4, IPv6 global y por último IPv6 de enlace local.

@@ -143,36 +143,38 @@ Adelanto del descubrimiento mDNS de la Fase 6. Empieza cuando la Fase 3 (incluid
 
 **Objetivo:** conectar un equipo nuevo sin escribir IPs ni huellas, y que los Workers ya autorizados se reconecten solos, sin que descubrir un Master conceda ningún permiso.
 
-**Estado (01-12-2026): en curso.** Implementado todo excepto D1 (versión del protocolo). Validado en los equipos el 30-11 lo que no necesita mDNS; falta validar el mDNS y el criterio con cable directo sin DHCP.
+**Estado (01-12-2026): criterio de finalización cumplido en los equipos; quedan dos tareas.** El 01-12 se validaron mDNS, el emparejamiento sin IP, el cable directo sin DHCP (con direcciones IPv4 de enlace local `169.254.x.x`), los códigos erróneos, la caducidad y `forget`. Falta: **D1** (versión del protocolo) y demostrar una conexión real solo por `fe80::` (en la prueba con cable había IPv4 de enlace local y Fusion la prefirió, como está diseñado).
 
 **Tareas**
 - [x] Certificado del Master con identidad estable: SAN fija `fusion-master` más las IPs locales (compatibilidad); `--advertise-host` opcional. *Los Workers verifican al Master por `fusion-master`. Validado el 30-11-2026: Master sin `--advertise-host`, huella estable y conexión por Wi-Fi y por cable directo `10.10.10.x`.*
 - [x] Revocación básica: `fusion master revoke <nodo>` y rechazo del nodo en todas las RPC. *También cierra su canal de trabajos, cancela sus trabajos y no permite volver a aprobarlo. Validado el 30-11-2026 con tres Workers de prueba.*
-- [x] `fusion master forget <nodo>`: borra el registro, la solicitud de emparejamiento y los trabajos de un Worker **ya revocado**; la identidad sigue bloqueada. Rechaza nodos no revocados y nombres ambiguos. *Pendiente de validar en el ASUS.*
+- [x] `fusion master forget <nodo>`: borra el registro, la solicitud de emparejamiento y los trabajos de un Worker **ya revocado**; la identidad sigue bloqueada. Rechaza nodos no revocados y nombres ambiguos. *Validado el 01-12-2026: seis Workers de prueba olvidados; `forget` del T410 real sin revocar, rechazado (`is not revoked`); solo quedan los dos registros originales.*
 - [x] Límite de peticiones también en el emparejamiento antiguo (`RequestPairing`): 1 por segundo y 32 pendientes como máximo.
 - [x] Emparejamiento por código: `fusion master pair` genera un código de 6 dígitos de un solo uso, con caducidad (10 min) y máximo 3 intentos; intercambio SPAKE2 que autentica la CA y la CSR sin huella larga; límite de 1 sesión/s. *Servicio `CodePairingService` en TCP 50054; `--require-approval` opcional. Validado el 30-11-2026 con `--code` (tres emparejamientos correctos).*
-  - [ ] Código escrito en la pregunta interactiva. *Fallaba en el T410 (30-11-2026): el salto de línea del Intro se contaba como un carácter más. Corregido y cubierto por un test de extremo a extremo que escribe el código por la entrada estándar; pendiente de repetir en el T410.*
-  - [ ] Código erróneo rechazado e invalidado tras tres intentos, en equipos reales. *Automatizado (unitario y de extremo a extremo); pendiente en el T410.*
-  - [ ] Caducidad del código, en equipos reales (`--ttl 1m`). *Automatizado a nivel de servicio; pendiente en los equipos.*
+  - [x] Código escrito en la pregunta interactiva. *Fallaba en el T410 (30-11-2026) por el salto de línea; corregido, cubierto por un test de extremo a extremo y validado el 01-12-2026 (`prueba-mdns` y `prueba-cable`, emparejados sin `--code`).*
+  - [x] Código erróneo rechazado e invalidado tras tres intentos, en equipos reales. *Validado el 01-12-2026: tres `000-000` rechazados y `invalidated after 3 attempts`.*
+  - [x] Caducidad del código, en equipos reales (`--ttl 1m`). *Validado el 01-12-2026: `the code expired before a Worker used it`.*
 - [x] El Worker recuerda las últimas direcciones donde encontró a su Master (`last_master_addresses` en `worker-identity.json`, campo opcional compatible con ficheros antiguos) y las prueba en cada intento de reconexión, después de la IP indicada. *Validado el 30-11-2026: `worker join` sin IP ni huella.*
 - [x] Un Worker ya emparejado sigue reintentando si el Master no está accesible al arrancar (reinicio de los dos equipos); uno nuevo se detiene en el primer error. *Validado el 30-11-2026: reconexión automática tras reiniciar el Master.*
-- [x] `fusion worker join` sin argumentos: pide el código si no hay identidad; si la hay, reconecta usando la CA guardada (sin `--fingerprint`). *Un Worker nuevo busca el Master por mDNS; con varios, pide `--master <nombre>`. Pendiente de validar en los equipos.*
-- [x] Anuncio mDNS `_fusion._tcp` del Master en todas las interfaces compatibles (TXT con versión, huella corta de la CA y puerto de emparejamiento); `--no-mdns` y `--mdns-interface`. *Instancia `<host>-<4 hex de la huella>`; si el anuncio falla, el Master arranca igual y lo avisa. Pendiente de validar en los equipos.*
-- [x] Descubrimiento en el Worker con preferencia Ethernet > Wi-Fi e IPv4 > IPv6 global > IPv6 de enlace local; conexión a `fe80::%interfaz` mediante un conector TCP propio. Las direcciones descubiertas se suman en cada intento a las recordadas. *Un Worker emparejado solo busca la instancia con su CA, y solo cuando no responde ninguna dirección conocida. Las `fe80::` no se guardan (su interfaz puede cambiar): se redescubren. El Master escucha en `[::]` (IPv4 e IPv6) para que funcione con solo `fe80::`; un test empareja y conecta solo por IPv6. Probado aquí con el Master en la misma máquina; pendiente entre los dos equipos.*
+- [x] `fusion worker join` sin argumentos: pide el código si no hay identidad; si la hay, reconecta usando la CA guardada (sin `--fingerprint`). *Un Worker nuevo busca el Master por mDNS; con varios, pide `--master <nombre>`. Validado el 01-12-2026: el T410 encontró `pop-os-177d` por mDNS y se emparejó escribiendo solo el código; el T410 real (`e33becfe…`) reconectó con `worker join` sin argumentos.*
+- [x] Anuncio mDNS `_fusion._tcp` del Master en todas las interfaces compatibles (TXT con versión, huella corta de la CA y puerto de emparejamiento); `--no-mdns` y `--mdns-interface`. *Instancia `<host>-<4 hex de la huella>`; si el anuncio falla, el Master arranca igual y lo avisa. Validado el 01-12-2026: `phase35_mdns -- --ignored` pasa en el ASUS y `worker discover` en el T410 ve `pop-os-177d (this Worker's Master)`.*
+- [x] Descubrimiento en el Worker con preferencia Ethernet > Wi-Fi e IPv4 > IPv6 global > IPv6 de enlace local; conexión a `fe80::%interfaz` mediante un conector TCP propio. Las direcciones descubiertas se suman en cada intento a las recordadas. *Un Worker emparejado solo busca la instancia con su CA, y solo cuando no responde ninguna dirección conocida. Las `fe80::` no se guardan (su interfaz puede cambiar): se redescubren. El Master escucha en `[::]` (IPv4 e IPv6) para que funcione con solo `fe80::`; un test empareja y conecta solo por IPv6 (`::1`). Validado el 01-12-2026 entre los dos equipos por Wi-Fi y por cable directo con IPv4 de enlace local (`169.254.173.132`, ruta por `enp0s25`).*
+  - [ ] Conexión real solo por `fe80::` entre los dos equipos: cable directo con `ipv4.method disabled` en los dos perfiles y el Wi-Fi apagado; el Worker debe mostrar `Master address: fe80::…%enp0s25`. *El 01-12 no se demostró: con IPv4 de enlace local disponible, Fusion la eligió.*
+  - [ ] Test automático que conecte a una dirección `fe80::` con su interfaz (sin depender de multicast), para que una conexión IPv4 que funciona no oculte un fallo de IPv6.
 - [x] `fusion worker discover` para diagnóstico.
 - [ ] **D1** (ver Fiabilidad y operación): versionado del protocolo negociado al conectar.
 - [x] Mantener el flujo antiguo (`worker join <ip> --fingerprint`, puertos 50051/50053) y probar que un nodo emparejado con él reconecta con el binario nuevo. *Automatizado en `phase1_pairing`; validado el 30-11-2026: el T410 (`e33becfe…`), emparejado con versiones anteriores, reconecta con el binario nuevo con huella, sin huella y sin IP, conservando su ID.*
 - [x] Pruebas: SPAKE2 con código correcto e incorrecto, agotamiento de intentos, caducidad, código de un solo uso, orden de direcciones e integración con `--no-mdns`. *Unitarias en `fusion-network`, `fusion-master`, `fusion-discovery` y `fusion-worker`; de extremo a extremo en `phase35_code_pairing`, `phase35_revocation` y `phase35_mdns` (el descubrimiento real va marcado `#[ignore]`: necesita multicast).*
 - [x] Documentar cortafuegos (UDP 5353, TCP 50052 y 50054) y qué hacer si NetworkManager no asigna `fe80::` con cable directo.
-- [ ] Validar en el ASUS y el T410 lo que falta: código escrito en la pregunta, tres códigos erróneos, caducidad, `master forget`, `cargo test -p fusion-cli --test phase35_mdns -- --ignored` en el ASUS, emparejar sin IP desde el T410, reconexión por mDNS y el criterio con cable directo **sin IPs fijas** (solo `fe80::`). *Ya validado el 30-11-2026: identidad estable, cable directo sin DHCP con IPs fijas, emparejamiento con `--code`, revocación, `worker join` sin IP y reconexión tras reiniciar el Master.*
+- [x] Validar en el ASUS y el T410 el código escrito en la pregunta, tres códigos erróneos, caducidad, `master forget`, `phase35_mdns -- --ignored`, emparejar sin IP, reconexión por mDNS y el cable directo sin IPs fijas. *Validado el 01-12-2026 con el commit `e3e1d2e` (ver Hitos). Solo queda la conexión por `fe80::` (arriba).*
 
 **Entregable:** `fusion master pair` en el Master y `fusion worker join` en el Worker bastan para unir un equipo.
 
-**Criterio de finalización:**
-- Con el ASUS y el T410 unidos por **cable directo y sin DHCP**, un Worker nuevo se empareja escribiendo solo el código.
-- Tras reiniciar cualquiera de los dos equipos, el Worker se reconecta sin intervención.
-- Un código erróneo tres veces queda invalidado.
-- Un Worker emparejado antes de esta fase sigue funcionando sin volver a emparejarse.
+**Criterio de finalización:** [x] cumplido el 01-12-2026 (commit `e3e1d2e`):
+- [x] Con el ASUS y el T410 unidos por **cable directo y sin DHCP**, un Worker nuevo se empareja escribiendo solo el código. *Con IPv4 de enlace local; la variante solo `fe80::` sigue pendiente (ver tareas).*
+- [x] Tras reiniciar cualquiera de los dos equipos, el Worker se reconecta sin intervención. *Reinicio del Master: reconexión automática. Reinicio de Manjaro: al relanzar `worker join` reutiliza su ID sin código (el arranque automático del Worker como servicio llega en la Fase 6).*
+- [x] Un código erróneo tres veces queda invalidado.
+- [x] Un Worker emparejado antes de esta fase sigue funcionando sin volver a emparejarse (`e33becfe…`).
 
 **Riesgos y decisiones**
 - Cortafuegos y Avahi en el puerto 5353; NetworkManager con cable directo sin DHCP; varias interfaces activas.
@@ -371,7 +373,20 @@ Lo que necesita un entorno productivo además de las funcionalidades: qué pasa 
 - Al reiniciar el Master, el Worker se reconectó solo.
 - Encontrado un fallo: el código escrito en la pregunta interactiva se rechazaba (el salto de línea contaba como carácter). Corregido después.
 
-**Aún no demostrado en equipos reales:** código escrito en la pregunta, tres códigos erróneos, caducidad del código, `master forget`, mDNS y emparejar sin escribir la IP.
+**Aún no demostrado en equipos reales:** código escrito en la pregunta, tres códigos erróneos, caducidad del código, `master forget`, mDNS y emparejar sin escribir la IP. *(Todo ello validado el 01-12-2026.)*
+
+### 01-12-2026: mDNS, emparejamiento sin IP y cable directo sin DHCP
+
+- Mismos equipos, commit `e3e1d2e` en los dos.
+- `cargo test -p fusion-cli --test phase35_mdns -- --ignored` superado en el ASUS. El Master real se anunció como `pop-os-177d` con los puertos 50051-50054 y el T410 lo vio con `worker discover`.
+- Por Wi-Fi, un Worker nuevo (`prueba-mdns`) encontró el Master por mDNS y se emparejó escribiendo solo el código en la pregunta; al relanzarlo reutilizó su ID.
+- Cable directo sin router ni DHCP, perfiles de NetworkManager en enlace local (`ipv4.method link-local`, `ipv6.method link-local`) y Wi-Fi apagado: un Worker nuevo (`prueba-cable`) encontró el Master por mDNS, se emparejó con el código y conectó a `169.254.173.132` (ruta por `enp0s25`). Ejecutó `echo "Fusion por cable directo"` y el ASUS recibió la salida.
+- Al parar y arrancar el Master, el Worker se reconectó solo; tras reiniciar Manjaro, `worker join` reutilizó su ID sin pedir código.
+- El T410 real (`e33becfe…`) conectó con `worker join` sin argumentos.
+- Tres códigos erróneos invalidaron el código; un código con `--ttl 1m` caducó.
+- Limpieza: seis Workers de prueba revocados y olvidados; `forget` rechazó al T410 real por no estar revocado. Solo quedan `d01eb058…` y `e33becfe…`.
+
+**Aún no demostrado en equipos reales:** conexión solo por `fe80::` (había IPv4 de enlace local y se prefirió) y D1.
 
 ## Fuera del alcance (por diseño)
 

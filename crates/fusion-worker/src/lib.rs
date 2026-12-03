@@ -99,8 +99,10 @@ pub enum WorkerCommand {
     Join {
         /// Master IP address. Optional: without it a new Worker finds the
         /// Master with mDNS, and a paired one tries the addresses where it
-        /// last reached its Master, then mDNS.
-        master_ip: Option<IpAddr>,
+        /// last reached its Master, then mDNS. An IPv6 link-local address
+        /// needs its interface: fe80::1%eth0.
+        #[arg(value_parser = MasterAddress::parse_typed)]
+        master_ip: Option<MasterAddress>,
         /// SHA-256 fingerprint of the Master CA (pairing with manual approval,
         /// the original flow). Without it, a new Worker pairs with a code
         /// from `fusion master pair` and a paired one uses its saved CA.
@@ -151,7 +153,7 @@ pub enum WorkerCommand {
 }
 
 struct JoinOptions {
-    master_ip: Option<IpAddr>,
+    master_ip: Option<MasterAddress>,
     master_name: Option<String>,
     mdns: bool,
     expected_fingerprint: Option<String>,
@@ -371,10 +373,10 @@ async fn legacy_identity(
     recover_node_id: Option<String>,
     fingerprint: &str,
 ) -> Result<Resolved> {
-    let master_ip = options.master_ip.context(
+    let master_ip = options.master_ip.as_ref().context(
         "--fingerprint needs the Master IP address: fusion worker join <IP> --fingerprint ...",
     )?;
-    let ca_pem = download_ca(master_ip, options.ca_port)
+    let ca_pem = download_ca(master_ip.socket_addr(options.ca_port))
         .await
         .context("ensure `fusion master start` is running and reachable")?;
     verify_fingerprint(&ca_pem, fingerprint)?;
@@ -436,13 +438,10 @@ async fn legacy_identity(
         let node_name = options.node_name.clone().unwrap_or_else(default_node_name);
         let node_id = Uuid::new_v4().to_string();
         let (csr_pem, private_key_pem) = create_worker_csr(&node_id, &node_name)?;
-        let pairing_channel = tls_channel(
-            SocketAddr::new(master_ip, options.pairing_port),
-            &ca_pem,
-            None,
-        )
-        .await
-        .context("connecting to the Master pairing service")?;
+        let pairing_channel =
+            tls_channel(master_ip.socket_addr(options.pairing_port), &ca_pem, None)
+                .await
+                .context("connecting to the Master pairing service")?;
         let mut pairing_client = PairingServiceClient::new(pairing_channel);
         // The Master accepts about one pairing request per second; if another
         // machine got there first, wait and try again a few times.
@@ -559,9 +558,9 @@ async fn saved_or_code_identity(options: &JoinOptions) -> Result<Resolved> {
 /// authenticated by the SPAKE2 exchange, so no fingerprint is needed.
 async fn code_pairing_identity(options: &JoinOptions) -> Result<Resolved> {
     // Where to pair: the address given, or the Master found with mDNS.
-    let (targets, ports) = match options.master_ip {
-        Some(ip) => (
-            vec![MasterAddress::from(ip)],
+    let (targets, ports) = match &options.master_ip {
+        Some(address) => (
+            vec![address.clone()],
             AnnouncedPorts {
                 code: options.code_port,
                 node: options.node_port,
@@ -821,7 +820,8 @@ async fn join(options: JoinOptions) -> Result<()> {
     );
     let first_addresses: Vec<(MasterAddress, u16)> = options
         .master_ip
-        .map(|ip| (MasterAddress::from(ip), options.node_port))
+        .clone()
+        .map(|address| (address, options.node_port))
         .into_iter()
         .chain(pairing_address)
         .collect();
@@ -1381,8 +1381,7 @@ async fn tls_channel(
     })
 }
 
-async fn download_ca(master_ip: IpAddr, ca_port: u16) -> Result<String> {
-    let address = SocketAddr::new(master_ip, ca_port);
+async fn download_ca(address: SocketAddr) -> Result<String> {
     let mut stream = TcpStream::connect(address)
         .await
         .with_context(|| format!("connecting to CA endpoint at {address}"))?;

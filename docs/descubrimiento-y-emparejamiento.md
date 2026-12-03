@@ -75,7 +75,7 @@ Requisitos:
 - La conexión usa un conector TCP propio (`Endpoint::connect_with_connector`) que abre un `SocketAddrV6` con su `scope_id`. La URI de hyper no admite zonas (`%enp3s0`), pero tonic aplica TLS igualmente sobre ese conector.
 - Comando de diagnóstico: `fusion worker discover` lista los Masters visibles.
 
-**Ethernet directo sin DHCP:** Linux asigna una dirección `fe80::/64` a toda interfaz Ethernet activa aunque no haya router, así que mDNS sobre IPv6 y la conexión funcionan sin configurar IPs.
+**Ethernet directo sin DHCP:** Linux asigna una dirección `fe80::/64` a toda interfaz Ethernet activa aunque no haya router, así que mDNS sobre IPv6 y la conexión funcionan sin configurar IPs. Escrita a mano, una dirección `fe80::` necesita su interfaz (`fusion worker join fe80::1%enp0s25`); sin ella se rechaza con un mensaje que lo explica.
 
 ### 3.3 Emparejamiento por código (SPAKE2)
 

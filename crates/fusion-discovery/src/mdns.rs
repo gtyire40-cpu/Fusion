@@ -82,6 +82,71 @@ impl MasterAddress {
     }
 }
 
+impl MasterAddress {
+    /// Parses an address typed by the user: an IP address, or an IPv6
+    /// link-local address with its interface (`fe80::1%eth0` or
+    /// `fe80::1%2`). A link-local address without its interface is refused:
+    /// the same `fe80::` can exist on every link, and the kernel cannot
+    /// connect to it without knowing which one.
+    pub fn parse_typed(text: &str) -> Result<Self, String> {
+        parse_typed_with(text, &local_interface_indexes())
+    }
+}
+
+/// Name and index of every local network interface.
+fn local_interface_indexes() -> Vec<(String, u32)> {
+    let mut interfaces: Vec<(String, u32)> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|interface| Some((interface.name, interface.index?)))
+        .collect();
+    interfaces.sort();
+    interfaces.dedup();
+    interfaces
+}
+
+fn parse_typed_with(text: &str, interfaces: &[(String, u32)]) -> Result<MasterAddress, String> {
+    let text = text.trim();
+    let (ip_text, scope) = match text.split_once('%') {
+        Some((ip, scope)) => (ip, Some(scope)),
+        None => (text, None),
+    };
+    let ip: IpAddr = ip_text
+        .parse()
+        .map_err(|_| format!("{ip_text:?} is not an IP address"))?;
+    let link_local = is_link_local_v6(&ip);
+    let Some(scope) = scope else {
+        if link_local {
+            return Err(format!(
+                "{ip} is an IPv6 link-local address and needs its interface, for example                  {ip}%eth0 (`ip -6 addr` shows the interface of each fe80:: address)"
+            ));
+        }
+        return Ok(MasterAddress::from(ip));
+    };
+    if !link_local {
+        return Err(format!(
+            "only IPv6 link-local addresses (fe80::) take an interface; use {ip} without %{scope}"
+        ));
+    }
+    let found = match scope.parse::<u32>() {
+        Ok(index) => interfaces.iter().find(|(_, i)| *i == index),
+        Err(_) => interfaces.iter().find(|(name, _)| name == scope),
+    };
+    let Some((interface, scope_id)) = found else {
+        let names: Vec<&str> = interfaces.iter().map(|(name, _)| name.as_str()).collect();
+        return Err(format!(
+            "this machine has no network interface {scope:?} (it has: {})",
+            names.join(", ")
+        ));
+    };
+    Ok(MasterAddress {
+        ip,
+        interface: Some(interface.clone()),
+        scope_id: *scope_id,
+        connection: ConnectionType::Other,
+    })
+}
+
 impl From<IpAddr> for MasterAddress {
     /// An address typed by the user or remembered from an earlier run.
     fn from(ip: IpAddr) -> Self {
@@ -476,6 +541,54 @@ mod tests {
 
     fn ip(text: &str) -> IpAddr {
         text.parse().expect("IP")
+    }
+
+    fn interfaces() -> Vec<(String, u32)> {
+        vec![("lo".to_owned(), 1), ("eno1".to_owned(), 2)]
+    }
+
+    #[test]
+    fn a_typed_link_local_address_keeps_its_interface_and_scope() {
+        for typed in ["fe80::1%eno1", "fe80::1%2", " fe80::1%eno1 "] {
+            let address = parse_typed_with(typed, &interfaces()).expect(typed);
+            assert_eq!(address.interface.as_deref(), Some("eno1"), "{typed}");
+            assert_eq!(address.scope_id, 2, "{typed}");
+            assert_eq!(address.to_string(), "fe80::1%eno1");
+            match address.socket_addr(50052) {
+                SocketAddr::V6(v6) => assert_eq!(v6.scope_id(), 2),
+                other => panic!("not IPv6: {other}"),
+            }
+            assert_eq!(address.socket_addr(50052).to_string(), "[fe80::1%2]:50052");
+        }
+    }
+
+    #[test]
+    fn typed_addresses_without_a_needed_interface_are_refused() {
+        let error = parse_typed_with("fe80::1", &interfaces()).unwrap_err();
+        assert!(error.contains("needs its interface"), "{error}");
+        let error = parse_typed_with("fe80::1%wlan9", &interfaces()).unwrap_err();
+        assert!(error.contains("no network interface \"wlan9\""), "{error}");
+        assert!(
+            error.contains("lo, eno1") || error.contains("eno1"),
+            "{error}"
+        );
+        let error = parse_typed_with("fe80::1%7", &interfaces()).unwrap_err();
+        assert!(error.contains("no network interface"), "{error}");
+        let error = parse_typed_with("192.168.1.13%eno1", &interfaces()).unwrap_err();
+        assert!(error.contains("only IPv6 link-local"), "{error}");
+        let error = parse_typed_with("2001:db8::1%eno1", &interfaces()).unwrap_err();
+        assert!(error.contains("only IPv6 link-local"), "{error}");
+        let error = parse_typed_with("pop-os", &interfaces()).unwrap_err();
+        assert!(error.contains("not an IP address"), "{error}");
+    }
+
+    #[test]
+    fn typed_addresses_without_scope_stay_plain() {
+        for typed in ["192.168.1.13", "2001:db8::1", "::1"] {
+            let address = parse_typed_with(typed, &interfaces()).expect(typed);
+            assert_eq!(address, MasterAddress::from(ip(typed)));
+            assert_eq!(address.scope_id, 0);
+        }
     }
 
     #[test]

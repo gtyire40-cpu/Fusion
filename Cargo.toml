@@ -6,6 +6,7 @@ members = [
     "crates/fusion-discovery",
     "crates/fusion-resources",
     "crates/fusion-scheduler",
+    "crates/fusion-build",
     "crates/fusion-master",
     "crates/fusion-worker",
     "crates/fusion-cli",
@@ -16,6 +17,7 @@ default-members = [
     "crates/fusion-discovery",
     "crates/fusion-resources",
     "crates/fusion-scheduler",
+    "crates/fusion-build",
     "crates/fusion-master",
     "crates/fusion-worker",
     "crates/fusion-cli",
@@ -57,6 +59,8 @@ tonic = { version = "0.12", features = ["transport", "tls"] }
 tonic-build = "0.12"
 protoc-bin-vendored = "3"
 uuid = { version = "1.12", features = ["v4"] }
+# Phase 4b: compressing compiler packages and compilation units.
+zstd = "0.13"
 x509-parser = { version = "0.16", features = ["verify"] }
 
 [workspace.lints.rust]
@@ -64,3 +68,10 @@ unsafe_code = "deny"
 
 [workspace.lints.clippy]
 all = "warn"
+
+# Hashing and compressing compiler packages (Phase 4) in debug builds and
+# tests is otherwise very slow.
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.zstd-sys]
+opt-level = 3

@@ -1,0 +1,55 @@
+//! Phase 4: compiling through Fusion.
+//!
+//! Part 4a: `fusion cc` with a local cache keyed by content, and
+//! `fusion build`. Design and algorithms: `docs/compilacion-distribuida.md`.
+
+pub mod build;
+pub mod cache;
+pub mod cc;
+pub mod compiler;
+pub mod invocation;
+pub mod remote;
+pub mod toolchain;
+
+use std::{ffi::OsString, path::Path};
+
+/// The masquerade directory of the running `fusion build`, skipped when
+/// looking for the real compiler.
+pub const MASQUERADE_ENV: &str = "FUSION_MASQUERADE_DIR";
+/// Where `fusion cc` reports what each compiler call did, for the summary.
+pub const LOG_ENV: &str = "FUSION_BUILD_LOG";
+
+/// If this process was started through one of the compiler names of the
+/// masquerade directory (`cc`, `gcc`…), the compiler call to run.
+pub fn masquerade_call(mut args: Vec<OsString>) -> Option<Vec<OsString>> {
+    let name = Path::new(args.first()?).file_name()?.to_str()?.to_owned();
+    if !compiler::MASQUERADE_NAMES.contains(&name.as_str()) {
+        return None;
+    }
+    args[0] = OsString::from(name);
+    Some(args)
+}
+
+const MIB: f64 = 1024.0 * 1024.0;
+
+/// `fusion cache stats`.
+pub fn cache_stats() -> anyhow::Result<()> {
+    let root = cache::Cache::default_root()?;
+    let usage = cache::Cache::open(root.clone()).usage()?;
+    println!("Cache: {}", root.display());
+    println!("Entries: {}", usage.entries);
+    println!("Size: {:.1} MiB", usage.bytes as f64 / MIB);
+    println!(
+        "Maximum: {:.1} GiB (FUSION_CACHE_SIZE)",
+        build::max_cache_bytes()? as f64 / (MIB * 1024.0)
+    );
+    Ok(())
+}
+
+/// `fusion cache clear`.
+pub fn cache_clear() -> anyhow::Result<()> {
+    let root = cache::Cache::default_root()?;
+    cache::Cache::open(root.clone()).clear()?;
+    println!("Cleared the cache in {}", root.display());
+    Ok(())
+}

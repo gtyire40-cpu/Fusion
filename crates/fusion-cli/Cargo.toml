@@ -10,6 +10,7 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+fusion-build = { path = "../fusion-build" }
 fusion-master = { path = "../fusion-master" }
 fusion-worker = { path = "../fusion-worker" }
 fusion-resources = { path = "../fusion-resources" }

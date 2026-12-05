@@ -1,6 +1,10 @@
 //! Protocol Buffers and message types shared by Fusion components.
 
 pub mod v1 {
+    // Generated code: a job submission is much larger than a cancellation
+    // since it can carry a compilation unit; boxing it would change the
+    // generated API for no measurable gain (one command at a time).
+    #![allow(clippy::large_enum_variant)]
     tonic::include_proto!("fusion.v1");
 }
 
@@ -28,6 +32,36 @@ mod tests {
         };
         let decoded = JobSubmit::decode(submit.encode_to_vec().as_slice()).expect("decode");
         assert_eq!(decoded, submit);
+    }
+
+    #[test]
+    fn protocol_2_messages_decode_without_compilation_fields() {
+        use super::v1::{JobComplete, NodeRegister};
+        // What a protocol 2 Worker and Master send: no unit, no object.
+        let register = NodeRegister {
+            node_id: "n".to_owned(),
+            node_name: "w".to_owned(),
+            protocol_version: "2".to_owned(),
+            ..NodeRegister::default()
+        };
+        let decoded = NodeRegister::decode(register.encode_to_vec().as_slice()).expect("decode");
+        assert_eq!(decoded.compile, None);
+        let complete = JobComplete {
+            job_id: "j".to_owned(),
+            ..JobComplete::default()
+        };
+        let decoded = JobComplete::decode(complete.encode_to_vec().as_slice()).expect("decode");
+        assert!(decoded.object_zstd.is_empty() && decoded.diagnostics.is_empty());
+        let submit = JobSubmit {
+            job_id: "j".to_owned(),
+            ..JobSubmit::default()
+        };
+        assert_eq!(
+            JobSubmit::decode(submit.encode_to_vec().as_slice())
+                .expect("decode")
+                .compile,
+            None
+        );
     }
 
     #[test]

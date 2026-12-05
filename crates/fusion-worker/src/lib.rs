@@ -1,10 +1,12 @@
+pub mod compile;
 pub mod executor;
 pub mod job_types;
 pub mod limits;
 
 use std::{
-    fs,
+    fmt, fs,
     net::{IpAddr, SocketAddr},
+    ops::RangeInclusive,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -17,17 +19,17 @@ use fusion_discovery::{
     mdns::{self, DiscoveredMaster, MasterAddress},
 };
 use fusion_network::{
-    MASTER_SERVER_NAME, code_pairing, create_worker_csr, default_data_dir, tonic_ca_certificate,
-    tonic_identity, verify_fingerprint, write_private_file,
+    MASTER_SERVER_NAME, code_pairing, create_worker_csr, default_data_dir, protocol,
+    tonic_ca_certificate, tonic_identity, verify_fingerprint, write_private_file,
 };
 use fusion_proto::v1::{
-    CodePairingFinish, CodePairingStart, ConnectionType as ProtoConnectionType,
+    CodePairingFinish, CodePairingStart, CompileSupport, ConnectionType as ProtoConnectionType,
     CpuCapabilities as ProtoCpuCapabilities, HeartbeatRequest, MasterJobCommand,
     MemoryCapabilities as ProtoMemoryCapabilities, NetworkInterface as ProtoNetworkInterface,
     NodeCapabilities as ProtoNodeCapabilities, NodeRegister, PairingRequest, PairingState,
-    PairingStatusRequest, ResourceUpdate, code_pairing_service_client::CodePairingServiceClient,
-    job_service_client::JobServiceClient, node_service_client::NodeServiceClient,
-    pairing_service_client::PairingServiceClient,
+    PairingStatusRequest, ResourceUpdate, ToolchainRequest,
+    code_pairing_service_client::CodePairingServiceClient, job_service_client::JobServiceClient,
+    node_service_client::NodeServiceClient, pairing_service_client::PairingServiceClient,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -139,6 +141,16 @@ pub enum WorkerCommand {
         /// Allow running as root (not recommended: jobs would run as root).
         #[arg(long)]
         allow_root: bool,
+        /// Accept compilation units from the Master (Phase 4): they run with
+        /// the Master's compiler, in a bubblewrap sandbox without network,
+        /// inside the job limits.
+        #[arg(long)]
+        compile_units: bool,
+        /// Testing only: announce other protocol versions ("MIN-MAX") or
+        /// register like a Worker from before the version negotiation
+        /// ("legacy").
+        #[arg(long, hide = true, value_parser = WorkerProtocol::parse)]
+        simulate_protocol: Option<WorkerProtocol>,
         #[command(flatten)]
         limits: LimitOptions,
     },
@@ -167,6 +179,101 @@ struct JoinOptions {
     approval_timeout_secs: u64,
     data_dir: PathBuf,
     policy: ExecutionPolicy,
+    protocol: WorkerProtocol,
+    compile_units: bool,
+}
+
+/// The protocol versions this Worker announces when it registers.
+#[derive(Clone, Debug)]
+pub enum WorkerProtocol {
+    Range(RangeInclusive<u32>),
+    /// Like a binary from before the negotiation: only `"2"`, no range.
+    Legacy,
+}
+
+impl WorkerProtocol {
+    fn parse(text: &str) -> Result<Self, String> {
+        if text == "legacy" {
+            return Ok(Self::Legacy);
+        }
+        let parsed = text
+            .split_once('-')
+            .and_then(|(min, max)| Some((min.parse::<u32>().ok()?, max.parse::<u32>().ok()?)));
+        match parsed {
+            Some((min, max)) if min > 0 && min <= max => Ok(Self::Range(min..=max)),
+            _ => Err(format!("expected MIN-MAX or legacy, got {text:?}")),
+        }
+    }
+
+    fn range(&self) -> RangeInclusive<u32> {
+        match self {
+            Self::Range(range) => range.clone(),
+            Self::Legacy => protocol::LEGACY_PROTOCOL..=protocol::LEGACY_PROTOCOL,
+        }
+    }
+
+    fn register_message(&self, node_id: &str, node_name: &str) -> NodeRegister {
+        match self {
+            Self::Range(range) => NodeRegister {
+                node_id: node_id.to_owned(),
+                node_name: node_name.to_owned(),
+                // Old Masters read only this field and accept only "2".
+                protocol_version: range.start().to_string(),
+                min_protocol: *range.start(),
+                max_protocol: *range.end(),
+                software_version: protocol::SOFTWARE_VERSION.to_owned(),
+                // Filled in by the session.
+                compile: None,
+            },
+            Self::Legacy => NodeRegister {
+                node_id: node_id.to_owned(),
+                node_name: node_name.to_owned(),
+                protocol_version: protocol::LEGACY_PROTOCOL.to_string(),
+                ..NodeRegister::default()
+            },
+        }
+    }
+}
+
+/// The Master and this Worker have no protocol version in common. Retrying
+/// cannot help: one of them has to be updated.
+#[derive(Debug)]
+struct IncompatibleVersions(String);
+
+impl fmt::Display for IncompatibleVersions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for IncompatibleVersions {}
+
+/// Explains a refused registration. A version mismatch becomes
+/// [`IncompatibleVersions`], which stops the Worker.
+fn registration_error(status: tonic::Status, announced: &RangeInclusive<u32>) -> anyhow::Error {
+    let incompatible = match status.code() {
+        // A Master with the negotiation explains the mismatch itself.
+        tonic::Code::FailedPrecondition => Some(status.message().to_owned()),
+        // A Master from before the negotiation only knows version 2, and
+        // answered exactly this to any other (newer Masters never do).
+        tonic::Code::InvalidArgument
+            if status.message() == "invalid node name or unsupported protocol version" =>
+        {
+            Some(format!(
+                "incompatible Fusion versions: the Master runs an older Fusion that only \
+                 speaks protocol {} and this Worker (Fusion {}) speaks {}-{}; update the Master",
+                protocol::LEGACY_PROTOCOL,
+                protocol::SOFTWARE_VERSION,
+                announced.start(),
+                announced.end()
+            ))
+        }
+        _ => None,
+    };
+    match incompatible {
+        Some(message) => anyhow::Error::new(IncompatibleVersions(message)),
+        None => anyhow::Error::new(status).context("registering Worker with the Master"),
+    }
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -204,6 +311,8 @@ pub async fn run(command: WorkerCommand) -> Result<()> {
             approval_timeout_secs,
             data_dir,
             allow_root,
+            simulate_protocol,
+            compile_units,
             limits,
         } => {
             if nix::unistd::geteuid().is_root() && !allow_root {
@@ -232,6 +341,8 @@ pub async fn run(command: WorkerCommand) -> Result<()> {
                 approval_timeout_secs,
                 data_dir,
                 policy,
+                protocol: simulate_protocol.unwrap_or(WorkerProtocol::Range(protocol::supported())),
+                compile_units,
             })
             .await
         }
@@ -832,6 +943,16 @@ async fn join(options: JoinOptions) -> Result<()> {
         options.mdns,
         options.node_port,
     )?;
+    let (compile_support, bwrap) = compile::support(options.compile_units);
+    if options.compile_units {
+        match &bwrap {
+            Some(path) => println!("Compilation units: enabled (sandbox: {}).", path.display()),
+            None => eprintln!(
+                "WARNING: compilation units are disabled: {}",
+                compile_support.unavailable_reason
+            ),
+        }
+    }
     let mut session = Session {
         first_addresses,
         mdns: options.mdns,
@@ -846,6 +967,9 @@ async fn join(options: JoinOptions) -> Result<()> {
         policy: Arc::new(options.policy),
         probe: HardwareProbe::new(),
         pending_identity_save,
+        protocol: options.protocol,
+        compile: compile_support,
+        bwrap,
     };
 
     let mut connected_once = false;
@@ -854,7 +978,7 @@ async fn join(options: JoinOptions) -> Result<()> {
             Ok(()) => return Ok(()),
             Err(error) => error,
         };
-        if (!connected_once && !previously_paired) || is_authorization_error(&error) {
+        if (!connected_once && !previously_paired) || is_permanent_error(&error) {
             return Err(error);
         }
         if connected_once {
@@ -898,6 +1022,11 @@ struct Session {
     policy: Arc<ExecutionPolicy>,
     probe: HardwareProbe,
     pending_identity_save: Option<WorkerIdentity>,
+    protocol: WorkerProtocol,
+    /// Whether this Worker accepts compilation units, told to the Master.
+    compile: CompileSupport,
+    /// The sandbox program, when units are accepted.
+    bwrap: Option<PathBuf>,
 }
 
 impl Session {
@@ -915,14 +1044,21 @@ impl Session {
             }
         };
         let mut node_client = NodeServiceClient::new(node_channel.clone());
-        node_client
-            .register(NodeRegister {
-                node_id: self.node_id.clone(),
-                node_name: self.node_name.clone(),
-                protocol_version: "2".to_owned(),
-            })
+        let announced = self.protocol.range();
+        let mut register = self
+            .protocol
+            .register_message(&self.node_id, &self.node_name);
+        if matches!(self.protocol, WorkerProtocol::Range(_)) {
+            register.compile = Some(self.compile.clone());
+        }
+        let status = node_client
+            .register(register)
             .await
-            .context("registering Worker with the Master")?;
+            .map_err(|status| registration_error(status, &announced))?
+            .into_inner();
+        let negotiated =
+            protocol::accept_master_choice(&announced, status.protocol, &status.software_version)
+                .map_err(|mismatch| IncompatibleVersions(mismatch.to_string()))?;
         if let Some(identity) = self.pending_identity_save.take() {
             save_worker_identity(&self.data_dir, &identity)?;
         }
@@ -954,20 +1090,43 @@ impl Session {
         // means "ready". Keep its text: scripts and tests wait for it.
         println!("Worker registered and connected. Sending heartbeat every 5 seconds.");
         println!("Master address: {master}");
+        if status.software_version.is_empty() {
+            println!("Protocol version: {negotiated} (Master from before version negotiation)");
+        } else {
+            println!(
+                "Protocol version: {negotiated} (Master: Fusion {})",
+                status.software_version
+            );
+        }
 
         let (event_tx, event_rx) = mpsc::channel(256);
-        let mut commands = JobServiceClient::new(node_channel)
+        let mut commands = JobServiceClient::new(node_channel.clone())
+            .max_decoding_message_size(protocol::MAX_MESSAGE_BYTES)
+            .max_encoding_message_size(protocol::MAX_MESSAGE_BYTES)
             .job_channel(ReceiverStream::new(event_rx))
             .await
             .context("opening the job channel")?
             .into_inner();
         println!("Job channel open. Waiting for jobs.");
+        // Units only come from a Master that negotiated them.
+        let compile = self
+            .bwrap
+            .clone()
+            .filter(|_| negotiated >= protocol::COMPILE_UNITS)
+            .map(|bwrap| {
+                Arc::new(compile::CompileContext::new(
+                    bwrap,
+                    self.data_dir.join("toolchains"),
+                    toolchain_fetcher(node_channel.clone()),
+                ))
+            });
         let mut executor = Executor::new(
             Arc::clone(&self.registry),
             event_tx,
             self.data_dir.join("jobs"),
             Arc::clone(&self.policy),
-        );
+        )
+        .with_compile(compile);
 
         let result = self
             .serve(&mut node_client, &mut commands, &mut executor, master_addr)
@@ -1094,14 +1253,39 @@ impl Session {
     }
 }
 
-fn is_authorization_error(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause.downcast_ref::<tonic::Status>().is_some_and(|status| {
-            matches!(
-                status.code(),
-                tonic::Code::PermissionDenied | tonic::Code::Unauthenticated
-            )
+/// Downloads compiler packages from the Master over the node channel.
+fn toolchain_fetcher(channel: Channel) -> compile::Fetcher {
+    Arc::new(move |toolchain_id: String| {
+        let mut client = NodeServiceClient::new(channel.clone())
+            .max_decoding_message_size(protocol::MAX_MESSAGE_BYTES);
+        Box::pin(async move {
+            let mut stream = client
+                .get_toolchain(ToolchainRequest { toolchain_id })
+                .await?
+                .into_inner();
+            let mut data = Vec::new();
+            while let Some(chunk) = stream.message().await? {
+                data.extend_from_slice(&chunk.data);
+                anyhow::ensure!(data.len() < 4 << 30, "compiler package too large");
+            }
+            Ok(data)
         })
+    })
+}
+
+/// Errors that retrying cannot fix: the Worker stops instead of reconnecting.
+fn is_permanent_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<IncompatibleVersions>().is_some() || is_authorization_status(cause)
+    })
+}
+
+fn is_authorization_status(cause: &(dyn std::error::Error + 'static)) -> bool {
+    cause.downcast_ref::<tonic::Status>().is_some_and(|status| {
+        matches!(
+            status.code(),
+            tonic::Code::PermissionDenied | tonic::Code::Unauthenticated
+        )
     })
 }
 
@@ -1439,6 +1623,63 @@ mod tests {
     use std::net::IpAddr;
 
     const NODE: &str = "1a9e3fd7-39cf-4fc6-93c0-862326fa1a6c";
+
+    #[test]
+    fn version_mismatches_stop_the_worker_and_other_errors_do_not() {
+        use super::{is_permanent_error, registration_error};
+        let announced = 2..=2;
+        // A Master with the negotiation explains the mismatch.
+        let error = registration_error(
+            tonic::Status::failed_precondition("incompatible Fusion versions: ..."),
+            &announced,
+        );
+        assert!(is_permanent_error(&error), "{error:#}");
+        // A Master from before it answers this to any version but 2.
+        let error = registration_error(
+            tonic::Status::invalid_argument("invalid node name or unsupported protocol version"),
+            &(3..=4),
+        );
+        assert!(is_permanent_error(&error), "{error:#}");
+        let text = format!("{error:#}");
+        assert!(text.contains("update the Master"), "{text}");
+        assert!(text.contains("speaks 3-4"), "{text}");
+        // Not a version problem: the Worker keeps retrying.
+        for status in [
+            tonic::Status::unavailable("connection refused"),
+            tonic::Status::invalid_argument("something else"),
+            tonic::Status::internal("database"),
+        ] {
+            let error = registration_error(status, &announced);
+            assert!(!is_permanent_error(&error), "{error:#}");
+        }
+        // Revocation still stops it.
+        let error = registration_error(tonic::Status::permission_denied("revoked"), &announced);
+        assert!(is_permanent_error(&error), "{error:#}");
+    }
+
+    #[test]
+    fn the_simulated_protocol_is_parsed_and_sent_like_the_real_one() {
+        use super::WorkerProtocol;
+        let legacy = WorkerProtocol::parse("legacy").expect("legacy");
+        let message = legacy.register_message(NODE, "w");
+        assert_eq!(message.protocol_version, "2");
+        assert_eq!((message.min_protocol, message.max_protocol), (0, 0));
+        assert!(message.software_version.is_empty());
+
+        let range = WorkerProtocol::parse("3-4").expect("range");
+        let message = range.register_message(NODE, "w");
+        assert_eq!(message.protocol_version, "3");
+        assert_eq!((message.min_protocol, message.max_protocol), (3, 4));
+        assert!(!message.software_version.is_empty());
+
+        // This build sends "2" in the old field: old Masters accept only it.
+        let current = WorkerProtocol::Range(fusion_network::protocol::supported());
+        assert_eq!(current.register_message(NODE, "w").protocol_version, "2");
+
+        for bad in ["", "3", "4-3", "0-2", "a-b", "LEGACY"] {
+            assert!(WorkerProtocol::parse(bad).is_err(), "{bad}");
+        }
+    }
 
     fn ip(text: &str) -> IpAddr {
         text.parse().expect("IP")

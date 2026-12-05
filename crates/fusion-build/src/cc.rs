@@ -1,0 +1,298 @@
+//! `fusion cc <compiler> <arguments>`: one compiler invocation, through the
+//! cache when it is an ordinary compilation (design sections 3.1–3.3).
+//!
+//! Rules: any problem of Fusion's own before the compiler runs falls back to
+//! running the compiler untouched (never break a build), and a cached result
+//! is only used when its key matches exactly (never a wrong result).
+
+use std::{
+    ffi::{OsStr, OsString},
+    fs,
+    io::{IsTerminal, Write},
+    os::unix::process::CommandExt,
+    path::Path,
+    process::{Command, Stdio},
+    time::Instant,
+};
+
+use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    LOG_ENV,
+    cache::{self, Cache, Entry},
+    compiler,
+    invocation::{self, Compilation, Language, Passthrough},
+};
+
+/// Version of the key format: changing what goes into the key changes it.
+const KEY_VERSION: &str = "fusion-cc-key-1";
+/// Environment variables that change the compiler's messages, or which
+/// programs GCC runs (and so the object it produces).
+const MESSAGE_ENV: &[&str] = &[
+    "LANG",
+    "LC_ALL",
+    "LC_MESSAGES",
+    "GCC_EXEC_PREFIX",
+    "COMPILER_PATH",
+];
+const COLOR_OPTION: &str = "-fdiagnostics-color=always";
+
+fn debug(message: impl FnOnce() -> String) {
+    if std::env::var_os("FUSION_DEBUG").is_some_and(|value| !value.is_empty() && value != "0") {
+        eprintln!("fusion: {}", message());
+    }
+}
+
+/// Appends one line to the build log of `fusion build`, if there is one.
+/// One `write` per line: concurrent compilers do not mix their lines.
+fn log(line: &str) {
+    let Some(path) = std::env::var_os(LOG_ENV) else {
+        return;
+    };
+    if let Ok(mut file) = fs::OpenOptions::new().append(true).open(path) {
+        let _ = file.write_all(format!("{line}\n").as_bytes());
+    }
+}
+
+/// Runs one compiler invocation. `args` starts with the compiler. Returns
+/// the exit code to use (unless the process is replaced by the compiler).
+pub fn run(mut args: Vec<OsString>) -> i32 {
+    // `fusion cc fusion cc gcc …` (a launcher on top of the masquerade).
+    while args.len() >= 2 && args[1] == "cc" && compiler::resolve(&args[0]).is_err() {
+        args.drain(..2);
+    }
+    let Some(name) = args.first().cloned() else {
+        eprintln!("usage: fusion cc <compiler> [arguments...]");
+        return 2;
+    };
+    let compiler = match compiler::resolve(&name) {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("fusion: {error:#}");
+            return 127;
+        }
+    };
+    let rest = args[1..].to_vec();
+    if std::env::var_os("FUSION_DISABLE").is_some_and(|value| !value.is_empty() && value != "0") {
+        return exec(&compiler, &rest);
+    }
+    // ccache, distcc… named as the compiler (CC="ccache gcc", or a path to
+    // one of their links): not a compiler, so its identity would not change
+    // with the real compiler. Run it as it is; it calls the compiler by
+    // name, which comes back through Fusion with the real one.
+    if compiler::is_wrapper(&compiler) {
+        log("passthrough\tcompiler wrapper");
+        return exec(&compiler, &rest);
+    }
+    let unit = match invocation::classify(&rest) {
+        Ok(unit) => unit,
+        Err(reason) => {
+            let reason = describe(&reason);
+            debug(|| format!("running the compiler untouched: {reason}"));
+            log(&format!("passthrough\t{reason}"));
+            return exec(&compiler, &rest);
+        }
+    };
+    match compile(&name, &compiler, &unit) {
+        Ok(code) => code,
+        Err(error) => {
+            // Nothing has run yet: the compiler, untouched, does the job.
+            debug(|| format!("cache not used: {error:#}"));
+            log(&format!("fallback\t{error:#}"));
+            exec(&compiler, &rest)
+        }
+    }
+}
+
+fn describe(reason: &Passthrough) -> String {
+    match reason {
+        Passthrough::NotCompiling => "not a compilation to an object file".to_owned(),
+        Passthrough::Unsupported(option) => format!("option {option}"),
+        Passthrough::Sources(detail) => detail.clone(),
+        Passthrough::NotUtf8 => "arguments are not UTF-8".to_owned(),
+    }
+}
+
+/// Replaces this process with the compiler; returns only if that fails.
+fn exec(compiler: &Path, args: &[OsString]) -> i32 {
+    let error = Command::new(compiler).args(args).exec();
+    eprintln!("fusion: could not run {}: {error}", compiler.display());
+    127
+}
+
+/// The cache path. An `Err` means nothing has run and the caller must run
+/// the compiler itself; once the compiler has run, its exit code is
+/// returned whatever happens to the cache.
+fn compile(name: &OsStr, compiler: &Path, unit: &Compilation) -> Result<i32> {
+    let cache = Cache::open(Cache::default_root()?);
+    let identity = compiler::identity(&cache, compiler)?;
+    let color = std::io::stderr().is_terminal() && !unit.sets_color();
+    let source = &unit.args[unit.source_index];
+
+    let preprocessed = Command::new(compiler)
+        .args(unit.preprocess_args())
+        .stdin(Stdio::null())
+        .output()
+        .context("running the preprocessor")?;
+    if !preprocessed.status.success() {
+        // The compiler, run normally, reports the error as the build expects.
+        bail!("the preprocessor failed for {source}");
+    }
+    let key = key(name, &identity, unit, color, &preprocessed.stdout)?;
+
+    if let Some(entry) = cache.get(&key).unwrap_or_else(|error| {
+        debug(|| format!("ignoring unreadable cache entry: {error:#}"));
+        None
+    }) {
+        cache::write_atomically(&unit.output, &entry.object, None)
+            .with_context(|| format!("writing {}", unit.output.display()))?;
+        let _ = std::io::stderr().write_all(&entry.stderr);
+        debug(|| format!("{source}: from the cache"));
+        log(&format!("hit\t{source}"));
+        return Ok(0);
+    }
+
+    // Miss: the original command, exactly as the build wrote it, so the
+    // object is the one the build would get without Fusion.
+    let started = Instant::now();
+    let mut command = Command::new(compiler);
+    command.args(&unit.args).stdin(Stdio::inherit());
+    if color {
+        command.arg(COLOR_OPTION);
+    }
+    let output = command
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::piped())
+        .output();
+    let output = match output {
+        Ok(output) => output,
+        Err(error) => bail!("running the compiler: {error}"),
+    };
+    let millis = started.elapsed().as_millis();
+    let _ = std::io::stderr().write_all(&output.stderr);
+    let code = output.status.code().unwrap_or(1);
+    if output.status.success() {
+        match fs::read(&unit.output) {
+            Ok(object) => {
+                let entry = Entry {
+                    stderr: output.stderr,
+                    object,
+                };
+                if let Err(error) = cache.put(&key, &entry) {
+                    debug(|| format!("could not store the result: {error:#}"));
+                }
+            }
+            Err(error) => debug(|| format!("could not read {}: {error}", unit.output.display())),
+        }
+        log(&format!("miss\t{millis}\t{source}"));
+    } else {
+        log(&format!("error\t{source}"));
+    }
+    Ok(code)
+}
+
+/// The cache key (design section 3.2).
+fn key(
+    name: &OsStr,
+    identity: &str,
+    unit: &Compilation,
+    color: bool,
+    preprocessed: &[u8],
+) -> Result<String> {
+    let mut hash = Sha256::new();
+    let mut field = |bytes: &[u8]| {
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    };
+    field(KEY_VERSION.as_bytes());
+    field(identity.as_bytes());
+    // The same binary can behave differently by name (clang and clang++).
+    let invoked = Path::new(name)
+        .file_name()
+        .map_or_else(Vec::new, |name| name.as_encoded_bytes().to_vec());
+    field(&invoked);
+    field(match unit.language {
+        Language::C => b"c",
+        Language::Cxx => b"c++",
+    });
+    let args = unit.key_args();
+    field(&(args.len() as u64).to_le_bytes());
+    for arg in args {
+        field(arg.as_bytes());
+    }
+    field(if color { b"color" } else { b"plain" });
+    if unit.has_debug_info() {
+        let cwd = std::env::current_dir().context("reading the working directory")?;
+        field(cwd.as_os_str().as_encoded_bytes());
+    } else {
+        field(b"");
+    }
+    for variable in MESSAGE_ENV {
+        field(
+            std::env::var_os(variable)
+                .unwrap_or_default()
+                .as_encoded_bytes(),
+        );
+    }
+    field(preprocessed);
+    Ok(compiler::hex(&hash.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit(text: &str) -> Compilation {
+        invocation::classify_str(text.split_whitespace().map(str::to_owned).collect())
+            .expect("compilation")
+    }
+
+    fn key_of(name: &str, text: &str, code: &[u8]) -> String {
+        key(OsStr::new(name), "id", &unit(text), false, code).expect("key")
+    }
+
+    #[test]
+    fn the_key_depends_on_what_changes_the_object_only() {
+        let base = key_of("gcc", "-O2 -c a.c -o a.o", b"int x;");
+        // Output name, source path and dependency options: same object.
+        assert_eq!(base, key_of("gcc", "-O2 -MMD -c b.c -o out/b.o", b"int x;"));
+        // Code, options, compiler name and identity: different object.
+        assert_ne!(base, key_of("gcc", "-O2 -c a.c -o a.o", b"int y;"));
+        assert_ne!(base, key_of("gcc", "-O3 -c a.c -o a.o", b"int x;"));
+        assert_ne!(base, key_of("clang++", "-O2 -c a.c -o a.o", b"int x;"));
+        assert_ne!(
+            base,
+            key(
+                OsStr::new("gcc"),
+                "other",
+                &unit("-O2 -c a.c -o a.o"),
+                false,
+                b"int x;"
+            )
+            .expect("key")
+        );
+        assert_ne!(
+            base,
+            key(
+                OsStr::new("gcc"),
+                "id",
+                &unit("-O2 -c a.c -o a.o"),
+                true,
+                b"int x;"
+            )
+            .expect("key")
+        );
+        // Language comes from the extension.
+        assert_ne!(base, key_of("gcc", "-O2 -c a.cpp -o a.o", b"int x;"));
+    }
+
+    #[test]
+    fn fields_cannot_run_into_each_other() {
+        // "-O2" + "x" must not equal "-O" + "2x".
+        assert_ne!(
+            key_of("gcc", "-DA -c a.c", b"B"),
+            key_of("gcc", "-DAB -c a.c", b"")
+        );
+    }
+}

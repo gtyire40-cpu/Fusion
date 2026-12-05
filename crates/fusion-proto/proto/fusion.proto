@@ -19,6 +19,14 @@ service NodeService {
   rpc Register(NodeRegister) returns (NodeStatus);
   rpc Heartbeat(HeartbeatRequest) returns (NodeStatus);
   rpc UpdateResources(ResourceUpdate) returns (NodeStatus);
+  // Protocol 3 (Phase 4b): a compiler package, by its SHA-256, in chunks.
+  rpc GetToolchain(ToolchainRequest) returns (stream ToolchainChunk);
+}
+
+// Protocol 3 (Phase 4b): compilation requests from the Master's own machine,
+// over a Unix socket only its user can open (see fusion-master build.rs).
+service BuildService {
+  rpc CompileUnit(UnitRequest) returns (UnitResult);
 }
 
 // Long-lived bidirectional channel opened by an authenticated Worker. The
@@ -85,7 +93,62 @@ enum PairingState {
 message NodeRegister {
   string node_id = 1;
   string node_name = 2;
+  // Lowest protocol version the Worker speaks, as text. Binaries from before
+  // the version negotiation (D1) only send this field, with "2".
   string protocol_version = 3;
+  // Range of protocol versions the Worker speaks (0 and 0 from old Workers).
+  uint32 min_protocol = 4;
+  uint32 max_protocol = 5;
+  // Fusion version of the Worker, for messages.
+  string software_version = 6;
+  // Protocol 3: whether this Worker accepts compilation units.
+  CompileSupport compile = 7;
+}
+
+message CompileSupport {
+  // The owner allowed it (--compile-units) and the sandbox works.
+  bool available = 1;
+  // Why not, when not available.
+  string unavailable_reason = 2;
+  // Architecture as Rust names it (x86_64, aarch64...).
+  string arch = 3;
+}
+
+message ToolchainRequest {
+  string toolchain_id = 1;
+}
+
+message ToolchainChunk {
+  bytes data = 1;
+}
+
+// One compilation: preprocessed source in, object file out (Phase 4b).
+message CompileUnit {
+  // SHA-256 of the compiler package the Worker must use.
+  string toolchain_id = 1;
+  // Compiler options, without -c, -o, the input or preprocessor options.
+  repeated string args = 2;
+  bool cxx = 3;
+  // Source preprocessed with -fdirectives-only, zstd-compressed.
+  bytes source_zstd = 4;
+  uint64 source_size = 5;
+}
+
+message UnitRequest {
+  // Worker node ID or name.
+  string node = 1;
+  CompileUnit unit = 2;
+  uint64 timeout_secs = 3;
+}
+
+message UnitResult {
+  string node_id = 1;
+  // Fusion could not get the unit compiled (not the compiler's verdict).
+  string error = 2;
+  int32 exit_code = 3;
+  bytes object_zstd = 4;
+  bytes diagnostics = 5;
+  uint64 run_millis = 6;
 }
 
 message HeartbeatRequest {
@@ -97,6 +160,11 @@ message NodeStatus {
   string node_name = 2;
   int64 last_seen_unix_ms = 3;
   bool online = 4;
+  // Protocol version chosen at registration (0 from old Masters, which only
+  // speak version 2).
+  uint32 protocol = 5;
+  // Fusion version of the Master, for messages.
+  string software_version = 6;
 }
 
 message NodeCapabilities {
@@ -168,6 +236,8 @@ message JobSubmit {
   // Hardware the Worker must have to accept the job (checked before it runs).
   // Absent in messages from older Masters: no requirements.
   JobRequirements requirements = 6;
+  // Protocol 3: a compilation unit instead of a registered job type.
+  CompileUnit compile = 7;
 }
 
 // Minimum hardware a job needs, unlike JobLimits (the most it may use).
@@ -232,6 +302,11 @@ message JobComplete {
   string job_id = 1;
   int32 exit_code = 2;
   int64 finished_unix_ms = 3;
+  // Compilation units only: the object file (zstd), the compiler messages
+  // and how long the compiler ran.
+  bytes object_zstd = 4;
+  bytes diagnostics = 5;
+  uint64 run_millis = 6;
 }
 
 enum JobFailureKind {
@@ -250,4 +325,6 @@ message JobFailed {
   string message = 3;
   optional int32 exit_code = 4;
   int64 finished_unix_ms = 5;
+  // Compilation units only: the compiler messages.
+  bytes diagnostics = 6;
 }

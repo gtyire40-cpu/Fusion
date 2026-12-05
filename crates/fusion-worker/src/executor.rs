@@ -7,6 +7,7 @@
 
 use std::{
     collections::HashMap,
+    ffi::OsString,
     os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::Stdio,
@@ -16,9 +17,9 @@ use std::{
 
 use fusion_discovery::HostFacts;
 use fusion_proto::v1::{
-    JobAccept, JobCancel, JobComplete, JobFailed, JobFailureKind, JobLimits, JobProgress,
-    JobRequirements, JobStart, JobSubmit, MasterJobCommand, OutputStream, WorkerJobEvent,
-    master_job_command::Command, worker_job_event::Event,
+    CompileUnit, JobAccept, JobCancel, JobComplete, JobFailed, JobFailureKind, JobLimits,
+    JobProgress, JobRequirements, JobStart, JobSubmit, MasterJobCommand, OutputStream,
+    WorkerJobEvent, master_job_command::Command, worker_job_event::Event,
 };
 use fusion_resources::{Budget, CgroupManager, Controllers, JobCgroup, Limits, format_bytes};
 use nix::{
@@ -31,12 +32,21 @@ use tokio::{
     task::JoinHandle,
 };
 
-use crate::{JOB_EXEC_SHIM_ARG, job_types::JobRegistry};
+use crate::{
+    JOB_EXEC_SHIM_ARG,
+    compile::{self, CompileContext},
+    job_types::{JobRegistry, ResolvedJob},
+};
 
 /// Time a job gets to exit after SIGTERM before the group is killed.
 const TERMINATE_GRACE: Duration = Duration::from_secs(5);
 const OUTPUT_CHUNK_BYTES: usize = 16 * 1024;
 const MAX_CONCURRENT_JOBS: usize = 64;
+/// Longest a compilation unit may take.
+const MAX_UNIT_TIMEOUT_SECS: u64 = 3600;
+/// Longest the preparation of a unit may take (mostly downloading its
+/// compiler package the first time; the Master allows 120 s for it).
+const STAGE_TIMEOUT: Duration = Duration::from_secs(110);
 
 /// How the Worker contains the jobs it runs.
 #[derive(Clone, Debug)]
@@ -68,6 +78,8 @@ pub struct Executor {
     work_root: PathBuf,
     policy: Arc<ExecutionPolicy>,
     running: HashMap<String, RunningJob>,
+    /// Set when this Worker accepts compilation units.
+    compile: Option<Arc<CompileContext>>,
 }
 
 struct RunningJob {
@@ -77,7 +89,9 @@ struct RunningJob {
 
 struct PreparedJob {
     program: PathBuf,
-    args: Vec<String>,
+    args: Vec<OsString>,
+    /// A compilation unit: the command is built once its package is there.
+    compile: Option<(Arc<CompileContext>, CompileUnit)>,
     timeout: Duration,
     limits: Limits,
     cgroup: Option<JobCgroup>,
@@ -98,7 +112,14 @@ impl Executor {
             work_root,
             policy,
             running: HashMap::new(),
+            compile: None,
         }
+    }
+
+    /// Accept compilation units, run with this context.
+    pub fn with_compile(mut self, context: Option<Arc<CompileContext>>) -> Self {
+        self.compile = context;
+        self
     }
 
     pub fn running_jobs(&self) -> usize {
@@ -129,10 +150,29 @@ impl Executor {
                 "Worker is already running {MAX_CONCURRENT_JOBS} jobs"
             ));
         }
-        let resolved = self
-            .registry
-            .resolve(&submit.job_type, &submit.args, submit.timeout_secs)
-            .map_err(|error| format!("{error:#}"))?;
+        let compile = match &submit.compile {
+            Some(unit) => {
+                let context = self.compile.as_ref().ok_or_else(|| {
+                    "this Worker does not accept compilation units (start it with \
+                     fusion worker join --compile-units)"
+                        .to_owned()
+                })?;
+                compile::validate(unit)?;
+                Some((Arc::clone(context), unit.clone()))
+            }
+            None => None,
+        };
+        let resolved = match &compile {
+            Some(_) => ResolvedJob {
+                program: PathBuf::new(),
+                args: Vec::new(),
+                timeout_secs: submit.timeout_secs.clamp(1, MAX_UNIT_TIMEOUT_SECS),
+            },
+            None => self
+                .registry
+                .resolve(&submit.job_type, &submit.args, submit.timeout_secs)
+                .map_err(|error| format!("{error:#}"))?,
+        };
         // Requirements are checked before anything is created or run, with
         // values read now (not the capabilities the Master last saw).
         if let Some(requirements) = submit.requirements.as_ref().filter(|r| has_requirements(r)) {
@@ -189,7 +229,8 @@ impl Executor {
         };
         Ok(PreparedJob {
             program: resolved.program,
-            args: resolved.args,
+            args: resolved.args.into_iter().map(OsString::from).collect(),
+            compile,
             timeout: Duration::from_secs(resolved.timeout_secs),
             limits,
             cgroup,
@@ -224,13 +265,20 @@ impl Executor {
             }),
         )
         .await;
-        println!(
-            "Running job {job_id} ({}): {} {:?} [{}]",
-            submit.job_type,
-            prepared.program.display(),
-            prepared.args,
-            describe_limits(&prepared.limits, prepared.controllers),
-        );
+        match &prepared.compile {
+            Some((_, unit)) => println!(
+                "Compiling unit {job_id} (compiler package {}) [{}]",
+                unit.toolchain_id.get(..12).unwrap_or_default(),
+                describe_limits(&prepared.limits, prepared.controllers),
+            ),
+            None => println!(
+                "Running job {job_id} ({}): {} {:?} [{}]",
+                submit.job_type,
+                prepared.program.display(),
+                prepared.args,
+                describe_limits(&prepared.limits, prepared.controllers),
+            ),
+        }
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let events = self.events.clone();
         let work_dir = self.work_root.join(&job_id);
@@ -416,6 +464,7 @@ async fn run_job(
     let PreparedJob {
         program,
         args,
+        compile,
         timeout,
         limits,
         cgroup,
@@ -432,6 +481,33 @@ async fn run_job(
             None,
         );
     }
+    // A compilation unit: its package and input, then the sandbox command.
+    // Downloading the package the first time can be cancelled and is
+    // bounded too, not only the compiler run.
+    let (program, args) = match &compile {
+        Some((context, unit)) => tokio::select! {
+            staged = compile::stage(context, unit, work_dir) => match staged {
+                Ok(command) => command,
+                Err(message) => return failed(job_id, JobFailureKind::Error, message, None),
+            },
+            reason = &mut cancel => return failed(
+                job_id,
+                JobFailureKind::Cancelled,
+                reason.unwrap_or_else(|_| "Worker is shutting down".to_owned()),
+                None,
+            ),
+            () = tokio::time::sleep(STAGE_TIMEOUT) => return failed(
+                job_id,
+                JobFailureKind::Timeout,
+                format!(
+                    "preparing the unit (downloading its compiler) took more than {} s",
+                    STAGE_TIMEOUT.as_secs()
+                ),
+                None,
+            ),
+        },
+        None => (program, args),
+    };
     // With a cgroup, start through the Worker binary itself: the shim joins
     // the job cgroup and then execs the program, so not even the first
     // instruction of the job runs outside its limits.
@@ -458,6 +534,7 @@ async fn run_job(
         .stderr(Stdio::piped())
         .process_group(0)
         .kill_on_drop(true);
+    let started = std::time::Instant::now();
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -490,22 +567,36 @@ async fn run_job(
     )
     .await;
 
+    // Jobs stream their output; a compiler's messages come with the result.
     let mut readers = Vec::new();
-    if let Some(stdout) = child.stdout.take() {
-        readers.push(tokio::spawn(forward_output(
-            job_id.to_owned(),
+    let mut captured = Vec::new();
+    for (stream, reader) in [
+        (
             OutputStream::Stdout,
-            stdout,
-            events.clone(),
-        )));
-    }
-    if let Some(stderr) = child.stderr.take() {
-        readers.push(tokio::spawn(forward_output(
-            job_id.to_owned(),
+            child
+                .stdout
+                .take()
+                .map(|out| Box::new(out) as Box<dyn AsyncRead + Unpin + Send>),
+        ),
+        (
             OutputStream::Stderr,
-            stderr,
-            events.clone(),
-        )));
+            child
+                .stderr
+                .take()
+                .map(|err| Box::new(err) as Box<dyn AsyncRead + Unpin + Send>),
+        ),
+    ] {
+        let Some(reader) = reader else { continue };
+        if compile.is_some() {
+            captured.push(tokio::spawn(read_bounded(reader, compile::MAX_DIAGNOSTICS)));
+        } else {
+            readers.push(tokio::spawn(forward_output(
+                job_id.to_owned(),
+                stream,
+                reader,
+                events.clone(),
+            )));
+        }
     }
 
     enum Ending {
@@ -547,6 +638,13 @@ async fn run_job(
             abort.abort();
         }
     }
+    let run_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let mut diagnostics = Vec::new();
+    for reader in captured {
+        if let Ok(Ok(text)) = tokio::time::timeout(Duration::from_secs(2), reader).await {
+            diagnostics.extend_from_slice(&text);
+        }
+    }
     let oom_killed = cgroup.0.as_ref().is_some_and(JobCgroup::oom_killed);
     let peak = cgroup.0.as_ref().and_then(JobCgroup::memory_peak);
     if let Some(peak) = peak {
@@ -555,7 +653,7 @@ async fn run_job(
     // Remove the empty cgroup off the async threads.
     let _ = tokio::task::spawn_blocking(move || drop(cgroup)).await;
 
-    match ending {
+    let event = match ending {
         Ending::TimedOut => failed(
             job_id,
             JobFailureKind::Timeout,
@@ -581,10 +679,22 @@ async fn run_job(
             None,
         ),
         Ending::Exited(Ok(status)) => match (status.code(), status.signal()) {
+            (Some(0), _) if compile.is_some() => match compile::collect(work_dir).await {
+                Ok(object_zstd) => Event::Complete(JobComplete {
+                    job_id: job_id.to_owned(),
+                    exit_code: 0,
+                    finished_unix_ms: now_unix_ms(),
+                    object_zstd,
+                    diagnostics: std::mem::take(&mut diagnostics),
+                    run_millis,
+                }),
+                Err(message) => failed(job_id, JobFailureKind::Error, message, None),
+            },
             (Some(0), _) => Event::Complete(JobComplete {
                 job_id: job_id.to_owned(),
                 exit_code: 0,
                 finished_unix_ms: now_unix_ms(),
+                ..JobComplete::default()
             }),
             (Some(code), _) => failed(
                 job_id,
@@ -605,7 +715,30 @@ async fn run_job(
                 None,
             ),
         },
+    };
+    // The compiler's messages explain a failed unit.
+    match event {
+        Event::Failed(mut failure) if compile.is_some() => {
+            failure.diagnostics = diagnostics;
+            Event::Failed(failure)
+        }
+        other => other,
     }
+}
+
+async fn read_bounded(mut reader: impl AsyncRead + Unpin, limit: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buffer = vec![0_u8; OUTPUT_CHUNK_BYTES];
+    loop {
+        match reader.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                let room = limit.saturating_sub(out.len());
+                out.extend_from_slice(&buffer[..read.min(room)]);
+            }
+        }
+    }
+    out
 }
 
 async fn forward_output(
@@ -640,6 +773,7 @@ fn failed(job_id: &str, kind: JobFailureKind, message: String, exit_code: Option
         message,
         exit_code,
         finished_unix_ms: now_unix_ms(),
+        diagnostics: Vec::new(),
     })
 }
 
@@ -686,6 +820,7 @@ mod tests {
                 timeout_secs,
                 limits: None,
                 requirements: None,
+                compile: None,
             })),
         }
     }
@@ -1016,7 +1151,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let marker = dir.path().join("ran");
         let registry = JobRegistry::from_json(&format!(
-            r#"{{"touch": {{"program": "/usr/bin/touch", "fixed_args": ["{}"]}}}}"#,
+            r#"{{"touch": {{"program": "/bin/touch", "fixed_args": ["{}"]}}}}"#,
             marker.display()
         ))
         .expect("registry");

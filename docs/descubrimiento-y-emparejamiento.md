@@ -1,6 +1,6 @@
 # Descubrimiento y emparejamiento sin configuración
 
-Estado: **en curso** (Fase 3.5, adelanto de la Fase 6). Implementado: todas las secciones (3.1 identidad estable, 3.2 mDNS, 3.3 código con SPAKE2, 3.4 reconexión, 3.5 revocación y además `master forget`). Pendiente: D1 (versión del protocolo) y la validación de mDNS en los equipos. Diferencias con el diseño: el intercambio SPAKE2 son dos llamadas gRPC (`StartCodePairing` y `FinishCodePairing`) y el Master guarda la sesión en memoria durante 10 s como máximo; un Worker emparejado solo busca por mDNS cuando no responde ninguna dirección conocida (las recordadas se prueban antes, porque es más rápido).
+Estado: **en curso** (Fase 3.5, adelanto de la Fase 6). Implementado: todas las secciones (3.1 identidad estable, 3.2 mDNS, 3.3 código con SPAKE2, 3.4 reconexión, 3.5 revocación y además `master forget`). También D1: el Worker y el Master negocian la versión del protocolo al registrarse (ver `crates/fusion-network/src/protocol.rs`). mDNS validado en los equipos el 01-12-2026; pendiente en los equipos: conexión solo por `fe80::` y D1 con un binario anterior. Diferencias con el diseño: el intercambio SPAKE2 son dos llamadas gRPC (`StartCodePairing` y `FinishCodePairing`) y el Master guarda la sesión en memoria durante 10 s como máximo; un Worker emparejado solo busca por mDNS cuando no responde ninguna dirección conocida (las recordadas se prueban antes, porque es más rápido).
 
 ## 1. Situación actual
 

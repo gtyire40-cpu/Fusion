@@ -89,6 +89,8 @@ Definidos en [`fusion.proto`](crates/fusion-proto/proto/fusion.proto):
 | `NodeService` | 50052 (mTLS) | Registro (`NODE_REGISTER`), heartbeat (`NODE_STATUS`) y capacidades (`RESOURCE_UPDATE`). |
 | `JobService` | 50052 (mTLS) | Canal de trabajos que abre el Worker: `JOB_SUBMIT`, `JOB_ACCEPT`, `JOB_START`, `JOB_PROGRESS`, `JOB_COMPLETE`, `JOB_FAILED`, `JOB_CANCEL`. |
 
+**Versión del protocolo.** Al registrarse, el Worker indica qué versiones del protocolo habla y el Master elige la más alta que hablen los dos (versión actual: 3; la 3 añade las unidades de compilación). Si no hay ninguna común, el Worker se detiene con un mensaje que dice qué equipo actualizar, en vez de reintentar. Los binarios anteriores a esta negociación siguen funcionando en los dos sentidos.
+
 ---
 
 ## 3. Hoja de ruta por fases
@@ -116,8 +118,8 @@ Cada fase deja algo funcionando y demostrable. No se pasa a la siguiente sin cum
 - **Listo cuando:** con un cable directo y sin DHCP, un Worker nuevo se empareja escribiendo solo el código y se reconecta solo tras reiniciar cualquiera de los dos equipos.
 
 ### Fase 4: Compilación distribuida (primer caso de uso real)
-- **Qué:** repartir la compilación de un proyecto entre varios nodos.
-- **Cómo:** entorno de compilación idéntico en todos (toolchain fijado o contenedor); división en unidades de compilación; recogida y enlazado de resultados. Se estudian distcc, icecream y sccache como referencia.
+- **Qué:** que el usuario espere menos al compilar, usando todos sus equipos.
+- **Cómo:** una caché por contenido, el reparto de unidades entre nodos con un algoritmo que mide la velocidad real de cada equipo (sin suponer nada del hardware), la compilación anticipada mientras se edita y el compilador enviado a cada nodo para que todos usen exactamente el mismo. Diseño en [docs/compilacion-distribuida.md](docs/compilacion-distribuida.md).
 - **Listo cuando:** compilar un proyecto real con varios nodos es más rápido que hacerlo en uno solo. Aquí se mide el rendimiento antes de seguir.
 
 ### Fase 5: Scheduler y Resource Manager
@@ -217,11 +219,14 @@ fusion/
 │   ├── fusion-network/     # CA, certificados, mTLS y emparejamiento por código (SPAKE2)
 │   ├── fusion-discovery/   # Hardware Discovery (CPU, RAM, red)
 │   ├── fusion-resources/   # límites con cgroups v2 y presupuesto del Worker
-│   ├── fusion-scheduler/   # planificador de trabajos (vacío hasta la Fase 5)
+│   ├── fusion-scheduler/   # planificador de trabajos (vacío hasta la Fase 4c)
+│   ├── fusion-build/       # fusion build, fusion cc, caché, paquetes del compilador y sandbox (Fase 4)
 │   ├── fusion-master/      # servicio del Master
 │   ├── fusion-worker/      # agente del Worker
 │   └── fusion-cli/         # herramienta de línea de comandos
 ├── docs/                   # diseños detallados
+├── bench/                  # scripts de medida (Fase 4)
+├── ci/                     # pruebas en varias distribuciones (Docker)
 ├── README.md
 ├── ROADMAP.md
 ├── CONTRIBUTING.md
@@ -239,6 +244,8 @@ La estructura puede cambiar a medida que avance el diseño.
 - Rust 1.85 o superior para compilar.
 - Kernel de Linux 5.10 o superior recomendado; una distribución debe exponer cgroups v2 montado y utilizable.
 - Red local entre los equipos (Ethernet recomendada).
+- Para compilar con Fusion (Fase 4): `gcc` o `clang` en el equipo que compila (y `ldd`, incluido en cualquier distribución). Los Workers que compilan para otros necesitan **bubblewrap** (`bwrap`) y que el núcleo permita espacios de nombres de usuario; no necesitan compilador propio.
+- Probado automáticamente en Debian, Ubuntu, Fedora, Arch, openSUSE y Alpine (glibc y musl): ver `ci/distro-test.sh`.
 - Para GPU: controladores y herramientas del fabricante (solo si se quiere usar GPU).
 
 ---
@@ -247,7 +254,7 @@ La estructura puede cambiar a medida que avance el diseño.
 
 - **Fases 0, 1, 2 y 3 completadas** y validadas en dos equipos físicos: un ASUS TUF Gaming A16 con Pop!_OS como Master y un ThinkPad T410 con Manjaro como Worker, por Ethernet y por Wi-Fi.
 - **Fase 3:** ejecución remota, cancelación, timeout, recuperación tras cortes de red y reinicios del Master, y límites con cgroups v2 (memoria, CPU y procesos), probados en los dos equipos. Quedan algunas comprobaciones menores en equipos reales, listadas en el ROADMAP.
-- **En curso: Fase 3.5** (descubrimiento y emparejamiento sin configuración). Implementado todo lo previsto excepto la negociación de versión del protocolo: identidad estable del Master, emparejamiento con un código corto (SPAKE2), descubrimiento mDNS, reconexión sin IP, revocación y borrado de Workers. Gran parte ya está validada en los dos equipos; falta validar el mDNS y cerrar el criterio con cable directo sin DHCP.
+- **En curso: Fase 3.5** (descubrimiento y emparejamiento sin configuración). Implementado todo lo previsto: identidad estable del Master, emparejamiento con un código corto (SPAKE2), descubrimiento mDNS, reconexión sin IP, revocación y borrado de Workers, y negociación de la versión del protocolo. El criterio de finalización se cumplió en los dos equipos el 01-12-2026; faltan dos pruebas en los equipos: conexión solo por `fe80::` y la negociación de versión con un binario anterior.
 
 Consulta [ROADMAP.md](ROADMAP.md) para el detalle y las pruebas pendientes.
 
@@ -414,6 +421,45 @@ La prueba con cgroups reales no puede ejecutarse dentro de sandboxes (por ejempl
 ```bash
 cargo test -p fusion-cli --test phase3b_limits -- --ignored --nocapture
 ```
+
+### Compilar con la caché de Fusion (Fase 4a)
+
+`fusion build` ejecuta tu build de siempre y hace pasar cada llamada al compilador por Fusion. Funciona sin Master ni Workers, en un solo equipo:
+
+```bash
+fusion build -- make -j8
+# fusion: 330 compilations: 312 from the cache, 18 compiled; 12 other compiler calls (linking, checks) ran as usual
+```
+
+- **Cómo lo hace:** pone al principio del `PATH` unos enlaces llamados `cc`, `gcc`, `g++`, `c++`, `clang` y `clang++`, así que funciona con make, autotools, Meson y Ninja, aunque el Makefile fije `CC = gcc`. En CMake, que guarda la ruta del compilador al configurar, usa el lanzador: `cmake -DCMAKE_C_COMPILER_LAUNCHER="fusion;cc" -DCMAKE_CXX_COMPILER_LAUNCHER="fusion;cc" …`. También se puede llamar directamente: `fusion cc gcc -O2 -c foo.c -o foo.o`.
+- **Cuándo ayuda:** cuando `make` cree que hay que recompilar algo que ya se compiló igual: después de `make clean`, al cambiar de rama y volver, al deshacer un cambio o al volver a las opciones anteriores. Medido con 330 ficheros reales (AWS-LC): 16,6 s sin Fusion, 0,79 s con la caché llena, y los 330 `.o` idénticos byte a byte a los del compilador.
+- **Seguridad del resultado:** la huella de cada fichero incluye su código ya preprocesado (todas las cabeceras), el compilador exacto (su binario) y las opciones, así que un cambio en cualquier cabecera nunca reutiliza un resultado antiguo. Solo se guardan compilaciones sin errores; los avisos se vuelven a mostrar.
+- **Con ccache, sccache, distcc o icecc instalados:** si sus enlaces (`gcc`, `cc`…) están en el `PATH`, Fusion los salta y usa el compilador real, para que la huella cambie cuando se actualiza el compilador.
+- **Nunca rompe el build:** enlazar, `-E`, opciones que generan ficheros extra (`--coverage`, `-gsplit-dwarf`, `-save-temps`…) o cualquier problema de Fusion hacen que el compilador se ejecute tal cual.
+- **La caché:** está en `~/.cache/fusion/cc` (o en `FUSION_CACHE_DIR`), con un máximo de 5 GiB (`FUSION_CACHE_SIZE=10G`); se borra primero lo que lleva más tiempo sin usarse. `fusion cache stats` y `fusion cache clear`. Con `FUSION_DISABLE=1` no se usa, y con `FUSION_DEBUG=1` se ve qué hace en cada fichero.
+
+### Compilar una unidad en otro equipo (Fase 4b)
+
+El Worker acepta unidades de compilación solo si su dueño lo permite:
+
+```bash
+fusion worker join --compile-units      # necesita bubblewrap (paquete bubblewrap)
+```
+
+Las unidades se compilan con **el compilador del equipo del Master**, que viaja empaquetado con sus bibliotecas y se ejecuta en un sandbox de bubblewrap sin red, con ese paquete como único sistema de ficheros y dentro de los límites del Worker. Así todos los nodos usan exactamente el mismo compilador, sea cual sea su distribución.
+
+En el equipo del Master:
+
+```bash
+fusion toolchain pack gcc                 # una vez por versión del compilador
+fusion unit compile --node <worker> --check -- gcc -O2 -g -c foo.c -o foo.o
+# Compiled on <worker>: 22 ms in the compiler, 71 ms in total.
+# Identical to a local compilation of the same unit (5336 bytes).
+```
+
+`--check` compila también la misma unidad en local y compara los dos objetos byte a byte. Si el Worker no tiene sandbox (bubblewrap no instalado o espacios de nombres de usuario desactivados), lo dice al arrancar y el Master lo explica al pedirle una unidad. Por ahora solo GCC compila en otros equipos; con Clang funciona la caché local.
+
+Repartir un build entero entre equipos llega en la parte 4c.
 
 ## 10. Contribuir
 

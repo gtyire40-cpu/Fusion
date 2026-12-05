@@ -32,6 +32,80 @@ enum Command {
         #[command(subcommand)]
         command: JobCommand,
     },
+    /// Run a build with every compiler call going through Fusion's cache
+    /// (for example: fusion build -- make -j8).
+    Build {
+        /// The build command and its arguments.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        command: Vec<std::ffi::OsString>,
+    },
+    /// Compile through Fusion: fusion cc <compiler> <arguments> (what
+    /// `fusion build` uses; also a CMake compiler launcher: "fusion;cc").
+    Cc {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
+    /// Inspect or empty the compilation cache.
+    Cache {
+        #[command(subcommand)]
+        command: CacheCommand,
+    },
+    /// Compiler packages sent to Workers (run on the Master).
+    Toolchain {
+        #[command(subcommand)]
+        command: ToolchainCommand,
+    },
+    /// Compile one unit on a given Worker (run on the Master).
+    Unit {
+        #[command(subcommand)]
+        command: UnitCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ToolchainCommand {
+    /// Package a compiler (GCC) so Workers can compile with exactly it.
+    Pack {
+        /// Compiler name or path.
+        #[arg(default_value = "gcc")]
+        compiler: std::ffi::OsString,
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
+    /// List the compiler packages of this Master.
+    List {
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum UnitCommand {
+    /// Compile on a Worker: fusion unit compile --node N -- gcc -O2 -c foo.c -o foo.o
+    Compile {
+        /// Worker node ID or name.
+        #[arg(long)]
+        node: String,
+        /// Also compile locally and compare both objects byte by byte.
+        #[arg(long)]
+        check: bool,
+        /// Maximum compile time in seconds.
+        #[arg(long, default_value_t = 600)]
+        timeout: u64,
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+        /// The compiler call.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        call: Vec<std::ffi::OsString>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CacheCommand {
+    /// Show where the cache is and how big it is.
+    Stats,
+    /// Delete every cached compilation.
+    Clear,
 }
 
 #[derive(Debug, Subcommand)]
@@ -124,6 +198,15 @@ enum NodesCommand {
 }
 
 fn main() -> Result<()> {
+    // Compiler calls come first and skip the async runtime and the argument
+    // parser: a build makes hundreds of them.
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if let Some(call) = fusion_build::masquerade_call(args.clone()) {
+        std::process::exit(fusion_build::cc::run(call));
+    }
+    if args.get(1).is_some_and(|arg| arg == "cc") {
+        std::process::exit(fusion_build::cc::run(args[2..].to_vec()));
+    }
     // Must run before the async runtime starts: it may exec a job program.
     fusion_worker::maybe_run_job_exec_shim();
     run()
@@ -146,6 +229,47 @@ async fn run() -> Result<()> {
                 },
         } => fusion_master::show_node(&fusion_master::resolve_data_dir(data_dir)?, &node_id, json),
         Command::Job { command } => run_job_command(command).await,
+        Command::Build { command } => {
+            let code = fusion_build::build::run(command).await?;
+            std::process::exit(code)
+        }
+        // Handled in main(); kept here for the help text.
+        Command::Cc { args } => std::process::exit(fusion_build::cc::run(args)),
+        Command::Cache {
+            command: CacheCommand::Stats,
+        } => fusion_build::cache_stats(),
+        Command::Cache {
+            command: CacheCommand::Clear,
+        } => fusion_build::cache_clear(),
+        Command::Toolchain {
+            command: ToolchainCommand::Pack { compiler, data_dir },
+        } => fusion_master::build::pack_command(
+            &fusion_master::resolve_data_dir(data_dir)?,
+            &compiler,
+        ),
+        Command::Toolchain {
+            command: ToolchainCommand::List { data_dir },
+        } => fusion_master::build::list_command(&fusion_master::resolve_data_dir(data_dir)?),
+        Command::Unit {
+            command:
+                UnitCommand::Compile {
+                    node,
+                    check,
+                    timeout,
+                    data_dir,
+                    call,
+                },
+        } => {
+            let code = fusion_master::build::compile_command(
+                &fusion_master::resolve_data_dir(data_dir)?,
+                &node,
+                check,
+                timeout,
+                &call,
+            )
+            .await?;
+            std::process::exit(code)
+        }
     }
 }
 

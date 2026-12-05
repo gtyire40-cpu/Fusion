@@ -1,3 +1,4 @@
+pub mod build;
 pub mod code_pairing;
 pub mod jobs;
 
@@ -14,8 +15,8 @@ use fusion_discovery::{
     ConnectionType, CpuCapabilities, HardwareSnapshot, MemoryCapabilities, NetworkInterface,
 };
 use fusion_network::{
-    ca_fingerprint, default_data_dir, master_identity, sign_worker_csr, tonic_ca_certificate,
-    tonic_identity, validate_worker_csr,
+    ca_fingerprint, default_data_dir, master_identity, protocol, sign_worker_csr,
+    tonic_ca_certificate, tonic_identity, validate_worker_csr,
 };
 use fusion_proto::v1::{
     HeartbeatRequest, NodeRegister, NodeStatus, PairingRequest, PairingResponse, PairingState,
@@ -726,14 +727,22 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
         data_dir: data_dir.clone(),
         limiter: Arc::new(RateLimiter::new(PAIRING_REQUEST_INTERVAL)),
     };
+    let hub = Arc::new(build::UnitHub::default());
     let nodes = NodeApi {
         data_dir: data_dir.clone(),
+        hub: Arc::clone(&hub),
     };
     let workers = jobs::ConnectedWorkers::default();
     let job_api = jobs::JobApi {
         data_dir: data_dir.clone(),
         workers: workers.clone(),
+        hub: Arc::clone(&hub),
     };
+    let build_server = build::serve(build::BuildApi {
+        data_dir: data_dir.clone(),
+        workers: workers.clone(),
+        hub,
+    });
 
     let pair_server = Server::builder()
         .tls_config(pair_tls)?
@@ -744,8 +753,14 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
         // Detect Workers that vanish without closing their job stream.
         .http2_keepalive_interval(Some(Duration::from_secs(5)))
         .http2_keepalive_timeout(Some(Duration::from_secs(10)))
-        .add_service(NodeServiceServer::new(nodes))
-        .add_service(JobServiceServer::new(job_api))
+        .add_service(
+            NodeServiceServer::new(nodes).max_encoding_message_size(protocol::MAX_MESSAGE_BYTES),
+        )
+        .add_service(
+            JobServiceServer::new(job_api)
+                .max_decoding_message_size(protocol::MAX_MESSAGE_BYTES)
+                .max_encoding_message_size(protocol::MAX_MESSAGE_BYTES),
+        )
         .serve_with_incoming(TcpListenerStream::new(node_listener));
     // No TLS: SPAKE2 authenticates the exchange (see code_pairing).
     let code_server = Server::builder()
@@ -756,7 +771,14 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
         .serve_with_incoming(TcpListenerStream::new(pairing_code_listener));
     let ca_server = serve_ca(ca_listener, Arc::new(identity.ca_pem));
     let dispatcher = jobs::run_dispatcher(data_dir.clone(), workers);
-    tokio::pin!(pair_server, node_server, code_server, ca_server, dispatcher);
+    tokio::pin!(
+        pair_server,
+        node_server,
+        code_server,
+        ca_server,
+        dispatcher,
+        build_server
+    );
 
     let result = tokio::select! {
         result = &mut pair_server => result.context("pairing service stopped"),
@@ -764,6 +786,7 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
         result = &mut code_server => result.context("code pairing service stopped"),
         result = &mut ca_server => result.context("CA download service stopped"),
         result = &mut dispatcher => result.context("job dispatcher stopped"),
+        result = &mut build_server => result.context("compilation request service stopped"),
         result = tokio::signal::ctrl_c() => {
             result.context("waiting for shutdown signal")?;
             println!("Stopping Fusion Master.");
@@ -955,10 +978,58 @@ impl PairingService for PairingApi {
 #[derive(Clone)]
 struct NodeApi {
     data_dir: PathBuf,
+    hub: Arc<build::UnitHub>,
 }
 
 #[tonic::async_trait]
 impl NodeService for NodeApi {
+    type GetToolchainStream =
+        tokio_stream::wrappers::ReceiverStream<Result<fusion_proto::v1::ToolchainChunk, Status>>;
+
+    /// A compiler package for a paired, registered Worker, in chunks.
+    async fn get_toolchain(
+        &self,
+        request: Request<fusion_proto::v1::ToolchainRequest>,
+    ) -> Result<Response<Self::GetToolchainStream>, Status> {
+        let cert_node_id = peer_node_id(&request)?;
+        {
+            let connection = open_database(&self.data_dir)
+                .map_err(|error| Status::internal(format!("opening node database: {error}")))?;
+            reject_revoked(&connection, &cert_node_id)?;
+            connection
+                .query_row(
+                    "SELECT 1 FROM nodes WHERE node_id = ?1",
+                    [&cert_node_id],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(|error| Status::internal(format!("checking registered worker: {error}")))?
+                .ok_or_else(|| Status::permission_denied("worker is not registered"))?;
+        }
+        let id = request.into_inner().toolchain_id;
+        if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Status::invalid_argument("invalid compiler package id"));
+        }
+        let path = build::toolchain_dir(&self.data_dir).join(format!("{id}.ftc"));
+        let data = tokio::fs::read(&path)
+            .await
+            .map_err(|_| Status::not_found("unknown compiler package"))?;
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move {
+            for chunk in data.chunks(1 << 20) {
+                let chunk = fusion_proto::v1::ToolchainChunk {
+                    data: chunk.to_vec(),
+                };
+                if sender.send(Ok(chunk)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
+            receiver,
+        )))
+    }
+
     async fn register(
         &self,
         request: Request<NodeRegister>,
@@ -970,14 +1041,17 @@ impl NodeService for NodeApi {
                 "node_id does not match the client certificate",
             ));
         }
-        if register.node_name.trim().is_empty() || register.protocol_version != "2" {
-            return Err(Status::invalid_argument(
-                "invalid node name or unsupported protocol version",
-            ));
+        // Not the text Masters from before the version negotiation used
+        // ("invalid node name or unsupported protocol version"): Workers read
+        // that one as "this Master is too old".
+        if register.node_name.trim().is_empty() {
+            return Err(Status::invalid_argument("invalid node name"));
         }
 
         let connection = open_database(&self.data_dir)
             .map_err(|error| Status::internal(format!("opening node database: {error}")))?;
+        // Authorization first: a revoked Worker is told it is revoked, whatever
+        // its version.
         reject_revoked(&connection, &cert_node_id)?;
         let paired_name = connection
             .query_row(
@@ -993,20 +1067,45 @@ impl NodeService for NodeApi {
                 "node name does not match the approved pairing request",
             ));
         }
+
+        let Some(worker_protocols) = protocol::worker_range(
+            &register.protocol_version,
+            register.min_protocol,
+            register.max_protocol,
+        ) else {
+            return Err(Status::invalid_argument(format!(
+                "invalid protocol versions: {:?} ({}-{})",
+                register.protocol_version, register.min_protocol, register.max_protocol
+            )));
+        };
+        let Some(negotiated) = protocol::negotiate(&worker_protocols, &protocol::supported())
+        else {
+            let mismatch = protocol::Mismatch {
+                worker: worker_protocols,
+                master: protocol::supported(),
+                worker_software: Some(register.software_version.clone()),
+                master_software: Some(protocol::SOFTWARE_VERSION.to_owned()),
+            };
+            eprintln!(
+                "Refused {} ({}): {mismatch}",
+                register.node_name, register.node_id
+            );
+            return Err(Status::failed_precondition(mismatch.to_string()));
+        };
         let last_seen = now_unix_ms()
             .map_err(|error| Status::internal(format!("reading system clock: {error}")))?;
         connection
             .execute(
                 "INSERT INTO nodes (node_id, node_name, protocol_version, last_seen_ms) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(node_id) DO UPDATE SET node_name = excluded.node_name, protocol_version = excluded.protocol_version, last_seen_ms = excluded.last_seen_ms",
-                params![register.node_id, register.node_name, register.protocol_version, last_seen],
+                params![register.node_id, register.node_name, negotiated.to_string(), last_seen],
             )
             .map_err(|error| Status::internal(format!("registering worker: {error}")))?;
 
-        Ok(Response::new(node_status(
-            register.node_id,
-            register.node_name,
-            last_seen,
-        )))
+        self.hub
+            .set_node(&register.node_id, negotiated, register.compile.clone());
+        let mut status = node_status(register.node_id, register.node_name, last_seen);
+        status.protocol = negotiated;
+        Ok(Response::new(status))
     }
 
     async fn heartbeat(
@@ -1254,6 +1353,9 @@ fn node_status(node_id: String, node_name: String, last_seen: i64) -> NodeStatus
         node_name,
         last_seen_unix_ms: last_seen,
         online: true,
+        // Only the answer to Register carries the negotiated version.
+        protocol: 0,
+        software_version: protocol::SOFTWARE_VERSION.to_owned(),
     }
 }
 

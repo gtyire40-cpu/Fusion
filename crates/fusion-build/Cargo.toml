@@ -1,0 +1,21 @@
+[package]
+name = "fusion-build"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+fusion-resources = { path = "../fusion-resources" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile = "3"
+tokio.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

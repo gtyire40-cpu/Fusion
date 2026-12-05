@@ -10,6 +10,7 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+fusion-build = { path = "../fusion-build" }
 fusion-network = { path = "../fusion-network" }
 fusion-proto = { path = "../fusion-proto" }
 fusion-discovery = { path = "../fusion-discovery" }
@@ -25,6 +26,7 @@ nix.workspace = true
 tokio-stream.workspace = true
 hyper-util.workspace = true
 tower.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

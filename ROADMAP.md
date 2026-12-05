@@ -143,7 +143,7 @@ Adelanto del descubrimiento mDNS de la Fase 6. Empieza cuando la Fase 3 (incluid
 
 **Objetivo:** conectar un equipo nuevo sin escribir IPs ni huellas, y que los Workers ya autorizados se reconecten solos, sin que descubrir un Master conceda ningún permiso.
 
-**Estado (01-12-2026): criterio de finalización cumplido en los equipos; quedan dos tareas.** El 01-12 se validaron mDNS, el emparejamiento sin IP, el cable directo sin DHCP (con direcciones IPv4 de enlace local `169.254.x.x`), los códigos erróneos, la caducidad y `forget`. Falta: **D1** (versión del protocolo) y demostrar una conexión real solo por `fe80::` (en la prueba con cable había IPv4 de enlace local y Fusion la prefirió, como está diseñado).
+**Estado (03-12-2026): criterio de finalización cumplido en los equipos; todo implementado, con dos pruebas pendientes en los equipos.** El 01-12 se validaron mDNS, el emparejamiento sin IP, el cable directo sin DHCP (con direcciones IPv4 de enlace local `169.254.x.x`), los códigos erróneos, la caducidad y `forget`. El 03-12 se implementaron D1 (versión del protocolo) y `worker join fe80::…%interfaz`. Falta probar en los equipos: una conexión real solo por `fe80::` (en la prueba con cable había IPv4 de enlace local y Fusion la prefirió, como está diseñado) y D1 entre un binario anterior (`e3e1d2e`) y uno nuevo. No se marca como cerrada hasta entonces.
 
 **Tareas**
 - [x] Certificado del Master con identidad estable: SAN fija `fusion-master` más las IPs locales (compatibilidad); `--advertise-host` opcional. *Los Workers verifican al Master por `fusion-master`. Validado el 30-11-2026: Master sin `--advertise-host`, huella estable y conexión por Wi-Fi y por cable directo `10.10.10.x`.*
@@ -163,7 +163,8 @@ Adelanto del descubrimiento mDNS de la Fase 6. Empieza cuando la Fase 3 (incluid
   - [x] `fusion worker join fe80::…%interfaz`: una dirección de enlace local escrita a mano lleva su interfaz (nombre o índice); sin ella, o con una interfaz que no existe, se rechaza con un mensaje claro. Vale también para el flujo antiguo con `--fingerprint`.
   - [x] Test automático que conecte a una dirección `fe80::` con su interfaz (sin depender de multicast), para que una conexión IPv4 que funciona no oculte un fallo de IPv6. *`phase35_link_local`: usa una `fe80::` real de la máquina; sin interfaz se rechaza, con la interfaz equivocada (`lo`) no conecta, y con la correcta se empareja, ejecuta un trabajo y reconecta (también con `--fingerprint`). Comprobado que falla si se pierde el scope ID. Se salta solo si la máquina no tiene ninguna `fe80::`.*
 - [x] `fusion worker discover` para diagnóstico.
-- [ ] **D1** (ver Fiabilidad y operación): versionado del protocolo negociado al conectar.
+- [x] **D1** (ver Fiabilidad y operación): versionado del protocolo negociado al conectar. *Al registrarse, el Worker envía el rango de versiones que habla y la versión de Fusion; el Master elige la más alta común y la devuelve. Sin versión común, el Master lo rechaza con un mensaje que dice qué equipo actualizar, y el Worker se detiene en vez de reintentar. Solo se añadieron campos al proto: el campo antiguo sigue llevando `"2"`, así que un Worker anterior funciona con el Master nuevo y uno nuevo con un Master anterior. Versión actual: 3 (la 3 añade las unidades de compilación de la Fase 4b). Tests: `fusion-network` (negociación), `fusion-worker` (errores permanentes) y `phase35_protocol` (Worker actual, Worker anterior simulado, Worker más nuevo y más antiguo que el Master). El Worker muestra `Protocol version: 3 (Master: Fusion 0.1.0)`.*
+  - [ ] Validar en los equipos con binarios reales de antes de D1: Master nuevo con un Worker en `e3e1d2e`, y Worker nuevo con un Master en `e3e1d2e`.
 - [x] Mantener el flujo antiguo (`worker join <ip> --fingerprint`, puertos 50051/50053) y probar que un nodo emparejado con él reconecta con el binario nuevo. *Automatizado en `phase1_pairing`; validado el 30-11-2026: el T410 (`e33becfe…`), emparejado con versiones anteriores, reconecta con el binario nuevo con huella, sin huella y sin IP, conservando su ID.*
 - [x] Pruebas: SPAKE2 con código correcto e incorrecto, agotamiento de intentos, caducidad, código de un solo uso, orden de direcciones e integración con `--no-mdns`. *Unitarias en `fusion-network`, `fusion-master`, `fusion-discovery` y `fusion-worker`; de extremo a extremo en `phase35_code_pairing`, `phase35_revocation` y `phase35_mdns` (el descubrimiento real va marcado `#[ignore]`: necesita multicast).*
 - [x] Documentar cortafuegos (UDP 5353, TCP 50052 y 50054) y qué hacer si NetworkManager no asigna `fe80::` con cable directo.
@@ -189,14 +190,30 @@ Adelanto del descubrimiento mDNS de la Fase 6. Empieza cuando la Fase 3 (incluid
 
 **Objetivo:** demostrar con un caso real que Fusion acelera una tarea.
 
+Diseño, algoritmos, mediciones y plan por partes (4a–4g) en [docs/compilacion-distribuida.md](docs/compilacion-distribuida.md).
+
+**Estado (03-12-2026): en curso, parte 4a implementada.** Las fases 3 y 3.5 cumplen su criterio de finalización; sus pruebas pendientes en los equipos siguen abiertas y no se dan por superadas.
+
+**Enfoque (tras medir):** un build desde cero no puede bajar del fichero más lento (camino crítico) ni superar la potencia sumada de los equipos. Por eso la fase combina caché, reparto con un algoritmo que mide la velocidad real de cada equipo, compilación anticipada mientras se edita y, al final, trabajo de otros equipos en su tiempo libre. Todo sin suponer nada del hardware y en cualquier distribución.
+
 **Tareas**
-- [ ] Estudiar cómo funcionan distcc, icecream y sccache y qué aporta Fusion de distinto.
-- [ ] Elegir el proyecto de referencia (uno en C/C++ y uno en Rust, por ejemplo). Valorar añadir un caso de procesamiento de grandes volúmenes de datos como segunda referencia: lo que importa de esta fase es medir si repartir compensa.
+- [x] Estudiar cómo funcionan distcc, icecream y sccache y qué aporta Fusion de distinto. *Sección 1 del documento de diseño.*
+- [x] Elegir el proyecto de referencia. *Git (muchos ficheros parecidos) y AWS-LC (dominado por un fichero gigante); solo C/C++ en esta fase, Rust queda para después.*
+- [x] **4a** `fusion cc`, caché local por contenido y `fusion build` (disfraz en `PATH` y lanzador de CMake). *Tests unitarios y de extremo a extremo con make: objetos y `.d` idénticos byte a byte con y sin Fusion; tras `make clean`, todo desde la caché; un cambio de cabecera nunca reutiliza un objeto antiguo (comprobado que el test falla si la huella no incluye el código preprocesado). Medido en el ASUS con AWS-LC: 16,6 s sin Fusion, 17,4 s con la caché vacía, 0,79 s con la caché llena, y 330 de 330 objetos idénticos.*
+  - [ ] Validar en los dos equipos: compilar Git con `fusion build -- make -j`, `make clean` y volver a compilar; comprobar que `./git --version` funciona y medir.
+- [x] **4a.2** Matriz de CI con varias distribuciones (Debian, Ubuntu, Fedora, Arch, openSUSE y Alpine): `ci/distro-test.sh`, un trabajo por distribución en GitHub Actions. *Probada en local con Docker el 05-12-2026: las seis pasan los 29 bloques de tests (Debian 13 con GCC 14.2, Ubuntu 24.04 con GCC 13.3, Fedora 45, Arch y openSUSE Tumbleweed con GCC 16.2, Alpine 3.24 con musl y GCC 15.2). Encontró un test que suponía `/usr/bin/touch` (en Alpine está en `/bin`). Con las seis a la vez en la misma máquina, dos tests con tiempos límite fallaron por falta de CPU; de una en una, pasan. Pendiente de verla pasar en GitHub tras el push.*
+- [x] **4b** Paquete del compilador enviado a los nodos, sandbox con bubblewrap, protocolo 3 con unidades de compilación y `fusion unit compile --check`. *Comprobado en el ASUS (Pop!_OS, GCC 13.3, bubblewrap): Master y Worker locales, la unidad se compila en el sandbox del Worker con el paquete descargado del Master y el `.o` es idéntico byte a byte al local, también con `-g`; el programa enlazado funciona. En los entornos sin sandbox, el Master explica por qué ese Worker no acepta unidades.*
+  - [ ] Validar entre los dos equipos: Master en uno y Worker con `--compile-units` en el otro, que tiene otra versión de GCC instalada; `fusion unit compile --check`.
+- [ ] **4c** Calibración, reparto con tiempo estimado de fin y ejecución duplicada; builds desde cualquier nodo con permiso.
+- [ ] **4d** Compilación anticipada (`fusion watch`).
+- [ ] **4e** Robustez ante cortes, D2 y S1.
+- [ ] **4f** Banco de pruebas y documento de resultados (E1).
+- [ ] **4g** Preprocesado remoto y trabajo en el tiempo libre de otros equipos.
 - [ ] Tareas de Fiabilidad y operación de esta fase: **R3** (salidas atómicas), **R5** (no perder resultados durante cortes), **S1** (copia de seguridad del Master), **D2** (trazabilidad de versiones) y **E1** (sobrecoste de Fusion).
-- [ ] Definir el entorno de compilación idéntico: toolchain fijado o imagen de contenedor, y comprobarlo al unirse un nodo.
-- [ ] Tipo de trabajo `compile_unit`: recibe el código ya preprocesado y devuelve el objeto compilado.
+- [x] Definir el entorno de compilación idéntico. *Decisión: enviar el compilador del equipo que compila (con sus bibliotecas y su cargador dinámico) y ejecutarlo en un sandbox; se implementa en 4b.*
+- [x] Tipo de trabajo `compile_unit`: recibe el código ya preprocesado y devuelve el objeto compilado. *Parte 4b.*
 - [ ] Reparto de unidades entre nodos y recogida de resultados.
-- [ ] Caché de resultados para no recompilar lo que no cambió.
+- [x] Caché de resultados para no recompilar lo que no cambió. *Parte 4a, local; compartida entre equipos en 4c/4g.*
 - [ ] Manejo de fallos: si un nodo cae, la unidad se reasigna.
 - [ ] Benchmarks: tiempo con 1 nodo, 2 nodos y con diferentes redes (Ethernet y Wi-Fi).
 - [ ] Documentar los resultados, sean buenos o malos.
@@ -304,7 +321,7 @@ Lo que necesita un entorno productivo además de las funcionalidades: qué pasa 
 **Estado actual (tras la Fase 3)**
 - Un trabajo fallido queda `failed`, `timed_out` u `oom_killed` con su motivo, y **no** se reintenta solo. Solo se reintenta si el Worker se desconecta a mitad y se pidió con `--retries` (0 por defecto, porque no sabemos si el trabajo es idempotente).
 - Todo el estado está en SQLite en el Master, **sin copia de seguridad ni réplica**: el Master es un punto único de fallo. Si cae, los Workers detienen sus trabajos y se reconectan cuando vuelve.
-- El despliegue es manual en cada máquina y no hay vuelta atrás. Solo se comprueba la versión del protocolo (fija, sin negociar; ver D1).
+- El despliegue es manual en cada máquina y no hay vuelta atrás. La versión del protocolo se negocia al conectar (D1), pero no hay forma de actualizar los equipos desde el Master (D4).
 - No hay prioridades: los trabajos salen por orden de llegada.
 - Solo hay CLI, sin dashboard.
 
@@ -322,7 +339,7 @@ Lo que necesita un entorno productivo además de las funcionalidades: qué pasa 
 - [ ] **S3 → punto de decisión antes de la Fase 7.** Alta disponibilidad del Master: un Master en espera con réplica y conmutación manual, o elección automática de líder (tipo Raft). Debe incluir cómo proteger la clave de la CA, porque replicarla en los Workers amplía la superficie de ataque. Se documenta la decisión antes de implementar nada.
 
 ### Despliegue y versiones
-- [ ] **D1 → Fase 3.5.** Versionado del protocolo negociado al conectar, con compatibilidad con la versión anterior y un mensaje claro si no son compatibles.
+- [x] **D1 → Fase 3.5.** Versionado del protocolo negociado al conectar, con compatibilidad con la versión anterior y un mensaje claro si no son compatibles.
 - [ ] **D2 → Fase 4.** Cada trabajo registra la versión de Fusion del Worker y la del tipo de trabajo que lo procesó, para saber qué datos se procesaron con versiones anteriores.
 - [ ] **D3 → Fase 5.** Modo drenar (`fusion nodes drain <nodo>`): el nodo deja de recibir trabajos y espera a que terminen los que tiene, para poder actualizarlo sin interrumpir nada.
 - [ ] **D4 → Fase 6.** Distribución de nuevas versiones a los Workers desde el Master, firmadas y verificadas, por tandas (drenar, actualizar y comprobar). Vuelta atrás a la versión anterior, que se conserva.
@@ -387,7 +404,7 @@ Lo que necesita un entorno productivo además de las funcionalidades: qué pasa 
 - Tres códigos erróneos invalidaron el código; un código con `--ttl 1m` caducó.
 - Limpieza: seis Workers de prueba revocados y olvidados; `forget` rechazó al T410 real por no estar revocado. Solo quedan `d01eb058…` y `e33becfe…`.
 
-**Aún no demostrado en equipos reales:** conexión solo por `fe80::` (había IPv4 de enlace local y se prefirió) y D1.
+**Aún no demostrado en equipos reales:** conexión solo por `fe80::` (había IPv4 de enlace local y se prefirió) y D1 (implementado el 03-12-2026).
 
 ## Fuera del alcance (por diseño)
 

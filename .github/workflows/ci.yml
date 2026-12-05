@@ -23,3 +23,23 @@ jobs:
         run: cargo test --workspace
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+  # ROADMAP 4a.2: build and test on several distributions (glibc and musl,
+  # different GCC versions). See ci/distro-test.sh.
+  distros:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - debian:stable
+          - ubuntu:24.04
+          - fedora:latest
+          - archlinux:latest
+          - opensuse/tumbleweed:latest
+          - alpine:latest
+    name: distro (${{ matrix.image }})
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test in ${{ matrix.image }}
+        run: docker run --rm -v "$PWD":/src:ro ${{ matrix.image }} sh /src/ci/distro-test.sh

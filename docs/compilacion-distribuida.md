@@ -1,0 +1,269 @@
+# Fase 4: compilación distribuida — diseño y algoritmos
+
+Estado (03-12-2026): **partes 4a, 4a.2 y 4b implementadas**, pendientes de validar en los equipos. El resto se implementa por partes y cada una se valida antes de seguir.
+
+Objetivo de la fase (ver [ROADMAP](../ROADMAP.md#fase-4-compilación-distribuida)): demostrar con un caso real que Fusion acelera una tarea, o documentar con datos por qué no y qué cambiar.
+
+---
+
+## 0. Principios
+
+1. **No suponer nada del hardware.** Fusion no tiene tablas de CPUs ni velocidades fijas: mide la velocidad real de cada equipo con su propio compilador y la ajusta mientras trabaja. Funciona igual con dos portátiles, con un aula de equipos viejos o con un servidor.
+2. **Funcionar en cualquier distribución Linux.** Solo se usan interfaces del núcleo (`inotify`, cgroups v2, espacios de nombres) y del compilador (`gcc` o `clang`). Lo que falta se detecta al arrancar y se explica; lo opcional tiene alternativa.
+3. **Nunca romper un build.** Ante cualquier fallo de Fusion, el compilador se ejecuta tal cual, como si Fusion no estuviera.
+4. **Nunca dar un resultado incorrecto.** Un resultado guardado o calculado en otro equipo solo se usa si su huella coincide exactamente con lo que se pide.
+5. **El dueño de cada equipo no nota nada.** Todo trabajo para otros va dentro de un cgroup con límites y en un sandbox.
+
+---
+
+## 1. Por qué este enfoque: lo que se midió
+
+Medido en el ASUS (Ryzen 7 260, 16 hilos) compilando 330 ficheros reales de AWS-LC con `-O2 -g`:
+
+| Medida | Valor |
+|---|---|
+| Build con 16 procesos | 16,9 s |
+| CPU total | 48,5 s |
+| Mediana por fichero | 81 ms |
+| Fichero más lento (`bcm.c`) | **15,3 s** |
+| Preprocesar todo, en paralelo | 0,73 s (4,3 %) |
+| Preprocesar frente a compilar, por fichero | 17 % |
+| Código preprocesado → comprimido (zstd -1) | 143 MB → 19,6 MB |
+| Comprobar la caché de todo el proyecto | ~1 s |
+| Ficheros afectados al editar una cabecera | mediana 1; percentil 90: 21; máximo 326 |
+
+Conclusiones:
+
+- **Un build desde cero está limitado por dos leyes que ningún reparto evita:** la conservación del trabajo (la potencia total de los equipos) y el camino crítico (un fichero no se parte entre equipos; aquí `bcm.c` marca 15,3 de los 16,9 s). Repartir solo ayuda cuando el equipo que compila es lento respecto a los demás o cuando hay muchos ficheros parecidos.
+- **La espera del usuario sí se puede eliminar:** no repitiendo trabajo (caché por contenido) y haciendo el trabajo antes de que se pida (compilación anticipada), en este equipo y en los demás.
+
+Por eso Fusion combina cuatro mecanismos: **caché**, **reparto**, **compilación anticipada** y, al final de la fase, **trabajo de otros equipos en su tiempo libre**.
+
+---
+
+## 2. Arquitectura
+
+```text
+ EQUIPO QUE COMPILA (cualquier nodo emparejado)          MASTER                 WORKERS
+ ┌──────────────────────────────────────────┐          ┌──────────────┐       ┌───────────────┐
+ │ fusion build -- make -j N                │          │ planificador │ mTLS  │ compile_unit  │
+ │   PATH con cc, gcc, g++… → fusion cc     │  local   │ de unidades  │──────►│ sandbox +     │
+ │   fusion cc: decide, preprocesa, huella  │◄────────►│ (algoritmo   │◄──────│ cgroup        │
+ │   caché local por contenido              │  o mTLS  │  3.5)        │       │ toolchain     │
+ │ fusion watch: compilación anticipada     │          │ almacén de   │       │ en caché      │
+ └──────────────────────────────────────────┘          │ toolchains   │       └───────────────┘
+                                                       └──────────────┘
+```
+
+- **`fusion build -- <comando>`** ejecuta el build con un directorio de "disfraz" al principio del `PATH`: enlaces llamados `cc`, `gcc`, `g++`, `c++`, `clang` y `clang++` que apuntan a Fusion. Así funciona aunque el Makefile fije `CC = gcc`, como hace Git. Para CMake, que guarda la ruta absoluta del compilador, se usa su lanzador: `-DCMAKE_C_COMPILER_LAUNCHER="fusion;cc"`.
+- **`fusion cc <compilador> <opciones>`** se ejecuta una vez por invocación del compilador. Decide qué hacer (sección 3.1), consulta la caché y, desde la parte 4c, pide al Master dónde compilar.
+- **Cualquier nodo emparejado puede lanzar builds**, no solo el Master: un Worker usa su certificado para pedirlo. Así el equipo lento puede pedir ayuda sin intercambiar papeles. Por seguridad, el Master lo permite nodo a nodo (sección 7).
+- **El Master** es el único dueño de los huecos de los Workers: con varios builds a la vez, nadie reparte dos veces el mismo hueco.
+
+---
+
+## 3. Algoritmos
+
+### 3.1 Qué hacer con cada invocación del compilador
+
+`fusion cc` clasifica la invocación sin ejecutar nada:
+
+| Caso | Ejemplos | Qué hace |
+|---|---|---|
+| **No compila un objeto** | enlazar, `-E`, `-S`, `-M`, `-MM`, `--version`, comprobaciones de `configure` sin `-c` | Ejecuta el compilador tal cual |
+| **Produce ficheros extra que la caché no guarda** | `--coverage`, `-ftest-coverage`, `-fprofile-*`, `-fstack-usage`, `-gsplit-dwarf`, `-save-temps`, `-fdump-*`, `-fcallgraph-info`, `-aux-info` | Tal cual |
+| **Opciones que cargan código o ficheros externos** | `-fplugin`, `-B`, `-specs`, `-wrapper`, `@fichero` | Tal cual (la caché no puede ver ese código) |
+| **Más de un fuente, fuente desde la entrada estándar, lenguaje desconocido** | `gcc -c a.c b.c`, `-` | Tal cual |
+| **Compilación normal**: `-c`, un fuente C/C++ | `gcc -O2 -c foo.c -o foo.o` | Caché; desde 4c, también reparto |
+
+Las dependencias que pide el build (`-MD`, `-MMD`, `-MF`, `-MT`, `-MQ`, `-MP`, `-Wp,-MD,…`) se generan siempre en local, al preprocesar, con el mismo nombre y contenido que generaría el compilador. Así `make` sigue sabiendo qué recompilar.
+
+### 3.2 La huella de una unidad
+
+Es el SHA-256 de:
+
+1. La versión del formato de Fusion.
+2. **La identidad del compilador:** el contenido del ejecutable (y de `cc1`/`cc1plus` en GCC). Se calcula una vez y se recuerda por ruta, tamaño, fecha e inodo.
+3. **Las opciones**, en orden, menos las que no cambian el `.o`: el nombre de salida (`-o`), el fuente y las opciones de dependencias.
+4. **El código preprocesado** (`-E`): incluye todas las cabeceras ya expandidas, así que cualquier cambio en cualquier cabecera cambia la huella. `__DATE__` y `__TIME__` también quedan expandidos, así que un fichero que los usa cambia de huella cuando debe.
+5. **El directorio de trabajo**, si hay información de depuración (`-g`), porque queda dentro del `.o`.
+6. Las variables que cambian los mensajes del compilador (`LANG`, `LC_ALL`, `LC_MESSAGES`) y si los mensajes van en color.
+
+Es el "modo preprocesador" de ccache: el más seguro, porque no depende de adivinar qué cabeceras usa cada fichero. Cuesta preprocesar cada vez, que se midió en un 4 % del build en paralelo.
+
+### 3.3 La caché
+
+- Por defecto en `$XDG_CACHE_HOME/fusion/cc` (normalmente `~/.cache/fusion/cc`); se cambia con `FUSION_CACHE_DIR`.
+- Una entrada por huella: el `.o` y los mensajes del compilador (los avisos se repiten igual en cada acierto). Solo se guardan compilaciones correctas.
+- Escritura atómica (fichero temporal + renombrado): varios procesos del build pueden escribir a la vez sin corromper nada, y un corte a mitad no deja entradas a medias. El `.o` del proyecto también se escribe así (R3).
+- Tamaño máximo (5 GB por defecto, `FUSION_CACHE_SIZE`). Al pasarse, se borra primero lo que lleva más tiempo sin usarse.
+- `fusion cache stats` y `fusion cache clear`.
+
+### 3.4 Medir la velocidad sin suponer nada del hardware
+
+Cada equipo se mide con el mismo compilador que va a usar:
+
+1. **Calibración:** al instalar un toolchain, cada nodo compila una unidad de referencia que va dentro del binario de Fusion y anota el tiempo. La relación entre equipos sale de la medida, no de ninguna tabla.
+2. **Ajuste continuo:** cada unidad compilada da una medida real. Para cada nodo se guarda un **factor de velocidad** `f(n) = tiempo en n ÷ tiempo de referencia`, con una media que da más peso a lo reciente (peso 0,3). Si el dueño de un equipo empieza a usarlo, su factor sube solo.
+3. **Coste de cada unidad:** si el fichero ya se compiló antes (misma ruta y opciones), se usa su tiempo anterior en unidades de referencia. Esto es clave: el tamaño engaña. `bcm.c` ocupa 5 veces más que otros, pero tarda 190 veces más. Para un fichero nuevo se estima por tamaño, con una relación aprendida en ese mismo proyecto.
+4. **Red:** latencia y ancho de banda por nodo, medidos en cada envío.
+
+### 3.5 Reparto: tiempo estimado de fin
+
+Cuando llega una unidad `u`, para cada nodo `n` con el compilador instalado (incluido el propio equipo):
+
+```text
+libre(n)    = cuándo queda libre el primer hueco de n (según lo que tiene en marcha)
+envío(n,u)  = tamaño comprimido(u) ÷ ancho_de_banda(n) + latencia(n)      (0 en local)
+compilar    = coste(u) × f(n)
+vuelta(n,u) = tamaño estimado del .o ÷ ancho_de_banda(n)                   (0 en local)
+
+fin(n) = max(ahora, libre(n)) + envío(n,u) + compilar + vuelta(n,u)
+```
+
+Se asigna al nodo con menor `fin(n)`, **aunque tenga que esperar a que se libere un hueco**: muchas veces esperar a un equipo rápido es mejor que empezar ya en uno lento.
+
+**Ejecución duplicada al final del build.** Cuando no quedan unidades esperando y un hueco está libre, se busca la unidad en marcha que más tardará en terminar. Si en ese hueco acabaría antes, con un margen del 20 %, se lanza una copia; vale el primer resultado y la otra se cancela. Como mucho una copia por unidad. Es seguro porque compilar lo mismo da siempre lo mismo.
+
+**Fallos.** Si un Worker falla o se desconecta, la unidad se reasigna una vez y, si vuelve a fallar, se compila en local. Si una unidad tarda más del triple de lo estimado más 10 s, se lanza una copia en local. Un error del propio código (el compilador devuelve error) no es un fallo de Fusion: se devuelve tal cual.
+
+**Varios builds a la vez.** El Master reparte sus huecos entre todos los builds. Primero van las unidades que alguien está esperando y después las anticipadas (sección 3.6).
+
+**Por qué este algoritmo.** El reparto óptimo es NP-difícil y con `make` las unidades llegan de una en una, sin conocerse de antemano. "Tiempo estimado de fin" es el criterio clásico para planificar en línea con máquinas de distinta velocidad, y la ejecución duplicada es la solución de MapReduce para las tareas rezagadas. Cada decisión queda registrada y se puede explicar ("foo.c → n2: 2,1 s estimados frente a 14 s en n1").
+
+### 3.6 Compilación anticipada
+
+**Entradas.** Del último build, Fusion guarda cada unidad: directorio, comando, fuente, cabeceras de las que depende (del preprocesado) y su coste.
+
+1. **Vigilar** con `inotify` los directorios del proyecto donde están los fuentes y las cabeceras.
+2. **Esperar a que dejen de llegar cambios** (1 s sin eventos), para no compilar ficheros a medio guardar.
+3. **Calcular las unidades afectadas** con el índice inverso "cabecera → unidades que la usan".
+4. **Preprocesar cada una** con prioridad mínima del núcleo y comprobar la caché.
+5. **Encargar las que falten, la más larga primero** (regla LPT): las largas son las que harían esperar. Se compilan en el equipo propio con prioridad mínima (`SCHED_IDLE` y peso mínimo de cgroup) y en los Workers con sus límites de siempre.
+6. **Al lanzar el build**, una unidad que ya se está compilando en segundo plano no se repite: el build espera a ese resultado. Si el fichero cambia mientras tanto, la huella deja de coincidir y la tarea se cancela.
+7. **Se detiene con batería**, salvo que se configure lo contrario, y cuando un build en primer plano necesita los huecos.
+
+**Por qué es correcto siempre:** un resultado anticipado entra en la caché con su huella y solo se usa si coincide exactamente. En el peor caso se pierde CPU en segundo plano.
+
+### 3.7 Trabajo de otros equipos en su tiempo libre (parte 4g)
+
+Lo que a un equipo lento le falta en velocidad le sobra en tiempo: en 8 horas, un equipo con el 10 % de la potencia hace el trabajo de 48 minutos del rápido.
+
+Para que pueda **preprocesar** él mismo, con resultados idénticos a los del equipo que compila, se le envía el árbol de cabeceras y fuentes por contenido: cada fichero se identifica por su hash y solo se envía lo que no tiene ya, como en la ejecución remota de Bazel. Esto permite:
+
+- compilar en segundo plano, en otros equipos, las ramas y versiones nuevas del proyecto;
+- quitar el cuello de botella del preprocesado cuando el equipo que compila es el lento.
+
+---
+
+## 4. Protocolo (versión 3)
+
+Gracias a D1, los nodos que hablan la versión 2 siguen funcionando y nunca reciben unidades.
+
+- **`compile_unit`:** identificador del toolchain, opciones, código preprocesado comprimido (zstd) y prioridad (primer plano o anticipada). Resultado: `.o` comprimido, mensajes del compilador, código de salida y tiempo de compilación (alimenta el algoritmo 3.4).
+- **Datos grandes:** en trozos, sin el límite de 4 MB por mensaje de gRPC.
+- **Toolchains:** el equipo que compila sube su toolchain al Master por contenido, y cada Worker lo descarga la primera vez y lo verifica con SHA-256.
+- **Peticiones de compilación:** en el equipo del Master, `BuildService` en un socket Unix (`build.sock` en su directorio de datos, permisos `0600`). En 4b atiende `fusion unit compile`; en 4c, los builds. Desde otros nodos irá por mTLS, con permiso (4c).
+- **Las unidades no se guardan en la base de datos de trabajos:** son cortas y muchas, y alguien espera su resultado. Viajan por el mismo canal que los trabajos, con un identificador propio, y si el Worker se desconecta, quien esperaba recibe el error al momento.
+
+---
+
+## 5. El mismo compilador en todos los nodos
+
+- **`fusion toolchain pack`** empaqueta el compilador del equipo que compila: el driver, `cc1`/`cc1plus`, `as` (GCC) o el binario de `clang`, sus bibliotecas según `ldd`, **el cargador dinámico y la glibc**. No incluye cabeceras: el código llega preprocesado.
+- **En el Worker** se ejecuta con ese paquete como raíz, así que funciona aunque el Worker tenga otra glibc o musl. Solo se comparte el núcleo Linux.
+- **Sandbox:** bubblewrap sin red (`--unshare-all`), raíz de solo lectura y un único directorio temporal, dentro del cgroup del trabajo.
+- **Sin espacios de nombres de usuario** (núcleos endurecidos, algunas distribuciones antiguas o restringidas): el Worker lo explica al arrancar y al Master, y no acepta unidades. *Una alternativa sin sandbox (`--allow-unsandboxed-compile`) queda pendiente: el compilador enviado necesita su propio cargador dinámico y sus bibliotecas en sus rutas absolutas, y eso es justo lo que da el sandbox. Hacerlo sin él exige reescribir las rutas de los binarios; se estudiará si hace falta.*
+- **Arquitectura:** el paquete guarda su arquitectura; un Worker de otra la rechaza con un mensaje claro.
+- **Activación:** el dueño del Worker lo activa con `fusion worker join --compile-units`, siguiendo el modelo de `--allow-unlimited`.
+- **Cómo se preprocesa para otro equipo (medido con GCC 13 y 16):** con `-E` normal, la información de depuración cambia, porque las columnas de las macros expandidas se desplazan. Por eso se usa `-E -fdirectives-only`, que resuelve los `#include` pero deja las macros sin expandir, y se compila con `-fpreprocessed -fdirectives-only`:
+  - el código máquina y la información de depuración son los mismos que al compilar el fuente;
+  - con `-g`, la única diferencia es que GCC anota `-fdirectives-only` entre las opciones usadas (ninguna con `-gno-record-gcc-switches`);
+  - en un build repartido, todas las unidades, también las locales, usan este mismo método, así que el resultado no depende de dónde se compile;
+  - las unidades con macros en la depuración (`-g3`) se compilan siempre en local.
+- **Comprobado en Pop!_OS 24.04:** el GCC 13.3 del sistema (15 ficheros, 74 MB, 31 MB comprimidos) se ejecuta en bubblewrap con solo su paquete como sistema de ficheros y da **objetos idénticos byte a byte** a los de una compilación local de la misma unidad, también con `-g`.
+
+---
+
+## 6. Compatibilidad con distribuciones
+
+| Requisito | Para qué | Si falta |
+|---|---|---|
+| `gcc` o `clang` | Compilar | Sin él no hay nada que compilar |
+| `inotify` (todo Linux) | Compilación anticipada | Sin anticipación; la caché y el reparto funcionan |
+| cgroups v2 + systemd | Límites en los Workers (Fase 3b) | El Worker lo avisa; sin límites solo con `--allow-unlimited` |
+| bubblewrap + espacios de nombres de usuario | Sandbox | Sin unidades remotas en ese Worker, salvo `--allow-unsandboxed-compile` |
+| Misma arquitectura que el toolchain | Unidades remotas | Ese Worker no recibe unidades de ese toolchain |
+
+- **CI:** una matriz de contenedores (Debian, Ubuntu, Fedora, Arch, openSUSE y Alpine) compila Fusion y ejecuta los tests de `fusion cc` y de la caché con el compilador de cada distribución. El sandbox se prueba en la máquina virtual del CI.
+- **Publicación:** un binario estático (musl) en GitHub Releases, sin dependencias.
+- En la documentación habrá una tabla de "probado en" que se actualiza con cada prueba real.
+
+---
+
+## 7. Seguridad
+
+- Las unidades de compilación son **opcionales**: el dueño del Worker las activa con `--compile-units`. El Worker comprueba además cada unidad: solo opciones del compilador, ninguna que nombre ficheros, cargue código (`-fplugin`, `-B`, `-specs`, `@fichero`) o escriba salidas extra.
+- **Lanzar builds desde un nodo que no es el Master** requiere permiso explícito en el Master (`fusion nodes allow-build <nodo>`). Sin él, solo el equipo del Master lanza builds.
+- **Unidades remotas:** sandbox sin red, cgroup con límites, usuario sin privilegios y lista de opciones prohibidas (sección 3.1).
+- **Toolchains:** se verifican por hash y solo se aceptan del Master emparejado (mTLS).
+- **La caché local** es del usuario (permisos `0700`). Una entrada solo se usa si su huella coincide: aunque alguien escribiera en ella, solo afectaría a ese usuario.
+
+---
+
+## 8. Plan por partes
+
+Cada parte termina con tests automáticos, documentación y una validación en equipos reales antes de pasar a la siguiente.
+
+| Parte | Contenido | Tests automáticos | Validación en equipos |
+|---|---|---|---|
+| **4a** | `fusion cc` (clasificación 3.1, huella 3.2), caché local 3.3, `fusion build` con disfraz de `PATH`, `fusion cache stats/clear`. Funciona sin Master | Clasificación; huella; caché concurrente y límite de tamaño; de extremo a extremo con un proyecto C: objetos idénticos con y sin Fusion, aciertos tras `make clean`, cambiar una cabecera **nunca** reutiliza un `.o` antiguo, dependencias `-MD` iguales, errores y avisos | Compilar Git con `fusion build`, `make clean` y volver a compilar; medir los tiempos |
+| **4a.2** | Matriz de CI por distribuciones | La propia matriz | — |
+| **4b** | Paquete del compilador (`fusion toolchain pack`), almacén en el Master y `GetToolchain`, sandbox en el Worker (`--compile-units`), protocolo 3 con unidades de compilación y `fusion unit compile --check` | Empaquetado determinista; instalación verificada por hash; rutas que no escapan; sandbox con el mismo `.o` que en local; de extremo a extremo con Master y Worker (con sandbox, o comprobando la explicación sin él) | Una unidad de un equipo compilada en el otro, con distinta versión de GCC instalada |
+| **4c** | Calibración de cada nodo (3.4), reparto 3.5 en el Master (crate `fusion-scheduler`), sesiones de build desde cualquier nodo con permiso, fallos y reasignación | Simulación del algoritmo con nodos ficticios de distinta velocidad; de extremo a extremo con 2 Workers locales | Git y AWS-LC desde cada uno de los dos equipos, por cable y por Wi-Fi |
+| **4d** | `fusion watch`: compilación anticipada 3.6 | Editar una cabecera → el build siguiente acierta en la caché; editar a mitad → nunca un resultado viejo | Ciclo editar-compilar real |
+| **4e** | Robustez: cortes a mitad del build, D2 (versión de Fusion y toolchain en cada unidad), S1 (copia de la base de datos del Master) | Matar un Worker a mitad del build: termina bien | Cortar el cable a mitad del build |
+| **4f** | Banco de pruebas (sección 9) y documento de resultados | — | Las medidas |
+| **4g** | Árbol de ficheros por contenido: preprocesado remoto y trabajo en el tiempo libre de otros equipos (3.7) | Preprocesado remoto idéntico al local | Build tras `git pull` con trabajo previo de otro equipo |
+
+---
+
+## 9. Banco de pruebas
+
+- **Dos proyectos de referencia**, a una versión fija:
+  - **Git**: muchos ficheros parecidos;
+  - **AWS-LC**: dominado por un fichero gigante.
+- **Situaciones:**
+  1. Desde cero.
+  2. Tras `make clean`.
+  3. **Repetición del historial real:** ir commit a commit, esperar un tiempo fijo (0, 5 y 30 s) y compilar. Así se miden ediciones reales, no inventadas.
+- **Medidas:** tiempo de espera del usuario (mediana de 3), CPU usada en cada equipo, aciertos de caché y, por unidad, el desglose E1: preprocesar, huella, envío, espera, compilar y vuelta.
+- **En los equipos que haya**, sin depender de un modelo concreto. El script imprime la CPU y la memoria de cada nodo junto a los resultados.
+- Los resultados se publican tal cual en `docs/`, sean buenos o malos.
+
+---
+
+## 10. Riesgos
+
+| Riesgo | Mitigación |
+|---|---|
+| Reutilizar un `.o` incorrecto | Huella con el código preprocesado, el compilador y todas las opciones; tests específicos de "cambio de cabecera" |
+| La anticipación molesta al usuario | `SCHED_IDLE`, peso mínimo de cgroup, pausa con batería y cuando un build la necesita |
+| Proyectos con un fichero gigante | Solo lo resuelven la caché y la anticipación; el banco de pruebas lo muestra honestamente |
+| Un sistema sin sandbox | Detección y mensaje claro; alternativa explícita |
+| Muchos ficheros vigilados | Se detecta el límite de `inotify` y se explica cómo subirlo |
+| Diferencias de avisos al compilar `.i` en remoto | Documentado; el código generado no cambia |
+
+---
+
+## 11. Lo que se espera ganar
+
+Valores de AWS-LC medidos o calculados a partir de medidas en el ASUS. Se confirmarán en 4f.
+
+| Situación | Sin Fusion | Con Fusion |
+|---|---|---|
+| Primer build desde cero en el equipo rápido | 16,9 s | 16,9 s (0 %: límite físico) |
+| Tras `make clean`, cambio de rama, deshacer… | 16,9 s | ~1 s (−94 %) |
+| Editar y compilar cuando la anticipación ha terminado | hasta 16,9 s | ~0,5–1 s (−94 % a −97 %) |
+| Equipo lento con ayuda de uno rápido, desde cero | límite: su potencia | de 4 a 5 veces más rápido según la relación de potencias medida; más con 4g |
+| Proyectos con muchos ficheros parecidos y más equipos | potencia de un equipo | crece con la potencia total, hasta que preprocesar se convierte en el límite (unas 6 veces la del equipo que compila, sin 4g) |

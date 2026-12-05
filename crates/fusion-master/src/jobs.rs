@@ -514,7 +514,7 @@ fn truncate(value: &str, width: usize) -> String {
 
 // ------------------------------------------------------------- Master side
 
-type CommandSender = mpsc::Sender<Result<MasterJobCommand, Status>>;
+pub(crate) type CommandSender = mpsc::Sender<Result<MasterJobCommand, Status>>;
 
 struct WorkerLink {
     session: String,
@@ -534,6 +534,15 @@ impl ConnectedWorkers {
         }
     }
 
+    /// The current session and command channel of a connected node.
+    pub(crate) fn sender(&self, node_id: &str) -> Option<(String, CommandSender)> {
+        self.0
+            .lock()
+            .expect("worker map lock")
+            .get(node_id)
+            .map(|link| (link.session.clone(), link.commands.clone()))
+    }
+
     fn snapshot(&self) -> Vec<(String, String, CommandSender)> {
         self.0
             .lock()
@@ -548,6 +557,8 @@ impl ConnectedWorkers {
 pub struct JobApi {
     pub data_dir: PathBuf,
     pub workers: ConnectedWorkers,
+    /// Compilation units in flight (not stored in the database).
+    pub hub: std::sync::Arc<crate::build::UnitHub>,
 }
 
 #[tonic::async_trait]
@@ -590,10 +601,18 @@ impl JobService for JobApi {
 
         let mut events = request.into_inner();
         let workers = self.workers.clone();
+        let hub = std::sync::Arc::clone(&self.hub);
         tokio::spawn(async move {
             loop {
                 match events.message().await {
                     Ok(Some(event)) => {
+                        if event
+                            .event
+                            .as_ref()
+                            .is_some_and(|inner| hub.take_event(&node_id, inner))
+                        {
+                            continue;
+                        }
                         if let Err(error) = record_event(&connection, &node_id, &session, event) {
                             eprintln!("Ignoring job event from {node_name}: {error:#}");
                         }
@@ -606,6 +625,7 @@ impl JobService for JobApi {
                 }
             }
             workers.remove_session(&node_id, &session);
+            hub.session_closed(&node_id, &session);
             println!("Job channel closed for {node_name} ({node_id}).");
             if let Err(error) = interrupt_session(&connection, &session) {
                 eprintln!("Failed to recover jobs of {node_name}: {error:#}");
@@ -715,6 +735,7 @@ fn collect_commands(
                     pids_max: pids.and_then(|value| u64::try_from(value).ok()),
                 }),
                 requirements: Some(requirements),
+                compile: None,
             })),
         });
     }
@@ -1057,6 +1078,7 @@ mod tests {
                 job_id: job_id.clone(),
                 exit_code: 0,
                 finished_unix_ms: 2,
+                ..JobComplete::default()
             })),
         )?;
         assert_eq!(state(&connection, &job_id), "completed");
@@ -1078,6 +1100,7 @@ mod tests {
             job_id: job_id.clone(),
             exit_code: 0,
             finished_unix_ms: 0,
+            ..JobComplete::default()
         }));
         assert!(record_event(&connection, "node-b", "s9", forged.clone()).is_err());
         assert!(record_event(&connection, "node-a", "old-session", forged).is_err());

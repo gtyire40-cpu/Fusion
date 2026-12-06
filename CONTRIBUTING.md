@@ -65,8 +65,12 @@ cargo clippy --workspace --all-targets -- -D warnings
   dentro de un contenedor. GitHub Actions lo hace en Debian, Ubuntu, Fedora,
   Arch, openSUSE y Alpine. Para probar una a mano:
   ```bash
-  docker run --rm -v "$PWD":/src:ro fedora:latest sh /src/ci/distro-test.sh
+  docker run --rm --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+      -e FUSION_REQUIRE_SANDBOX=1 -v "$PWD":/src:ro fedora:latest sh /src/ci/distro-test.sh
   ```
+  Las dos opciones `--security-opt` permiten a bubblewrap crear su sandbox
+  dentro del contenedor, y `FUSION_REQUIRE_SANDBOX=1` hace que los tests del
+  sandbox fallen en vez de saltarse si no puede.
   Ejecuta las distribuciones de una en una: con varias a la vez en la misma
   máquina, los tests con tiempos límite pueden fallar por falta de CPU.
 - **Un test debe fallar si el fallo que cubre vuelve.** Para comprobarlo,

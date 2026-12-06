@@ -11,7 +11,7 @@ jobs:
   build-test-lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.85.0
         with:
           components: rustfmt, clippy
@@ -40,6 +40,16 @@ jobs:
           - alpine:latest
     name: distro (${{ matrix.image }})
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+      # The compilation sandbox (bubblewrap) needs unprivileged user
+      # namespaces: Ubuntu's AppArmor restricts them on the runner and
+      # Docker's seccomp profile blocks them in the container. With
+      # FUSION_REQUIRE_SANDBOX the sandbox tests fail instead of skipping.
+      - name: Allow user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - name: Build and test in ${{ matrix.image }}
-        run: docker run --rm -v "$PWD":/src:ro ${{ matrix.image }} sh /src/ci/distro-test.sh
+        run: >
+          docker run --rm
+          --security-opt seccomp=unconfined --security-opt apparmor=unconfined
+          -e FUSION_REQUIRE_SANDBOX=1
+          -v "$PWD":/src:ro ${{ matrix.image }} sh /src/ci/distro-test.sh

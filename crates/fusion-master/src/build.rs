@@ -61,6 +61,9 @@ type Pending = HashMap<String, PendingUnit>;
 pub struct UnitHub {
     pending: Mutex<Pending>,
     features: Mutex<HashMap<String, NodeFeatures>>,
+    /// Seconds each node took to compile the calibration unit, per
+    /// compiler package: (node, package) → fastest time seen.
+    calibrations: Mutex<HashMap<(String, String), f64>>,
 }
 
 impl UnitHub {
@@ -153,6 +156,28 @@ impl UnitHub {
         }
     }
 
+    /// Records a node's time for the calibration unit with a package; the
+    /// fastest run counts (slower ones were disturbed by something else).
+    pub fn record_calibration(&self, node_id: &str, toolchain_id: &str, seconds: f64) {
+        if !seconds.is_finite() || seconds <= 0.0 {
+            return;
+        }
+        let mut calibrations = self.calibrations.lock().expect("calibrations lock");
+        let entry = calibrations
+            .entry((node_id.to_owned(), toolchain_id.to_owned()))
+            .or_insert(seconds);
+        *entry = entry.min(seconds);
+    }
+
+    /// A node's calibration with a package, if it has one.
+    pub fn calibration(&self, node_id: &str, toolchain_id: &str) -> Option<f64> {
+        self.calibrations
+            .lock()
+            .expect("calibrations lock")
+            .get(&(node_id.to_owned(), toolchain_id.to_owned()))
+            .copied()
+    }
+
     fn features(&self, node_id: &str) -> Option<NodeFeatures> {
         self.features
             .lock()
@@ -160,6 +185,24 @@ impl UnitHub {
             .get(node_id)
             .cloned()
     }
+}
+
+/// Whether `unit` is Fusion's calibration unit (cheap size check first).
+fn is_calibration_unit(unit: &fusion_proto::v1::CompileUnit) -> bool {
+    use fusion_build::calibration;
+    if unit.source_size != calibration::source().len() as u64 {
+        return false;
+    }
+    // Never more than the announced size (a client could send a small
+    // stream that expands without end).
+    let mut source = Vec::new();
+    zstd::stream::read::Decoder::new(&unit.source_zstd[..])
+        .and_then(|decoder| {
+            use std::io::Read;
+            decoder.take(unit.source_size + 1).read_to_end(&mut source)
+        })
+        .is_ok()
+        && calibration::is_calibration(&unit.args, unit.cxx, &source)
 }
 
 fn error_result(node_id: &str, error: String) -> UnitResult {
@@ -215,6 +258,9 @@ impl BuildApi {
             .sender(&node_id)
             .ok_or_else(|| format!("{node_name} is not connected"))?;
 
+        // The calibration unit is an ordinary unit; its time is recorded.
+        let calibrating = is_calibration_unit(&unit);
+        let toolchain_id = unit.toolchain_id.clone();
         let timeout_secs = request.timeout_secs.clamp(1, MAX_UNIT_TIMEOUT_SECS);
         let job_id = uuid::Uuid::new_v4().to_string();
         let (done, result) = oneshot::channel();
@@ -247,7 +293,16 @@ impl BuildApi {
         }
         let wait = Duration::from_secs(timeout_secs) + DOWNLOAD_ALLOWANCE;
         match tokio::time::timeout(wait, result).await {
-            Ok(Ok(result)) => Ok(result),
+            Ok(Ok(result)) => {
+                if calibrating && result.error.is_empty() && result.exit_code == 0 {
+                    self.hub.record_calibration(
+                        &node_id,
+                        &toolchain_id,
+                        result.run_millis as f64 / 1000.0,
+                    );
+                }
+                Ok(result)
+            }
             Ok(Err(_)) => Err(format!("{node_name} did not answer")),
             // The guard cancels it on the Worker.
             Err(_) => Err(format!("{node_name} took longer than {} s", wait.as_secs())),
@@ -391,6 +446,105 @@ async fn connect(
     )
 }
 
+/// The stored package of `compiler_path` (packing it the first time) and
+/// the compiler's identity.
+fn toolchain_for(data_dir: &Path, compiler_path: &Path) -> Result<(String, String)> {
+    use fusion_build::{compiler, toolchain};
+    let store = toolchain_dir(data_dir);
+    let identity = compiler::identity_uncached(&std::fs::canonicalize(compiler_path)?)?;
+    let id = match toolchain::find_by_identity(&store, &identity)? {
+        Some(id) => id,
+        None => {
+            eprintln!(
+                "Packing {} (once per compiler version)…",
+                compiler_path.display()
+            );
+            let package = toolchain::pack(compiler_path)?;
+            toolchain::store(&package, &store)?;
+            package.id
+        }
+    };
+    Ok((id, identity))
+}
+
+/// `fusion unit calibrate --node N`: times the calibration unit on a Worker
+/// (in its sandbox, with this machine's compiler package) and here, and
+/// shows how they compare. The Master keeps the Worker's time.
+pub async fn calibrate_command(
+    data_dir: &Path,
+    node: &str,
+    compiler: &std::ffi::OsStr,
+) -> Result<()> {
+    use fusion_build::{cache::Cache, calibration, compiler as cc};
+    use fusion_proto::v1::CompileUnit;
+
+    let compiler_path = cc::resolve(compiler)?;
+    let (toolchain_id, identity) = toolchain_for(data_dir, &compiler_path)?;
+    eprintln!("Timing the calibration unit here…");
+    let here = calibration::local(
+        &Cache::open(Cache::default_root()?),
+        &compiler_path,
+        &identity,
+    )?;
+    let source = calibration::source();
+    let unit = CompileUnit {
+        toolchain_id,
+        args: calibration::ARGS
+            .iter()
+            .map(|arg| (*arg).to_owned())
+            .collect(),
+        cxx: false,
+        source_zstd: zstd::encode_all(source.as_bytes(), 3)?,
+        source_size: source.len() as u64,
+    };
+    eprintln!("Timing it on {node} (the first time it also downloads the compiler)…");
+    let mut client = connect(data_dir).await?;
+    let budget = std::time::Instant::now();
+    let mut times = Vec::new();
+    for _ in 0..calibration::MAX_RUNS {
+        let result = client
+            .compile_unit(UnitRequest {
+                node: node.to_owned(),
+                unit: Some(unit.clone()),
+                timeout_secs: 600,
+            })
+            .await
+            .context("asking the Master")?
+            .into_inner();
+        anyhow::ensure!(
+            result.error.is_empty(),
+            "could not compile on {node}: {}",
+            result.error
+        );
+        anyhow::ensure!(
+            result.exit_code == 0,
+            "the calibration unit failed on {node}: {}",
+            String::from_utf8_lossy(&result.diagnostics)
+        );
+        times.push(Duration::from_millis(result.run_millis));
+        // The first run may include unpacking; the budget starts after it.
+        if times.len() == 1 {
+            continue;
+        }
+        if calibration::stable(&times) || budget.elapsed() >= calibration::TIME_BUDGET {
+            break;
+        }
+    }
+    let there = times.iter().min().expect("one run").as_secs_f64();
+    println!("This machine: {here:.2} s");
+    println!("{node}: {there:.2} s");
+    let ratio = there / here;
+    if ratio >= 1.0 {
+        println!("{node} takes {ratio:.1}× as long as this machine with the same compiler.");
+    } else {
+        println!(
+            "{node} is {:.1}× as fast as this machine with the same compiler.",
+            1.0 / ratio
+        );
+    }
+    Ok(())
+}
+
 /// `fusion unit compile --node N -- gcc … -c foo.c -o foo.o`: compiles one
 /// unit on a given Worker and writes the object here. With `check`, also
 /// compiles the same unit locally and compares both objects byte by byte.
@@ -404,7 +558,7 @@ pub async fn compile_command(
 ) -> Result<i32> {
     use std::io::Write;
 
-    use fusion_build::{compiler, remote, toolchain};
+    use fusion_build::{compiler, remote};
     use fusion_proto::v1::CompileUnit;
 
     let (name, rest) = call
@@ -417,20 +571,7 @@ pub async fn compile_command(
     if let Some(reason) = remote::local_only_reason(&unit) {
         anyhow::bail!("this unit must be compiled locally: {reason}");
     }
-    let store = toolchain_dir(data_dir);
-    let identity = compiler::identity_uncached(&std::fs::canonicalize(&compiler_path)?)?;
-    let toolchain_id = match toolchain::find_by_identity(&store, &identity)? {
-        Some(id) => id,
-        None => {
-            eprintln!(
-                "Packing {} (once per compiler version)…",
-                compiler_path.display()
-            );
-            let package = toolchain::pack(&compiler_path)?;
-            toolchain::store(&package, &store)?;
-            package.id
-        }
-    };
+    let (toolchain_id, _) = toolchain_for(data_dir, &compiler_path)?;
     let preprocessed = std::process::Command::new(&compiler_path)
         .args(remote::preprocess_args(&unit))
         .stdin(std::process::Stdio::null())
@@ -546,6 +687,33 @@ mod tests {
         assert!(result.error.is_empty());
         // Ordinary jobs are not units.
         assert!(!hub.take_event("n1", &complete));
+    }
+
+    #[test]
+    fn calibration_units_are_recognised_and_the_fastest_time_kept() {
+        use fusion_build::calibration;
+        let source = calibration::source();
+        let mut unit = fusion_proto::v1::CompileUnit {
+            toolchain_id: "t".repeat(64),
+            args: calibration::ARGS.iter().map(|a| (*a).to_owned()).collect(),
+            cxx: false,
+            source_zstd: zstd::encode_all(source.as_bytes(), 3).expect("zstd"),
+            source_size: source.len() as u64,
+        };
+        assert!(is_calibration_unit(&unit));
+        unit.args.push("-g".to_owned());
+        assert!(!is_calibration_unit(&unit));
+
+        let hub = UnitHub::default();
+        assert_eq!(hub.calibration("n1", "t1"), None);
+        hub.record_calibration("n1", "t1", 2.0);
+        hub.record_calibration("n1", "t1", 1.5);
+        hub.record_calibration("n1", "t1", 3.0);
+        hub.record_calibration("n1", "t1", f64::NAN);
+        assert_eq!(hub.calibration("n1", "t1"), Some(1.5));
+        // Per node and per compiler package.
+        assert_eq!(hub.calibration("n1", "t2"), None);
+        assert_eq!(hub.calibration("n2", "t1"), None);
     }
 
     #[test]

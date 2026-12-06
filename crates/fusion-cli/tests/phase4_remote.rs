@@ -32,6 +32,21 @@ fn unit_compile(data_dir: &Path, project: &Path, args: &[&str]) -> (bool, String
     )
 }
 
+/// `fusion unit calibrate`, with its own cache so the user's is untouched.
+fn calibrate(data_dir: &Path, cache: &Path) -> (bool, String, String) {
+    let output = Command::new(BINARY)
+        .env("FUSION_CACHE_DIR", cache)
+        .args(["unit", "calibrate", "--node", "e2e-worker", "--data-dir"])
+        .arg(data_dir)
+        .output()
+        .expect("fusion unit calibrate");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
 #[test]
 fn a_unit_compiles_on_the_worker_like_it_does_here() {
     if !gcc_available() {
@@ -91,8 +106,22 @@ fn a_unit_compiles_on_the_worker_like_it_does_here() {
             assert!(stderr.contains("bad.c"), "{stderr}");
             assert!(!stderr.contains("could not compile on"), "{stderr}");
             assert!(!project.path().join("bad.o").exists());
+            // Calibration: the same unit timed in the Worker's sandbox and
+            // here, with the same compiler.
+            let cache = tempfile::tempdir().expect("cache");
+            let (ok, stdout, stderr) = calibrate(data_dir.path(), cache.path());
+            assert!(ok, "{stdout}{stderr}");
+            assert!(stdout.contains("This machine: "), "{stdout}");
+            assert!(stdout.contains("e2e-worker: "), "{stdout}");
+            assert!(stdout.contains("with the same compiler"), "{stdout}");
+            eprintln!("{stdout}");
         }
         Err(reason) => {
+            // CI sets this where the sandbox must work: no silent fallback.
+            assert!(
+                std::env::var_os("FUSION_REQUIRE_SANDBOX").is_none(),
+                "FUSION_REQUIRE_SANDBOX is set but: {reason}"
+            );
             eprintln!("no sandbox here ({reason}): checking the explanation instead");
             // (The Worker's warning goes to its standard error.)
             assert!(!startup.contains("Compilation units: enabled"), "{startup}");
@@ -103,6 +132,13 @@ fn a_unit_compiles_on_the_worker_like_it_does_here() {
             );
             assert!(stderr.contains("bubblewrap"), "{stderr}");
             assert!(!project.path().join("foo.o").exists());
+            let cache = tempfile::tempdir().expect("cache");
+            let (ok, _, stderr) = calibrate(data_dir.path(), cache.path());
+            assert!(!ok);
+            assert!(
+                stderr.contains("does not accept compilation units"),
+                "{stderr}"
+            );
         }
     }
 }

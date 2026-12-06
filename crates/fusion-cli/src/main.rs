@@ -81,6 +81,18 @@ enum ToolchainCommand {
 
 #[derive(Debug, Subcommand)]
 enum UnitCommand {
+    /// Time the calibration unit on a Worker and on this machine, with the
+    /// same compiler, and compare them.
+    Calibrate {
+        /// Worker node ID or name.
+        #[arg(long)]
+        node: String,
+        /// Compiler name or path.
+        #[arg(long, default_value = "gcc")]
+        compiler: std::ffi::OsString,
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
     /// Compile on a Worker: fusion unit compile --node N -- gcc -O2 -c foo.c -o foo.o
     Compile {
         /// Worker node ID or name.
@@ -250,6 +262,21 @@ async fn run() -> Result<()> {
         Command::Toolchain {
             command: ToolchainCommand::List { data_dir },
         } => fusion_master::build::list_command(&fusion_master::resolve_data_dir(data_dir)?),
+        Command::Unit {
+            command:
+                UnitCommand::Calibrate {
+                    node,
+                    compiler,
+                    data_dir,
+                },
+        } => {
+            fusion_master::build::calibrate_command(
+                &fusion_master::resolve_data_dir(data_dir)?,
+                &node,
+                &compiler,
+            )
+            .await
+        }
         Command::Unit {
             command:
                 UnitCommand::Compile {

@@ -131,6 +131,35 @@ Se asigna al nodo con menor `fin(n)`, **aunque tenga que esperar a que se libere
 
 **Por qué este algoritmo.** El reparto óptimo es NP-difícil y con `make` las unidades llegan de una en una, sin conocerse de antemano. "Tiempo estimado de fin" es el criterio clásico para planificar en línea con máquinas de distinta velocidad, y la ejecución duplicada es la solución de MapReduce para las tareas rezagadas. Cada decisión queda registrada y se puede explicar ("foo.c → n2: 2,1 s estimados frente a 14 s en n1").
 
+**Implementación (crate `fusion-scheduler`).** Es el algoritmo puro, sin red ni reloj: recibe la hora y lo que pasó, decide y aprende. Lo prueba una simulación con nodos ficticios de distinta velocidad. Lo que se añadió o se concretó al implementarlo:
+
+- **Unidad de medida:** la unidad de calibración cuesta exactamente 1. El factor de un nodo son los segundos que tardó en compilarla. Mientras no haya historial, el coste de una unidad nueva sale de su tamaño frente al de la unidad de calibración, y después de lo aprendido en el propio proyecto. Un nodo sin calibrar no recibe unidades.
+- **Una cola por nodo, compartida por sus huecos**, como el grupo de trabajos de un Worker: cualquier hueco que se libera coge la primera unidad que espera.
+- **Las colas van de la más larga a la más corta** (LPT): una unidad cara que llega tarde no espera detrás de las baratas para acabar la última del build.
+- **Criterio:** la unidad va al nodo donde termina antes **lo último que ella toca**: ella misma y las unidades más cortas a las que adelanta en la cola, que retrasa. Las que ya se compilan no cuentan, porque no les afecta. Sin nadie a quien adelantar, es exactamente "tiempo estimado de fin". La primera versión elegía solo por el fin de la unidad nueva, y la simulación mostró que así un nodo lento acumulaba unidades que se colaban unas delante de otras.
+- **Segundos builds, unidades por adelantado:** `make` pide las unidades en su orden, así que una unidad cara que pide al final termina la última, y eso ningún reparto lo arregla. Pero desde el segundo build se conocen las unidades y su coste. Al empezar, se colocan todas, de la más cara a la más barata, y cuando `make` pide una, el reparto la **adopta** en vez de compilarla otra vez. Si ya terminó, `fusion cc` la encuentra en la caché y ni pregunta. Es seguro por construcción: se compila lo mismo que compilaría el build (misma huella), y lo que el build no llega a pedir se cancela al final. Es la idea de "adoptar unidades en marcha" de la sección 3.6, aplicada al empezar cada build.
+- **Coste del algoritmo:** cada nodo guarda su cola ya jugada sobre sus huecos (cuándo queda libre cada hueco y cuándo empieza cada unidad), así que añadir al final cuesta un paso, y la posición en la cola se busca por bisección. Colocar por adelantado 20 000 unidades y adoptarlas cuesta unos 0,2 s; antes, 22 s.
+- **Exploración:** un nodo con un hueco libre y pocas medidas se evalúa como si pudiera ser hasta 2 veces más rápido de lo que se cree, y ese margen baja con cada medida (2, 1,5, 1,33…). Sin esto, un nodo cuya calibración salió demasiado lenta nunca recibiría unidades y nunca se corregiría. El precio está acotado: como mucho, una unidad va a un nodo algo más lento que el mejor.
+- **Aprendizaje robusto:** el factor de velocidad se ajusta de forma multiplicativa, y cada medida cuenta como mucho como el doble o la mitad de lo esperado. Pesa 0,3 si el coste de la unidad se conocía y 0,2 si solo se había estimado por su tamaño. El error de esa estimación es el mismo en todos los nodos, así que la comparación entre ellos sigue siendo justa, y una calibración mala se corrige durante el primer build. Una sola unidad muy mal estimada (como `bcm.c`) apenas mueve el factor.
+- **La red se mide, no se supone:** de cada envío sale su sobrecoste (el tiempo total menos el de compilar y el de espera), y una regresión por mínimos cuadrados, que da más peso a los envíos recientes, lo separa en latencia y tiempo por byte con cualquier mezcla de tamaños. La primera versión tomaba el primer envío como latencia y, si era grande, infravaloraba el ancho de banda. Mientras no hay medidas cuentan como cero, así que las primeras unidades sirven para medirla.
+- **Empates:** gana el equipo que compila (sin envío ni riesgo) y, después, el nombre del nodo, para que la decisión sea repetible.
+
+**Simulación** (tiempos reales iguales a los estimados; cota inferior = el mayor entre "la unidad más cara en el nodo más rápido" y "todo el trabajo repartido en toda la capacidad"):
+
+| Nodos (segundos por unidad de referencia × huecos) | Todas a la vez | Primer build con `make -j` | Segundo build con `make -j` (por adelantado) | Cota inferior |
+|---|---|---|---|---|
+| 1 s × 16 + 10 s × 2 | 60,5 s | 96,3 s | 60,0 s | 60,0 s |
+| 1 s × 4 + 1 s × 4 | 90,1 s | 133,8 s | 82,9 s | 82,5 s |
+| 1 s × 2 + 2 s × 2 + 4 s × 2 | 201,4 s | 276,5 s | 189,0 s | 188,6 s |
+| 3 s × 1 + 1 s × 8 | 80,0 s | 133,6 s | 79,4 s | 79,2 s |
+
+Con 300 unidades de tamaños distintos más un fichero gigante que llega el último. Si se conocen todas a la vez, el resultado queda entre un 1 % y un 9 % por encima de la cota que ningún algoritmo puede batir. En el primer build con `make -j`, el gigante llega cuando ya no se puede adelantar y fija el tiempo, como se midió con AWS-LC. Desde el segundo build, con las unidades por adelantado, el resultado queda a menos de un 0,5 % de la cota. Con unidades iguales, el reparto es el óptimo: dos nodos iguales tardan el 50 % que uno. Con una calibración local 3 veces peor que la real, el primer build tarda 50,7 s frente a una cota de 50 s; sin exploración ni aprendizaje durante el build tardaba el doble.
+
+**Calibración (implementada).** La unidad de referencia es código C que genera Fusion: determinista y sin `#include`, así que ya está "preprocesada" y es idéntica en cualquier distribución y biblioteca de C. Se compila exactamente como una unidad remota. En un Worker se envía como una unidad normal y el Master la reconoce por su contenido y guarda el tiempo por nodo y paquete del compilador (el más rápido visto). En el equipo que compila se mide en local y se recuerda por identidad del compilador. Cada medida es la más rápida de hasta 5 ejecuciones: se para cuando dos coinciden en un 10 %, o a los 5 s. `fusion unit calibrate --node N` mide los dos lados y los compara. Lo que se aprendió al medir:
+
+- Las funciones no pueden ser `static`: GCC mete todas las que se llaman una sola vez dentro de la última, y una función gigante hace que el tiempo salte de forma imprevisible con el tamaño y con la versión de GCC (3,25 s con 200 funciones y 2,3 s con 400). Sin `static`, el tiempo crece de forma lineal y estable. Con 100 funciones son unos 0,5 s en el ASUS con GCC 13.
+- Con batería y el perfil de energía de ahorro, el ASUS tarda unos 6 s de carga sostenida en alcanzar su velocidad: cada compilación tarda 1,6 s hasta que de golpe baja a 0,5 s. Ninguna regla de medida distingue esa meseta de una velocidad estable sin esperar mucho. Por eso la calibración es solo un punto de partida y el algoritmo la corrige con los tiempos reales, también durante el primer build.
+
 ### 3.6 Compilación anticipada
 
 **Entradas.** Del último build, Fusion guarda cada unidad: directorio, comando, fuente, cabeceras de las que depende (del preprocesado) y su coste.
@@ -172,7 +201,9 @@ Gracias a D1, los nodos que hablan la versión 2 siguen funcionando y nunca reci
 
 - **`fusion toolchain pack`** empaqueta el compilador del equipo que compila: el driver, `cc1`/`cc1plus`, `as` (GCC) o el binario de `clang`, sus bibliotecas según `ldd`, **el cargador dinámico y la glibc**. No incluye cabeceras: el código llega preprocesado.
 - **En el Worker** se ejecuta con ese paquete como raíz, así que funciona aunque el Worker tenga otra glibc o musl. Solo se comparte el núcleo Linux.
-- **Sandbox:** bubblewrap sin red (`--unshare-all`), raíz de solo lectura y un único directorio temporal, dentro del cgroup del trabajo.
+- **Sandbox:** bubblewrap sin red (`--unshare-all`), raíz de solo lectura y un único directorio temporal, dentro del cgroup del trabajo. Sin `/proc`: el compilador no lo necesita, mostraría los procesos del Worker y los contenedores (Docker, Podman, LXC) suelen prohibir montarlo. Al arrancar, el Worker prueba un sandbox con los mismos espacios de nombres y montajes que una unidad real, para no ofrecer un sandbox que luego falle en cada unidad.
+- **Rutas del paquete:** GCC puede dar rutas con `..` (`/usr/bin/../libexec/…/cc1`) si está fuera de su prefijo, o una ruta absoluta para `as` si se configuró con `--with-as`. El paquete guarda las rutas normalizadas, y `as` tanto en `/usr/bin/as` como en su ruta absoluta.
+- **Cargador dinámico:** se guarda en la ruta exacta que pide cada binario en su cabecera ELF (`PT_INTERP`), que es la que usa el núcleo. `ldd` puede mostrar otra ruta para el mismo fichero: en Arch, `/lib64/ld-linux-x86-64.so.2 => /usr/lib64/…`, y `/lib64` es un enlace que el sandbox no tiene.
 - **Sin espacios de nombres de usuario** (núcleos endurecidos, algunas distribuciones antiguas o restringidas): el Worker lo explica al arrancar y al Master, y no acepta unidades. *Una alternativa sin sandbox (`--allow-unsandboxed-compile`) queda pendiente: el compilador enviado necesita su propio cargador dinámico y sus bibliotecas en sus rutas absolutas, y eso es justo lo que da el sandbox. Hacerlo sin él exige reescribir las rutas de los binarios; se estudiará si hace falta.*
 - **Arquitectura:** el paquete guarda su arquitectura; un Worker de otra la rechaza con un mensaje claro.
 - **Activación:** el dueño del Worker lo activa con `fusion worker join --compile-units`, siguiendo el modelo de `--allow-unlimited`.
@@ -195,7 +226,7 @@ Gracias a D1, los nodos que hablan la versión 2 siguen funcionando y nunca reci
 | bubblewrap + espacios de nombres de usuario | Sandbox | Sin unidades remotas en ese Worker, salvo `--allow-unsandboxed-compile` |
 | Misma arquitectura que el toolchain | Unidades remotas | Ese Worker no recibe unidades de ese toolchain |
 
-- **CI:** una matriz de contenedores (Debian, Ubuntu, Fedora, Arch, openSUSE y Alpine) compila Fusion y ejecuta los tests de `fusion cc` y de la caché con el compilador de cada distribución. El sandbox se prueba en la máquina virtual del CI.
+- **CI:** una matriz de contenedores (Debian, Ubuntu, Fedora, Arch, openSUSE y Alpine) compila Fusion y ejecuta todos los tests con el compilador de cada distribución, **sandbox incluido**: los contenedores se lanzan con permiso para crear espacios de nombres y `FUSION_REQUIRE_SANDBOX=1` hace que los tests del sandbox fallen en lugar de saltarse.
 - **Publicación:** un binario estático (musl) en GitHub Releases, sin dependencias.
 - En la documentación habrá una tabla de "probado en" que se actualiza con cada prueba real.
 

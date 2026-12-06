@@ -459,7 +459,18 @@ fusion unit compile --node <worker> --check -- gcc -O2 -g -c foo.c -o foo.o
 
 `--check` compila también la misma unidad en local y compara los dos objetos byte a byte. Si el Worker no tiene sandbox (bubblewrap no instalado o espacios de nombres de usuario desactivados), lo dice al arrancar y el Master lo explica al pedirle una unidad. Por ahora solo GCC compila en otros equipos; con Clang funciona la caché local.
 
-Repartir un build entero entre equipos llega en la parte 4c.
+Para saber cuánto tarda un Worker frente a este equipo con el mismo compilador (sin suponer nada de su hardware):
+
+```bash
+fusion unit calibrate --node <worker>
+# This machine: 0.52 s
+# <worker>: 5.10 s
+# <worker> takes 9.8× as long as this machine with the same compiler.
+```
+
+Las dos máquinas compilan la misma unidad de referencia, generada por Fusion. El Master guarda el tiempo del Worker para el reparto. *(Salida de ejemplo; la medida real entre los dos equipos está pendiente.)*
+
+Repartir un build entero entre equipos llega con el resto de la parte 4c: el algoritmo de reparto ya está implementado y probado con simulaciones (crate `fusion-scheduler`).
 
 ## 10. Contribuir
 

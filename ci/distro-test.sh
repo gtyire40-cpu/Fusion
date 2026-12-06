@@ -8,7 +8,11 @@
 # It runs as root only to install packages; Fusion is built and tested by an
 # unprivileged user, because the Worker refuses to run jobs as root.
 # Tests that need multicast, cgroups or IPv6 skip themselves (or are
-# #[ignore]) when the container does not provide them.
+# #[ignore]) when the container does not provide them. The compilation
+# sandbox (bubblewrap) needs user namespaces, which Docker's default
+# seccomp profile blocks; run the container with
+# --security-opt seccomp=unconfined --security-opt apparmor=unconfined and
+# FUSION_REQUIRE_SANDBOX=1 to make those tests fail instead of skipping.
 set -eu
 
 RUST_VERSION="${RUST_VERSION:-1.85.0}"
@@ -17,16 +21,16 @@ if command -v apt-get >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -q
     apt-get install -y -q --no-install-recommends \
-        gcc g++ make cmake curl ca-certificates git passwd login
+        gcc g++ make cmake curl ca-certificates git passwd login bubblewrap
 elif command -v dnf >/dev/null 2>&1; then
-    dnf install -y -q gcc gcc-c++ make cmake curl git shadow-utils util-linux
+    dnf install -y -q gcc gcc-c++ make cmake curl git shadow-utils util-linux bubblewrap
 elif command -v pacman >/dev/null 2>&1; then
-    pacman -Syu --noconfirm --needed gcc make cmake curl git
+    pacman -Syu --noconfirm --needed gcc make cmake curl git bubblewrap
 elif command -v zypper >/dev/null 2>&1; then
     zypper --non-interactive install gcc gcc-c++ make cmake curl git shadow util-linux \
-        gzip tar
+        gzip tar bubblewrap
 elif command -v apk >/dev/null 2>&1; then
-    apk add --no-cache gcc g++ make cmake curl git musl-dev linux-headers perl
+    apk add --no-cache gcc g++ make cmake curl git musl-dev linux-headers perl bubblewrap
 else
     echo "unknown distribution: no supported package manager" >&2
     exit 1
@@ -50,6 +54,7 @@ chown -R fusion-ci /home/fusion-ci/src
 
 cat > /home/fusion-ci/run.sh <<EOF
 set -eu
+${FUSION_REQUIRE_SANDBOX:+export FUSION_REQUIRE_SANDBOX=1}
 cd "\$HOME"
 curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal \
     --default-toolchain "$RUST_VERSION"

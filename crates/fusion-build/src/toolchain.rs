@@ -102,14 +102,37 @@ fn gcc_program(compiler: &Path, program: &str) -> Result<Option<PathBuf>> {
     let answer = query(compiler, &format!("-print-prog-name={program}"))?;
     let path = PathBuf::from(&answer);
     if path.is_absolute() {
+        let path = normalize(&path);
         return Ok(path.is_file().then_some(path));
     }
     Ok(which(&answer))
 }
 
+/// `path` without `.` and `..` segments, resolved by text (GCC answers
+/// things like `/usr/bin/../libexec/gcc/…/cc1` when it lives outside its
+/// configured prefix). The package stores plain paths only, and the
+/// sandbox resolves the same text to the same file.
+fn normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::from("/");
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => out.push(part),
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+        }
+    }
+    out
+}
+
 fn which(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
+    // Relative entries (".") depend on where Fusion runs and cannot be
+    // package paths.
     std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(name))
         .find(|candidate| candidate.is_file())
 }
@@ -133,6 +156,75 @@ fn shared_libraries(binary: &Path) -> Result<Vec<PathBuf>> {
         bail!("ldd {} failed", binary.display());
     }
     parse_ldd(&text)
+}
+
+/// The dynamic loader an ELF file asks for (its `PT_INTERP`), if any.
+fn elf_interpreter(binary: &Path) -> Result<Option<PathBuf>> {
+    let data = fs::read(binary).with_context(|| format!("reading {}", binary.display()))?;
+    parse_elf_interpreter(&data)
+        .with_context(|| format!("reading the ELF header of {}", binary.display()))
+}
+
+pub fn parse_elf_interpreter(data: &[u8]) -> Result<Option<PathBuf>> {
+    ensure!(
+        data.len() >= 52 && data.starts_with(b"\x7fELF"),
+        "not an ELF file"
+    );
+    let wide = match data[4] {
+        1 => false,
+        2 => true,
+        _ => bail!("unknown ELF class"),
+    };
+    let little = match data[5] {
+        1 => true,
+        2 => false,
+        _ => bail!("unknown ELF byte order"),
+    };
+    let int = |at: usize, len: usize| -> Result<u64> {
+        let bytes = at
+            .checked_add(len)
+            .and_then(|end| data.get(at..end))
+            .context("truncated ELF file")?;
+        let mut value = 0u64;
+        for i in 0..len {
+            let byte = if little { bytes[len - 1 - i] } else { bytes[i] };
+            value = (value << 8) | u64::from(byte);
+        }
+        Ok(value)
+    };
+    let (phoff, phentsize, phnum) = if wide {
+        (int(0x20, 8)?, int(0x36, 2)?, int(0x38, 2)?)
+    } else {
+        (int(0x1c, 4)?, int(0x2a, 2)?, int(0x2c, 2)?)
+    };
+    for index in 0..phnum {
+        let header = index
+            .checked_mul(phentsize)
+            .and_then(|at| at.checked_add(phoff))
+            .context("bad ELF program header")?;
+        let header = usize::try_from(header)?;
+        if int(header, 4)? != 3 {
+            continue; // not PT_INTERP
+        }
+        let (offset, size) = if wide {
+            (int(header + 8, 8)?, int(header + 32, 8)?)
+        } else {
+            (int(header + 4, 4)?, int(header + 16, 4)?)
+        };
+        let start = usize::try_from(offset)?;
+        let bytes = start
+            .checked_add(usize::try_from(size)?)
+            .and_then(|end| data.get(start..end))
+            .context("truncated ELF interpreter")?;
+        let text = std::str::from_utf8(bytes.split(|b| *b == 0).next().unwrap_or_default())
+            .context("ELF interpreter is not text")?;
+        ensure!(
+            text.starts_with('/'),
+            "ELF interpreter {text:?} is not absolute"
+        );
+        return Ok(Some(PathBuf::from(text)));
+    }
+    Ok(None)
 }
 
 pub fn parse_ldd(text: &str) -> Result<Vec<PathBuf>> {
@@ -181,8 +273,11 @@ pub fn pack(compiler_path: &Path) -> Result<Package> {
     for program in &programs {
         files.insert(program.clone(), program.clone());
     }
-    // GCC finds `as` through PATH: keep it where PATH will look (/usr/bin).
+    // GCC finds `as` through PATH (keep it where PATH looks in the
+    // sandbox, /usr/bin) or, configured with --with-as, at a fixed path
+    // (keep it there too).
     files.insert(PathBuf::from("/usr/bin/as"), assembler.clone());
+    files.insert(assembler.clone(), assembler.clone());
     let binaries: Vec<PathBuf> = programs.iter().cloned().chain([assembler]).collect();
     let mut library_dirs = std::collections::BTreeSet::new();
     for binary in &binaries {
@@ -191,6 +286,13 @@ pub fn pack(compiler_path: &Path) -> Result<Package> {
                 library_dirs.insert(dir.to_string_lossy().into_owned());
             }
             files.insert(library.clone(), library);
+        }
+        // The kernel starts a binary through the loader named in its ELF
+        // header, at exactly that path. ldd may show another path for the
+        // same file (Arch: /lib64/ld-linux… => /usr/lib64/ld-linux…, with
+        // /lib64 a link the sandbox does not have).
+        if let Some(interpreter) = elf_interpreter(binary)? {
+            files.insert(interpreter.clone(), interpreter);
         }
     }
     let manifest = Manifest {
@@ -417,6 +519,55 @@ pub fn find_by_identity(dir: &Path, identity: &str) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_loader_is_read_from_the_elf_header() {
+        // The system compiler is dynamically linked (glibc or musl). This
+        // test binary may not be: Rust links statically on Alpine.
+        if let Ok(gcc) = crate::compiler::resolve(std::ffi::OsStr::new("gcc")) {
+            let real = fs::canonicalize(gcc).expect("gcc");
+            let loader = elf_interpreter(&real).expect("elf").expect("PT_INTERP");
+            assert!(
+                loader.is_absolute() && loader.exists(),
+                "{}",
+                loader.display()
+            );
+        }
+        assert!(parse_elf_interpreter(b"#!/bin/sh\n").is_err());
+        // A minimal 64-bit little-endian ELF with only a PT_INTERP header.
+        let mut elf = vec![0u8; 64 + 56];
+        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        elf[0x20] = 64; // e_phoff
+        elf[0x36] = 56; // e_phentsize
+        elf[0x38] = 1; // e_phnum
+        elf[64] = 3; // p_type = PT_INTERP
+        elf[64 + 8] = 120; // p_offset
+        elf[64 + 32] = 28; // p_filesz
+        elf.extend_from_slice(b"/lib64/ld-linux-x86-64.so.2\0");
+        assert_eq!(
+            parse_elf_interpreter(&elf).expect("elf"),
+            Some(PathBuf::from("/lib64/ld-linux-x86-64.so.2"))
+        );
+        // Static binaries have none.
+        elf[64] = 1;
+        assert_eq!(parse_elf_interpreter(&elf).expect("elf"), None);
+    }
+
+    #[test]
+    fn gcc_program_paths_are_stored_plain() {
+        let path = normalize(Path::new(
+            "/usr/bin/../libexec/gcc/x86_64-linux-gnu/13/./cc1",
+        ));
+        assert_eq!(
+            path,
+            PathBuf::from("/usr/libexec/gcc/x86_64-linux-gnu/13/cc1")
+        );
+        assert!(safe_path(&path.to_string_lossy()).is_ok());
+        assert_eq!(
+            normalize(Path::new("/../usr/bin/as")),
+            PathBuf::from("/usr/bin/as")
+        );
+    }
 
     #[test]
     fn ldd_output_is_read_on_glibc_and_musl() {

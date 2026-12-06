@@ -5,6 +5,7 @@
 
 pub mod build;
 pub mod cache;
+pub mod calibration;
 pub mod cc;
 pub mod compiler;
 pub mod invocation;

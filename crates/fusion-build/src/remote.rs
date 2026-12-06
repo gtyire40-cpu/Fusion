@@ -165,6 +165,11 @@ pub fn compile_args(remote: &[String], cxx: bool, work: &str) -> Vec<String> {
     args
 }
 
+/// Mounts every sandbox gets besides the package. No `/proc`: the
+/// compiler does not need it, it would show the Worker's processes, and
+/// containers (Docker, Podman, LXC) often forbid mounting it.
+const SANDBOX_MOUNTS: &[&str] = &["--dev", "/dev", "--tmpfs", "/tmp"];
+
 /// Finds bubblewrap and checks that it can create a sandbox here: it needs
 /// user namespaces (or a setuid bwrap). Returns why not, otherwise.
 pub fn probe_sandbox() -> Result<PathBuf, String> {
@@ -175,15 +180,13 @@ pub fn probe_sandbox() -> Result<PathBuf, String> {
     else {
         return Err("bubblewrap (bwrap) is not installed".to_owned());
     };
+    // The same namespaces and mounts as a real unit (sandbox_command), so
+    // that a Worker never offers a sandbox that then fails on every unit.
     let output = Command::new(&bwrap)
-        .args([
-            "--unshare-all",
-            "--die-with-parent",
-            "--ro-bind",
-            "/",
-            "/",
-            "/bin/true",
-        ])
+        .args(["--unshare-all", "--die-with-parent", "--new-session"])
+        .args(["--ro-bind", "/", "/"])
+        .args(SANDBOX_MOUNTS)
+        .arg("/bin/true")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .output();
@@ -238,11 +241,8 @@ pub fn sandbox_command(
         out.push(top.into_os_string());
         out.push(Path::new("/").join(name).into_os_string());
     }
-    for arg in [
-        "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--bind",
-    ] {
-        out.push(arg.into());
-    }
+    out.extend(SANDBOX_MOUNTS.iter().map(OsString::from));
+    out.push("--bind".into());
     out.push(work.as_os_str().to_owned());
     out.push(SANDBOX_WORK.into());
     out.push("--chdir".into());
@@ -304,6 +304,11 @@ mod tests {
         let bwrap = match probe_sandbox() {
             Ok(bwrap) => bwrap,
             Err(reason) => {
+                // CI sets this where the sandbox must work: no silent skip.
+                assert!(
+                    std::env::var_os("FUSION_REQUIRE_SANDBOX").is_none(),
+                    "FUSION_REQUIRE_SANDBOX is set but: {reason}"
+                );
                 eprintln!("skipped: {reason}");
                 return;
             }

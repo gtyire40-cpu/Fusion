@@ -384,7 +384,13 @@ fn enable_controllers(path: &Path, wanted: Controllers) -> Result<Controllers> {
                     path.display()
                 )));
             }
-            Err(error) => eprintln!("WARNING: cpu controller not enabled: {error:#}"),
+            Err(error) => {
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "WARNING: cpu controller not enabled: {error:#}"
+                );
+            }
         }
     }
     Ok(enabled)

@@ -17,6 +17,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use fusion_network::protocol;
 use fusion_proto::v1::{
     JobCancel, JobFailureKind, JobLimits, JobRequirements, JobSubmit, MasterJobCommand,
     OutputStream, WorkerJobEvent, job_service_server::JobService, master_job_command::Command,
@@ -36,6 +37,13 @@ const DISPATCH_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_LOG_BYTES_PER_JOB: i64 = 8 * 1024 * 1024;
 const MAX_PROGRESS_CHUNK: usize = 64 * 1024;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 3600;
+/// How long the jobs of a Worker that disconnected stay theirs (protocol 4):
+/// it keeps running them for 120 s and tells which it still has when it
+/// reconnects. A little longer here, so a Worker that comes back at the
+/// last moment still finds them.
+const RESUME_GRACE: Duration = Duration::from_secs(150);
+/// Most job IDs taken from one `JobResume`.
+const MAX_RESUMED_JOBS: usize = 1024;
 
 pub(crate) const ACTIVE_STATES: &str = "('dispatched', 'running')";
 const TERMINAL_STATES: [&str; 7] = [
@@ -98,6 +106,10 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
         ("req_min_memory_bytes", "INTEGER"),
         // Comma-separated architecture names, already normalized.
         ("req_architectures", "TEXT"),
+        // D2: what processed the job (NULL: from before, or not started).
+        ("worker_version", "TEXT"),
+        ("job_type_version", "TEXT"),
+        ("program_sha256", "TEXT"),
     ] {
         if !columns.iter().any(|existing| existing == column) {
             connection.execute(
@@ -289,6 +301,7 @@ pub fn show_job(data_dir: &Path, job: &str) -> Result<()> {
     println!("Output stored: {} bytes", row.14);
     print_job_requirements(&connection, &job_id)?;
     print_job_limits(&connection, &job_id)?;
+    print_job_versions(&connection, &job_id)?;
     Ok(())
 }
 
@@ -374,6 +387,32 @@ fn print_job_limits(connection: &Connection, job_id: &str) -> Result<()> {
             eff_pids.map_or_else(|| "not limited".to_owned(), |pids| pids.to_string()),
         ),
     }
+    Ok(())
+}
+
+/// What processed the job (D2), once it started.
+fn print_job_versions(connection: &Connection, job_id: &str) -> Result<()> {
+    let (started, worker, job_type, program): (
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = connection.query_row(
+        "SELECT started_ms, worker_version, job_type_version, program_sha256
+         FROM jobs WHERE job_id = ?1",
+        [job_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    if started.is_none() {
+        return Ok(());
+    }
+    let unknown = || "unknown (Worker from before Fusion recorded it)".to_owned();
+    println!("Processed by: Fusion {}", worker.unwrap_or_else(unknown));
+    println!(
+        "Job type version: {}",
+        job_type.unwrap_or_else(|| "not declared in the Worker's job-types.json".to_owned())
+    );
+    println!("Program SHA-256: {}", program.unwrap_or_else(unknown));
     Ok(())
 }
 
@@ -527,7 +566,7 @@ pub struct ConnectedWorkers(Arc<Mutex<HashMap<String, WorkerLink>>>);
 
 impl ConnectedWorkers {
     /// Drops the link only if it still belongs to `session`.
-    fn remove_session(&self, node_id: &str, session: &str) {
+    pub(crate) fn remove_session(&self, node_id: &str, session: &str) {
         let mut map = self.0.lock().expect("worker map lock");
         if map.get(node_id).is_some_and(|link| link.session == session) {
             map.remove(node_id);
@@ -541,6 +580,19 @@ impl ConnectedWorkers {
             .expect("worker map lock")
             .get(node_id)
             .map(|link| (link.session.clone(), link.commands.clone()))
+    }
+
+    /// Tests: `node_id` holds a job channel (its commands go nowhere).
+    #[cfg(test)]
+    pub(crate) fn connect_for_test(&self, node_id: &str) {
+        let (commands, _) = mpsc::channel(1);
+        self.0.lock().expect("worker map lock").insert(
+            node_id.to_owned(),
+            WorkerLink {
+                session: "test".to_owned(),
+                commands,
+            },
+        );
     }
 
     /// The nodes with an open job channel now.
@@ -594,11 +646,20 @@ impl JobService for JobApi {
             .ok_or_else(|| Status::permission_denied("worker is not registered"))?;
 
         let session = uuid::Uuid::new_v4().to_string();
-        // Jobs sent over an earlier connection died with it on the Worker.
-        interrupt_jobs(&connection, &node_id, Some(&session), "Worker reconnected")
-            .map_err(|error| Status::internal(format!("recovering jobs: {error}")))?;
+        // A Worker that negotiated protocol 4 keeps its jobs through a short
+        // disconnection and says which it still has (`JobResume`); an older
+        // one stopped them when its earlier connection died.
+        let resumable = self
+            .hub
+            .features(&node_id)
+            .is_some_and(|features| features.protocol >= protocol::RESUMABLE_JOBS);
+        if !resumable {
+            interrupt_jobs(&connection, &node_id, Some(&session), "Worker reconnected")
+                .map_err(|error| Status::internal(format!("recovering jobs: {error}")))?;
+        }
 
         let (commands, receiver) = mpsc::channel(64);
+        let own_commands = commands.clone();
         // Replacing an old link drops its sender, which closes that stream.
         self.workers.0.lock().expect("worker map lock").insert(
             node_id.clone(),
@@ -612,9 +673,40 @@ impl JobService for JobApi {
         let mut events = request.into_inner();
         let workers = self.workers.clone();
         let hub = std::sync::Arc::clone(&self.hub);
+        let data_dir = self.data_dir.clone();
         tokio::spawn(async move {
             loop {
                 match events.message().await {
+                    Ok(Some(WorkerJobEvent {
+                        event: Some(Event::Resume(resume)),
+                    })) => {
+                        match resume_jobs(&connection, &node_id, &session, &resume.job_ids) {
+                            Ok(Resumed {
+                                taken,
+                                not_expected,
+                            }) => {
+                                if taken > 0 {
+                                    println!("{node_name} reconnected and kept {taken} job(s).");
+                                }
+                                // Jobs the Master no longer waits for (they
+                                // were interrupted or finished): stop them.
+                                for job_id in not_expected {
+                                    let _ = own_commands
+                                        .send(Ok(MasterJobCommand {
+                                            command: Some(Command::Cancel(JobCancel {
+                                                job_id,
+                                                reason: "the Master no longer expects this job"
+                                                    .to_owned(),
+                                            })),
+                                        }))
+                                        .await;
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!("Could not take back the jobs of {node_name}: {error:#}");
+                            }
+                        }
+                    }
                     Ok(Some(event)) => {
                         if event
                             .event
@@ -637,7 +729,23 @@ impl JobService for JobApi {
             workers.remove_session(&node_id, &session);
             hub.session_closed(&node_id, &session);
             println!("Job channel closed for {node_name} ({node_id}).");
-            if let Err(error) = interrupt_session(&connection, &session) {
+            let revoked = is_revoked(&connection, &node_id).unwrap_or(true);
+            if !resumable || revoked {
+                if let Err(error) = interrupt_session(&connection, &session, false) {
+                    eprintln!("Failed to recover jobs of {node_name}: {error:#}");
+                }
+                return;
+            }
+            // Cancelled jobs end now; the others wait for the Worker to come
+            // back and take them over in its new channel.
+            if let Err(error) = interrupt_session(&connection, &session, true) {
+                eprintln!("Failed to recover jobs of {node_name}: {error:#}");
+            }
+            drop(connection);
+            tokio::time::sleep(RESUME_GRACE).await;
+            let result = open_database(&data_dir)
+                .and_then(|connection| interrupt_session(&connection, &session, false));
+            if let Err(error) = result {
                 eprintln!("Failed to recover jobs of {node_name}: {error:#}");
             }
         });
@@ -788,6 +896,7 @@ fn record_event(
         Event::Progress(e) => &e.job_id,
         Event::Complete(e) => &e.job_id,
         Event::Failed(e) => &e.job_id,
+        Event::Resume(_) => bail!("JobResume only opens a job channel"),
     }
     .clone();
     let owned: Option<i64> = connection
@@ -801,6 +910,19 @@ fn record_event(
         )
         .optional()?;
     let Some(log_bytes) = owned else {
+        // A final event sent again after a reconnection, for a job whose
+        // result the Master already has: nothing to do.
+        let finished: bool = connection.query_row(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM jobs WHERE job_id = ?1 AND node_id = ?2
+                     AND state NOT IN {ACTIVE_STATES} AND state != 'queued')"
+            ),
+            params![job_id, node_id],
+            |row| row.get(0),
+        )?;
+        if finished {
+            return Ok(());
+        }
         bail!("job {job_id} is not active on this Worker session");
     };
     let finish = |state: &str, exit_code: Option<i32>, message: &str| -> Result<()> {
@@ -818,9 +940,12 @@ fn record_event(
         }
         Event::Start(start) => {
             let limits = start.effective_limits.unwrap_or_default();
+            // Workers from before D2 send nothing: left NULL ("unknown").
+            let known = |text: &str| (!text.is_empty()).then(|| truncate(text, 128));
             connection.execute(
                 "UPDATE jobs SET state = 'running', started_ms = ?2, limits_enforced = ?3,
-                        eff_memory_max_bytes = ?4, eff_cpu_millicores = ?5, eff_pids_max = ?6
+                        eff_memory_max_bytes = ?4, eff_cpu_millicores = ?5, eff_pids_max = ?6,
+                        worker_version = ?7, job_type_version = ?8, program_sha256 = ?9
                  WHERE job_id = ?1",
                 params![
                     job_id,
@@ -831,6 +956,9 @@ fn record_event(
                         .and_then(|value| i64::try_from(value).ok()),
                     limits.cpu_millicores,
                     limits.pids_max.and_then(|value| i64::try_from(value).ok()),
+                    known(&start.worker_version),
+                    known(&start.job_type_version),
+                    known(&start.program_sha256),
                 ],
             )?;
         }
@@ -880,22 +1008,147 @@ fn record_event(
             };
             finish(state, failed.exit_code, &truncate(&failed.message, 1024))?;
         }
+        // Rejected above.
+        Event::Resume(_) => {}
     }
     Ok(())
 }
 
-/// Called when a Worker session ends: its jobs are gone on the Worker.
-fn interrupt_session(connection: &Connection, session: &str) -> Result<()> {
+/// Active jobs found when the Master starts, with their session: their
+/// Worker may come back and take them (protocol 4), or never.
+pub(crate) fn active_jobs_at_start(
+    connection: &Connection,
+) -> Result<Vec<(String, Option<String>)>> {
+    Ok(connection
+        .prepare(&format!(
+            "SELECT job_id, dispatch_session FROM jobs WHERE state IN {ACTIVE_STATES}"
+        ))?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Interrupts those of `earlier` that no Worker took back (same session,
+/// still active), as when a Worker's grace period ends: otherwise a job
+/// whose Worker never returns after a Master restart stays running forever.
+fn expire_jobs_from_before(
+    connection: &Connection,
+    earlier: &[(String, Option<String>)],
+) -> Result<usize> {
+    let mut expired = 0;
+    for (job_id, session) in earlier {
+        let unchanged: bool = connection.query_row(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM jobs WHERE job_id = ?1
+                 AND dispatch_session IS ?2 AND state IN {ACTIVE_STATES})"
+            ),
+            params![job_id, session],
+            |row| row.get(0),
+        )?;
+        if unchanged {
+            interrupt_job(
+                connection,
+                job_id,
+                "its Worker did not come back after the Master restarted",
+            )?;
+            expired += 1;
+        }
+    }
+    Ok(expired)
+}
+
+/// After a Master restart: waits as long as for a disconnected Worker,
+/// then interrupts the jobs of before that nobody took back.
+pub async fn expire_after_restart(data_dir: PathBuf, earlier: Vec<(String, Option<String>)>) {
+    if earlier.is_empty() {
+        return;
+    }
+    tokio::time::sleep(RESUME_GRACE).await;
+    let result = open_database(&data_dir)
+        .and_then(|connection| expire_jobs_from_before(&connection, &earlier));
+    match result {
+        Ok(0) => {}
+        Ok(count) => println!(
+            "{count} job(s) from before the restart ended interrupted: their Worker did not come back."
+        ),
+        Err(error) => eprintln!("Failed to recover jobs from before the restart: {error:#}"),
+    }
+}
+
+/// Called when a Worker session ends (or its grace period does): its jobs
+/// are gone on the Worker. With `cancelled_only`, only the jobs the user
+/// cancelled (the others may still come back).
+fn interrupt_session(connection: &Connection, session: &str, cancelled_only: bool) -> Result<()> {
     let jobs = connection
         .prepare(&format!(
-            "SELECT job_id FROM jobs WHERE dispatch_session = ?1 AND state IN {ACTIVE_STATES}"
+            "SELECT job_id FROM jobs WHERE dispatch_session = ?1 AND state IN {ACTIVE_STATES}
+             AND (?2 = 0 OR cancel_requested = 1)"
         ))?
-        .query_map([session], |row| row.get::<_, String>(0))?
+        .query_map(params![session, cancelled_only], |row| {
+            row.get::<_, String>(0)
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for job_id in jobs {
         interrupt_job(connection, &job_id, "Worker disconnected")?;
     }
     Ok(())
+}
+
+/// What a `JobResume` changed.
+#[derive(Debug, PartialEq, Eq)]
+struct Resumed {
+    /// Jobs of an earlier channel now in this one.
+    taken: usize,
+    /// Jobs the Worker has that the Master no longer waits for.
+    not_expected: Vec<String>,
+}
+
+/// A Worker reconnected (protocol 4) and still has `job_ids`: the active
+/// ones move to `session` (their events count again; a cancellation not
+/// yet delivered is sent again) and every other active job of the node is
+/// interrupted, because the Worker no longer has it.
+fn resume_jobs(
+    connection: &Connection,
+    node_id: &str,
+    session: &str,
+    job_ids: &[String],
+) -> Result<Resumed> {
+    let mut taken = 0;
+    let mut not_expected = Vec::new();
+    for job_id in job_ids.iter().take(MAX_RESUMED_JOBS) {
+        let changed = connection.execute(
+            &format!(
+                "UPDATE jobs SET dispatch_session = ?3, cancel_sent = 0
+                 WHERE job_id = ?1 AND node_id = ?2 AND state IN {ACTIVE_STATES}"
+            ),
+            params![job_id, node_id, session],
+        )?;
+        if changed == 0 {
+            // Finished jobs are kept to send their final event again.
+            let finished: bool = connection.query_row(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM jobs WHERE job_id = ?1 AND node_id = ?2
+                     AND state NOT IN {ACTIVE_STATES} AND state != 'queued')"
+                ),
+                params![job_id, node_id],
+                |row| row.get(0),
+            )?;
+            if !finished {
+                not_expected.push(job_id.clone());
+            }
+        } else {
+            taken += 1;
+        }
+    }
+    interrupt_jobs(
+        connection,
+        node_id,
+        Some(session),
+        "Worker reconnected without it",
+    )?;
+    Ok(Resumed {
+        taken,
+        not_expected,
+    })
 }
 
 /// Interrupts active jobs of a node, except those of `keep_session`.
@@ -1042,6 +1295,65 @@ mod tests {
     }
 
     #[test]
+    fn what_processed_a_job_is_recorded_and_unknown_from_older_workers() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let versions = |job_id: &str| -> (Option<String>, Option<String>, Option<String>) {
+            connection
+                .query_row(
+                    "SELECT worker_version, job_type_version, program_sha256 FROM jobs
+                     WHERE job_id = ?1",
+                    [job_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .expect("job")
+        };
+        let start = |job_id: &str, start: JobStart| -> Result<()> {
+            collect_commands(&connection, "node-a", "s1")?;
+            record_event(
+                &connection,
+                "node-a",
+                "s1",
+                event(Event::Accept(JobAccept {
+                    job_id: job_id.to_owned(),
+                    accepted: true,
+                    reason: String::new(),
+                })),
+            )?;
+            record_event(&connection, "node-a", "s1", event(Event::Start(start)))
+        };
+        let job_id = submit(dir.path(), 0)?;
+        start(
+            &job_id,
+            JobStart {
+                job_id: job_id.clone(),
+                worker_version: "0.1.0".to_owned(),
+                job_type_version: "primes-2".to_owned(),
+                program_sha256: "ab".repeat(32),
+                ..JobStart::default()
+            },
+        )?;
+        assert_eq!(
+            versions(&job_id),
+            (
+                Some("0.1.0".to_owned()),
+                Some("primes-2".to_owned()),
+                Some("ab".repeat(32))
+            )
+        );
+        // A Worker from before sends nothing: unknown, not empty.
+        let job_id = submit(dir.path(), 0)?;
+        start(
+            &job_id,
+            JobStart {
+                job_id: job_id.clone(),
+                ..JobStart::default()
+            },
+        )?;
+        assert_eq!(versions(&job_id), (None, None, None));
+        Ok(())
+    }
+
+    #[test]
     fn full_lifecycle_is_recorded() -> Result<()> {
         let (dir, connection) = setup()?;
         let job_id = submit(dir.path(), 0)?;
@@ -1123,12 +1435,132 @@ mod tests {
         let (dir, connection) = setup()?;
         let job_id = submit(dir.path(), 1)?;
         collect_commands(&connection, "node-a", "s1")?;
-        interrupt_session(&connection, "s1")?;
+        interrupt_session(&connection, "s1", false)?;
         assert_eq!(state(&connection, &job_id), "queued");
 
         collect_commands(&connection, "node-a", "s2")?;
-        interrupt_session(&connection, "s2")?;
+        interrupt_session(&connection, "s2", false)?;
         assert_eq!(state(&connection, &job_id), "interrupted");
+        Ok(())
+    }
+
+    fn complete(job_id: &str) -> WorkerJobEvent {
+        event(Event::Complete(JobComplete {
+            job_id: job_id.to_owned(),
+            exit_code: 0,
+            finished_unix_ms: 1,
+            ..JobComplete::default()
+        }))
+    }
+
+    #[test]
+    fn a_reconnected_worker_takes_back_its_jobs_and_only_those() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let kept = submit(dir.path(), 0)?;
+        let lost = submit(dir.path(), 1)?;
+        let finished = submit(dir.path(), 0)?;
+        collect_commands(&connection, "node-a", "s1")?;
+        record_event(&connection, "node-a", "s1", complete(&finished))?;
+        // Old-session events no longer count once the session changes…
+        let resumed = resume_jobs(
+            &connection,
+            "node-a",
+            "s2",
+            &[
+                kept.clone(),
+                finished.clone(),
+                "4f6c1c84-0000-4000-8000-000000000000".to_owned(),
+            ],
+        )?;
+        assert_eq!(resumed.taken, 1);
+        // The unknown job is not expected; the finished one is (its final
+        // event comes again).
+        assert_eq!(
+            resumed.not_expected,
+            vec!["4f6c1c84-0000-4000-8000-000000000000".to_owned()]
+        );
+        assert_eq!(state(&connection, &kept), "dispatched");
+        // The job the Worker no longer has is interrupted (and retried).
+        assert_eq!(state(&connection, &lost), "queued");
+        // …the taken job's events count in the new session.
+        assert!(record_event(&connection, "node-a", "s1", complete(&kept)).is_err());
+        record_event(&connection, "node-a", "s2", complete(&kept))?;
+        assert_eq!(state(&connection, &kept), "completed");
+        // A final event sent again is ignored without an error.
+        record_event(&connection, "node-a", "s2", complete(&finished))?;
+        record_event(&connection, "node-a", "s2", complete(&kept))?;
+        assert_eq!(state(&connection, &finished), "completed");
+        // Another node cannot take a job that is not its own.
+        let other = submit(dir.path(), 0)?;
+        collect_commands(&connection, "node-a", "s2")?;
+        let resumed = resume_jobs(&connection, "node-b", "s3", &[other.clone()])?;
+        assert_eq!(resumed.taken, 0);
+        assert_eq!(state(&connection, &other), "dispatched");
+        assert!(record_event(&connection, "node-b", "s3", complete(&other)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn during_the_grace_period_only_cancelled_jobs_end() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let running = submit(dir.path(), 0)?;
+        let cancelled = submit(dir.path(), 0)?;
+        collect_commands(&connection, "node-a", "s1")?;
+        cancel_job(dir.path(), &cancelled)?;
+        interrupt_session(&connection, "s1", true)?;
+        assert_eq!(state(&connection, &cancelled), "cancelled");
+        assert_eq!(state(&connection, &running), "dispatched");
+        // A cancellation pending when the Worker took the job back is sent
+        // again in the new session.
+        let late = submit(dir.path(), 0)?;
+        collect_commands(&connection, "node-a", "s1")?;
+        connection.execute(
+            "UPDATE jobs SET cancel_requested = 1, cancel_sent = 1 WHERE job_id = ?1",
+            [&late],
+        )?;
+        resume_jobs(
+            &connection,
+            "node-a",
+            "s2",
+            &[running.clone(), late.clone()],
+        )?;
+        let commands = collect_commands(&connection, "node-a", "s2")?;
+        assert!(commands.iter().any(|command| matches!(
+            &command.command,
+            Some(Command::Cancel(cancel)) if cancel.job_id == late
+        )));
+        // When the grace period ends without the Worker, the rest end too.
+        interrupt_session(&connection, "s2", false)?;
+        assert_eq!(state(&connection, &running), "interrupted");
+        Ok(())
+    }
+
+    #[test]
+    fn jobs_nobody_takes_back_after_a_restart_end_interrupted() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let kept = submit(dir.path(), 0)?;
+        collect_commands(&connection, "node-a", "s1")?;
+        let never = submit_job(
+            dir.path(),
+            SubmitOptions {
+                node: "worker-b".to_owned(),
+                ..options(0)
+            },
+        )?;
+        collect_commands(&connection, "node-b", "s2")?;
+        // The Master restarts with both active.
+        let earlier = active_jobs_at_start(&connection)?;
+        assert_eq!(earlier.len(), 2);
+        // worker-a comes back and takes its job; worker-b never does.
+        resume_jobs(&connection, "node-a", "s3", std::slice::from_ref(&kept))?;
+        assert_eq!(state(&connection, &never), "dispatched");
+        assert_eq!(expire_jobs_from_before(&connection, &earlier)?, 1);
+        assert_eq!(state(&connection, &never), "interrupted");
+        assert_eq!(
+            state(&connection, &kept),
+            "dispatched",
+            "taken back: not touched"
+        );
         Ok(())
     }
 
@@ -1280,7 +1712,7 @@ mod tests {
         assert_eq!(first[0].limits, Some(expected_limits));
 
         // The Worker disconnects; the retry carries the same requirements.
-        interrupt_session(&connection, "s1")?;
+        interrupt_session(&connection, "s1", false)?;
         assert_eq!(state(&connection, &job_id), "queued");
         let retry = dispatched(&collect_commands(&connection, "node-a", "s2")?);
         assert_eq!(retry[0].job_id, job_id);

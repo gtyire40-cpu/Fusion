@@ -1,6 +1,6 @@
 # Fase 4: compilación distribuida — diseño y algoritmos
 
-Estado (03-12-2026): **partes 4a, 4a.2 y 4b implementadas**, pendientes de validar en los equipos. El resto se implementa por partes y cada una se valida antes de seguir.
+Estado (06-12-2026): **partes 4a a 4e implementadas y probadas de forma automática** (también en seis distribuciones); 4f con el script y las primeras mediciones en un equipo ([resultados](resultados-compilacion.md)); 4g sin empezar. Nada de esto se da por cerrado hasta validarlo entre los equipos reales.
 
 Objetivo de la fase (ver [ROADMAP](../ROADMAP.md#fase-4-compilación-distribuida)): demostrar con un caso real que Fusion acelera una tarea, o documentar con datos por qué no y qué cambiar.
 
@@ -170,7 +170,13 @@ Con 300 unidades de tamaños distintos más un fichero gigante que llega el últ
 
 Nada de esto puede romper el build. Un compilador que no es GCC, opciones que un Worker rechazaría, un Master que no responde en 5 s o un socket abandonado por un Master que se cerró mal hacen que la unidad se compile aquí. Los huecos de este equipo son sus hilos lógicos; los de un Worker, los que anunció al registrarse (`cpu.logical_threads`). `make -j` limita cuántas unidades piden sitio a la vez, así que conviene un `-j` del orden de la suma de los huecos.
 
-*Probado de extremo a extremo (`phase4c_distributed`) con Master y Worker en el ASUS y 36 unidades lanzadas a la vez: unas 16-20 se compilaron aquí y el resto en el Worker, los 36 objetos y sus `.d` son idénticos a los de un build sin Fusion, y el segundo build sale entero de la caché. Comprobado que el test falla si las llamadas al compilador no llegan al Master. Pendiente: la compilación por adelantado del segundo build (necesita guardar la lista de unidades del build anterior), las copias de las unidades rezagadas y la validación entre los dos equipos.*
+*Probado de extremo a extremo (`phase4c_distributed`) con Master y Worker en el ASUS y 36 unidades lanzadas a la vez: unas 16-20 se compilaron aquí y el resto en el Worker, los 36 objetos y sus `.d` son idénticos a los de un build sin Fusion, y el segundo build sale entero de la caché. Comprobado que el test falla si las llamadas al compilador no llegan al Master. Pendiente: la validación entre los dos equipos.*
+
+**Implementado el 06-12-2026:**
+- **Por adelantado en el segundo build:** `fusion build` guarda por directorio del proyecto la lista de unidades con su coste y sus ficheros (`history/<sha256 del directorio>.json` en la caché, a partir de las líneas que escribe cada `fusion cc`). En un build repartido, las unidades caras que hay que recompilar (al menos el doble de la mediana y 1 s, con algún fichero más nuevo que su objeto) se lanzan nada más empezar como `fusion cc` con los mismos argumentos. Cada unidad en compilación tiene un cerrojo (`flock`) por clave de la caché: cuando `make` llega a ella, espera a que termine y usa el resultado. Nunca se compila dos veces.
+- **Las copias de las rezagadas** y lo aprendido de cada nodo, guardado en disco, ya estaban en el Master. Un nodo que se desconecta deja de recibir unidades y copias en el acto.
+- **Builds desde otros nodos:** ver sección 4.
+- **E1:** con `FUSION_TIMINGS=1`, `fusion build` reparte el tiempo de las unidades en preprocesar, caché, espera al Master, compilar aquí, compilar en un Worker y el resto (red y cola).
 
 ### 3.6 Compilación anticipada
 
@@ -180,11 +186,13 @@ Nada de esto puede romper el build. Un compilador que no es GCC, opciones que un
 2. **Esperar a que dejen de llegar cambios** (1 s sin eventos), para no compilar ficheros a medio guardar.
 3. **Calcular las unidades afectadas** con el índice inverso "cabecera → unidades que la usan".
 4. **Preprocesar cada una** con prioridad mínima del núcleo y comprobar la caché.
-5. **Encargar las que falten, la más larga primero** (regla LPT): las largas son las que harían esperar. Se compilan en el equipo propio con prioridad mínima (`SCHED_IDLE` y peso mínimo de cgroup) y en los Workers con sus límites de siempre.
+5. **Encargar las que falten, la más larga primero** (regla LPT): las largas son las que harían esperar. Se compilan en el equipo propio con prioridad mínima y en los Workers con sus límites de siempre. *Implementado con `nice 19` (lo permite cualquier usuario sin privilegios y en cualquier distribución); `SCHED_IDLE` y el peso mínimo de cgroup quedan como mejora si hace falta.*
 6. **Al lanzar el build**, una unidad que ya se está compilando en segundo plano no se repite: el build espera a ese resultado. Si el fichero cambia mientras tanto, la huella deja de coincidir y la tarea se cancela.
 7. **Se detiene con batería**, salvo que se configure lo contrario, y cuando un build en primer plano necesita los huecos.
 
 **Por qué es correcto siempre:** un resultado anticipado entra en la caché con su huella y solo se usa si coincide exactamente. En el peor caso se pierde CPU en segundo plano.
+
+*Implementado (06-12-2026) como `fusion watch`, a partir del historial de 3.5. Si el sistema se queda sin vigilancias de inotify, lo dice y explica cómo subir el límite. Mientras corre un `fusion build` (que mantiene un cerrojo propio) no empieza nada nuevo. Si un fichero se edita mientras su unidad se compila, esa tarea se descarta y se vuelve a encolar. Cada unidad compilada por adelantado informa de los ficheros que usa ahora, así que un `#include` añadido se vigila sin esperar al siguiente build. Test de extremo a extremo `phase4d_watch`: tras cambiar una cabecera, el build siguiente sale de la caché; editando y compilando enseguida varias veces, los objetos son siempre los del código actual.*
 
 ### 3.7 Trabajo de otros equipos en su tiempo libre (parte 4g)
 
@@ -197,15 +205,17 @@ Para que pueda **preprocesar** él mismo, con resultados idénticos a los del eq
 
 ---
 
-## 4. Protocolo (versión 3)
+## 4. Protocolo (versión 4)
 
-Gracias a D1, los nodos que hablan la versión 2 siguen funcionando y nunca reciben unidades.
+Gracias a D1, los nodos que hablan la versión 2 siguen funcionando y nunca reciben unidades. La versión 3 añade las unidades de compilación. La 4 añade la conservación de trabajos durante un corte (R5): el Worker los mantiene hasta 120 s y, al reconectar, dice cuáles conserva y entrega los resultados de los que terminaron.
 
 - **`compile_unit`:** identificador del toolchain, opciones, código preprocesado comprimido (zstd) y prioridad (primer plano o anticipada). Resultado: `.o` comprimido, mensajes del compilador, código de salida y tiempo de compilación (alimenta el algoritmo 3.4).
 - **Datos grandes:** en trozos, sin el límite de 4 MB por mensaje de gRPC.
 - **Toolchains:** el equipo que compila sube su toolchain al Master por contenido, y cada Worker lo descarga la primera vez y lo verifica con SHA-256.
-- **Peticiones de compilación:** en el equipo del Master, `BuildService` en un socket Unix (`build.sock` en su directorio de datos, permisos `0600`). En 4b atiende `fusion unit compile`; en 4c, los builds. Desde otros nodos irá por mTLS, con permiso (4c).
+- **Peticiones de compilación:** en el equipo del Master, `BuildService` en un socket Unix (`build.sock` en su directorio de datos, permisos `0600`), que atiende `fusion unit compile` y los builds. **Desde otro nodo**, `fusion build` usa el socket local de su Worker (`worker-build.sock`, `0600`), y el Worker pasa las peticiones a `RemoteBuildService`, en el puerto de nodos del Master, por su conexión mTLS. El Master identifica el nodo por su certificado y mira la tabla `build_permissions` (`fusion nodes allow-build` / `deny-build`). El paquete del compilador del nodo se sube una vez (`ToolchainPresence` y luego `ToolchainUpload`, como mucho 1 GiB por paquete y 8 GiB en total) y se guarda en `toolchains/received/`, que nunca se usa para los builds del propio Master. Cada nodo cliente tiene su planificador (clave `paquete@nodo`) y nunca recibe como Worker sus propias unidades. No hace falta una versión nueva del protocolo: un Master anterior responde `Unimplemented` y el build se compila en el equipo.
 - **Las unidades no se guardan en la base de datos de trabajos:** son cortas y muchas, y alguien espera su resultado. Viajan por el mismo canal que los trabajos, con un identificador propio, y si el Worker se desconecta, quien esperaba recibe el error al momento.
+- **D2:** el inicio de cada trabajo lleva la versión de Fusion del Worker, la versión declarada del tipo de trabajo y el SHA-256 del programa; el Master los guarda con el trabajo.
+- **S1:** el Master copia su base de datos con la API de backup de SQLite cada día (guarda 7) y antes de cada cambio del esquema (`PRAGMA user_version`); `fusion master backup` y `restore`.
 
 ---
 
@@ -283,6 +293,8 @@ Cada parte termina con tests automáticos, documentación y una validación en e
 - **Medidas:** tiempo de espera del usuario (mediana de 3), CPU usada en cada equipo, aciertos de caché y, por unidad, el desglose E1: preprocesar, huella, envío, espera, compilar y vuelta.
 - **En los equipos que haya**, sin depender de un modelo concreto. El script imprime la CPU y la memoria de cada nodo junto a los resultados.
 - Los resultados se publican tal cual en `docs/`, sean buenos o malos.
+
+*Implementado en `bench/bench.sh` (06-12-2026): situaciones 1 y 2 con y sin caché, y repartido si hay Master; el desglose E1, con `FUSION_TIMINGS=1`. La repetición del historial real (situación 3) aún no está en el script. Resultados en [resultados-compilacion.md](resultados-compilacion.md).*
 
 ---
 

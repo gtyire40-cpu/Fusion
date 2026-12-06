@@ -61,11 +61,11 @@ pub fn prepare(options: &LimitOptions, data_dir: &Path) -> Result<ExecutionPolic
             }
             let reason = format!("{error:#}");
             if options.allow_unlimited {
-                eprintln!("WARNING: resource limits are disabled: {reason}");
-                eprintln!("WARNING: jobs will run without CPU, memory or process limits.");
+                say_err!("WARNING: resource limits are disabled: {reason}");
+                say_err!("WARNING: jobs will run without CPU, memory or process limits.");
             } else {
-                eprintln!("WARNING: resource limits are unavailable: {reason}");
-                eprintln!(
+                say_err!("WARNING: resource limits are unavailable: {reason}");
+                say_err!(
                     "WARNING: this Worker will refuse jobs. Fix the cgroup delegation \
                      (see README) or pass --allow-unlimited."
                 );
@@ -83,7 +83,7 @@ pub fn prepare(options: &LimitOptions, data_dir: &Path) -> Result<ExecutionPolic
         .context("applying the Worker budget to the jobs cgroup")?;
     cleanup_previous_run(data_dir, manager.jobs_dir());
     let controllers = manager.controllers();
-    println!(
+    say!(
         "Resource limits: cgroups v2 at {} (controllers: {}; budget: memory {}, CPU {}, processes {}).",
         manager.jobs_dir().display(),
         controllers.describe(),
@@ -96,7 +96,7 @@ pub fn prepare(options: &LimitOptions, data_dir: &Path) -> Result<ExecutionPolic
         budget.pids_max,
     );
     if !controllers.cpu {
-        eprintln!(
+        say_err!(
             "WARNING: the cpu controller is not delegated to this user; CPU use is not limited \
              and jobs that request --cpus will be refused. See the README for the systemd \
              Delegate= setting."
@@ -155,14 +155,14 @@ fn reexec_in_systemd_scope() {
     let Ok(current_exe) = std::env::current_exe() else {
         return;
     };
-    println!("Restarting the Worker in its own systemd scope to enable resource limits.");
+    say!("Restarting the Worker in its own systemd scope to enable resource limits.");
     let error = Command::new(&systemd_run)
         .args(scope_args)
         .arg(current_exe)
         .args(std::env::args_os().skip(1))
         .env(IN_SCOPE_ENV, "1")
         .exec();
-    eprintln!("Could not restart the Worker inside a systemd scope: {error}");
+    say_err!("Could not restart the Worker inside a systemd scope: {error}");
 }
 
 fn find_in_path(program: &str) -> Option<PathBuf> {
@@ -185,13 +185,13 @@ fn cleanup_previous_run(data_dir: &Path, current_jobs_dir: &Path) {
         if is_safe_cgroup_path(&previous) {
             let cleaned = CgroupManager::cleanup_stale_jobs_dir(&previous, Some(current_jobs_dir));
             if cleaned > 0 {
-                println!("Stopped {cleaned} job(s) left behind by a previous Worker run.");
+                say!("Stopped {cleaned} job(s) left behind by a previous Worker run.");
             }
         }
     }
     let _ = fs::create_dir_all(data_dir);
     if let Err(error) = fs::write(&state, current_jobs_dir.as_os_str().as_encoded_bytes()) {
-        eprintln!("Could not record the jobs cgroup: {error}");
+        say_err!("Could not record the jobs cgroup: {error}");
     }
 }
 

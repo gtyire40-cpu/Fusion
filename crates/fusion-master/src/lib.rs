@@ -1,9 +1,11 @@
+pub mod backup;
 pub mod build;
 pub mod code_pairing;
 pub mod jobs;
 pub mod placement;
 
 use std::{
+    fs,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -126,6 +128,21 @@ pub enum MasterCommand {
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
+    /// Make a consistent copy of the Master's database (also while the
+    /// Master runs). Without --output it goes to <data dir>/backups.
+    Backup {
+        #[arg(long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Put a copy made by `fusion master backup` back as the database. The
+    /// Master must be stopped; the database it replaces is kept next to it.
+    Restore {
+        backup: PathBuf,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
     /// Show detailed capabilities for a paired worker.
     Show {
         node_id: String,
@@ -183,6 +200,29 @@ pub async fn run(command: MasterCommand) -> Result<()> {
             json,
             data_dir,
         } => show_node(&resolve_data_dir(data_dir)?, &node_id, json),
+        MasterCommand::Backup { output, data_dir } => {
+            let data_dir = resolve_data_dir(data_dir)?;
+            let path = match output {
+                Some(output) => {
+                    backup::copy_to(&data_dir, &output)?;
+                    output
+                }
+                None => backup::make(&data_dir, "manual-")?,
+            };
+            println!("Database copied to {} (checked).", path.display());
+            println!(
+                "The CA files (ca.pem, ca-key.pem) are not in it: back them up apart, and keep \
+                 ca-key.pem private."
+            );
+            Ok(())
+        }
+        MasterCommand::Restore { backup, data_dir } => {
+            let data_dir = resolve_data_dir(data_dir)?;
+            let kept = backup::restore(&data_dir, &backup)?;
+            println!("Restored the database from {}.", backup.display());
+            println!("The one it replaced is kept as {}.", kept.display());
+            Ok(())
+        }
     }
 }
 
@@ -520,6 +560,10 @@ fn forget(data_dir: &Path, node: &str) -> Result<Forgotten> {
     )?;
     let jobs = transaction.execute("DELETE FROM jobs WHERE node_id = ?1", [&node_id])?;
     let node_record = transaction.execute("DELETE FROM nodes WHERE node_id = ?1", [&node_id])? > 0;
+    transaction.execute(
+        "DELETE FROM build_permissions WHERE node_id = ?1",
+        [&node_id],
+    )?;
     let pairing_request = transaction.execute(
         "DELETE FROM pairing_requests WHERE node_id = ?1",
         [&node_id],
@@ -641,8 +685,12 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
         eprintln!("WARNING: could not list local IP addresses ({error:#}); Workers that verify this Master by IP address (older versions) may fail to connect.");
         Vec::new()
     });
+    // Before the CA and the database: one Master per data directory.
+    let _instance = hold_instance_lock(&data_dir)?;
     let identity = master_identity(&data_dir, advertise_host, &local_ips)?;
     initialize_database(&data_dir)?;
+    // Before any Worker reconnects: the jobs a Worker may still take back.
+    let earlier_jobs = jobs::active_jobs_at_start(&open_database(&data_dir)?)?;
     let pairing_listener = bind_listener(pairing_bind)
         .with_context(|| format!("binding pairing service at {pairing_bind}"))?;
     let node_listener =
@@ -739,11 +787,18 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
         workers: workers.clone(),
         hub: Arc::clone(&hub),
     };
-    let build_server = build::serve(build::BuildApi {
+    let build_api = build::BuildApi {
         data_dir: data_dir.clone(),
         workers: workers.clone(),
         hub,
-    });
+    };
+    // One planner for the builds of this machine and of other nodes: it
+    // owns the Workers' slots.
+    let planner = placement::Planner::new(build_api.clone());
+    let remote_builds = build::remote_service(data_dir.clone(), Arc::clone(&planner));
+    let build_server = build::serve(build_api, planner);
+    let daily_backups = tokio::spawn(backup::run_daily(data_dir.clone()));
+    tokio::spawn(jobs::expire_after_restart(data_dir.clone(), earlier_jobs));
 
     let pair_server = Server::builder()
         .tls_config(pair_tls)?
@@ -757,6 +812,7 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
         .add_service(
             NodeServiceServer::new(nodes).max_encoding_message_size(protocol::MAX_MESSAGE_BYTES),
         )
+        .add_service(remote_builds)
         .add_service(
             JobServiceServer::new(job_api)
                 .max_decoding_message_size(protocol::MAX_MESSAGE_BYTES)
@@ -794,6 +850,7 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
             Ok(())
         }
     };
+    daily_backups.abort();
     // Withdrawing waits for the goodbye packet: keep it off the async threads.
     if let Some(announcement) = announcement {
         let _ = tokio::task::spawn_blocking(move || announcement.withdraw()).await;
@@ -1008,10 +1065,11 @@ impl NodeService for NodeApi {
                 .ok_or_else(|| Status::permission_denied("worker is not registered"))?;
         }
         let id = request.into_inner().toolchain_id;
-        if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !fusion_build::toolchain::is_package_id(&id) {
             return Err(Status::invalid_argument("invalid compiler package id"));
         }
-        let path = build::toolchain_dir(&self.data_dir).join(format!("{id}.ftc"));
+        let path = build::stored_package(&self.data_dir, &id)
+            .ok_or_else(|| Status::not_found("unknown compiler package"))?;
         let data = tokio::fs::read(&path)
             .await
             .map_err(|_| Status::not_found("unknown compiler package"))?;
@@ -1330,7 +1388,7 @@ fn snapshot_from_proto(
     })
 }
 
-fn peer_node_id<T>(request: &Request<T>) -> Result<String, Status> {
+pub(crate) fn peer_node_id<T>(request: &Request<T>) -> Result<String, Status> {
     let certificates = request
         .peer_certs()
         .ok_or_else(|| Status::unauthenticated("client certificate is required"))?;
@@ -1360,9 +1418,83 @@ fn node_status(node_id: String, node_name: String, last_seen: i64) -> NodeStatus
     }
 }
 
+/// Bumped with every change to the database schema: before a database
+/// of an older version changes, a copy of it is made (S1).
+const SCHEMA_VERSION: i64 = 1;
+
+/// Copies a database with data before its schema changes.
+fn backup_before_migration(connection: &Connection, data_dir: &Path) -> Result<()> {
+    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version >= SCHEMA_VERSION {
+        return Ok(());
+    }
+    let has_data: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nodes')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_data {
+        let copy = backup::make(data_dir, &format!("before-schema-{SCHEMA_VERSION}-"))
+            .context("copying the database before changing its schema")?;
+        eprintln!(
+            "The database schema changes (version {version} to {SCHEMA_VERSION}); a copy was \
+             made first: {}",
+            copy.display()
+        );
+    }
+    Ok(())
+}
+
+fn mark_schema(connection: &Connection) -> Result<()> {
+    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version < SCHEMA_VERSION {
+        connection.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
+    Ok(())
+}
+
+/// Held while a Master runs with this data directory.
+const INSTANCE_LOCK: &str = "master.lock";
+
+fn open_instance_lock(data_dir: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(data_dir.join(INSTANCE_LOCK))
+}
+
+/// Takes the data directory for this Master, or says another one has it
+/// (two Masters on one database and CA would undo each other's work).
+fn hold_instance_lock(data_dir: &Path) -> Result<nix::fcntl::Flock<fs::File>> {
+    fs::create_dir_all(data_dir).with_context(|| format!("creating {}", data_dir.display()))?;
+    let file = open_instance_lock(data_dir)
+        .with_context(|| format!("opening {}", data_dir.join(INSTANCE_LOCK).display()))?;
+    nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock).map_err(|_| {
+        anyhow::anyhow!(
+            "another Fusion Master is running with {}: stop it first",
+            data_dir.display()
+        )
+    })
+}
+
+/// Whether a Master runs with this data directory now.
+pub(crate) fn master_running(data_dir: &Path) -> bool {
+    if !data_dir.join(INSTANCE_LOCK).exists() {
+        return false;
+    }
+    let Ok(file) = open_instance_lock(data_dir) else {
+        return false;
+    };
+    nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock).is_err()
+}
+
 fn initialize_database(data_dir: &Path) -> Result<()> {
     std::fs::create_dir_all(data_dir)?;
     let connection = Connection::open(data_dir.join("fusion.sqlite3"))?;
+    backup_before_migration(&connection, data_dir)?;
     connection.execute_batch(
         "PRAGMA journal_mode = WAL;
          CREATE TABLE IF NOT EXISTS pairing_requests (
@@ -1388,7 +1520,9 @@ fn initialize_database(data_dir: &Path) -> Result<()> {
     )?;
     ensure_node_capability_columns(&connection)?;
     jobs::ensure_schema(&connection)?;
+    build::ensure_schema(&connection)?;
     code_pairing::ensure_schema(&connection)?;
+    mark_schema(&connection)?;
     Ok(())
 }
 
@@ -1396,6 +1530,7 @@ fn open_database(data_dir: &Path) -> Result<Connection> {
     let connection = Connection::open(data_dir.join("fusion.sqlite3"))
         .with_context(|| format!("opening database in {}", data_dir.display()))?;
     connection.busy_timeout(Duration::from_secs(5))?;
+    backup_before_migration(&connection, data_dir)?;
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS pairing_requests (
              node_id TEXT PRIMARY KEY NOT NULL,
@@ -1420,7 +1555,9 @@ fn open_database(data_dir: &Path) -> Result<Connection> {
     )?;
     ensure_node_capability_columns(&connection)?;
     jobs::ensure_schema(&connection)?;
+    build::ensure_schema(&connection)?;
     code_pairing::ensure_schema(&connection)?;
+    mark_schema(&connection)?;
     Ok(connection)
 }
 
@@ -1445,7 +1582,7 @@ fn ensure_node_capability_columns(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn now_unix_ms() -> Result<i64> {
+pub(crate) fn now_unix_ms() -> Result<i64> {
     let duration = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .context("system clock is before the Unix epoch")?;
@@ -1458,6 +1595,20 @@ fn now_unix_ms() -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_master_per_data_directory() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        assert!(!master_running(directory.path()));
+        let held = hold_instance_lock(directory.path())?;
+        assert!(master_running(directory.path()));
+        let second = hold_instance_lock(directory.path()).expect_err("second Master");
+        assert!(second.to_string().contains("stop it first"), "{second}");
+        drop(held);
+        assert!(!master_running(directory.path()));
+        hold_instance_lock(directory.path())?;
+        Ok(())
+    }
 
     #[test]
     fn existing_phase_one_database_gains_capability_columns() -> Result<()> {
@@ -1677,6 +1828,30 @@ mod tests {
 
     fn count(connection: &Connection, sql: &str, node_id: &str) -> Result<i64> {
         Ok(connection.query_row(sql, [node_id], |row| row.get(0))?)
+    }
+
+    #[test]
+    fn only_allowed_nodes_launch_builds_until_denied_revoked_or_forgotten() -> Result<()> {
+        let (directory, connection) = forget_fixture()?;
+        let may = |node: &str| build::may_build(&connection, node).expect("query");
+        assert!(!may("node-a"), "nobody may launch builds by default");
+        build::set_build_permission(directory.path(), "worker-a", true)?;
+        assert!(may("node-a"));
+        assert!(!may("node-b"), "only the node named");
+        // Twice is fine; unknown or ambiguous names are refused.
+        build::set_build_permission(directory.path(), "node-a", true)?;
+        assert!(build::set_build_permission(directory.path(), "nobody", true).is_err());
+        assert!(build::set_build_permission(directory.path(), "twin", true).is_err());
+        build::set_build_permission(directory.path(), "worker-a", false)?;
+        assert!(!may("node-a"));
+        // A revoked node is not allowed again; forgetting a node takes its
+        // permission with it.
+        build::set_build_permission(directory.path(), "worker-b", true)?;
+        revoke_node(&connection, "node-b", "worker-b", 1)?;
+        assert!(build::set_build_permission(directory.path(), "worker-b", true).is_err());
+        forget(directory.path(), "worker-b")?;
+        assert!(!may("node-b"));
+        Ok(())
     }
 
     #[test]

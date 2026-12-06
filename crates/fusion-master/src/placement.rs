@@ -28,8 +28,11 @@ use fusion_proto::v1::{
     CompileHere, CompileUnit, LocalDone, PlaceMessage, PlaceReply, PlaceRequest, UnitRequest,
     UnitResult, place_message, place_reply,
 };
-use fusion_scheduler::{Observation, Scheduler, Ticket, Unit};
-use tokio::sync::{OnceCell, mpsc, oneshot};
+use fusion_scheduler::{Learned, Observation, Scheduler, Ticket, Unit};
+use tokio::{
+    sync::{OnceCell, mpsc, oneshot},
+    task::JoinSet,
+};
 use tonic::{Status, Streaming};
 
 use crate::{
@@ -50,12 +53,30 @@ const FIRST_CALIBRATION_WAIT: Duration = Duration::from_secs(30);
 /// otherwise lose a round trip on it (or calibrate it once more).
 const STRIKES: u32 = 3;
 const BENCH_TIME: Duration = Duration::from_secs(60);
+/// How often what the schedulers learned is written to disk (when it
+/// changed), so a restarted Master starts from it.
+const SAVE_EVERY_TICKS: u64 = 30;
+
+/// Who launched a build: this machine (through the build socket) or
+/// another node allowed to (through its Worker, RemoteBuildService).
+#[derive(Clone, Debug)]
+pub enum Client {
+    Here,
+    Node { id: String, name: String },
+}
 
 /// A compiler ready for distributed builds.
 #[derive(Clone, Debug)]
 struct Setup {
     toolchain_id: String,
     arch: String,
+    /// Its scheduler. In it, [`LOCAL`] is the machine that launched the
+    /// build: each client has its own.
+    key: String,
+    /// The node that launched the build, when it is not this machine. It
+    /// compiles what is placed on [`LOCAL`] and never gets its own units
+    /// as a Worker.
+    client: Option<String>,
 }
 
 /// A compiler's setup, done by the first unit that needs it.
@@ -76,7 +97,29 @@ struct State {
     benched: HashMap<(String, String), Instant>,
     /// Units failed in a row by each Worker, per package.
     strikes: HashMap<(String, String), u32>,
+    /// Where to send copy orders for each ticket compiling on a Worker.
+    copies: HashMap<(String, Ticket), mpsc::Sender<CopyOrder>>,
+    /// Node speeds learned before a restart, per package.
+    remembered: HashMap<String, HashMap<String, f64>>,
+    /// Packages whose scheduler learned something not yet saved.
+    dirty: HashSet<String>,
+    /// Schedulers whose [`LOCAL`] is another machine: no copies there (the
+    /// Master cannot compile for it).
+    remote: HashSet<String>,
 }
+
+/// An order for the handler of a unit compiling on a Worker.
+#[derive(Debug)]
+enum CopyOrder {
+    /// The scheduler placed a copy (a slot is free at the end of the build
+    /// and the copy would finish sooner): run it.
+    Run { ticket: Ticket, node: String },
+    /// The unit is late: place a copy elsewhere if a slot is free now.
+    Late { ticket: Ticket },
+}
+
+/// The result of one attempt at a unit: its ticket, node and outcome.
+type Attempt = (Ticket, String, Result<UnitResult, String>);
 
 impl State {
     fn is_benched(&mut self, node: &str, toolchain: &str) -> bool {
@@ -92,47 +135,121 @@ impl State {
     }
 }
 
+/// Bounds on what a client node says about itself.
+const MAX_CALIBRATION_SECONDS: f64 = 600.0;
+const MAX_CLIENT_SLOTS: usize = 1024;
+
+/// The manifest of a package the Master has (its own or received).
+fn remote_manifest(data_dir: &Path, id: &str) -> Option<toolchain::Manifest> {
+    let package = crate::build::stored_package(data_dir, id)?;
+    let json = std::fs::read(package.with_extension("json")).ok()?;
+    serde_json::from_slice(&json).ok()
+}
+
+/// The start of a package id, for messages.
+fn short(id: &str) -> &str {
+    id.get(..12).unwrap_or(id)
+}
+
 pub struct Planner {
     api: BuildApi,
     clock: Instant,
     state: Mutex<State>,
-    /// Per compiler identity: packed and calibrated once.
+    /// Per compiler identity (or package and client, for builds from
+    /// other nodes): packed and calibrated once.
     setups: Mutex<HashMap<String, Arc<SetupCell>>>,
 }
 
 impl Planner {
     pub fn new(api: BuildApi) -> Arc<Self> {
-        Arc::new(Self {
+        let planner = Arc::new(Self {
             api,
             clock: Instant::now(),
             state: Mutex::new(State::default()),
             setups: Mutex::new(HashMap::new()),
-        })
+        });
+        // Late units are looked for every second (no event announces them).
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let weak = Arc::downgrade(&planner);
+            runtime.spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(1));
+                for count in 1u64.. {
+                    tick.tick().await;
+                    let Some(planner) = weak.upgrade() else {
+                        return;
+                    };
+                    planner.order_copies();
+                    if count % SAVE_EVERY_TICKS == 0 {
+                        let planner = Arc::clone(&planner);
+                        let _ = tokio::task::spawn_blocking(move || planner.save_learned()).await;
+                    }
+                }
+            });
+        }
+        planner
     }
 
     fn now(&self) -> f64 {
         self.clock.elapsed().as_secs_f64()
     }
 
-    /// Packs the compiler and calibrates the nodes, once per compiler.
-    async fn setup(self: &Arc<Self>, compiler: &Path, identity: &str) -> Result<Setup, String> {
+    /// Packs the compiler and calibrates the nodes, once per compiler (and
+    /// client).
+    async fn setup(
+        self: &Arc<Self>,
+        client: &Client,
+        request: &PlaceRequest,
+    ) -> Result<Setup, String> {
+        let key = match client {
+            Client::Here => request.compiler_identity.clone(),
+            Client::Node { id, .. } => format!("{}@{id}", request.toolchain_id),
+        };
         let cell = Arc::clone(
             self.setups
                 .lock()
                 .expect("setups lock")
-                .entry(identity.to_owned())
+                .entry(key.clone())
                 .or_default(),
         );
-        cell.get_or_init(|| self.prepare(compiler.to_path_buf(), identity.to_owned()))
-            .await
-            .clone()
+        cell.get_or_init(|| async {
+            let (setup, local_seconds, local_slots) = match client {
+                Client::Here => {
+                    self.prepare_here(
+                        PathBuf::from(&request.compiler),
+                        request.compiler_identity.clone(),
+                        key,
+                    )
+                    .await?
+                }
+                Client::Node { id, .. } => self.prepare_remote(request, id, key)?,
+            };
+            match client {
+                Client::Here => println!(
+                    "Distributed builds with compiler package {}: this machine takes \
+                     {local_seconds:.2} s for the calibration unit.",
+                    short(&setup.toolchain_id)
+                ),
+                Client::Node { name, .. } => println!(
+                    "Builds from {name} with compiler package {}: it takes {local_seconds:.2} s \
+                     for the calibration unit and compiles {local_slots} at once.",
+                    short(&setup.toolchain_id)
+                ),
+            }
+            self.start_scheduler(&setup, local_seconds, local_slots)
+                .await;
+            Ok(setup)
+        })
+        .await
+        .clone()
     }
 
-    async fn prepare(
+    /// This machine's compiler: packed if new, and timed here.
+    async fn prepare_here(
         self: &Arc<Self>,
         compiler: PathBuf,
         identity: String,
-    ) -> Result<Setup, String> {
+        key: String,
+    ) -> Result<(Setup, f64, usize), String> {
         let store = toolchain_dir(&self.api.data_dir);
         let data_dir = self.api.data_dir.clone();
         let (setup, local_seconds) = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -162,6 +279,8 @@ impl Planner {
                 Setup {
                     toolchain_id: id,
                     arch: manifest.arch,
+                    key,
+                    client: None,
                 },
                 seconds,
             ))
@@ -169,29 +288,70 @@ impl Planner {
         .await
         .map_err(|error| error.to_string())?
         .map_err(|error| format!("{error:#}"))?;
-        println!(
-            "Distributed builds with compiler package {}: this machine takes {local_seconds:.2} s \
-             for the calibration unit.",
-            setup.toolchain_id.get(..12).unwrap_or(&setup.toolchain_id)
-        );
+        let slots = std::thread::available_parallelism().map_or(1, usize::from);
+        Ok((setup, local_seconds, slots))
+    }
+
+    /// The compiler of another node: its package must be here already
+    /// (sent with UploadToolchain); its time and slots are what it says.
+    fn prepare_remote(
+        &self,
+        request: &PlaceRequest,
+        client: &str,
+        key: String,
+    ) -> Result<(Setup, f64, usize), String> {
+        let id = &request.toolchain_id;
+        let manifest = remote_manifest(&self.api.data_dir, id)
+            .ok_or_else(|| "the Master does not have this compiler package".to_owned())?;
+        let seconds = request.local_seconds;
+        if !(seconds.is_finite() && seconds > 0.0 && seconds <= MAX_CALIBRATION_SECONDS) {
+            return Err(format!("invalid calibration time {seconds}"));
+        }
+        let slots = (request.local_slots as usize).clamp(1, MAX_CLIENT_SLOTS);
+        Ok((
+            Setup {
+                toolchain_id: id.clone(),
+                arch: manifest.arch,
+                key,
+                client: Some(client.to_owned()),
+            },
+            seconds,
+            slots,
+        ))
+    }
+
+    /// The scheduler of a new setup: what it learned before, the client
+    /// machine and the Workers calibrated (for a while).
+    async fn start_scheduler(self: &Arc<Self>, setup: &Setup, local_seconds: f64, slots: usize) {
+        let learned = load_learned(&self.api.data_dir, &setup.key);
         {
             let mut state = self.state.lock().expect("state lock");
+            let speeds: HashMap<String, f64> = learned
+                .as_ref()
+                .map(|learned| learned.speeds.iter().cloned().collect())
+                .unwrap_or_default();
             let scheduler = state
                 .schedulers
-                .entry(setup.toolchain_id.clone())
+                .entry(setup.key.clone())
                 .or_insert_with(|| Scheduler::new(calibration::source().len() as u64));
-            let slots = std::thread::available_parallelism().map_or(1, usize::from);
+            if let Some(learned) = &learned {
+                scheduler.remember(learned);
+            }
             scheduler.add_node(LOCAL, slots, true);
-            scheduler.set_speed(LOCAL, local_seconds);
+            // What real units taught beats a calibration taken in a moment.
+            scheduler.set_speed(LOCAL, speeds.get(LOCAL).copied().unwrap_or(local_seconds));
+            state.remembered.insert(setup.key.clone(), speeds);
+            if setup.client.is_some() {
+                state.remote.insert(setup.key.clone());
+            }
         }
         // Calibrate the Workers there are now before the first unit, so
         // that it can already use them (for a while: a slow one joins when
         // it is done).
         let deadline = tokio::time::Instant::now() + FIRST_CALIBRATION_WAIT;
-        for calibration in self.calibrate_new(&setup) {
+        for calibration in self.calibrate_new(setup) {
             let _ = tokio::time::timeout_at(deadline, calibration).await;
         }
-        Ok(setup)
     }
 
     /// Brings the nodes up to date and calibrates the new Workers in the
@@ -275,8 +435,16 @@ impl Planner {
     /// A Worker failed a unit (not the code's fault). After [`STRIKES`] in
     /// a row it is left out for a while. Returns whether it was.
     fn strike(&self, node_id: &str, setup: &Setup) -> bool {
+        // A Worker that disconnected is not broken: its units are lost with
+        // the connection, and it is welcome back as soon as it returns.
+        if self.api.workers.sender(node_id).is_none() {
+            return false;
+        }
         let key = (node_id.to_owned(), setup.toolchain_id.clone());
         let mut state = self.state.lock().expect("state lock");
+        if state.is_benched(node_id, &setup.toolchain_id) {
+            return false;
+        }
         let strikes = state.strikes.entry(key.clone()).or_default();
         *strikes += 1;
         if *strikes < STRIKES {
@@ -310,6 +478,8 @@ impl Planner {
         let connected = self.api.workers.node_ids();
         let eligible: Vec<String> = connected
             .into_iter()
+            // The client compiles its own share as LOCAL.
+            .filter(|node| setup.client.as_ref() != Some(node))
             .filter(|node| {
                 self.api.hub.features(node).is_some_and(|features| {
                     features.protocol >= fusion_network::protocol::COMPILE_UNITS
@@ -346,7 +516,13 @@ impl Planner {
         let mut known: Vec<(String, usize, Option<f64>)> = Vec::new();
         for node in &eligible {
             let slots = state.workers.get(node).map_or(1, |(slots, _)| *slots);
-            match self.api.hub.calibration(node, &setup.toolchain_id) {
+            // A speed learned before a restart counts as a calibration.
+            let remembered = state
+                .remembered
+                .get(&setup.key)
+                .and_then(|speeds| speeds.get(node))
+                .copied();
+            match remembered.or_else(|| self.api.hub.calibration(node, &setup.toolchain_id)) {
                 Some(seconds) => known.push((node.clone(), slots, Some(seconds))),
                 None => {
                     if state
@@ -359,7 +535,7 @@ impl Planner {
             }
         }
         let state = &mut *state;
-        let Some(scheduler) = state.schedulers.get_mut(&setup.toolchain_id) else {
+        let Some(scheduler) = state.schedulers.get_mut(&setup.key) else {
             return to_calibrate;
         };
         for (node, slots, seconds) in known {
@@ -371,23 +547,7 @@ impl Planner {
                 }
             }
         }
-        // Workers gone: their running units fail on their own (the hub
-        // ends them), the waiting ones are told to look for another node.
-        let gone: Vec<String> = scheduler
-            .node_ids()
-            .into_iter()
-            .filter(|node| node != LOCAL && !eligible.contains(node))
-            .collect();
-        for node in gone {
-            for lost in scheduler.remove_node(&node) {
-                if let Some(waiter) = state
-                    .waiters
-                    .remove(&(setup.toolchain_id.clone(), lost.ticket))
-                {
-                    let _ = waiter.send(false);
-                }
-            }
-        }
+        forget_nodes(state, &setup.key, |node| eligible.iter().any(|e| e == node));
         to_calibrate
     }
 
@@ -406,11 +566,122 @@ impl Planner {
                 let _ = waiter.send(true);
             }
         }
+        drop(state);
+        self.order_copies();
+    }
+
+    /// Free slots with nothing waiting take copies of the running units
+    /// that would finish sooner there, and late units get a copy (design
+    /// 3.5). Only units compiling on a Worker are copied: their handler
+    /// here takes whichever result comes first.
+    fn order_copies(&self) {
+        self.order_copies_at(self.now());
+    }
+
+    fn order_copies_at(&self, now: f64) {
+        let connected: HashSet<String> = self.api.workers.node_ids().into_iter().collect();
+        let mut state = self.state.lock().expect("state lock");
+        let state = &mut *state;
+        // A Worker that disconnected takes no more units or copies (they
+        // would fail at once, over and over, until the next unit arrives).
+        let toolchains: Vec<String> = state.schedulers.keys().cloned().collect();
+        for toolchain in toolchains {
+            forget_nodes(state, &toolchain, |node| connected.contains(node));
+        }
+        for (toolchain, scheduler) in &mut state.schedulers {
+            let remote = state.remote.contains(toolchain);
+            for node in scheduler.node_ids() {
+                if remote && node == LOCAL {
+                    continue;
+                }
+                while let Some((original, copy)) = scheduler.duplicate_for(&node, now) {
+                    let sender = if scheduler.node_of(original) == Some(LOCAL) {
+                        None
+                    } else {
+                        state.copies.get(&(toolchain.clone(), original))
+                    };
+                    let order = CopyOrder::Run {
+                        ticket: copy.ticket,
+                        node: node.clone(),
+                    };
+                    if sender.is_none_or(|sender| sender.try_send(order).is_err()) {
+                        // Nobody can run it: undone.
+                        scheduler.failed(copy.ticket);
+                        break;
+                    }
+                }
+            }
+            for late in scheduler.stragglers(now) {
+                if let Some(sender) = state.copies.get(&(toolchain.clone(), late)) {
+                    let _ = sender.try_send(CopyOrder::Late { ticket: late });
+                }
+            }
+        }
+    }
+
+    /// A copy of the late unit `original` on a node other than `busy`, if
+    /// one can start now.
+    fn place_late_copy(
+        &self,
+        setup: &Setup,
+        original: Ticket,
+        unit: &Unit,
+        busy: &[String],
+    ) -> Option<(Ticket, String)> {
+        let now = self.now();
+        let mut state = self.state.lock().expect("state lock");
+        let scheduler = state.schedulers.get_mut(&setup.key)?;
+        let mut busy: Vec<&str> = busy.iter().map(String::as_str).collect();
+        if setup.client.is_some() {
+            // That machine compiles only what it is given at first.
+            busy.push(LOCAL);
+        }
+        let copy = scheduler.assign(unit, now, &busy)?;
+        if !scheduler.is_running(copy.ticket) {
+            // It would have to wait: not worth it.
+            scheduler.failed(copy.ticket);
+            return None;
+        }
+        scheduler.pair(original, copy.ticket);
+        Some((copy.ticket, copy.node))
+    }
+
+    /// Starts one attempt at `unit` on `node` (this machine compiles it
+    /// itself when `node` is [`LOCAL`]).
+    fn spawn_attempt(
+        self: &Arc<Self>,
+        attempts: &mut JoinSet<Attempt>,
+        ticket: Ticket,
+        node: String,
+        compiler: &str,
+        unit: &CompileUnit,
+        timeout_secs: u64,
+    ) {
+        let unit = unit.clone();
+        if node == LOCAL {
+            let compiler = PathBuf::from(compiler);
+            attempts.spawn(async move {
+                let result = compile_here(&compiler, &unit).await;
+                (ticket, node, result)
+            });
+        } else {
+            let planner = Arc::clone(self);
+            attempts.spawn(async move {
+                let request = UnitRequest {
+                    node: node.clone(),
+                    unit: Some(unit),
+                    timeout_secs,
+                };
+                let result = planner.api.compile(request).await;
+                (ticket, node, result)
+            });
+        }
     }
 
     /// Handles one unit, from its request to its end.
     pub async fn handle(
         self: Arc<Self>,
+        client: Client,
         request: PlaceRequest,
         mut inbound: Streaming<PlaceMessage>,
         out: mpsc::Sender<Result<PlaceReply, Status>>,
@@ -422,10 +693,7 @@ impl Planner {
             let _ = out.send(Err(Status::invalid_argument("no unit"))).await;
             return;
         };
-        let setup = match self
-            .setup(Path::new(&request.compiler), &request.compiler_identity)
-            .await
-        {
+        let setup = match self.setup(&client, &request).await {
             Ok(setup) => setup,
             Err(reason) => {
                 let _ = out
@@ -452,7 +720,7 @@ impl Planner {
             let (assignment, turn) = {
                 let mut state = self.state.lock().expect("state lock");
                 let excluded: Vec<&str> = excluded.iter().map(String::as_str).collect();
-                let Some(scheduler) = state.schedulers.get_mut(&setup.toolchain_id) else {
+                let Some(scheduler) = state.schedulers.get_mut(&setup.key) else {
                     break;
                 };
                 let Some(assignment) = scheduler.assign(&scheduled, now, &excluded) else {
@@ -464,15 +732,15 @@ impl Planner {
                     let (wake, turn) = oneshot::channel();
                     state
                         .waiters
-                        .insert((setup.toolchain_id.clone(), assignment.ticket), wake);
+                        .insert((setup.key.clone(), assignment.ticket), wake);
                     Some(turn)
                 };
                 (assignment, turn)
             };
             let mut guard = TicketGuard {
                 planner: &self,
-                toolchain: &setup.toolchain_id,
-                ticket: assignment.ticket,
+                toolchain: &setup.key,
+                tickets: vec![assignment.ticket],
                 armed: true,
             };
             let node = assignment.node.clone();
@@ -506,58 +774,127 @@ impl Planner {
                 }
                 return;
             }
-            let name = self.name_of(&node);
-            let remote = UnitRequest {
-                node: node.clone(),
-                unit: Some(unit.clone()),
-                timeout_secs: request.timeout_secs,
-            };
-            let result = tokio::select! {
-                result = self.api.compile(remote) => result,
-                _ = out.closed() => return,
-            };
-            match result {
-                Ok(result) if result.error.is_empty() => {
-                    self.clear_strikes(&node, &setup);
-                    self.finish(
-                        &setup,
-                        assignment.ticket,
-                        result.exit_code == 0,
-                        result.run_millis,
-                        now,
-                    );
-                    guard.armed = false;
-                    let reply = PlaceReply {
-                        kind: Some(place_reply::Kind::Result(UnitResult {
-                            node_id: name,
-                            ..result
-                        })),
-                    };
-                    let _ = out.send(Ok(reply)).await;
-                    return;
-                }
-                Ok(UnitResult { error, .. }) | Err(error) => {
-                    {
-                        let mut state = self.state.lock().expect("state lock");
-                        if let Some(scheduler) = state.schedulers.get_mut(&setup.toolchain_id) {
-                            scheduler.failed(assignment.ticket);
+            // On a Worker. Copies may join it (a free slot at the end of
+            // the build, or the unit is late): the first good result wins
+            // and the other attempts are cancelled.
+            let (orders_tx, mut orders) = mpsc::channel(4);
+            self.state
+                .lock()
+                .expect("state lock")
+                .copies
+                .insert((setup.key.clone(), assignment.ticket), orders_tx.clone());
+            let mut attempts: JoinSet<Attempt> = JoinSet::new();
+            let mut placed: HashMap<Ticket, f64> = HashMap::from([(assignment.ticket, now)]);
+            let mut on_nodes = vec![node.clone()];
+            self.spawn_attempt(
+                &mut attempts,
+                assignment.ticket,
+                node,
+                &request.compiler,
+                &unit,
+                request.timeout_secs,
+            );
+            loop {
+                tokio::select! {
+                    joined = attempts.join_next() => {
+                        // Every attempt failed: placed again, below.
+                        let Some(joined) = joined else { break };
+                        let Ok((ticket, on, result)) = joined else { continue };
+                        on_nodes.retain(|node| *node != on);
+                        let started = placed.get(&ticket).copied().unwrap_or(now);
+                        match result {
+                            Ok(result) if result.error.is_empty() => {
+                                if on != LOCAL {
+                                    self.clear_strikes(&on, &setup);
+                                }
+                                self.finish(
+                                    &setup,
+                                    ticket,
+                                    result.exit_code == 0,
+                                    result.run_millis,
+                                    started,
+                                );
+                                guard.armed = false;
+                                attempts.abort_all();
+                                // Compiled here (a copy): reported as such.
+                                let node_id = if on == LOCAL {
+                                    String::new()
+                                } else {
+                                    self.name_of(&on)
+                                };
+                                let reply = PlaceReply {
+                                    kind: Some(place_reply::Kind::Result(UnitResult {
+                                        node_id,
+                                        ..result
+                                    })),
+                                };
+                                let _ = out.send(Ok(reply)).await;
+                                return;
+                            }
+                            Ok(UnitResult { error, .. }) | Err(error) => {
+                                {
+                                    let mut state = self.state.lock().expect("state lock");
+                                    if let Some(scheduler) =
+                                        state.schedulers.get_mut(&setup.key)
+                                    {
+                                        scheduler.failed(ticket);
+                                    }
+                                }
+                                guard.tickets.retain(|live| *live != ticket);
+                                self.pump();
+                                let name = if on == LOCAL {
+                                    "this machine".to_owned()
+                                } else {
+                                    self.name_of(&on)
+                                };
+                                eprintln!("{}: {name} failed: {error}", request_name(&request));
+                                if on != LOCAL && self.strike(&on, &setup) {
+                                    eprintln!(
+                                        "{name} failed {STRIKES} units in a row: left out for {} s.",
+                                        BENCH_TIME.as_secs()
+                                    );
+                                    // Its waiting units look for another node.
+                                    self.sync_nodes(&setup);
+                                }
+                                last_failure = format!("{name} failed: {error}");
+                                excluded.push(on);
+                            }
                         }
                     }
-                    guard.armed = false;
-                    self.pump();
-                    eprintln!("{}: {name} failed: {error}", request_name(&request));
-                    if self.strike(&node, &setup) {
-                        eprintln!(
-                            "{name} failed {STRIKES} units in a row: left out for {} s.",
-                            BENCH_TIME.as_secs()
-                        );
-                        // Its waiting units look for another node.
-                        self.sync_nodes(&setup);
+                    Some(order) = orders.recv() => {
+                        let copy = match order {
+                            CopyOrder::Run { ticket, node } => Some((ticket, node)),
+                            CopyOrder::Late { ticket } => {
+                                self.place_late_copy(&setup, ticket, &scheduled, &on_nodes)
+                            }
+                        };
+                        if let Some((ticket, on)) = copy {
+                            println!(
+                                "{}: copy on {} (the first result wins)",
+                                request_name(&request),
+                                if on == LOCAL { "this machine".to_owned() } else { self.name_of(&on) }
+                            );
+                            placed.insert(ticket, self.now());
+                            guard.tickets.push(ticket);
+                            on_nodes.push(on.clone());
+                            self.state.lock().expect("state lock").copies.insert(
+                                (setup.key.clone(), ticket),
+                                orders_tx.clone(),
+                            );
+                            self.spawn_attempt(
+                                &mut attempts,
+                                ticket,
+                                on,
+                                &request.compiler,
+                                &unit,
+                                request.timeout_secs,
+                            );
+                        }
                     }
-                    last_failure = format!("{name} failed: {error}");
-                    excluded.push(node);
+                    _ = out.closed() => return,
                 }
             }
+            guard.armed = false;
         }
         let reason = if last_failure.is_empty() {
             "no other node can take it".to_owned()
@@ -573,7 +910,8 @@ impl Planner {
         let now = self.now();
         {
             let mut state = self.state.lock().expect("state lock");
-            if let Some(scheduler) = state.schedulers.get_mut(&setup.toolchain_id) {
+            let state = &mut *state;
+            if let Some(scheduler) = state.schedulers.get_mut(&setup.key) {
                 if ok && run_millis > 0 {
                     scheduler.finished(
                         ticket,
@@ -583,6 +921,7 @@ impl Planner {
                             total_secs: now - placed,
                         },
                     );
+                    state.dirty.insert(setup.key.clone());
                 } else {
                     scheduler.cancel(ticket);
                 }
@@ -600,31 +939,172 @@ fn request_name(request: &PlaceRequest) -> &str {
     }
 }
 
-/// Cancels a ticket if its unit ends in any other way (the client went
-/// away, the request was dropped).
+/// Removes from the scheduler of `toolchain` the Workers that `keep`
+/// rejects. Their running units fail on their own (the hub ends them); the
+/// waiting ones are told to look for another node.
+fn forget_nodes(state: &mut State, toolchain: &str, keep: impl Fn(&str) -> bool) {
+    let Some(scheduler) = state.schedulers.get_mut(toolchain) else {
+        return;
+    };
+    let gone: Vec<String> = scheduler
+        .node_ids()
+        .into_iter()
+        .filter(|node| node != LOCAL && !keep(node))
+        .collect();
+    for node in gone {
+        for lost in scheduler.remove_node(&node) {
+            if let Some(waiter) = state.waiters.remove(&(toolchain.to_owned(), lost.ticket)) {
+                let _ = waiter.send(false);
+            }
+        }
+    }
+}
+
+/// Cancels the tickets of a unit (and its copies) if it ends in any other
+/// way (the client went away, the request was dropped), and always stops
+/// taking copy orders for them.
 struct TicketGuard<'a> {
     planner: &'a Planner,
     toolchain: &'a str,
-    ticket: Ticket,
+    tickets: Vec<Ticket>,
     armed: bool,
 }
 
 impl Drop for TicketGuard<'_> {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
         {
             let mut state = self.planner.state.lock().expect("state lock");
-            state
-                .waiters
-                .remove(&(self.toolchain.to_owned(), self.ticket));
-            if let Some(scheduler) = state.schedulers.get_mut(self.toolchain) {
-                scheduler.cancel(self.ticket);
+            for ticket in &self.tickets {
+                let key = (self.toolchain.to_owned(), *ticket);
+                state.copies.remove(&key);
+                if self.armed {
+                    state.waiters.remove(&key);
+                    if let Some(scheduler) = state.schedulers.get_mut(self.toolchain) {
+                        scheduler.cancel(*ticket);
+                    }
+                }
             }
         }
-        self.planner.pump();
+        if self.armed {
+            self.planner.pump();
+        }
     }
+}
+
+/// A copy of a unit compiled by the Master itself, on this machine: the
+/// same command a Worker runs (and `fusion cc` when told to compile here),
+/// so the object is the same. Stopped (the compiler killed) if the attempt
+/// is cancelled.
+async fn compile_here(compiler: &Path, unit: &CompileUnit) -> Result<UnitResult, String> {
+    use std::io::Read;
+    fusion_build::remote::check_remote_args(&unit.args)?;
+    let mut source = Vec::new();
+    zstd::stream::read::Decoder::new(&unit.source_zstd[..])
+        .and_then(|decoder| decoder.take(unit.source_size).read_to_end(&mut source))
+        .map_err(|error| format!("reading the unit: {error}"))?;
+    let work = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let work_text = work.path().to_str().ok_or("temporary path is not UTF-8")?;
+    std::fs::write(
+        work.path().join(fusion_build::remote::input_name(unit.cxx)),
+        &source,
+    )
+    .map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    let output = tokio::process::Command::new(compiler)
+        .args(fusion_build::remote::compile_args(
+            &unit.args, unit.cxx, work_text,
+        ))
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|error| format!("running {}: {error}", compiler.display()))?;
+    let run_millis = started.elapsed().as_millis() as u64;
+    if !output.status.success() {
+        return Ok(UnitResult {
+            exit_code: output.status.code().unwrap_or(1),
+            diagnostics: output.stderr,
+            run_millis,
+            ..UnitResult::default()
+        });
+    }
+    let object = std::fs::read(work.path().join(fusion_build::remote::OUTPUT_NAME))
+        .map_err(|error| format!("reading the object: {error}"))?;
+    Ok(UnitResult {
+        exit_code: 0,
+        object_zstd: zstd::encode_all(&object[..], 1).map_err(|error| error.to_string())?,
+        diagnostics: output.stderr,
+        run_millis,
+        ..UnitResult::default()
+    })
+}
+
+impl Planner {
+    /// Writes what the schedulers learned since the last time.
+    fn save_learned(&self) {
+        let learned: Vec<(String, Learned)> = {
+            let mut state = self.state.lock().expect("state lock");
+            let dirty: Vec<String> = state.dirty.drain().collect();
+            dirty
+                .into_iter()
+                .filter_map(|toolchain| {
+                    let learned = state.schedulers.get(&toolchain)?.learned();
+                    Some((toolchain, learned))
+                })
+                .collect()
+        };
+        for (toolchain, learned) in learned {
+            if let Err(error) = save_learned(&self.api.data_dir, &toolchain, &learned) {
+                eprintln!("Could not save what the build scheduler learned: {error:#}");
+            }
+        }
+    }
+}
+
+/// The file of what the scheduler of a compiler package learned.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LearnedFile {
+    /// The calibration unit the speeds are relative to: speeds measured
+    /// against another unit are not comparable.
+    calibration: u32,
+    costs: Vec<(String, f64)>,
+    cost_per_byte: f64,
+    speeds: Vec<(String, f64)>,
+}
+
+fn learned_path(data_dir: &Path, toolchain_id: &str) -> PathBuf {
+    data_dir
+        .join("scheduler")
+        .join(format!("{toolchain_id}.json"))
+}
+
+fn save_learned(data_dir: &Path, toolchain_id: &str, learned: &Learned) -> Result<()> {
+    let file = LearnedFile {
+        calibration: calibration::VERSION,
+        costs: learned.costs.clone(),
+        cost_per_byte: learned.cost_per_byte,
+        speeds: learned.speeds.clone(),
+    };
+    let path = learned_path(data_dir, toolchain_id);
+    if let Some(dir) = path.parent() {
+        Cache::create_private_dir(dir)?;
+    }
+    fusion_build::cache::write_atomically(&path, &serde_json::to_vec(&file)?, Some(0o600))
+}
+
+/// What was learned before, if it was saved with this calibration unit.
+fn load_learned(data_dir: &Path, toolchain_id: &str) -> Option<Learned> {
+    let text = std::fs::read(learned_path(data_dir, toolchain_id)).ok()?;
+    let file: LearnedFile = serde_json::from_slice(&text).ok()?;
+    (file.calibration == calibration::VERSION).then(|| Learned {
+        costs: file.costs,
+        cost_per_byte: file.cost_per_byte,
+        speeds: file
+            .speeds
+            .into_iter()
+            .filter(|(_, speed)| speed.is_finite() && *speed > 0.0)
+            .collect(),
+    })
 }
 
 /// Slots (logical CPUs it reported) and name of a Worker.
@@ -700,6 +1180,8 @@ impl fusion_build::cc::Placer for SocketPlacer {
                 }),
                 timeout_secs: 600,
                 unit_name: request.name.to_owned(),
+                // Filled in by the Worker that relays a build to the Master.
+                ..PlaceRequest::default()
             })),
         };
         let socket = self.socket.clone();
@@ -735,6 +1217,7 @@ impl fusion_build::cc::Placer for SocketPlacer {
                         exit_code: result.exit_code,
                         object,
                         diagnostics: result.diagnostics,
+                        run_millis: result.run_millis,
                     })
                 }
                 Some(place_reply::Kind::Here(CompileHere { reason })) => Ok(Placement::Here {
@@ -801,6 +1284,8 @@ mod tests {
         Setup {
             toolchain_id: "t".repeat(64),
             arch: "x86_64".to_owned(),
+            key: "t".repeat(64),
+            client: None,
         }
     }
 
@@ -808,6 +1293,12 @@ mod tests {
     fn a_worker_is_left_out_after_failures_in_a_row_only() {
         let (_dir, planner) = planner();
         let setup = setup();
+        // Units lost because a Worker disconnected do not count.
+        for _ in 0..STRIKES + 1 {
+            assert!(!planner.strike("w", &setup));
+        }
+        assert!(planner.state.lock().expect("state lock").strikes.is_empty());
+        planner.api.workers.connect_for_test("w");
         let benched = |planner: &Planner| {
             planner
                 .state
@@ -889,12 +1380,295 @@ mod tests {
         drop(TicketGuard {
             planner: &planner,
             toolchain: &setup.toolchain_id,
-            ticket: second,
+            tickets: vec![second],
             armed: true,
         });
         let state = planner.state.lock().expect("state lock");
         let scheduler = &state.schedulers[&setup.toolchain_id];
         assert!(!scheduler.is_running(second));
         assert!(!scheduler.anything_waiting());
+    }
+
+    /// A scheduler with this machine (`local_seconds`, one slot) and a
+    /// Worker `w` (`worker_seconds`, one slot).
+    fn with_nodes(planner: &Planner, setup: &Setup, local_seconds: f64, worker_seconds: f64) {
+        planner.api.workers.connect_for_test("w");
+        let mut state = planner.state.lock().expect("state lock");
+        let mut scheduler = Scheduler::new(1000);
+        scheduler.add_node(LOCAL, 1, true);
+        scheduler.set_speed(LOCAL, local_seconds);
+        scheduler.add_node("w", 1, false);
+        scheduler.set_speed("w", worker_seconds);
+        state
+            .schedulers
+            .insert(setup.toolchain_id.clone(), scheduler);
+    }
+
+    fn unit(key: &str, bytes: u64) -> Unit {
+        Unit {
+            key: key.to_owned(),
+            source_bytes: bytes,
+            transfer_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn a_worker_that_disconnects_takes_no_more_units() {
+        let (_dir, planner) = planner();
+        let setup = setup();
+        with_nodes(&planner, &setup, 1.0, 1.0);
+        let (running, waiting) = {
+            let mut state = planner.state.lock().expect("state lock");
+            let scheduler = state
+                .schedulers
+                .get_mut(&setup.toolchain_id)
+                .expect("scheduler");
+            let running = scheduler
+                .assign(&unit("a", 1000), 0.0, &[LOCAL])
+                .expect("first");
+            let waiting = scheduler
+                .assign(&unit("b", 1000), 0.0, &[LOCAL])
+                .expect("second");
+            assert_eq!(running.node, "w");
+            assert_eq!(waiting.node, "w");
+            assert!(!scheduler.is_running(waiting.ticket));
+            (running.ticket, waiting.ticket)
+        };
+        let (wake, mut turn) = oneshot::channel();
+        planner
+            .state
+            .lock()
+            .expect("state lock")
+            .waiters
+            .insert((setup.toolchain_id.clone(), waiting), wake);
+        planner.pump();
+        assert!(turn.try_recv().is_err(), "told while still connected");
+        planner.api.workers.remove_session("w", "test");
+        planner.pump();
+        // Its waiting unit looks for another node, and nothing more (no
+        // copy either) is placed on it.
+        assert_eq!(turn.try_recv(), Ok(false));
+        let state = planner.state.lock().expect("state lock");
+        let scheduler = &state.schedulers[&setup.toolchain_id];
+        assert_eq!(scheduler.node_ids(), vec![LOCAL.to_owned()]);
+        assert!(!scheduler.is_running(running));
+    }
+
+    #[test]
+    fn a_free_slot_takes_a_copy_of_a_slow_workers_unit() {
+        let (_dir, planner) = planner();
+        let setup = setup();
+        with_nodes(&planner, &setup, 1.0, 10.0);
+        // This machine is busy with a short unit; a long one goes to the
+        // Worker (or waits): force it there by excluding this machine.
+        let (busy, slow) = {
+            let mut state = planner.state.lock().expect("state lock");
+            let scheduler = state
+                .schedulers
+                .get_mut(&setup.toolchain_id)
+                .expect("scheduler");
+            let busy = scheduler.assign(&unit("a", 1000), 0.0, &[]).expect("a");
+            assert_eq!(busy.node, LOCAL);
+            let slow = scheduler
+                .assign(&unit("b", 4000), 0.0, &[LOCAL])
+                .expect("b");
+            assert_eq!(slow.node, "w");
+            (busy.ticket, slow.ticket)
+        };
+        let (orders_tx, mut orders) = mpsc::channel(4);
+        planner
+            .state
+            .lock()
+            .expect("state lock")
+            .copies
+            .insert((setup.toolchain_id.clone(), slow), orders_tx);
+        // While this machine is busy, no copy.
+        planner.order_copies_at(0.5);
+        assert!(orders.try_recv().is_err());
+        // Once it is free, the Worker's unit (40 s there, 4 s here) is
+        // copied here.
+        planner.finish(&setup, busy, true, 1000, 0.0);
+        match orders.try_recv() {
+            Ok(CopyOrder::Run { node, .. }) => assert_eq!(node, LOCAL),
+            other => panic!("expected a copy here, got {other:?}"),
+        }
+        // Only one copy per unit.
+        planner.order_copies_at(1.5);
+        assert!(orders.try_recv().is_err());
+    }
+
+    #[test]
+    fn units_compiled_by_the_client_are_not_copied_and_late_ones_are() {
+        let (_dir, planner) = planner();
+        let setup = setup();
+        // A slow machine here and a fast Worker: a free Worker slot would
+        // copy this machine's unit, but the client compiles it, so the copy
+        // is undone.
+        with_nodes(&planner, &setup, 10.0, 1.0);
+        let here = {
+            let mut state = planner.state.lock().expect("state lock");
+            let scheduler = state
+                .schedulers
+                .get_mut(&setup.toolchain_id)
+                .expect("scheduler");
+            scheduler
+                .assign(&unit("a", 4000), 0.0, &["w"])
+                .expect("a")
+                .ticket
+        };
+        let (orders_tx, mut orders) = mpsc::channel(4);
+        planner
+            .state
+            .lock()
+            .expect("state lock")
+            .copies
+            .insert((setup.toolchain_id.clone(), here), orders_tx);
+        planner.order_copies_at(1.0);
+        assert!(orders.try_recv().is_err());
+        {
+            let state = planner.state.lock().expect("state lock");
+            let scheduler = &state.schedulers[&setup.toolchain_id];
+            // Undone: the Worker's slot is free again.
+            assert!(scheduler.is_running(here));
+            assert_eq!(scheduler.node_of(here), Some(LOCAL));
+        }
+
+        // A Worker unit far past its estimate asks for a copy.
+        let (_dir, planner) = super::tests::planner();
+        with_nodes(&planner, &setup, 1.0, 1.0);
+        let late = {
+            let mut state = planner.state.lock().expect("state lock");
+            let scheduler = state
+                .schedulers
+                .get_mut(&setup.toolchain_id)
+                .expect("scheduler");
+            // Keep this machine busy so no end-of-build copy is made.
+            scheduler
+                .assign(&unit("busy", 100_000), 0.0, &[])
+                .expect("busy");
+            scheduler
+                .assign(&unit("late", 1000), 0.0, &[LOCAL])
+                .expect("late")
+                .ticket
+        };
+        let (orders_tx, mut orders) = mpsc::channel(4);
+        planner
+            .state
+            .lock()
+            .expect("state lock")
+            .copies
+            .insert((setup.toolchain_id.clone(), late), orders_tx);
+        planner.order_copies_at(5.0);
+        assert!(orders.try_recv().is_err(), "not late yet");
+        planner.order_copies_at(60.0);
+        match orders.try_recv() {
+            Ok(CopyOrder::Late { ticket }) => assert_eq!(ticket, late),
+            other => panic!("expected a late order, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_copy_compiled_here_gives_the_object_of_a_worker() {
+        let Ok(gcc) = fusion_build::compiler::resolve(std::ffi::OsStr::new("gcc")) else {
+            eprintln!("skipped: no gcc");
+            return;
+        };
+        let source = calibration::source();
+        let unit = CompileUnit {
+            toolchain_id: String::new(),
+            args: vec!["-O2".to_owned()],
+            cxx: false,
+            source_zstd: zstd::encode_all(source.as_bytes(), 1).expect("zstd"),
+            source_size: source.len() as u64,
+        };
+        let result = compile_here(&gcc, &unit).await.expect("compile");
+        assert_eq!(
+            result.exit_code,
+            0,
+            "{}",
+            String::from_utf8_lossy(&result.diagnostics)
+        );
+        assert!(result.node_id.is_empty());
+        let object = zstd::decode_all(&result.object_zstd[..]).expect("object");
+        // What a Worker (and fusion cc compiling here) runs, by hand.
+        let work = tempfile::tempdir().expect("tempdir");
+        let work_text = work.path().to_str().expect("UTF-8");
+        std::fs::write(
+            work.path().join(fusion_build::remote::input_name(false)),
+            &source,
+        )
+        .expect("source");
+        let status = std::process::Command::new(&gcc)
+            .args(fusion_build::remote::compile_args(
+                &unit.args, false, work_text,
+            ))
+            .status()
+            .expect("gcc");
+        assert!(status.success());
+        let expected = std::fs::read(work.path().join(fusion_build::remote::OUTPUT_NAME))
+            .expect("expected object");
+        assert!(object == expected, "the copy's object differs");
+        // A compiler error is the compiler's verdict, with its messages.
+        let broken = CompileUnit {
+            source_zstd: zstd::encode_all(&b"int broken( {"[..], 1).expect("zstd"),
+            source_size: 13,
+            ..unit.clone()
+        };
+        let result = compile_here(&gcc, &broken).await.expect("verdict");
+        assert_ne!(result.exit_code, 0);
+        assert!(!result.diagnostics.is_empty());
+        // Options a Worker would refuse are refused here too.
+        let refused = CompileUnit {
+            args: vec!["-fplugin=evil.so".to_owned()],
+            ..unit
+        };
+        assert!(compile_here(&gcc, &refused).await.is_err());
+    }
+
+    #[test]
+    fn what_the_scheduler_learned_is_saved_and_loaded_back() {
+        let (dir, planner) = planner();
+        let setup = setup();
+        with_nodes(&planner, &setup, 1.0, 4.0);
+        assert!(load_learned(dir.path(), &setup.toolchain_id).is_none());
+        // Nothing learned: nothing written.
+        planner.save_learned();
+        assert!(load_learned(dir.path(), &setup.toolchain_id).is_none());
+        let ticket = {
+            let mut state = planner.state.lock().expect("state lock");
+            let scheduler = state
+                .schedulers
+                .get_mut(&setup.toolchain_id)
+                .expect("scheduler");
+            scheduler
+                .assign(&unit("a.c", 1000), 0.0, &[])
+                .expect("a")
+                .ticket
+        };
+        planner.finish(&setup, ticket, true, 3000, 0.0);
+        planner.save_learned();
+        let learned = load_learned(dir.path(), &setup.toolchain_id).expect("saved");
+        assert_eq!(learned.costs.len(), 1);
+        assert!(learned.speeds.iter().any(|(node, _)| node == "w"));
+        let path = learned_path(dir.path(), &setup.toolchain_id);
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).expect("file").permissions().mode() & 0o777,
+            0o600
+        );
+        // Speeds measured against another calibration unit are not used.
+        let text = std::fs::read_to_string(&path).expect("read");
+        std::fs::write(
+            &path,
+            text.replace(
+                &format!("\"calibration\":{}", calibration::VERSION),
+                "\"calibration\":0",
+            ),
+        )
+        .expect("write");
+        assert!(load_learned(dir.path(), &setup.toolchain_id).is_none());
+        // A damaged file is ignored, not an error.
+        std::fs::write(&path, "{not json").expect("write");
+        assert!(load_learned(dir.path(), &setup.toolchain_id).is_none());
     }
 }

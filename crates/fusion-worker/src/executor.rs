@@ -11,8 +11,8 @@ use std::{
     os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use fusion_discovery::HostFacts;
@@ -47,6 +47,11 @@ const MAX_UNIT_TIMEOUT_SECS: u64 = 3600;
 /// Longest the preparation of a unit may take (mostly downloading its
 /// compiler package the first time; the Master allows 120 s for it).
 const STAGE_TIMEOUT: Duration = Duration::from_secs(110);
+/// How long the final event of a job is kept to send it again after a
+/// reconnection (it may have been lost with the connection): the Worker's
+/// grace period plus the time it takes to notice a dead connection.
+const KEEP_FINISHED: Duration = Duration::from_secs(180);
+const MAX_KEPT_FINISHED: usize = 1024;
 
 /// How the Worker contains the jobs it runs.
 #[derive(Clone, Debug)]
@@ -80,11 +85,16 @@ pub struct Executor {
     running: HashMap<String, RunningJob>,
     /// Set when this Worker accepts compilation units.
     compile: Option<Arc<CompileContext>>,
+    /// Final events of recent jobs (not units), by job ID.
+    finished: Arc<Mutex<HashMap<String, (Instant, WorkerJobEvent)>>>,
 }
 
 struct RunningJob {
     cancel: Option<oneshot::Sender<String>>,
     handle: JoinHandle<()>,
+    /// A compilation unit: its result is only useful to whoever waits for
+    /// it now, so it is never kept through a disconnection.
+    unit: bool,
 }
 
 struct PreparedJob {
@@ -97,6 +107,8 @@ struct PreparedJob {
     cgroup: Option<JobCgroup>,
     /// Controllers actually enforcing `limits` (all false without cgroups).
     controllers: Controllers,
+    /// The job type's declared version (D2).
+    version: Option<String>,
 }
 
 impl Executor {
@@ -113,13 +125,114 @@ impl Executor {
             policy,
             running: HashMap::new(),
             compile: None,
+            finished: Arc::default(),
         }
+    }
+
+    /// Deletes the job directories a Worker that stopped abruptly left
+    /// behind (R3): no job of this process runs yet, and a retry must
+    /// never see the files of an earlier attempt. Returns how many.
+    pub fn clear_leftovers(&self) -> usize {
+        let Ok(entries) = std::fs::read_dir(&self.work_root) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter(|entry| std::fs::remove_dir_all(entry.path()).is_ok())
+            .count()
     }
 
     /// Accept compilation units, run with this context.
     pub fn with_compile(mut self, context: Option<Arc<CompileContext>>) -> Self {
         self.compile = context;
         self
+    }
+
+    /// Accept compilation units from now on with this context (or none).
+    pub fn set_compile(&mut self, context: Option<Arc<CompileContext>>) {
+        self.compile = context;
+    }
+
+    /// The jobs a reconnecting Worker tells the Master it still has: the
+    /// running ones and those that finished recently (see
+    /// [`Self::finished_events`]). Units are not included.
+    pub fn resumable(&mut self) -> Vec<String> {
+        self.running.retain(|_, job| !job.handle.is_finished());
+        let mut ids: Vec<String> = self
+            .running
+            .iter()
+            .filter(|(_, job)| !job.unit)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in self
+            .finished_events()
+            .into_iter()
+            .filter_map(|event| match event.event? {
+                Event::Complete(complete) => Some(complete.job_id),
+                Event::Failed(failed) => Some(failed.job_id),
+                _ => None,
+            })
+        {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
+    /// Final events of jobs that finished recently, to send again after a
+    /// reconnection (the Master ignores those it already has).
+    pub fn finished_events(&self) -> Vec<WorkerJobEvent> {
+        let mut finished = self.finished.lock().expect("finished lock");
+        finished.retain(|_, (when, _)| when.elapsed() < KEEP_FINISHED);
+        finished.values().map(|(_, event)| event.clone()).collect()
+    }
+
+    /// Stops the running compilation units (the connection they came over
+    /// is gone, and whoever waited for them compiles them elsewhere).
+    pub async fn stop_units(&mut self, reason: &str) {
+        let units: Vec<String> = self
+            .running
+            .iter()
+            .filter(|(_, job)| job.unit)
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.stop(&units, reason).await;
+    }
+
+    /// Stops every job because the Master did not come back in time: their
+    /// final events are not kept (the Master interrupts them itself and may
+    /// retry them).
+    pub async fn abandon(&mut self, reason: &str) {
+        let ids: Vec<String> = self.running.keys().cloned().collect();
+        self.stop(&ids, reason).await;
+        let mut finished = self.finished.lock().expect("finished lock");
+        for id in &ids {
+            finished.remove(id);
+        }
+    }
+
+    /// Forgets the final events kept (a Master that cannot take them).
+    pub fn forget_finished(&self) {
+        self.finished.lock().expect("finished lock").clear();
+    }
+
+    async fn stop(&mut self, ids: &[String], reason: &str) {
+        for id in ids {
+            let Some(mut job) = self.running.remove(id) else {
+                continue;
+            };
+            if let Some(sender) = job.cancel.take() {
+                let _ = sender.send(reason.to_owned());
+            }
+            let abort = job.handle.abort_handle();
+            if tokio::time::timeout(TERMINATE_GRACE * 2, &mut job.handle)
+                .await
+                .is_err()
+            {
+                abort.abort();
+            }
+        }
     }
 
     pub fn running_jobs(&self) -> usize {
@@ -167,6 +280,7 @@ impl Executor {
                 program: PathBuf::new(),
                 args: Vec::new(),
                 timeout_secs: submit.timeout_secs.clamp(1, MAX_UNIT_TIMEOUT_SECS),
+                version: None,
             },
             None => self
                 .registry
@@ -235,6 +349,7 @@ impl Executor {
             limits,
             cgroup,
             controllers,
+            version: resolved.version,
         })
     }
 
@@ -243,7 +358,7 @@ impl Executor {
         let prepared = match self.prepare(&submit) {
             Ok(prepared) => prepared,
             Err(reason) => {
-                println!("Rejected job {job_id}: {reason}");
+                say!("Rejected job {job_id}: {reason}");
                 send(
                     &self.events,
                     Event::Accept(JobAccept {
@@ -266,12 +381,12 @@ impl Executor {
         )
         .await;
         match &prepared.compile {
-            Some((_, unit)) => println!(
+            Some((_, unit)) => say!(
                 "Compiling unit {job_id} (compiler package {}) [{}]",
                 unit.toolchain_id.get(..12).unwrap_or_default(),
                 describe_limits(&prepared.limits, prepared.controllers),
             ),
-            None => println!(
+            None => say!(
                 "Running job {job_id} ({}): {} {:?} [{}]",
                 submit.job_type,
                 prepared.program.display(),
@@ -283,23 +398,35 @@ impl Executor {
         let events = self.events.clone();
         let work_dir = self.work_root.join(&job_id);
         let task_job_id = job_id.clone();
+        let unit = prepared.compile.is_some();
+        let finished = Arc::clone(&self.finished);
         let handle = tokio::spawn(async move {
             let event = run_job(&task_job_id, prepared, &work_dir, cancel_rx, &events).await;
             let _ = tokio::fs::remove_dir_all(&work_dir).await;
             match &event {
-                Event::Complete(_) => println!("Job {task_job_id} completed."),
+                Event::Complete(_) => say!("Job {task_job_id} completed."),
                 Event::Failed(failed) => {
-                    println!("Job {task_job_id} ended: {}", failed.message);
+                    say!("Job {task_job_id} ended: {}", failed.message);
                 }
                 _ => {}
             }
-            send(&events, event).await;
+            let event = WorkerJobEvent { event: Some(event) };
+            if !unit {
+                // Kept before sending: the connection may be gone already.
+                let mut finished = finished.lock().expect("finished lock");
+                finished.retain(|_, (when, _)| when.elapsed() < KEEP_FINISHED);
+                if finished.len() < MAX_KEPT_FINISHED {
+                    finished.insert(task_job_id.clone(), (Instant::now(), event.clone()));
+                }
+            }
+            let _ = events.send(event).await;
         });
         self.running.insert(
             job_id,
             RunningJob {
                 cancel: Some(cancel_tx),
                 handle,
+                unit,
             },
         );
     }
@@ -307,7 +434,7 @@ impl Executor {
     fn cancel(&mut self, cancel: JobCancel) {
         if let Some(job) = self.running.get_mut(&cancel.job_id) {
             if let Some(sender) = job.cancel.take() {
-                println!("Cancelling job {}.", cancel.job_id);
+                say!("Cancelling job {}.", cancel.job_id);
                 let reason = if cancel.reason.is_empty() {
                     "cancelled by the Master".to_owned()
                 } else {
@@ -321,18 +448,8 @@ impl Executor {
     /// Cancels every running job and waits for them to stop. Used when the
     /// Worker shuts down or loses the Master, so no process is orphaned.
     pub async fn shutdown(&mut self, reason: &str) {
-        for (_, mut job) in self.running.drain() {
-            if let Some(sender) = job.cancel.take() {
-                let _ = sender.send(reason.to_owned());
-            }
-            let abort = job.handle.abort_handle();
-            if tokio::time::timeout(TERMINATE_GRACE * 2, &mut job.handle)
-                .await
-                .is_err()
-            {
-                abort.abort();
-            }
-        }
+        let ids: Vec<String> = self.running.keys().cloned().collect();
+        self.stop(&ids, reason).await;
     }
 }
 
@@ -379,7 +496,7 @@ impl Drop for CgroupGuard {
         if let Some(cgroup) = self.0.take() {
             cgroup.kill_all();
             if let Err(error) = cgroup.remove(Duration::from_secs(2)) {
-                eprintln!("Could not remove job cgroup: {error:#}");
+                say_err!("Could not remove job cgroup: {error:#}");
             }
         }
     }
@@ -454,6 +571,29 @@ fn describe_limits(limits: &Limits, controllers: Controllers) -> String {
     )
 }
 
+/// SHA-256 of a file, in hex.
+async fn sha256_file(path: &Path) -> Option<String> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        use sha2::Digest;
+        use std::io::Read;
+        let mut file = std::fs::File::open(path).ok()?;
+        let mut hash = sha2::Sha256::new();
+        let mut buffer = vec![0; 1 << 16];
+        loop {
+            let read = file.read(&mut buffer).ok()?;
+            if read == 0 {
+                break;
+            }
+            hash.update(&buffer[..read]);
+        }
+        Some(fusion_build::compiler::hex(&hash.finalize()))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 async fn run_job(
     job_id: &str,
     prepared: PreparedJob,
@@ -469,10 +609,13 @@ async fn run_job(
         limits,
         cgroup,
         controllers,
+        version,
     } = prepared;
     let enforced = cgroup.is_some();
     let reported = enforced_limits(&limits, controllers);
     let cgroup = CgroupGuard(cgroup);
+    // Empty: nothing from an earlier attempt of this job (R3).
+    let _ = tokio::fs::remove_dir_all(work_dir).await;
     if let Err(error) = tokio::fs::create_dir_all(work_dir).await {
         return failed(
             job_id,
@@ -534,6 +677,13 @@ async fn run_job(
         .stderr(Stdio::piped())
         .process_group(0)
         .kill_on_drop(true);
+    // What processes the job, recorded with it (D2). Not for units: they
+    // are not kept in the Master's job history.
+    let program_sha256 = if compile.is_none() {
+        sha256_file(&program).await.unwrap_or_default()
+    } else {
+        String::new()
+    };
     let started = std::time::Instant::now();
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -563,6 +713,9 @@ async fn run_job(
                 pids_max: reported.pids_max,
             }),
             limits_enforced: enforced,
+            worker_version: fusion_network::protocol::SOFTWARE_VERSION.to_owned(),
+            job_type_version: version.unwrap_or_default(),
+            program_sha256,
         }),
     )
     .await;
@@ -648,7 +801,7 @@ async fn run_job(
     let oom_killed = cgroup.0.as_ref().is_some_and(JobCgroup::oom_killed);
     let peak = cgroup.0.as_ref().and_then(JobCgroup::memory_peak);
     if let Some(peak) = peak {
-        println!("Job {job_id} memory peak: {}", format_bytes(peak));
+        say!("Job {job_id} memory peak: {}", format_bytes(peak));
     }
     // Remove the empty cgroup off the async threads.
     let _ = tokio::task::spawn_blocking(move || drop(cgroup)).await;
@@ -778,7 +931,8 @@ fn failed(job_id: &str, kind: JobFailureKind, message: String, exit_code: Option
 }
 
 async fn send(events: &mpsc::Sender<WorkerJobEvent>, event: Event) {
-    // If the Master is gone the session ends and cancels every job.
+    // While the Master is unreachable this waits (the channel is full), and
+    // the job's output waits with it.
     let _ = events.send(WorkerJobEvent { event: Some(event) }).await;
 }
 
@@ -851,6 +1005,57 @@ mod tests {
 
     async fn first_event(events: &mut mpsc::Receiver<WorkerJobEvent>) -> Event {
         events.recv().await.expect("event").event.expect("set")
+    }
+
+    /// R3: an attempt never sees the files of an earlier one, and what a
+    /// Worker that stopped abruptly left behind is deleted at start. The
+    /// start also says what processed the job (D2).
+    #[tokio::test]
+    async fn every_attempt_starts_in_an_empty_directory() {
+        let Ok(ls) = fusion_build::compiler::resolve(std::ffi::OsStr::new("ls")) else {
+            return;
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = JobRegistry::from_json(&format!(
+            r#"{{ "list": {{ "program": "{}", "version": "3" }} }}"#,
+            ls.display()
+        ))
+        .expect("registry");
+        let (mut executor, mut events) = executor(dir.path(), registry);
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let stale = dir.path().join(&job_id);
+        std::fs::create_dir_all(&stale).expect("stale dir");
+        std::fs::write(stale.join("half-written.out"), b"x").expect("stale file");
+        executor.handle(submit(&job_id, "list", &[], 10)).await;
+        let (seen, last) = collect_until_terminal(&mut events).await;
+        assert!(matches!(last, Event::Complete(_)), "{last:?}");
+        let output: Vec<u8> = seen
+            .iter()
+            .filter_map(|event| match event {
+                Event::Progress(progress) => Some(progress.data.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(
+            !String::from_utf8_lossy(&output).contains("half-written"),
+            "{}",
+            String::from_utf8_lossy(&output)
+        );
+        let start = seen
+            .iter()
+            .find_map(|event| match event {
+                Event::Start(start) => Some(start.clone()),
+                _ => None,
+            })
+            .expect("start");
+        assert_eq!(start.worker_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(start.job_type_version, "3");
+        assert_eq!(start.program_sha256.len(), 64);
+
+        std::fs::create_dir_all(dir.path().join("crashed-job")).expect("leftover");
+        assert_eq!(executor.clear_leftovers(), 1);
+        assert!(!dir.path().join("crashed-job").exists());
     }
 
     #[tokio::test]

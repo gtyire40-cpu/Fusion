@@ -165,8 +165,7 @@ Usuario ──► JOB_SUBMIT ──► Master
 Casos especiales:
 
 - **El Worker rechaza el trabajo** (tipo no permitido, requisitos no cumplidos o límites que no puede aplicar): hoy queda `rejected` con el motivo; con el Scheduler (Fase 5) se elegirá otro nodo.
-- **El Worker se desconecta:** el Master marca el trabajo como interrumpido y lo vuelve a encolar en el mismo nodo si se pidió con `--retries`.
-- **El Master se desconecta:** el Worker detiene sus trabajos, sin dejar procesos huérfanos, y se reconecta cuando el Master vuelve.
+- **Se corta la conexión** (un corte de Wi-Fi, un reinicio del Master): el Worker sigue con sus trabajos hasta 120 s mientras se reconecta y guarda el resultado de los que terminan durante el corte. Al volver le dice al Master qué trabajos conserva y le entrega esos resultados; el Master los retoma sin contarlo como un intento más. Si en 120 s no vuelve, el Worker los detiene, sin dejar procesos huérfanos, y el Master los marca como interrumpidos o los vuelve a encolar según `--retries`. Lo mismo si se reinicia el Master y el Worker no vuelve: pasados 150 s, el Master da por interrumpidos los trabajos que nadie recuperó. *(Protocolo 4; con un Worker o un Master anterior, el Worker detiene sus trabajos al perder la conexión, como antes.)*
 - **Timeout:** cada trabajo tiene un tiempo máximo; al superarlo se cancela.
 
 Hoy el nodo se indica con `--node`; los pasos del Scheduler llegan en la Fase 5.
@@ -219,7 +218,7 @@ fusion/
 │   ├── fusion-network/     # CA, certificados, mTLS y emparejamiento por código (SPAKE2)
 │   ├── fusion-discovery/   # Hardware Discovery (CPU, RAM, red)
 │   ├── fusion-resources/   # límites con cgroups v2 y presupuesto del Worker
-│   ├── fusion-scheduler/   # planificador de trabajos (vacío hasta la Fase 4c)
+│   ├── fusion-scheduler/   # algoritmo de reparto de las unidades de compilación (Fase 4c)
 │   ├── fusion-build/       # fusion build, fusion cc, caché, paquetes del compilador y sandbox (Fase 4)
 │   ├── fusion-master/      # servicio del Master
 │   ├── fusion-worker/      # agente del Worker
@@ -254,7 +253,8 @@ La estructura puede cambiar a medida que avance el diseño.
 
 - **Fases 0, 1, 2 y 3 completadas** y validadas en dos equipos físicos: un ASUS TUF Gaming A16 con Pop!_OS como Master y un ThinkPad T410 con Manjaro como Worker, por Ethernet y por Wi-Fi.
 - **Fase 3:** ejecución remota, cancelación, timeout, recuperación tras cortes de red y reinicios del Master, y límites con cgroups v2 (memoria, CPU y procesos), probados en los dos equipos. Quedan algunas comprobaciones menores en equipos reales, listadas en el ROADMAP.
-- **En curso: Fase 3.5** (descubrimiento y emparejamiento sin configuración). Implementado todo lo previsto: identidad estable del Master, emparejamiento con un código corto (SPAKE2), descubrimiento mDNS, reconexión sin IP, revocación y borrado de Workers, y negociación de la versión del protocolo. El criterio de finalización se cumplió en los dos equipos el 01-12-2026; faltan dos pruebas en los equipos: conexión solo por `fe80::` y la negociación de versión con un binario anterior.
+- **Fase 3.5** (descubrimiento y emparejamiento sin configuración): identidad estable del Master, emparejamiento con un código corto (SPAKE2), descubrimiento mDNS, reconexión sin IP, revocación y borrado de Workers, y negociación de la versión del protocolo. El criterio de finalización se cumplió en los dos equipos el 01-12-2026; faltan dos pruebas en los equipos: conexión solo por `fe80::` y la negociación de versión con un binario anterior.
+- **En curso: Fase 4** (compilación distribuida). Implementado y probado de forma automática, en seis distribuciones: caché, paquete del compilador y sandbox, reparto en el Master con calibración, copias y lo aprendido guardado, builds desde otros equipos con permiso, unidades caras por adelantado, `fusion watch`, conservación de trabajos durante cortes, versiones en cada trabajo y copias de la base de datos. Falta medirlo y validarlo entre los equipos reales (Git y AWS-LC, por cable y por Wi-Fi) antes de darlo por terminado.
 
 Consulta [ROADMAP.md](ROADMAP.md) para el detalle y las pruebas pendientes.
 
@@ -341,13 +341,25 @@ cargo run -p fusion-cli -- master forget <NODE_ID o nombre>
 | TCP 50051 y 50053 | Emparejamiento con huella (flujo original). |
 | UDP 5353 | Anuncio y búsqueda mDNS (opcional: sin él, indica la IP del Master). |
 
+Los Workers no abren ningún puerto: siempre se conectan ellos al Master, así que en un Worker no hace falta ninguna regla de entrada para TCP.
+
 El Master escucha por defecto en `[::]`, que acepta IPv4 e IPv6 (si el equipo no tiene IPv6, usa `0.0.0.0` y lo avisa). Abre esos puertos solo a la red local. Por ejemplo, con ufw en el Master: `sudo ufw allow from 192.168.1.0/24 to any port 50051:50054 proto tcp`. Se pueden cambiar con `--pairing-bind`, `--node-bind`, `--ca-bind` y `--pairing-code-bind` en el Master, y con `--pairing-port`, `--node-port`, `--ca-port` y `--code-port` en el Worker. Con ufw, mDNS se permite con `sudo ufw allow from 192.168.1.0/24 to any port 5353 proto udp`; con firewalld, `sudo firewall-cmd --add-service=mdns --permanent`. Avahi puede seguir funcionando: comparten el puerto.
 
 El Master se anuncia en todas las interfaces salvo loopback, con los puertos que de verdad tiene abiertos (si un servicio escucha solo en una dirección que no se anuncia, su puerto no se anuncia); `--mdns-interface <nombre>` (repetible) lo limita, por ejemplo para no anunciarse en `docker0`, y `--no-mdns` lo desactiva. El Worker también acepta `--no-mdns`. Descubrir un Master no autoriza nada: un Worker nuevo sigue necesitando el código, y uno emparejado solo acepta al Master que demuestra tener su CA.
 
 **Cable directo sin router ni DHCP.** Linux da una dirección `fe80::` a cada interfaz Ethernet activa, y con ella mDNS y Fusion funcionan sin configurar IPs. Si NetworkManager desactiva la conexión por cable al no recibir DHCP, compruébalo con `ip -6 addr` y deja la conexión solo en enlace local: `nmcli connection modify "<conexión>" ipv4.method link-local ipv6.method link-local` (o asigna IPs fijas, por ejemplo `10.10.10.1/24` y `10.10.10.2/24`). Para indicar a mano una dirección `fe80::` hay que añadir su interfaz, como hace `ip -6 addr`: `fusion worker join fe80::67e6:ee4b:c9d2:678d%enp0s25`. Sin la interfaz se rechaza, porque la misma `fe80::` puede existir en cada enlace.
 
-Los certificados de nodo duran un año y la CA diez; la renovación aún no está implementada. Protege y respalda el directorio de datos del Master (`~/.local/share/fusion/` por defecto): contiene la clave privada de la CA y la base de datos.
+Los certificados de nodo duran un año y la CA diez; la renovación aún no está implementada. Protege el directorio de datos del Master (`~/.local/share/fusion/` por defecto): contiene la clave privada de la CA y la base de datos.
+
+**Copias de la base de datos.** El Master hace una copia al día en `backups/` dentro de su directorio de datos y guarda las 7 últimas; también hace una antes de cada cambio del esquema de la base de datos. Las copias se hacen en caliente (con la API de copia de SQLite, coherentes aunque el Master esté escribiendo) y se comprueban antes de guardarlas.
+
+```bash
+fusion master backup                       # ahora, en backups/
+fusion master backup --output /media/usb/fusion.sqlite3
+fusion master restore backups/manual-2026-12-06T10-20-30Z.sqlite3   # con el Master parado
+```
+
+`restore` se niega si el Master está en marcha (el Master mantiene un cerrojo, `master.lock`, que tampoco deja arrancar un segundo Master con el mismo directorio de datos), comprueba la copia y guarda la base de datos que sustituye junto a ella (`fusion.sqlite3.before-restore-…`), sin borrarla. Las copias no incluyen la CA (`ca.pem`, `ca-key.pem`): guárdalas aparte y mantén `ca-key.pem` en privado, porque con ella se pueden crear nodos.
 
 ### Consultar hardware de un nodo
 
@@ -386,7 +398,9 @@ Opciones de `job submit` (antes del tipo de trabajo, porque todo lo que va detr�
 
 `program` debe ser una ruta absoluta; `fixed_args` va siempre delante de los argumentos del Master; con `allow_args: false` el Master no puede añadir argumentos. Si el archivo existe, sustituye a los tipos por defecto. Registra solo programas en los que confíes: un tipo como `/bin/sh` con argumentos permitidos equivale a ejecución arbitraria.
 
-Cada trabajo corre como el usuario del Worker (que se niega a correr como root), en un directorio temporal propio, con un entorno mínimo y en su propio grupo de procesos. Cancelar o superar el timeout envía SIGTERM al grupo y SIGKILL a los 5 s. Si el Worker pierde la conexión con el Master, detiene sus trabajos y reintenta conectar cada 5 s; el Master marca esos trabajos como interrumpidos o los vuelve a encolar según `--retries`.
+Cada trabajo corre como el usuario del Worker (que se niega a correr como root), en un directorio temporal propio que empieza vacío en cada intento (nunca ve ficheros de un intento anterior), con un entorno mínimo y en su propio grupo de procesos. Cancelar o superar el timeout envía SIGTERM al grupo y SIGKILL a los 5 s. Si el Worker pierde la conexión con el Master, reintenta conectar cada 5 s y conserva sus trabajos hasta 120 s (ver [Ciclo de vida de un trabajo](#4-ciclo-de-vida-de-un-trabajo)). La salida de un trabajo reintentado queda a continuación de la del intento anterior, separada por una línea `retrying (attempt N of M)`.
+
+**Qué procesó cada trabajo.** `fusion job show` dice con qué versión de Fusion lo procesó el Worker, la versión del tipo de trabajo y el SHA-256 del programa que se ejecutó, para saber después qué resultados salieron de qué versión. La versión del tipo se declara en `job-types.json` con `"version": "2.1"` (opcional; sin ella, el SHA-256 del programa ya distingue un programa cambiado). Un Worker anterior que no la conoce no acepta ese campo.
 
 ### Límites de recursos (Fase 3b)
 
@@ -480,7 +494,32 @@ fusion build -- make -j24
 # fusion: 36 compilations: 0 from the cache, 36 compiled (20 here, 16 on t410)
 ```
 
-Si hay un Master en marcha en el mismo equipo, `fusion build` le pregunta dónde compilar cada fichero. La primera vez que ve un compilador, el Master lo empaqueta y mide cada equipo con la unidad de referencia, sin suponer nada de su hardware. Después reparte con un algoritmo que aprende de los tiempos reales. Los objetos son idénticos a los de una compilación local. Si algo falla (un Worker se desconecta, el Master no responde), ese fichero se compila aquí: el build nunca se rompe. Conviene un `-j` del orden de la suma de los hilos de todos los equipos. `fusion build --local` compila solo en este equipo. *(Por ahora probado con Master y Worker en el mismo equipo; la validación entre dos equipos está pendiente.)*
+Si hay un Master en marcha en el mismo equipo, `fusion build` le pregunta dónde compilar cada fichero. La primera vez que ve un compilador, el Master lo empaqueta y mide cada equipo con la unidad de referencia, sin suponer nada de su hardware. Después reparte con un algoritmo que aprende de los tiempos reales y que recuerda lo aprendido entre reinicios del Master. Al final del build, un hueco libre puede compilar una copia de la unidad más lenta (vale el primer resultado). Los objetos son idénticos a los de una compilación local. Si algo falla (un Worker se desconecta, el Master no responde), ese fichero se compila aquí: el build nunca se rompe. Conviene un `-j` del orden de la suma de los hilos de todos los equipos. `fusion build --local` compila solo en este equipo.
+
+**Desde otro equipo.** Un equipo con su Worker en marcha también puede lanzar builds, si el Master lo permite:
+
+```bash
+fusion nodes allow-build x280          # en el Master (deny-build lo retira)
+fusion build -- make -j16              # en el X280, con `fusion worker join` en marcha
+# fusion build: the Worker on this machine sends the build to its Master, which distributes it if this node may launch builds (--local to compile only here).
+```
+
+El Worker pasa cada unidad al Master por su conexión mTLS de siempre (no hay que abrir nada nuevo) y envía una vez su compilador empaquetado. Su parte la compila ese mismo equipo y el resto va a los demás Workers que aceptan unidades; nunca recibe como Worker sus propias unidades. Sin permiso, el build se compila entero en ese equipo y el Worker dice por qué. Los paquetes de otros equipos se guardan aparte en el Master (`toolchains/received/`, como mucho 8 GB) y nunca se usan para sus propios builds. Da este permiso solo a equipos en los que confíes como en el del Master: el compilador que envían se ejecuta en el sandbox de los demás Workers. `fusion build` tiene que ejecutarse con el mismo usuario que el Worker.
+
+**Las unidades caras, primero.** `fusion build` recuerda lo que compiló cada build en ese directorio. En un build repartido, las unidades caras que hay que recompilar (al menos el doble de la mediana y un segundo) empiezan nada más arrancar, aunque `make` las pida al final; cuando `make` llega a ellas, las encuentra en la caché o espera a que terminen. Nunca se compila nada dos veces ni se usa un resultado de otro código: el resultado entra en la caché con la huella de lo que de verdad se compiló.
+
+Con `FUSION_TIMINGS=1`, `fusion build` dice además en qué se fue el tiempo de las unidades (preprocesar, buscar en la caché, esperar al Master, compilar aquí o en un Worker y, por diferencia, la red y la cola). `bench/bench.sh` mide un build de Git o AWS-LC sin Fusion, con la caché vacía y llena y repartido; los resultados medidos están en [docs/resultados-compilacion.md](docs/resultados-compilacion.md) (en un equipo, con Git: la caché llena hace el build 3,2 veces más rápido y la vacía cuesta un 16 % más). *(Probado de extremo a extremo con Master y Workers en el mismo equipo; la validación entre dos equipos está pendiente.)*
+
+### Compilar mientras editas (Fase 4d)
+
+```bash
+fusion build -- make -j16     # una vez, para que Fusion sepa de qué ficheros sale cada unidad
+fusion watch                  # en otra terminal, en el mismo directorio
+# Watching 12 directories for the 412 units of the last build. Ctrl+C to stop.
+# 3 unit(s) ready in the cache: builtin/log.c, revision.c, log-tree.c.
+```
+
+`fusion watch` vigila los directorios del proyecto. Cuando dejas de guardar durante un segundo, compila en segundo plano las unidades que usan los ficheros cambiados, las más caras primero, con la prioridad más baja (`nice 19`) y, si hay un Master, también en sus Workers. El siguiente `make` las encuentra en la caché. Mientras corre un `fusion build` no empieza nada nuevo, y con batería se para (`--on-battery` para seguir). Si vuelves a editar un fichero mientras se compila, ese trabajo se descarta: el build nunca recibe un objeto de una versión anterior. Si una edición añade un `#include`, `fusion watch` vigila también esa cabecera desde que compila la unidad, aunque esté en un directorio nuevo. `--local` compila solo en este equipo. Si el sistema se queda sin vigilancias de inotify, lo dice y explica cómo subir el límite.
 
 ## 10. Contribuir
 

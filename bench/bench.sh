@@ -1,0 +1,129 @@
+#!/bin/sh
+# Benchmark of Fusion's distributed compilation (docs/compilacion-distribuida.md,
+# section 9; part 4f). POSIX sh, any Linux distribution.
+#
+#   bench/bench.sh [git|aws-lc] [work directory]
+#
+# Builds the reference project at a fixed version, RUNS times each (median):
+#   1. without Fusion:                 make clean; make -jJOBS
+#   2. Fusion, this machine, empty cache
+#   3. Fusion, this machine, full cache (after make clean)
+#   4. Fusion distributed, empty cache, if a Master (or a Worker allowed
+#      to launch builds) runs on this machine. One more run with
+#      FUSION_TIMINGS=1 shows where the time of the units went (E1).
+# Prints the machine (CPU, memory, compiler, distribution) with the results.
+# Results are published as they are, good or bad.
+#
+# Environment: RUNS (3), JOBS (logical CPUs; distributed, the sum of the
+# slots of all the nodes is better: set it), FUSION (the fusion binary).
+# Needs git, make and gcc; Git needs the zlib headers, AWS-LC needs cmake.
+set -eu
+
+project=${1:-git}
+work=${2:-${HOME}/.cache/fusion-bench}
+runs=${RUNS:-3}
+fusion=${FUSION:-fusion}
+jobs=${JOBS:-$(nproc)}
+
+say() { printf '%s\n' "$*" >&2; }
+now() { cut -d' ' -f1 /proc/uptime; }
+# Busy CPU seconds of the whole machine (every process), from /proc/stat.
+cpu_busy() { awk '/^cpu / { print ($2 + $3 + $4 + $7 + $8) / 100 }' /proc/stat; }
+median() { sort -n | awk '{ v[NR] = $1 } END { print v[int((NR + 1) / 2)] }'; }
+
+mkdir -p "$work"
+# Per case: how to build, clean and check, without Fusion (plain_*) and
+# with it (fusion_*).
+case $project in
+git)
+    src=$work/git-2.47.1
+    [ -d "$src" ] || git clone --quiet --depth 1 --branch v2.47.1 https://github.com/git/git "$src"
+    plain_build="make -j$jobs NO_CURL=1 NO_OPENSSL=1 NO_EXPAT=1 NO_TCLTK=1 NO_GETTEXT=1 >/dev/null"
+    plain_clean="make clean >/dev/null 2>&1 || true"
+    plain_check="./git --version >/dev/null"
+    fusion_build=$plain_build
+    fusion_clean=$plain_clean
+    fusion_check=$plain_check
+    ;;
+aws-lc)
+    src=$work/aws-lc-1.41.1
+    [ -d "$src" ] || git clone --quiet --depth 1 --branch v1.41.1 https://github.com/aws/aws-lc "$src"
+    # CMake keeps the compiler's path, so Fusion goes in as the launcher of
+    # a second build directory (it only distributes inside `fusion build`).
+    options="-DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DDISABLE_GO=ON -DDISABLE_PERL=ON"
+    [ -f "$src/plain/CMakeCache.txt" ] || cmake -S "$src" -B "$src/plain" $options >/dev/null
+    [ -f "$src/with-fusion/CMakeCache.txt" ] || cmake -S "$src" -B "$src/with-fusion" $options \
+        -DCMAKE_C_COMPILER_LAUNCHER="$fusion;cc" -DCMAKE_CXX_COMPILER_LAUNCHER="$fusion;cc" >/dev/null
+    plain_build="cmake --build plain -j $jobs >/dev/null"
+    plain_clean="cmake --build plain --target clean >/dev/null 2>&1 || true"
+    plain_check="test -f plain/crypto/libcrypto.a"
+    fusion_build="cmake --build with-fusion -j $jobs >/dev/null"
+    fusion_clean="cmake --build with-fusion --target clean >/dev/null 2>&1 || true"
+    fusion_check="test -f with-fusion/crypto/libcrypto.a"
+    ;;
+*)
+    say "unknown project $project (git or aws-lc)"
+    exit 2
+    ;;
+esac
+cd "$src"
+
+# One run of "$@" after a clean: prints "seconds cpu_seconds".
+timed() {
+    eval "$clean"
+    start=$(now)
+    busy=$(cpu_busy)
+    "$@"
+    end=$(now)
+    used=$(cpu_busy)
+    eval "$check"
+    awk -v a="$start" -v b="$end" -v c="$busy" -v d="$used" \
+        'BEGIN { printf "%.2f %.1f\n", b - a, d - c }'
+}
+
+# A table row with the medians of RUNS runs; "$prepare" runs before each.
+measure() {
+    label=$1
+    prepare=$2
+    shift 2
+    : >"$work/times"
+    run=1
+    while [ "$run" -le "$runs" ]; do
+        eval "$prepare"
+        timed "$@" >>"$work/times"
+        run=$((run + 1))
+    done
+    printf '| %s | %s s | %s s |\n' "$label" \
+        "$(cut -d' ' -f1 "$work/times" | median)" "$(cut -d' ' -f2 "$work/times" | median)"
+}
+
+say "Machine:"
+say "  CPU: $(awk -F': ' '/^model name/ { print $2; exit }' /proc/cpuinfo) ($(nproc) logical)"
+say "  Memory: $(awk '/^MemTotal/ { printf "%.1f GiB", $2 / 1048576 }' /proc/meminfo)"
+say "  Compiler: GCC $(gcc -dumpfullversion 2>/dev/null || echo unknown)"
+say "  System: $( (. /etc/os-release && echo "$PRETTY_NAME") 2>/dev/null || uname -sr)"
+say "  Fusion: $("$fusion" --version 2>/dev/null || echo "$fusion")"
+say "Project: $project, $runs runs per case, -j$jobs"
+
+cache=$work/cache
+printf '| Case | Time (median) | CPU of this machine (median) |\n|---|---|---|\n'
+clean=$plain_clean check=$plain_check
+measure "Without Fusion" ":" sh -c "$plain_build"
+clean=$fusion_clean check=$fusion_check
+measure "Fusion here, empty cache" "rm -rf '$cache'" \
+    env FUSION_CACHE_DIR="$cache" "$fusion" build --local -- sh -c "$fusion_build"
+measure "Fusion here, full cache" ":" \
+    env FUSION_CACHE_DIR="$cache" "$fusion" build --local -- sh -c "$fusion_build"
+
+# Distributed only if this machine's Master (or Worker) answers.
+if "$fusion" build -- true 2>&1 | grep -q "distributes\|sends the build"; then
+    measure "Fusion distributed, empty cache" "rm -rf '$cache'" \
+        env FUSION_CACHE_DIR="$cache" "$fusion" build -- sh -c "$fusion_build"
+    say "Where the time went in one more distributed run (E1):"
+    rm -rf "$cache"
+    eval "$clean"
+    FUSION_CACHE_DIR="$cache" FUSION_TIMINGS=1 "$fusion" build -- sh -c "$fusion_build" 2>&1 >/dev/null |
+        sed -n '/compilations:/,$p' >&2
+else
+    say "No Master or Worker answers on this machine: no distributed case."
+fi

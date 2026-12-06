@@ -105,7 +105,7 @@ impl CompileContext {
         if let Some(manifest) = toolchain::installed(&target)? {
             return Ok((manifest, target));
         }
-        println!("Downloading compiler package {}…", &id[..12]);
+        say!("Downloading compiler package {}…", &id[..12]);
         let compressed = (self.fetch)(id.to_owned())
             .await
             .context("downloading the compiler package from the Master")?;
@@ -115,7 +115,7 @@ impl CompileContext {
             tokio::task::spawn_blocking(move || toolchain::install(&compressed, &id_owned, &store))
                 .await
                 .context("installing the compiler package")??;
-        println!(
+        say!(
             "Installed compiler package {} (GCC {}).",
             &id[..12],
             installed.0.version

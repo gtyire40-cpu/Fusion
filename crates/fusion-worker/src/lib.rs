@@ -1,3 +1,22 @@
+/// Prints a line on the Worker's output. Whoever reads it may be gone (a
+/// `tee` that died, a closed terminal): then the line is lost, but the
+/// Worker and its jobs go on (`println!` would panic).
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+
+/// [`say!`] for the error output.
+macro_rules! say_err {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
+pub mod build_relay;
 pub mod compile;
 pub mod executor;
 pub mod job_types;
@@ -8,7 +27,10 @@ use std::{
     net::{IpAddr, SocketAddr},
     ops::RangeInclusive,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -24,12 +46,13 @@ use fusion_network::{
 };
 use fusion_proto::v1::{
     CodePairingFinish, CodePairingStart, CompileSupport, ConnectionType as ProtoConnectionType,
-    CpuCapabilities as ProtoCpuCapabilities, HeartbeatRequest, MasterJobCommand,
+    CpuCapabilities as ProtoCpuCapabilities, HeartbeatRequest, JobResume, MasterJobCommand,
     MemoryCapabilities as ProtoMemoryCapabilities, NetworkInterface as ProtoNetworkInterface,
     NodeCapabilities as ProtoNodeCapabilities, NodeRegister, PairingRequest, PairingState,
-    PairingStatusRequest, ResourceUpdate, ToolchainRequest,
+    PairingStatusRequest, ResourceUpdate, ToolchainRequest, WorkerJobEvent,
     code_pairing_service_client::CodePairingServiceClient, job_service_client::JobServiceClient,
     node_service_client::NodeServiceClient, pairing_service_client::PairingServiceClient,
+    worker_job_event::Event as JobEvent,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -63,18 +86,18 @@ pub fn maybe_run_job_exec_shim() {
         return;
     }
     let (Some(procs_file), Some(program)) = (args.next(), args.next()) else {
-        eprintln!("fusion: invalid job launcher invocation");
+        say_err!("fusion: invalid job launcher invocation");
         std::process::exit(126);
     };
     if let Err(error) = fs::write(&procs_file, "0") {
-        eprintln!(
+        say_err!(
             "fusion: could not place the job in its cgroup ({}): {error}",
             Path::new(&procs_file).display()
         );
         std::process::exit(126);
     }
     let error = std::process::Command::new(&program).args(args).exec();
-    eprintln!(
+    say_err!(
         "fusion: could not start {}: {error}",
         Path::new(&program).display()
     );
@@ -92,6 +115,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 /// Announced addresses tried per Master and attempt.
 const MAX_ANNOUNCED_ADDRESSES: usize = 8;
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Heartbeats missed in a row that end the connection. One slow answer is
+/// not a lost Master (the HTTP/2 keepalive detects a dead connection).
+const MAX_MISSED_HEARTBEATS: u32 = 3;
+/// How long running jobs are kept after losing the Master (protocol 4): if
+/// it comes back in time, they are handed back to it; otherwise they stop.
+const JOB_GRACE: Duration = Duration::from_secs(120);
 
 // Parsed once at startup; the size of the variants does not matter.
 #[allow(clippy::large_enum_variant)]
@@ -358,7 +387,7 @@ pub async fn run(command: WorkerCommand) -> Result<()> {
 
 /// `fusion worker discover`: what this machine sees on the network.
 async fn discover(listen: Duration, data_dir: &Path) -> Result<()> {
-    println!(
+    say!(
         "Listening for Fusion Masters ({}) for {} s...",
         mdns::SERVICE_TYPE,
         listen.as_secs()
@@ -366,8 +395,8 @@ async fn discover(listen: Duration, data_dir: &Path) -> Result<()> {
     let masters = browse_masters(listen, None).await?;
     let saved_ca = load_worker_identity(data_dir)?.map(|identity| identity.ca_fingerprint);
     if masters.is_empty() {
-        println!("No Master found.");
-        println!(
+        say!("No Master found.");
+        say!(
             "Check that `fusion master start` is running without --no-mdns, that both \
              machines share a network link, and that UDP port 5353 is allowed by the firewall."
         );
@@ -377,13 +406,13 @@ async fn discover(listen: Duration, data_dir: &Path) -> Result<()> {
         let ours = saved_ca
             .as_deref()
             .is_some_and(|fingerprint| master.matches_ca(fingerprint));
-        println!(
+        say!(
             "{}{}",
             master.instance,
             if ours { "  (this Worker's Master)" } else { "" }
         );
-        println!("  CA fingerprint starts with: {}", master.ca_prefix);
-        println!(
+        say!("  CA fingerprint starts with: {}", master.ca_prefix);
+        say!(
             "  node port {}, code pairing port {}",
             master.node_port,
             master
@@ -391,10 +420,10 @@ async fn discover(listen: Duration, data_dir: &Path) -> Result<()> {
                 .map_or_else(|| "not announced".to_owned(), |port| port.to_string())
         );
         if master.addresses.is_empty() {
-            println!("  no usable address announced");
+            say!("  no usable address announced");
         }
         for address in &master.addresses {
-            println!(
+            say!(
                 "  {address} ({})",
                 address.interface.as_deref().unwrap_or("unknown interface")
             );
@@ -538,7 +567,7 @@ async fn legacy_identity(
             .context("reading saved Worker certificate")?;
         let private_key_pem = fs::read_to_string(worker_dir.join("worker-key.pem"))
             .context("reading saved Worker private key")?;
-        println!("Reusing Worker ID: {}", identity.node_id);
+        say!("Reusing Worker ID: {}", identity.node_id);
         (
             identity.node_id,
             identity.node_name,
@@ -579,8 +608,8 @@ async fn legacy_identity(
             }
         }
 
-        println!("Pairing request sent. Worker ID: {node_id}");
-        println!("Approve it on the Master with: fusion master approve {node_id}");
+        say!("Pairing request sent. Worker ID: {node_id}");
+        say!("Approve it on the Master with: fusion master approve {node_id}");
         let certificate_pem =
             wait_for_approval(&mut pairing_client, &node_id, options.approval_timeout_secs).await?;
         store_new_identity(
@@ -617,7 +646,7 @@ async fn legacy_identity(
 async fn saved_or_code_identity(options: &JoinOptions) -> Result<Resolved> {
     if let Some(identity) = load_worker_identity(&options.data_dir)? {
         if options.master_name.is_some() {
-            eprintln!(
+            say_err!(
                 "WARNING: --master only chooses a Master when pairing; this Worker is already \
                  paired and connects to its own Master."
             );
@@ -651,7 +680,7 @@ async fn saved_or_code_identity(options: &JoinOptions) -> Result<Resolved> {
             .context("reading saved Worker certificate")?;
         let private_key_pem = fs::read_to_string(worker_dir.join("worker-key.pem"))
             .context("reading saved Worker private key")?;
-        println!("Reusing Worker ID: {}", identity.node_id);
+        say!("Reusing Worker ID: {}", identity.node_id);
         return Ok(Resolved {
             ca_pem,
             node_id: identity.node_id,
@@ -683,12 +712,13 @@ async fn code_pairing_identity(options: &JoinOptions) -> Result<Resolved> {
              (fusion worker join <IP>) or allow mDNS discovery (remove --no-mdns)"
         ),
         None => {
-            println!("Looking for Fusion Masters on the local network (mDNS)...");
+            say!("Looking for Fusion Masters on the local network (mDNS)...");
             let masters = browse_masters(mdns::BROWSE_TIME, None).await?;
             let master = select_master(masters, options.master_name.as_deref())?;
-            println!(
+            say!(
                 "Found Master {} (CA fingerprint starts with {}).",
-                master.instance, master.ca_prefix
+                master.instance,
+                master.ca_prefix
             );
             // Ports as the Master announced them; the options are fallbacks.
             let ports = AnnouncedPorts {
@@ -743,7 +773,7 @@ async fn code_pairing_identity(options: &JoinOptions) -> Result<Resolved> {
     key.verify_ca(&challenge.ca_pem, &challenge.ca_mac)?;
     let ca_pem = challenge.ca_pem;
     let ca_fingerprint = fusion_network::ca_fingerprint(&ca_pem)?;
-    println!("Code accepted. Master CA SHA-256 fingerprint: {ca_fingerprint}");
+    say!("Code accepted. Master CA SHA-256 fingerprint: {ca_fingerprint}");
 
     let (csr_pem, private_key_pem) = create_worker_csr(&node_id, &node_name)?;
     let result = client
@@ -759,14 +789,14 @@ async fn code_pairing_identity(options: &JoinOptions) -> Result<Resolved> {
         .into_inner();
     let approved = result.state == PairingState::Approved as i32;
     key.verify_result(approved, &result.certificate_pem, &result.result_mac)?;
-    println!("Paired with a code. Worker ID: {node_id}");
+    say!("Paired with a code. Worker ID: {node_id}");
     let certificate_pem = if approved {
         if result.certificate_pem.is_empty() {
             bail!("the Master accepted the code but returned no certificate");
         }
         result.certificate_pem
     } else if result.state == PairingState::Pending as i32 {
-        println!("Approve it on the Master with: fusion master approve {node_id}");
+        say!("Approve it on the Master with: fusion master approve {node_id}");
         let channel = tls_channel(pairing_address.socket_addr(ports.approval), &ca_pem, None)
             .await
             .context("connecting to the Master pairing service")?;
@@ -804,8 +834,12 @@ struct AnnouncedPorts {
 async fn prompt_for_code() -> Result<String> {
     tokio::task::spawn_blocking(|| -> Result<String> {
         use std::io::Write as _;
-        print!("Pairing code shown by `fusion master pair` on the Master: ");
-        std::io::stdout().flush()?;
+        let mut out = std::io::stdout();
+        let _ = write!(
+            out,
+            "Pairing code shown by `fusion master pair` on the Master: "
+        );
+        let _ = out.flush();
         let mut line = String::new();
         std::io::stdin()
             .read_line(&mut line)
@@ -885,6 +919,29 @@ fn store_new_identity(
     )
 }
 
+/// Held while a Worker runs with this data directory.
+const INSTANCE_LOCK: &str = "worker.lock";
+
+/// Takes the data directory for this Worker, or says another one has it.
+fn hold_instance_lock(data_dir: &Path) -> Result<nix::fcntl::Flock<fs::File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::create_dir_all(data_dir).with_context(|| format!("creating {}", data_dir.display()))?;
+    let path = data_dir.join(INSTANCE_LOCK);
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock).map_err(|_| {
+        anyhow::anyhow!(
+            "another Fusion Worker is running with {}: stop it first (or use another --data-dir)",
+            data_dir.display()
+        )
+    })
+}
+
 async fn join(options: JoinOptions) -> Result<()> {
     if options
         .node_name
@@ -902,6 +959,9 @@ async fn join(options: JoinOptions) -> Result<()> {
                 .context("--recover-node-id must be a UUID")
         })
         .transpose()?;
+    // One Worker per data directory: a second one would share the identity
+    // and, starting, delete the directories of the first one's jobs.
+    let _instance = hold_instance_lock(&options.data_dir)?;
     // A Worker that was already paired keeps trying until its Master is
     // reachable (for example after both machines restart); a new one stops
     // at the first error so a mistyped address is reported at once.
@@ -925,7 +985,7 @@ async fn join(options: JoinOptions) -> Result<()> {
     };
     let registry =
         Arc::new(JobRegistry::load(&options.data_dir).context("loading the allowed job types")?);
-    println!(
+    say!(
         "Allowed job types: {}",
         registry.names().collect::<Vec<_>>().join(", ")
     );
@@ -946,14 +1006,34 @@ async fn join(options: JoinOptions) -> Result<()> {
     let (compile_support, bwrap) = compile::support(options.compile_units);
     if options.compile_units {
         match &bwrap {
-            Some(path) => println!("Compilation units: enabled (sandbox: {}).", path.display()),
-            None => eprintln!(
+            Some(path) => say!("Compilation units: enabled (sandbox: {}).", path.display()),
+            None => say_err!(
                 "WARNING: compilation units are disabled: {}",
                 compile_support.unavailable_reason
             ),
         }
     }
+    let policy = Arc::new(options.policy);
+    let (event_tx, event_rx) = mpsc::channel(256);
+    let executor = Executor::new(
+        Arc::clone(&registry),
+        event_tx,
+        options.data_dir.join("jobs"),
+        Arc::clone(&policy),
+    );
+    let leftovers = executor.clear_leftovers();
+    if leftovers > 0 {
+        say!("Deleted {leftovers} job director(ies) left by an earlier run.");
+    }
+    // Builds launched on this machine, relayed to the Master while connected.
+    let relay = build_relay::Relay::new(options.data_dir.clone());
+    let _relay_server =
+        build_relay::start(relay.clone()).map(|(task, guard)| (AbortOnDrop(task), guard));
     let mut session = Session {
+        relay,
+        executor: Arc::new(tokio::sync::Mutex::new(executor)),
+        events: Arc::new(tokio::sync::Mutex::new(event_rx)),
+        generation: Arc::new(AtomicU64::new(0)),
         first_addresses,
         mdns: options.mdns,
         node_port: options.node_port,
@@ -963,8 +1043,6 @@ async fn join(options: JoinOptions) -> Result<()> {
         node_id,
         node_name,
         data_dir: options.data_dir,
-        registry,
-        policy: Arc::new(options.policy),
         probe: HardwareProbe::new(),
         pending_identity_save,
         protocol: options.protocol,
@@ -974,22 +1052,28 @@ async fn join(options: JoinOptions) -> Result<()> {
 
     let mut connected_once = false;
     loop {
+        // Jobs kept through a disconnection must stop in order (SIGTERM,
+        // then SIGKILL) when the Worker leaves: Ctrl+C while reconnecting,
+        // or a Master that now refuses it for good.
         let error = match session.run(&mut connected_once).await {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                session.stop_jobs("Worker is shutting down").await;
+                return Ok(());
+            }
             Err(error) => error,
         };
         if (!connected_once && !previously_paired) || is_permanent_error(&error) {
+            session
+                .stop_jobs("the Master no longer accepts this Worker")
+                .await;
             return Err(error);
         }
         if connected_once {
-            eprintln!("Lost connection to the Master: {error:#}");
-            eprintln!(
-                "Running jobs were stopped. Reconnecting in {} s.",
-                RECONNECT_DELAY.as_secs()
-            );
+            say_err!("Lost connection to the Master: {error:#}");
+            say_err!("Reconnecting in {} s.", RECONNECT_DELAY.as_secs());
         } else {
-            eprintln!("The Master is not reachable yet: {error:#}");
-            eprintln!(
+            say_err!("The Master is not reachable yet: {error:#}");
+            say_err!(
                 "Trying again in {} s (Ctrl+C to stop).",
                 RECONNECT_DELAY.as_secs()
             );
@@ -997,7 +1081,8 @@ async fn join(options: JoinOptions) -> Result<()> {
         tokio::select! {
             result = tokio::signal::ctrl_c() => {
                 result.context("waiting for shutdown signal")?;
-                println!("Stopping Worker.");
+                say!("Stopping Worker.");
+                session.stop_jobs("Worker is shutting down").await;
                 return Ok(());
             }
             () = tokio::time::sleep(RECONNECT_DELAY) => {}
@@ -1005,7 +1090,25 @@ async fn join(options: JoinOptions) -> Result<()> {
     }
 }
 
+/// Aborts a task when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct Session {
+    /// Relays builds launched on this machine to the Master.
+    relay: build_relay::Relay,
+    /// Runs the jobs; outlives each connection, so jobs can survive a
+    /// short disconnection.
+    executor: Arc<tokio::sync::Mutex<Executor>>,
+    /// Events of the jobs, forwarded to whichever job channel is open.
+    events: Arc<tokio::sync::Mutex<mpsc::Receiver<WorkerJobEvent>>>,
+    /// Counts job channels; a grace period ends only if no new one opened.
+    generation: Arc<AtomicU64>,
     /// Addresses tried first on every attempt: the one given on the command
     /// line and the one used to pair. Remembered ones follow, then mDNS.
     first_addresses: Vec<(MasterAddress, u16)>,
@@ -1018,8 +1121,6 @@ struct Session {
     node_id: String,
     node_name: String,
     data_dir: PathBuf,
-    registry: Arc<JobRegistry>,
-    policy: Arc<ExecutionPolicy>,
     probe: HardwareProbe,
     pending_identity_save: Option<WorkerIdentity>,
     protocol: WorkerProtocol,
@@ -1039,7 +1140,7 @@ impl Session {
             connected = self.connect() => connected?,
             result = tokio::signal::ctrl_c() => {
                 result.context("waiting for shutdown signal")?;
-                println!("Stopping Worker.");
+                say!("Stopping Worker.");
                 return Ok(());
             }
         };
@@ -1071,7 +1172,7 @@ impl Session {
                 master.ip,
                 master_addr.port(),
             ) {
-                eprintln!("Could not remember the Master address: {error:#}");
+                say_err!("Could not remember the Master address: {error:#}");
             }
         }
         *connected_once = true;
@@ -1088,26 +1189,17 @@ impl Session {
             .context("sending initial hardware capabilities")?;
         // Printed once the Master has stored the capabilities, so the line
         // means "ready". Keep its text: scripts and tests wait for it.
-        println!("Worker registered and connected. Sending heartbeat every 5 seconds.");
-        println!("Master address: {master}");
+        say!("Worker registered and connected. Sending heartbeat every 5 seconds.");
+        say!("Master address: {master}");
         if status.software_version.is_empty() {
-            println!("Protocol version: {negotiated} (Master from before version negotiation)");
+            say!("Protocol version: {negotiated} (Master from before version negotiation)");
         } else {
-            println!(
+            say!(
                 "Protocol version: {negotiated} (Master: Fusion {})",
                 status.software_version
             );
         }
 
-        let (event_tx, event_rx) = mpsc::channel(256);
-        let mut commands = JobServiceClient::new(node_channel.clone())
-            .max_decoding_message_size(protocol::MAX_MESSAGE_BYTES)
-            .max_encoding_message_size(protocol::MAX_MESSAGE_BYTES)
-            .job_channel(ReceiverStream::new(event_rx))
-            .await
-            .context("opening the job channel")?
-            .into_inner();
-        println!("Job channel open. Waiting for jobs.");
         // Units only come from a Master that negotiated them.
         let compile = self
             .bwrap
@@ -1120,26 +1212,166 @@ impl Session {
                     toolchain_fetcher(node_channel.clone()),
                 ))
             });
-        let mut executor = Executor::new(
-            Arc::clone(&self.registry),
-            event_tx,
-            self.data_dir.join("jobs"),
-            Arc::clone(&self.policy),
-        )
-        .with_compile(compile);
-
+        let resumable = negotiated >= protocol::RESUMABLE_JOBS;
+        self.relay.connected(node_channel.clone());
         let result = self
-            .serve(&mut node_client, &mut commands, &mut executor, master_addr)
+            .job_session(
+                &mut node_client,
+                node_channel,
+                compile,
+                resumable,
+                master_addr,
+            )
             .await;
-        let reason = match &result {
-            Ok(()) => "Worker is shutting down",
-            Err(_) => "Worker lost the connection to the Master",
+        self.relay.disconnected();
+        let mut executor = self.executor.lock().await;
+        match &result {
+            Err(error) if resumable && !is_permanent_error(error) => {
+                executor
+                    .stop_units("the connection to the Master was lost")
+                    .await;
+                let kept = executor.running_jobs();
+                drop(executor);
+                if kept > 0 {
+                    say!(
+                        "Keeping {kept} running job(s) for up to {} s while reconnecting.",
+                        JOB_GRACE.as_secs()
+                    );
+                }
+                self.watch_grace();
+            }
+            _ => {
+                let reason = match &result {
+                    Ok(()) => "Worker is shutting down",
+                    Err(_) => "Worker lost the connection to the Master",
+                };
+                if executor.running_jobs() > 0 {
+                    say!("Stopping {} running job(s).", executor.running_jobs());
+                }
+                executor.shutdown(reason).await;
+            }
+        }
+        result
+    }
+
+    /// Opens the job channel (handing back the jobs kept from an earlier
+    /// one, with protocol 4) and serves it until the connection ends.
+    async fn job_session(
+        &mut self,
+        node_client: &mut NodeServiceClient<Channel>,
+        node_channel: Channel,
+        compile: Option<Arc<compile::CompileContext>>,
+        resumable: bool,
+        master_addr: SocketAddr,
+    ) -> Result<()> {
+        // From here a grace period still running belongs to the past.
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        let resume = {
+            let mut executor = self.executor.lock().await;
+            executor.set_compile(compile);
+            if resumable {
+                Some((executor.resumable(), executor.finished_events()))
+            } else {
+                // An older Master interrupted them itself.
+                let left = executor.running_jobs();
+                if left > 0 {
+                    say!(
+                        "Stopping {left} job(s) from the previous connection: this Master \
+                         cannot take them back."
+                    );
+                }
+                executor
+                    .shutdown("the Master cannot take back jobs of an earlier connection")
+                    .await;
+                executor.forget_finished();
+                None
+            }
         };
+        if resume.is_none() {
+            let mut events = self.events.lock().await;
+            while events.try_recv().is_ok() {}
+        }
+        let kept = resume.as_ref().map_or(0, |(ids, _)| ids.len());
+        // The job channel carries the events of the persistent queue; with
+        // protocol 4 it opens with JobResume and the final events kept.
+        let (session_tx, session_rx) = mpsc::channel(256);
+        let events = Arc::clone(&self.events);
+        let _forwarder = AbortOnDrop(tokio::spawn(async move {
+            if let Some((job_ids, finals)) = resume {
+                let resume = WorkerJobEvent {
+                    event: Some(JobEvent::Resume(JobResume { job_ids })),
+                };
+                if session_tx.send(resume).await.is_err() {
+                    return;
+                }
+                for event in finals {
+                    if session_tx.send(event).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            loop {
+                let event = events.lock().await.recv().await;
+                let Some(event) = event else { return };
+                if session_tx.send(event).await.is_err() {
+                    return;
+                }
+            }
+        }));
+        let mut commands = JobServiceClient::new(node_channel)
+            .max_decoding_message_size(protocol::MAX_MESSAGE_BYTES)
+            .max_encoding_message_size(protocol::MAX_MESSAGE_BYTES)
+            .job_channel(ReceiverStream::new(session_rx))
+            .await
+            .context("opening the job channel")?
+            .into_inner();
+        say!("Job channel open. Waiting for jobs.");
+        if kept > 0 {
+            say!("Told the Master about {kept} recent job(s) to take back.");
+        }
+        let executor = Arc::clone(&self.executor);
+        self.serve(node_client, &mut commands, &executor, master_addr)
+            .await
+    }
+
+    /// After losing the Master: the kept jobs stop if no new job channel
+    /// opens within [`JOB_GRACE`].
+    fn watch_grace(&self) {
+        let generation = Arc::clone(&self.generation);
+        let seen = generation.load(Ordering::SeqCst);
+        let executor = Arc::clone(&self.executor);
+        let events = Arc::clone(&self.events);
+        tokio::spawn(async move {
+            tokio::time::sleep(JOB_GRACE).await;
+            let mut executor = executor.lock().await;
+            if generation.load(Ordering::SeqCst) != seen {
+                return;
+            }
+            let running = executor.running_jobs();
+            if running > 0 {
+                say!(
+                    "The Master did not come back in {} s: stopping {running} running job(s).",
+                    JOB_GRACE.as_secs()
+                );
+            }
+            executor
+                .abandon("the Worker lost the Master for too long")
+                .await;
+            drop(executor);
+            // Their final events are not sent: the Master interrupts them.
+            if let Ok(mut events) = events.try_lock() {
+                while events.try_recv().is_ok() {}
+            }
+        });
+    }
+
+    /// Stops every job (the Worker stops).
+    async fn stop_jobs(&self, reason: &str) {
+        let mut executor = self.executor.lock().await;
         if executor.running_jobs() > 0 {
-            println!("Stopping {} running job(s).", executor.running_jobs());
+            say!("Stopping {} running job(s).", executor.running_jobs());
         }
         executor.shutdown(reason).await;
-        result
     }
 
     /// Tries the known addresses in order, then (with mDNS) the addresses
@@ -1200,9 +1432,10 @@ impl Session {
         &mut self,
         node_client: &mut NodeServiceClient<Channel>,
         commands: &mut tonic::Streaming<MasterJobCommand>,
-        executor: &mut Executor,
+        executor: &tokio::sync::Mutex<Executor>,
         master_addr: SocketAddr,
     ) -> Result<()> {
+        let mut missed_heartbeats = 0;
         let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         heartbeat.tick().await;
@@ -1214,39 +1447,64 @@ impl Session {
             tokio::select! {
                 result = tokio::signal::ctrl_c() => {
                     result.context("waiting for shutdown signal")?;
-                    println!("Stopping Worker.");
+                    say!("Stopping Worker.");
                     return Ok(());
                 }
                 command = commands.message() => {
                     match command.context("receiving commands from the Master")? {
-                        Some(command) => executor.handle(command).await,
+                        Some(command) => executor.lock().await.handle(command).await,
                         None => bail!("the Master closed the job channel"),
                     }
                 }
                 _ = heartbeat.tick() => {
                     let started = Instant::now();
-                    tokio::time::timeout(
+                    let answer = tokio::time::timeout(
                         HEARTBEAT_TIMEOUT,
                         node_client.heartbeat(HeartbeatRequest {
                             node_id: self.node_id.clone(),
                         }),
                     )
                     .await
-                    .context("heartbeat to the Master timed out")?
-                    .context("sending heartbeat to the Master")?;
-                    master_latency_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+                    .context("heartbeat to the Master timed out")
+                    .and_then(|answer| answer.context("sending heartbeat to the Master"));
+                    match answer {
+                        Ok(_) => {
+                            missed_heartbeats = 0;
+                            master_latency_ms =
+                                Some(started.elapsed().as_secs_f64() * 1000.0);
+                        }
+                        // Being refused (revoked) is final at once.
+                        Err(error) if is_permanent_error(&error) => return Err(error),
+                        Err(error) => {
+                            missed_heartbeats += 1;
+                            if missed_heartbeats >= MAX_MISSED_HEARTBEATS {
+                                return Err(error.context(format!(
+                                    "{MAX_MISSED_HEARTBEATS} heartbeats in a row failed"
+                                )));
+                            }
+                            say_err!("Heartbeat failed ({missed_heartbeats}): {error:#}");
+                        }
+                    }
                 }
                 _ = telemetry.tick() => {
-                    let snapshot = self
-                        .probe
-                        .collect(Some(master_addr), master_latency_ms)
-                        .context("collecting updated hardware capabilities")?;
-                    node_client
-                        .update_resources(ResourceUpdate {
-                            capabilities: Some(snapshot_to_proto(&self.node_id, snapshot)),
-                        })
-                        .await
-                        .context("updating hardware capabilities on the Master")?;
+                    // Not essential: a failure is reported and the
+                    // connection goes on.
+                    let sent = match self.probe.collect(Some(master_addr), master_latency_ms) {
+                        Ok(snapshot) => node_client
+                            .update_resources(ResourceUpdate {
+                                capabilities: Some(snapshot_to_proto(&self.node_id, snapshot)),
+                            })
+                            .await
+                            .map(|_| ())
+                            .map_err(anyhow::Error::from),
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = sent {
+                        if is_permanent_error(&error) {
+                            return Err(error);
+                        }
+                        say_err!("Could not update the hardware capabilities: {error:#}");
+                    }
                 }
             }
         }
@@ -1359,7 +1617,7 @@ fn recover_legacy_worker_identity(
         last_master_addresses: Vec::new(),
         last_master_node_port: None,
     };
-    println!("Recovered legacy Worker ID: {node_id}");
+    say!("Recovered legacy Worker ID: {node_id}");
     Ok(Some(identity))
 }
 
@@ -1605,8 +1863,9 @@ fn default_node_name() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        DiscoveredMaster, MasterAddress, WorkerIdentity, load_worker_identity, master_candidates,
-        remember_master_address, save_worker_identity, select_master, select_recovery_candidate,
+        DiscoveredMaster, MasterAddress, WorkerIdentity, hold_instance_lock, load_worker_identity,
+        master_candidates, remember_master_address, save_worker_identity, select_master,
+        select_recovery_candidate,
     };
 
     fn candidates(first: Option<&str>, dir: &std::path::Path) -> Vec<IpAddr> {
@@ -1884,5 +2143,15 @@ mod tests {
         let known = master_candidates(&[], dir.path(), false, 50052).expect("candidates");
         assert_eq!(known.len(), 1);
         assert_eq!(known[0].1, 6000);
+    }
+
+    #[test]
+    fn one_worker_per_data_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let held = hold_instance_lock(dir.path()).expect("first Worker");
+        let second = hold_instance_lock(dir.path()).expect_err("second Worker");
+        assert!(second.to_string().contains("stop it first"), "{second}");
+        drop(held);
+        hold_instance_lock(dir.path()).expect("after the first stopped");
     }
 }

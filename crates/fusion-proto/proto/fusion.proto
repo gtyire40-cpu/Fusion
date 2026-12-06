@@ -36,6 +36,28 @@ service BuildService {
   rpc Place(stream PlaceMessage) returns (stream PlaceReply);
 }
 
+// Phase 4c: builds launched from another paired node. Its Worker relays
+// them over its own mTLS connection; the Master accepts them only from
+// nodes allowed with `fusion master allow-build`. The client compiles what
+// is placed "here" itself, so it sends its own compiler package first.
+service RemoteBuildService {
+  rpc HasToolchain(ToolchainRequest) returns (ToolchainPresence);
+  // The first message names the package; the data follows in chunks.
+  rpc UploadToolchain(stream ToolchainUpload) returns (ToolchainPresence);
+  // As BuildService.Place; the PlaceRequest carries toolchain_id,
+  // local_seconds and local_slots.
+  rpc Place(stream PlaceMessage) returns (stream PlaceReply);
+}
+
+message ToolchainPresence {
+  bool stored = 1;
+}
+
+message ToolchainUpload {
+  string toolchain_id = 1;
+  bytes data = 2;
+}
+
 // Long-lived bidirectional channel opened by an authenticated Worker. The
 // Worker always dials out, so the Master never needs to reach the Worker.
 service JobService {
@@ -172,6 +194,12 @@ message PlaceRequest {
   uint64 timeout_secs = 5;
   // For messages: the source file as the build named it.
   string unit_name = 6;
+  // Builds from another node (RemoteBuildService) only: its compiler
+  // package (already on the Master), the seconds it takes for the
+  // calibration unit and how many units it compiles at once.
+  string toolchain_id = 7;
+  double local_seconds = 8;
+  uint32 local_slots = 9;
 }
 
 message LocalDone {
@@ -317,7 +345,17 @@ message WorkerJobEvent {
     JobProgress progress = 3;
     JobComplete complete = 4;
     JobFailed failed = 5;
+    // Protocol 4: first message of a job channel after a reconnection.
+    JobResume resume = 6;
   }
+}
+
+// The jobs this Worker still runs, or finished while it was disconnected
+// (their final events follow), from an earlier job channel. The Master
+// takes them over in this channel; any other job of an earlier channel is
+// interrupted.
+message JobResume {
+  repeated string job_ids = 1;
 }
 
 message JobAccept {
@@ -333,6 +371,12 @@ message JobStart {
   JobLimits effective_limits = 3;
   // False when the Worker runs without cgroups v2 (--allow-unlimited).
   bool limits_enforced = 4;
+  // D2: what processed the job. Fusion version of the Worker, version of
+  // the job type as its job-types.json declares it (empty if it does not)
+  // and SHA-256 of the program that ran.
+  string worker_version = 5;
+  string job_type_version = 6;
+  string program_sha256 = 7;
 }
 
 enum OutputStream {

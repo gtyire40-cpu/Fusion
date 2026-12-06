@@ -416,10 +416,7 @@ pub fn read_archive<'a>(
 /// temporary directory and a rename, so a half-written package is never
 /// used. Returns the manifest. Does nothing if it is already there.
 pub fn install(compressed: &[u8], id: &str, dir: &Path) -> Result<(Manifest, PathBuf)> {
-    ensure!(
-        id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
-        "invalid package id"
-    );
+    ensure!(is_package_id(id), "invalid package id");
     let target = dir.join(id);
     if let Some(manifest) = installed(&target)? {
         return Ok((manifest, target));
@@ -485,6 +482,37 @@ pub fn store(package: &Package, dir: &Path) -> Result<PathBuf> {
         serde_json::to_vec_pretty(&package.manifest)?,
     )?;
     Ok(path)
+}
+
+/// Stores a package received from another node, after checking it: it
+/// must unpack within the limits and match `id` (its SHA-256). Returns its
+/// manifest. `dir` should be apart from the store of this machine's own
+/// packages, so that a package from elsewhere is never taken for a local
+/// compiler (`find_by_identity`).
+pub fn store_received(compressed: &[u8], id: &str, dir: &Path) -> Result<Manifest> {
+    ensure!(is_package_id(id), "invalid package id");
+    let mut archive = Vec::new();
+    zstd::stream::read::Decoder::new(compressed)?
+        .take(MAX_TOTAL_BYTES + (1 << 20))
+        .read_to_end(&mut archive)
+        .context("decompressing the compiler package")?;
+    let (manifest, _) = read_archive(&archive, id)?;
+    fs::create_dir_all(dir)?;
+    let path = dir.join(format!("{id}.ftc"));
+    if !path.exists() {
+        crate::cache::write_atomically(&path, compressed, Some(0o644))?;
+    }
+    crate::cache::write_atomically(
+        &dir.join(format!("{id}.json")),
+        &serde_json::to_vec_pretty(&manifest)?,
+        Some(0o644),
+    )?;
+    Ok(manifest)
+}
+
+/// Whether `id` looks like a package id (a SHA-256 in hex).
+pub fn is_package_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Stored packages: (id, manifest).
@@ -645,6 +673,26 @@ mod tests {
         let other = "0".repeat(64);
         assert!(install(&compressed, &other, dir.path()).is_err());
         assert!(!dir.path().join(&other).exists());
+    }
+
+    #[test]
+    fn received_packages_are_checked_and_kept_apart() {
+        let (raw, id) = archive("/usr/bin/gcc", &[("/usr/bin/gcc", b"driver")]);
+        let compressed = zstd::encode_all(&raw[..], 3).expect("zstd");
+        let own = tempfile::tempdir().expect("tempdir");
+        let received = own.path().join("received");
+        // Not its id, a bad id, or not a package at all: refused, nothing kept.
+        assert!(store_received(&compressed, &"0".repeat(64), &received).is_err());
+        assert!(store_received(&compressed, "../x", &received).is_err());
+        let junk = zstd::encode_all(&b"not a package"[..], 3).expect("zstd");
+        let junk_id = hex(&Sha256::digest(b"not a package"));
+        assert!(store_received(&junk, &junk_id, &received).is_err());
+        assert!(list_stored(&received).expect("list").is_empty());
+        let manifest = store_received(&compressed, &id, &received).expect("store");
+        assert_eq!(manifest.identity, "abc");
+        assert_eq!(list_stored(&received).expect("list").len(), 1);
+        // Never found among this machine's own compilers.
+        assert_eq!(find_by_identity(own.path(), "abc").expect("find"), None);
     }
 
     #[test]

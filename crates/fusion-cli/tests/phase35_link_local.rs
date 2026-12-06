@@ -24,7 +24,9 @@ use common::{BINARY, ChildGuard, fusion, read_until, read_until_collect, wait_fo
 const UNUSABLE_FLAGS: u32 = 0x40 | 0x08;
 
 /// A usable `fe80::` address of this machine and its interface name, read
-/// from `/proc/net/if_inet6`.
+/// from `/proc/net/if_inet6`. Ports of a bridge (a container's `veth` in
+/// `docker0`, for example) are skipped: the bridge answers for them, so
+/// their own `fe80::` address cannot be reached.
 fn local_link_local_address() -> Option<(String, String)> {
     let table = std::fs::read_to_string("/proc/net/if_inet6").ok()?;
     table.lines().find_map(|line| {
@@ -34,6 +36,13 @@ fn local_link_local_address() -> Option<(String, String)> {
         };
         let flags = u32::from_str_radix(flags, 16).ok()?;
         if !hex.starts_with("fe80") || interface == "lo" || flags & UNUSABLE_FLAGS != 0 {
+            return None;
+        }
+        if std::path::Path::new("/sys/class/net")
+            .join(interface)
+            .join("master")
+            .exists()
+        {
             return None;
         }
         let groups: Vec<&str> = (0..8).map(|i| &hex[i * 4..i * 4 + 4]).collect();

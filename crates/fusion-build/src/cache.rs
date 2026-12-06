@@ -18,6 +18,8 @@ const MAGIC: &[u8] = b"FUSIONCC1\n";
 /// Default maximum size: 5 GiB.
 pub const DEFAULT_MAX_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 const ENTRIES: &str = "v1";
+/// Lock files of the units being compiled.
+const COMPILING: &str = "compiling";
 
 pub struct Cache {
     root: PathBuf,
@@ -143,10 +145,55 @@ impl Cache {
         Ok(out)
     }
 
+    /// Held while a unit with this key compiles. Another compilation of
+    /// the same unit (one compiled ahead and the build that asks for it)
+    /// waits for it and then finds the result in the cache. Released when
+    /// dropped, and by the kernel if the process dies.
+    pub fn compiling(&self, key: &str) -> Result<nix::fcntl::Flock<fs::File>> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = self.root.join(COMPILING);
+        Self::create_private_dir(&dir)?;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(dir.join(key))?;
+        nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusive)
+            .map_err(|(_, errno)| anyhow::anyhow!("locking a unit being compiled: {errno}"))
+    }
+
+    /// Deletes the lock files of units not compiled for an hour (and not
+    /// being compiled now).
+    fn forget_old_locks(&self) {
+        let Ok(entries) = fs::read_dir(self.root.join(COMPILING)) else {
+            return;
+        };
+        let hour_ago = SystemTime::now() - std::time::Duration::from_secs(3600);
+        for entry in entries.flatten() {
+            let old = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .is_ok_and(|modified| modified < hour_ago);
+            if !old {
+                continue;
+            }
+            let Ok(file) = fs::File::open(entry.path()) else {
+                continue;
+            };
+            if let Ok(_held) =
+                nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock)
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
     /// Removes the least recently used entries until the cache is at most
     /// 90 % of `max_bytes`, if it is over `max_bytes`. Returns the number
     /// of entries removed.
     pub fn trim(&self, max_bytes: u64) -> Result<u64> {
+        self.forget_old_locks();
         let mut entries = self.list()?;
         let mut total: u64 = entries.iter().map(|(_, _, bytes)| bytes).sum();
         if total <= max_bytes {

@@ -20,6 +20,10 @@
 //! - 3: compilation units (Phase 4b): `CompileSupport` in the registration,
 //!   `CompileUnit` jobs with their object file in the result, and
 //!   `GetToolchain`. Units are only sent to nodes that negotiated 3.
+//! - 4: jobs survive a short disconnection. The Worker keeps running them
+//!   and, when it reconnects, opens the job channel with `JobResume` (the
+//!   jobs it still has or finished meanwhile); the Master waits for it
+//!   instead of interrupting them at once.
 
 use std::{fmt, ops::RangeInclusive};
 
@@ -28,9 +32,11 @@ pub const LEGACY_PROTOCOL: u32 = 2;
 /// Lowest version this build speaks.
 pub const MIN_PROTOCOL: u32 = 2;
 /// Highest version this build speaks.
-pub const MAX_PROTOCOL: u32 = 3;
+pub const MAX_PROTOCOL: u32 = 4;
 /// First version with compilation units.
 pub const COMPILE_UNITS: u32 = 3;
+/// First version where jobs survive a short disconnection.
+pub const RESUMABLE_JOBS: u32 = 4;
 /// Largest gRPC message: compilation units and objects can be large.
 pub const MAX_MESSAGE_BYTES: usize = 256 << 20;
 /// Fusion version of this build, shown when versions do not match.

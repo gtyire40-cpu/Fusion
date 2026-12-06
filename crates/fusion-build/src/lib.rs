@@ -3,14 +3,18 @@
 //! Part 4a: `fusion cc` with a local cache keyed by content, and
 //! `fusion build`. Design and algorithms: `docs/compilacion-distribuida.md`.
 
+pub mod ahead;
 pub mod build;
 pub mod cache;
 pub mod calibration;
 pub mod cc;
 pub mod compiler;
+pub mod history;
 pub mod invocation;
 pub mod remote;
+pub mod socket;
 pub mod toolchain;
+pub mod watch;
 
 use std::{ffi::OsString, path::Path};
 
@@ -21,6 +25,9 @@ pub const MASQUERADE_ENV: &str = "FUSION_MASQUERADE_DIR";
 pub const LOG_ENV: &str = "FUSION_BUILD_LOG";
 /// The Master's build socket, when `fusion build` distributes the build.
 pub const MASTER_ENV: &str = "FUSION_MASTER_SOCKET";
+/// For a unit compiled ahead: whether the build's compiler messages will go
+/// to a terminal (`1` or `0`), which changes the cache key.
+pub const AHEAD_COLOR_ENV: &str = "FUSION_AHEAD_COLOR";
 
 /// If this process was started through one of the compiler names of the
 /// masquerade directory (`cc`, `gcc`…), the compiler call to run.

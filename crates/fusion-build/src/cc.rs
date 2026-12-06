@@ -19,9 +19,9 @@ use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    LOG_ENV,
+    AHEAD_COLOR_ENV, LOG_ENV,
     cache::{self, Cache, Entry},
-    compiler,
+    compiler, history,
     invocation::{self, Compilation, Language, Passthrough},
     remote, toolchain,
 };
@@ -56,6 +56,9 @@ pub enum Placement {
         exit_code: i32,
         object: Vec<u8>,
         diagnostics: Vec<u8>,
+        /// How long the compiler ran there (the rest of the wait is the
+        /// transfer and the queue).
+        run_millis: u64,
     },
     /// Here: compile it and report how it went to `turn`.
     Here {
@@ -185,9 +188,10 @@ fn exec(compiler: &Path, args: &[OsString]) -> i32 {
 /// the compiler itself; once the compiler has run, its exit code is
 /// returned whatever happens to the cache.
 fn compile(name: &OsStr, compiler: &Path, unit: &Compilation) -> Result<i32> {
+    let mut timing = Timing::start();
     let cache = Cache::open(Cache::default_root()?);
     let identity = compiler::identity(&cache, compiler)?;
-    let color = std::io::stderr().is_terminal() && !unit.sets_color();
+    let color = stderr_is_terminal() && !unit.sets_color();
     let source = &unit.args[unit.source_index];
 
     let preprocessed = Command::new(compiler)
@@ -200,17 +204,14 @@ fn compile(name: &OsStr, compiler: &Path, unit: &Compilation) -> Result<i32> {
         bail!("the preprocessor failed for {source}");
     }
     let key = key(name, &identity, unit, color, &preprocessed.stdout)?;
-
-    if let Some(entry) = cache.get(&key).unwrap_or_else(|error| {
-        debug(|| format!("ignoring unreadable cache entry: {error:#}"));
-        None
-    }) {
-        cache::write_atomically(&unit.output, &entry.object, None)
-            .with_context(|| format!("writing {}", unit.output.display()))?;
-        let _ = std::io::stderr().write_all(&entry.stderr);
-        debug(|| format!("{source}: from the cache"));
-        log(&format!("hit\t{source}"));
-        return Ok(0);
+    let preprocessed = preprocessed.stdout;
+    timing.preprocessed();
+    let (hit, _compiling) = lookup(&cache, &key);
+    timing.looked_up();
+    if let Some(entry) = hit {
+        record(name, unit, &preprocessed, None);
+        timing.log("hit");
+        return serve(unit, &entry, source);
     }
 
     // Miss: the original command, exactly as the build wrote it, so the
@@ -246,6 +247,9 @@ fn compile(name: &OsStr, compiler: &Path, unit: &Compilation) -> Result<i32> {
             Err(error) => debug(|| format!("could not read {}: {error}", unit.output.display())),
         }
         log(&format!("miss\t{millis}\t{source}"));
+        record(name, unit, &preprocessed, Some(started));
+        timing.compile = millis as u64;
+        timing.log("local");
     } else {
         log(&format!("error\t{source}"));
     }
@@ -263,13 +267,14 @@ fn compile_distributed(
     unit: &Compilation,
     placer: &dyn Placer,
 ) -> Result<i32> {
+    let mut timing = Timing::start();
     let cache = Cache::open(Cache::default_root()?);
     let identity = compiler::identity(&cache, compiler)?;
     if !is_gcc(&cache, compiler, &identity) {
         // Only GCC compiles on other nodes (and has -fdirectives-only).
         return compile(name, compiler, unit);
     }
-    let color = std::io::stderr().is_terminal() && !unit.sets_color();
+    let color = stderr_is_terminal() && !unit.sets_color();
     let source = unit.args[unit.source_index].clone();
 
     let preprocessed = Command::new(compiler)
@@ -282,15 +287,14 @@ fn compile_distributed(
     }
     let code = preprocessed.stdout;
     let key = key_with(KEY_VERSION_DISTRIBUTED, name, &identity, unit, color, &code)?;
-    if let Some(entry) = cache.get(&key).unwrap_or_else(|error| {
-        debug(|| format!("ignoring unreadable cache entry: {error:#}"));
-        None
-    }) {
-        cache::write_atomically(&unit.output, &entry.object, None)
-            .with_context(|| format!("writing {}", unit.output.display()))?;
-        let _ = std::io::stderr().write_all(&entry.stderr);
-        log(&format!("hit\t{source}"));
-        return Ok(0);
+    let started = Instant::now();
+    timing.preprocessed();
+    let (hit, _compiling) = lookup(&cache, &key);
+    timing.looked_up();
+    if let Some(entry) = hit {
+        record(name, unit, &code, None);
+        timing.log("hit");
+        return serve(unit, &entry, &source);
     }
 
     let args = remote::remote_args(unit);
@@ -309,13 +313,17 @@ fn compile_distributed(
         source: &code,
         name: &source,
     };
-    let (turn, reason) = match placer.place(request) {
+    let placed = placer.place(request);
+    timing.placed();
+    let (turn, reason) = match placed {
         Ok(Placement::Compiled {
             node,
             exit_code,
             object,
             diagnostics,
+            run_millis,
         }) => {
+            timing.remote_run = run_millis;
             let _ = std::io::stderr().write_all(&diagnostics);
             if exit_code != 0 {
                 // As GCC does: no old object left behind to look current.
@@ -332,7 +340,14 @@ fn compile_distributed(
             if let Err(error) = cache.put(&key, &entry) {
                 debug(|| format!("could not store the result: {error:#}"));
             }
-            log(&format!("remote\t{node}\t{source}"));
+            // An empty node: the Master compiled a copy on this machine.
+            if node.is_empty() {
+                log(&format!("miss\t0\t{source}"));
+            } else {
+                log(&format!("remote\t{node}\t{source}"));
+            }
+            record(name, unit, &code, Some(started));
+            timing.log(if node.is_empty() { "here" } else { "remote" });
             return Ok(0);
         }
         Ok(Placement::Here { reason, turn }) => (Some(turn), reason),
@@ -390,7 +405,141 @@ fn compile_distributed(
         debug(|| format!("could not store the result: {error:#}"));
     }
     log(&format!("miss\t{millis}\t{source}"));
+    record(name, unit, &code, Some(started));
+    timing.compile = millis;
+    timing.log("here");
     Ok(0)
+}
+
+/// Where the time of one unit went (E1), for `FUSION_TIMINGS=1 fusion
+/// build`: one log line per unit compiled or found in the cache.
+struct Timing {
+    started: Instant,
+    mark: Instant,
+    preprocess: u64,
+    lookup: u64,
+    place: u64,
+    compile: u64,
+    remote_run: u64,
+}
+
+impl Timing {
+    fn start() -> Self {
+        let now = Instant::now();
+        Self {
+            started: now,
+            mark: now,
+            preprocess: 0,
+            lookup: 0,
+            place: 0,
+            compile: 0,
+            remote_run: 0,
+        }
+    }
+
+    fn lap(&mut self) -> u64 {
+        let now = Instant::now();
+        let millis = now.duration_since(self.mark).as_millis() as u64;
+        self.mark = now;
+        millis
+    }
+
+    /// Preprocessing and the fingerprint.
+    fn preprocessed(&mut self) {
+        self.preprocess = self.lap();
+    }
+
+    /// The cache lookup, including the wait for a unit compiled ahead.
+    fn looked_up(&mut self) {
+        self.lookup = self.lap();
+    }
+
+    /// The Master's answer: the remote compilation included.
+    fn placed(&mut self) {
+        self.place = self.lap();
+    }
+
+    fn log(&self, outcome: &str) {
+        log(&format!(
+            "timing\t{outcome}\t{}\t{}\t{}\t{}\t{}\t{}",
+            self.started.elapsed().as_millis(),
+            self.preprocess,
+            self.lookup,
+            self.place,
+            self.compile,
+            self.remote_run
+        ));
+    }
+}
+
+/// Looks `key` up in the cache. On a miss, also returns the lock held
+/// while this unit compiles: if another compilation of it was running (one
+/// compiled ahead), this waits for it and looks again.
+fn lookup(cache: &Cache, key: &str) -> (Option<Entry>, Option<nix::fcntl::Flock<fs::File>>) {
+    let get = || {
+        cache.get(key).unwrap_or_else(|error| {
+            debug(|| format!("ignoring unreadable cache entry: {error:#}"));
+            None
+        })
+    };
+    if let Some(entry) = get() {
+        return (Some(entry), None);
+    }
+    let lock = cache
+        .compiling(key)
+        .map_err(|error| debug(|| format!("compiling without a lock: {error:#}")))
+        .ok();
+    match get() {
+        Some(entry) => (Some(entry), None),
+        None => (None, lock),
+    }
+}
+
+/// Gives the build a result from the cache.
+fn serve(unit: &Compilation, entry: &Entry, source: &str) -> Result<i32> {
+    cache::write_atomically(&unit.output, &entry.object, None)
+        .with_context(|| format!("writing {}", unit.output.display()))?;
+    let _ = std::io::stderr().write_all(&entry.stderr);
+    debug(|| format!("{source}: from the cache"));
+    log(&format!("hit\t{source}"));
+    Ok(0)
+}
+
+/// Tells `fusion build` what this unit was, for its history: its
+/// command, the files it was made from (from the line markers of `code`)
+/// and how long the build waited for it (`None`: from the cache).
+fn record(name: &OsStr, unit: &Compilation, code: &[u8], started: Option<Instant>) {
+    if std::env::var_os(LOG_ENV).is_none() {
+        return;
+    }
+    let Ok(cwd) = std::env::current_dir() else {
+        return;
+    };
+    let deps = history::deps_from_preprocessed(code, &cwd);
+    if deps.is_empty() || deps.len() > history::MAX_DEPS {
+        return;
+    }
+    let entry = history::Unit {
+        output: cwd.join(&unit.output),
+        cwd,
+        compiler: name.to_string_lossy().into_owned(),
+        args: unit.args.clone(),
+        deps,
+        seconds: started.map_or(0.0, |started| started.elapsed().as_secs_f64()),
+    };
+    if let Ok(json) = serde_json::to_string(&entry) {
+        log(&format!("unit\t{json}"));
+    }
+}
+
+/// Whether the compiler's messages go to a terminal (then GCC colours
+/// them, which changes the cache key). A unit compiled ahead is told what
+/// the build will have.
+fn stderr_is_terminal() -> bool {
+    match std::env::var(AHEAD_COLOR_ENV) {
+        Ok(value) => value == "1",
+        Err(_) => std::io::stderr().is_terminal(),
+    }
 }
 
 /// Whether the compiler with `identity` is GCC, remembered in the cache

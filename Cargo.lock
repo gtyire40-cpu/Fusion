@@ -491,6 +491,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "fusion-resources",
+ "libc",
+ "nix",
  "serde",
  "serde_json",
  "sha2",
@@ -538,6 +540,7 @@ dependencies = [
  "fusion-resources",
  "fusion-scheduler",
  "hyper-util",
+ "nix",
  "rcgen",
  "rusqlite",
  "serde",

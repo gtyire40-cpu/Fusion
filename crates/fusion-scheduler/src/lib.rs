@@ -325,6 +325,19 @@ fn take(free: &mut [f64], duration: f64) -> f64 {
     at
 }
 
+/// What a scheduler learned, kept across restarts of whoever runs it:
+/// the cost of each unit key, the cost per byte of units never seen and
+/// the speed factor of each node.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Learned {
+    pub costs: Vec<(String, f64)>,
+    pub cost_per_byte: f64,
+    pub speeds: Vec<(String, f64)>,
+}
+
+/// Most unit costs kept by [`Scheduler::remember`].
+pub const MAX_REMEMBERED_COSTS: usize = 200_000;
+
 /// The scheduler's whole state.
 #[derive(Clone, Debug)]
 pub struct Scheduler {
@@ -396,6 +409,40 @@ impl Scheduler {
     /// The node's current speed factor.
     pub fn speed(&self, id: &str) -> Option<f64> {
         self.nodes.get(id).and_then(|node| node.speed)
+    }
+
+    /// What it learned so far (see [`Learned`]).
+    pub fn learned(&self) -> Learned {
+        let mut costs: Vec<(String, f64)> = self
+            .costs
+            .iter()
+            .map(|(key, cost)| (key.clone(), *cost))
+            .collect();
+        costs.sort_by(|a, b| a.0.cmp(&b.0));
+        Learned {
+            costs,
+            cost_per_byte: self.cost_per_byte,
+            speeds: self
+                .nodes
+                .iter()
+                .filter_map(|(id, node)| Some((id.clone(), node.speed?)))
+                .collect(),
+        }
+    }
+
+    /// Takes back the unit costs and cost per byte learned before (values
+    /// that are not positive and finite are skipped). Node speeds are the
+    /// caller's to apply with [`Self::set_speed`] when it adds each node.
+    pub fn remember(&mut self, learned: &Learned) {
+        let usable = |value: f64| value.is_finite() && value > 0.0;
+        for (key, cost) in learned.costs.iter().take(MAX_REMEMBERED_COSTS) {
+            if usable(*cost) {
+                self.costs.insert(key.clone(), *cost);
+            }
+        }
+        if usable(learned.cost_per_byte) {
+            self.cost_per_byte = learned.cost_per_byte;
+        }
     }
 
     /// Removes a node (disconnected). Returns its units: the caller places
@@ -1646,5 +1693,47 @@ mod tests {
         assert!(s.jobs.is_empty(), "every unit finished");
         assert!(end > 0.0);
         end
+    }
+
+    #[test]
+    fn what_was_learned_survives_a_restart() {
+        let mut first = Scheduler::new(1000);
+        first.add_node("here", 1, true);
+        first.set_speed("here", 1.0);
+        let unit = Unit {
+            key: "big.c".to_owned(),
+            source_bytes: 1000,
+            transfer_bytes: 0,
+        };
+        let placed = first.assign(&unit, 0.0, &[]).expect("placed");
+        // It took 5 s: five times the guess from its size.
+        first.finished(
+            placed.ticket,
+            5.0,
+            Observation {
+                run_secs: 5.0,
+                total_secs: 5.0,
+            },
+        );
+        let learned = first.learned();
+        assert_eq!(learned.costs, vec![("big.c".to_owned(), 5.0)]);
+        assert_eq!(learned.speeds.len(), 1);
+
+        let mut second = Scheduler::new(1000);
+        second.remember(&learned);
+        second.add_node("here", 1, true);
+        second.set_speed("here", learned.speeds[0].1);
+        let again = second.assign(&unit, 0.0, &[]).expect("placed again");
+        assert!((again.cost - 5.0).abs() < 1e-9, "{}", again.cost);
+        assert_eq!(second.learned().cost_per_byte, learned.cost_per_byte);
+        // Nonsense from a damaged file is skipped.
+        let mut third = Scheduler::new(1000);
+        third.remember(&Learned {
+            costs: vec![("x".to_owned(), f64::NAN), ("y".to_owned(), -1.0)],
+            cost_per_byte: 0.0,
+            speeds: Vec::new(),
+        });
+        assert!(third.learned().costs.is_empty());
+        assert_eq!(third.learned().cost_per_byte, 1.0 / 1000.0);
     }
 }

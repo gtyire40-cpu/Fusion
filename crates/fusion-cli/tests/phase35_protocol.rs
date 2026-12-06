@@ -83,7 +83,7 @@ fn current_workers_negotiate_the_protocol_version() {
     );
     assert!(
         startup.contains(&format!(
-            "Protocol version: 3 (Master: Fusion {})",
+            "Protocol version: 4 (Master: Fusion {})",
             env!("CARGO_PKG_VERSION")
         )),
         "{startup}"
@@ -140,10 +140,10 @@ fn incompatible_workers_are_told_what_to_update() {
 
     // A newer Worker than the Master.
     let (status, stdout, stderr) =
-        run_worker_until_exit(worker_dir.path(), ports, &fingerprint, "4-5");
+        run_worker_until_exit(worker_dir.path(), ports, &fingerprint, "5-6");
     assert!(!status.success());
     assert!(stderr.contains("incompatible Fusion versions"), "{stderr}");
-    assert!(stderr.contains("speaks protocols 4-5"), "{stderr}");
+    assert!(stderr.contains("speaks protocols 5-6"), "{stderr}");
     assert!(stderr.contains("update the Master"), "{stderr}");
     assert!(!stdout.contains("Job channel open."), "{stdout}");
     assert!(!stderr.contains("Reconnecting"), "{stderr}");
@@ -166,12 +166,12 @@ fn incompatible_workers_are_told_what_to_update() {
     );
     let (status, stdout) = run_worker_until_ready(worker_dir.path(), ports, &fingerprint);
     assert!(status.is_none(), "the compatible Worker stopped");
-    assert!(stdout.contains("Protocol version: 3"), "{stdout}");
+    assert!(stdout.contains("Protocol version: 4"), "{stdout}");
 
     // Authorization comes before the version: a revoked Worker is told it
     // is revoked, even with versions the Master does not speak.
     fusion(data_dir.path(), &["master", "revoke", &node_id]);
-    let (status, _, stderr) = run_worker_until_exit(worker_dir.path(), ports, &fingerprint, "4-5");
+    let (status, _, stderr) = run_worker_until_exit(worker_dir.path(), ports, &fingerprint, "5-6");
     assert!(!status.success());
     assert!(stderr.contains("revoked"), "{stderr}");
     assert!(!stderr.contains("incompatible"), "{stderr}");

@@ -16,20 +16,42 @@ use anyhow::{Context, Result};
 use fusion_network::protocol;
 use fusion_proto::v1::{
     CompileSupport, JobCancel, JobFailureKind, JobSubmit, MasterJobCommand, PlaceMessage,
-    PlaceReply, UnitRequest, UnitResult,
+    PlaceReply, ToolchainPresence, ToolchainRequest, ToolchainUpload, UnitRequest, UnitResult,
     build_service_server::{BuildService, BuildServiceServer},
     master_job_command::Command,
     place_message,
+    remote_build_service_server::{RemoteBuildService, RemoteBuildServiceServer},
     worker_job_event::Event,
 };
 use tokio::sync::oneshot;
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::{jobs::ConnectedWorkers, open_database, placement::Planner};
+use crate::{
+    jobs::ConnectedWorkers,
+    open_database,
+    placement::{Client, Planner},
+};
 
 /// Where the Master keeps compiler packages.
 pub fn toolchain_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("toolchains")
+}
+
+/// Compiler packages sent by other nodes for their builds: apart from
+/// this machine's own, so they are never taken for a local compiler.
+pub fn received_toolchain_dir(data_dir: &Path) -> PathBuf {
+    toolchain_dir(data_dir).join("received")
+}
+
+/// Where the package `id` is stored, this machine's or a received one.
+pub fn stored_package(data_dir: &Path, id: &str) -> Option<PathBuf> {
+    if !fusion_build::toolchain::is_package_id(id) {
+        return None;
+    }
+    [toolchain_dir(data_dir), received_toolchain_dir(data_dir)]
+        .into_iter()
+        .map(|dir| dir.join(format!("{id}.ftc")))
+        .find(|path| path.is_file())
 }
 
 /// The socket for compilation requests from this machine.
@@ -91,6 +113,7 @@ impl UnitHub {
             Event::Progress(e) => &e.job_id,
             Event::Complete(e) => &e.job_id,
             Event::Failed(e) => &e.job_id,
+            Event::Resume(_) => return false,
         };
         let mut pending = self.pending.lock().expect("pending lock");
         let Some(unit) = pending.get(job_id) else {
@@ -250,8 +273,7 @@ impl BuildApi {
                 features.compile.unavailable_reason
             ));
         }
-        let package = toolchain_dir(&self.data_dir).join(format!("{}.ftc", unit.toolchain_id));
-        if unit.toolchain_id.len() != 64 || !package.is_file() {
+        if stored_package(&self.data_dir, &unit.toolchain_id).is_none() {
             return Err("unknown compiler package (run fusion toolchain pack first)".to_owned());
         }
         let (session, sender) = self
@@ -380,7 +402,226 @@ impl BuildService for BuildServer {
             ));
         };
         let (out, replies) = tokio::sync::mpsc::channel(2);
-        tokio::spawn(Arc::clone(&self.planner).handle(request, inbound, out));
+        tokio::spawn(Arc::clone(&self.planner).handle(Client::Here, request, inbound, out));
+        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
+            replies,
+        )))
+    }
+}
+
+// ------------------------------------------------- builds from other nodes
+
+/// Largest compiler package a node may send (compressed). GCC with its
+/// libraries is around 50-100 MB.
+const MAX_UPLOAD_BYTES: usize = 1 << 30;
+/// Room for packages from other nodes, all together.
+const MAX_RECEIVED_BYTES: u64 = 8 << 30;
+
+/// Bytes taken by the received packages.
+fn received_bytes(data_dir: &Path) -> u64 {
+    std::fs::read_dir(received_toolchain_dir(data_dir))
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|entry| entry.metadata().ok())
+                .map(|metadata| metadata.len())
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+/// Creates the table of nodes allowed to launch builds.
+pub(crate) fn ensure_schema(connection: &rusqlite::Connection) -> rusqlite::Result<()> {
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS build_permissions (
+             node_id TEXT PRIMARY KEY NOT NULL,
+             granted_ms INTEGER NOT NULL
+         );",
+    )
+}
+
+/// Whether `node_id` may launch builds through the Master.
+pub(crate) fn may_build(
+    connection: &rusqlite::Connection,
+    node_id: &str,
+) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM build_permissions WHERE node_id = ?1)",
+        [node_id],
+        |row| row.get(0),
+    )
+}
+
+/// `fusion nodes allow-build <node>` and `deny-build`: lets a paired node
+/// launch builds that the Master distributes, or stops it.
+pub fn set_build_permission(data_dir: &Path, node: &str, allowed: bool) -> Result<()> {
+    let connection = open_database(data_dir)?;
+    let (node_id, node_name) = crate::jobs::resolve_node(&connection, node)?;
+    if allowed {
+        if crate::is_revoked(&connection, &node_id)? {
+            anyhow::bail!("{node_name} ({node_id}) has been revoked");
+        }
+        connection.execute(
+            "INSERT OR IGNORE INTO build_permissions (node_id, granted_ms) VALUES (?1, ?2)",
+            rusqlite::params![node_id, crate::now_unix_ms()?],
+        )?;
+        println!(
+            "{node_name} ({node_id}) may launch builds: `fusion build` there uses this Master."
+        );
+        println!(
+            "Its share runs on that machine; the rest goes to the Workers that accept \
+             compilation units. Undo with `fusion nodes deny-build {node_name}`."
+        );
+    } else {
+        let removed = connection.execute(
+            "DELETE FROM build_permissions WHERE node_id = ?1",
+            [&node_id],
+        )?;
+        if removed == 0 {
+            println!("{node_name} ({node_id}) was not allowed to launch builds.");
+        } else {
+            println!(
+                "{node_name} ({node_id}) may no longer launch builds (its units in flight finish)."
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Builds launched from other nodes, relayed by their Worker over mTLS.
+pub struct RemoteBuildServer {
+    data_dir: PathBuf,
+    planner: Arc<Planner>,
+}
+
+/// The service for the node port.
+pub fn remote_service(
+    data_dir: PathBuf,
+    planner: Arc<Planner>,
+) -> RemoteBuildServiceServer<RemoteBuildServer> {
+    RemoteBuildServiceServer::new(RemoteBuildServer { data_dir, planner })
+        .max_decoding_message_size(protocol::MAX_MESSAGE_BYTES)
+        .max_encoding_message_size(protocol::MAX_MESSAGE_BYTES)
+}
+
+impl RemoteBuildServer {
+    /// The calling node, if it may launch builds: (id, name).
+    fn allowed<T>(&self, request: &Request<T>) -> Result<(String, String), Status> {
+        let node_id = crate::peer_node_id(request)?;
+        let connection = open_database(&self.data_dir)
+            .map_err(|error| Status::internal(format!("opening node database: {error}")))?;
+        crate::reject_revoked(&connection, &node_id)?;
+        let name = connection
+            .query_row(
+                "SELECT node_name FROM nodes WHERE node_id = ?1",
+                [&node_id],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(|_| Status::permission_denied("this node is not registered"))?;
+        let allowed = may_build(&connection, &node_id)
+            .map_err(|error| Status::internal(format!("checking build permission: {error}")))?;
+        if !allowed {
+            return Err(Status::permission_denied(format!(
+                "{name} may not launch builds on this Master: run `fusion nodes allow-build \
+                 {name}` on the Master to allow it"
+            )));
+        }
+        Ok((node_id, name))
+    }
+}
+
+#[tonic::async_trait]
+impl RemoteBuildService for RemoteBuildServer {
+    async fn has_toolchain(
+        &self,
+        request: Request<ToolchainRequest>,
+    ) -> Result<Response<ToolchainPresence>, Status> {
+        self.allowed(&request)?;
+        let id = request.into_inner().toolchain_id;
+        Ok(Response::new(ToolchainPresence {
+            stored: stored_package(&self.data_dir, &id).is_some(),
+        }))
+    }
+
+    async fn upload_toolchain(
+        &self,
+        request: Request<Streaming<ToolchainUpload>>,
+    ) -> Result<Response<ToolchainPresence>, Status> {
+        let (_, name) = self.allowed(&request)?;
+        let mut chunks = request.into_inner();
+        let mut id = String::new();
+        let mut data = Vec::new();
+        while let Some(chunk) = chunks.message().await? {
+            if id.is_empty() {
+                id = chunk.toolchain_id;
+                if !fusion_build::toolchain::is_package_id(&id) {
+                    return Err(Status::invalid_argument("invalid compiler package id"));
+                }
+            }
+            if data.len() + chunk.data.len() > MAX_UPLOAD_BYTES {
+                return Err(Status::resource_exhausted("compiler package too large"));
+            }
+            data.extend_from_slice(&chunk.data);
+        }
+        if id.is_empty() {
+            return Err(Status::invalid_argument("no compiler package"));
+        }
+        if stored_package(&self.data_dir, &id).is_none() {
+            if received_bytes(&self.data_dir) + data.len() as u64 > MAX_RECEIVED_BYTES {
+                return Err(Status::resource_exhausted(format!(
+                    "no room for more compiler packages from other nodes (8 GB in {}); \
+                     delete the ones no longer used there",
+                    received_toolchain_dir(&self.data_dir).display()
+                )));
+            }
+            let dir = received_toolchain_dir(&self.data_dir);
+            let stored_id = id.clone();
+            let manifest = tokio::task::spawn_blocking(move || {
+                fusion_build::toolchain::store_received(&data, &stored_id, &dir)
+            })
+            .await
+            .map_err(|error| Status::internal(error.to_string()))?
+            .map_err(|error| Status::invalid_argument(format!("{error:#}")))?;
+            println!(
+                "Received compiler package {} from {name} ({} {} for {}).",
+                id.get(..12).unwrap_or(&id),
+                manifest.kind,
+                manifest.version,
+                manifest.arch
+            );
+        }
+        Ok(Response::new(ToolchainPresence { stored: true }))
+    }
+
+    type PlaceStream = tokio_stream::wrappers::ReceiverStream<Result<PlaceReply, Status>>;
+
+    async fn place(
+        &self,
+        request: Request<Streaming<PlaceMessage>>,
+    ) -> Result<Response<Self::PlaceStream>, Status> {
+        let (id, name) = self.allowed(&request)?;
+        let mut inbound = request.into_inner();
+        let first = inbound
+            .message()
+            .await?
+            .ok_or_else(|| Status::invalid_argument("no unit"))?;
+        let Some(place_message::Kind::Request(request)) = first.kind else {
+            return Err(Status::invalid_argument(
+                "the first message must be the unit",
+            ));
+        };
+        if stored_package(&self.data_dir, &request.toolchain_id).is_none() {
+            return Err(Status::failed_precondition(
+                "the Master does not have this compiler package",
+            ));
+        }
+        let (out, replies) = tokio::sync::mpsc::channel(2);
+        tokio::spawn(Arc::clone(&self.planner).handle(
+            Client::Node { id, name },
+            request,
+            inbound,
+            out,
+        ));
         Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
             replies,
         )))
@@ -389,12 +630,11 @@ impl BuildService for BuildServer {
 
 /// Serves compilation requests on the Unix socket until the Master stops.
 /// If the socket cannot be created the Master keeps running without it.
-pub async fn serve(api: BuildApi) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+pub async fn serve(api: BuildApi, planner: Arc<Planner>) -> Result<()> {
     let path = socket_path(&api.data_dir);
-    // A socket left by a Master that did not stop cleanly.
-    let _ = std::fs::remove_file(&path);
-    let listener = match tokio::net::UnixListener::bind(&path) {
+    // Private from the start; replaces a socket left by a Master that did
+    // not stop cleanly.
+    let listener = match fusion_build::socket::bind_private(&path) {
         Ok(listener) => listener,
         Err(error) => {
             eprintln!(
@@ -404,16 +644,11 @@ pub async fn serve(api: BuildApi) -> Result<()> {
             return std::future::pending().await;
         }
     };
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("restricting {}", path.display()))?;
     tonic::transport::Server::builder()
         .add_service(
-            BuildServiceServer::new(BuildServer {
-                planner: Planner::new(api.clone()),
-                api,
-            })
-            .max_decoding_message_size(protocol::MAX_MESSAGE_BYTES)
-            .max_encoding_message_size(protocol::MAX_MESSAGE_BYTES),
+            BuildServiceServer::new(BuildServer { planner, api })
+                .max_decoding_message_size(protocol::MAX_MESSAGE_BYTES)
+                .max_encoding_message_size(protocol::MAX_MESSAGE_BYTES),
         )
         .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(listener))
         .await

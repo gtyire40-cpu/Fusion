@@ -5,7 +5,12 @@ use std::{ffi::OsString, fs, path::PathBuf, process::ExitStatus};
 
 use anyhow::{Context, Result, bail};
 
-use crate::{LOG_ENV, MASQUERADE_ENV, MASTER_ENV, cache::Cache, compiler::MASQUERADE_NAMES};
+use crate::{
+    LOG_ENV, MASQUERADE_ENV, MASTER_ENV, ahead,
+    cache::Cache,
+    compiler::MASQUERADE_NAMES,
+    history::{self, History},
+};
 
 /// What the compiler calls of one build did.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -87,6 +92,82 @@ impl Summary {
     }
 }
 
+/// Where the time of the units went (E1), from the `timing` lines of the
+/// build log: per phase, the median and the sum in milliseconds.
+#[derive(Debug, Default, PartialEq)]
+pub struct Timings {
+    units: Vec<UnitTiming>,
+}
+
+/// Outcome, then milliseconds: total, preprocess, lookup, place, compile,
+/// remote run.
+type UnitTiming = (String, [u64; 6]);
+
+impl Timings {
+    pub fn parse(log: &str) -> Self {
+        let units = log
+            .lines()
+            .filter_map(|line| line.strip_prefix("timing\t"))
+            .filter_map(|rest| {
+                let mut fields = rest.split('\t');
+                let outcome = fields.next()?.to_owned();
+                let mut values = [0_u64; 6];
+                for value in &mut values {
+                    *value = fields.next()?.parse().ok()?;
+                }
+                Some((outcome, values))
+            })
+            .collect();
+        Self { units }
+    }
+
+    pub fn report(&self) -> Option<String> {
+        if self.units.is_empty() {
+            return None;
+        }
+        let phase = |label: &str, select: &dyn Fn(&UnitTiming) -> Option<u64>| {
+            let mut values: Vec<u64> = self.units.iter().filter_map(select).collect();
+            if values.is_empty() {
+                return None;
+            }
+            values.sort_unstable();
+            let total: u64 = values.iter().sum();
+            Some(format!(
+                "  {label}: median {} ms, total {:.1} s ({} units)",
+                values[values.len() / 2],
+                total as f64 / 1000.0,
+                values.len()
+            ))
+        };
+        let remote = |unit: &UnitTiming| unit.0 == "remote";
+        let lines: Vec<String> = [
+            phase("whole unit", &|unit| Some(unit.1[0])),
+            phase("preprocessing and fingerprint", &|unit| Some(unit.1[1])),
+            phase("cache lookup", &|unit| Some(unit.1[2])),
+            phase("compiling here", &|unit| {
+                matches!(unit.0.as_str(), "here" | "local").then_some(unit.1[4])
+            }),
+            phase("waiting for the Master's answer", &|unit| {
+                (unit.0 != "hit" && unit.0 != "local").then_some(unit.1[3])
+            }),
+            phase("compiling on a Worker", &|unit| {
+                remote(unit).then_some(unit.1[5])
+            }),
+            phase(
+                "transfer and queue (answer minus compiling there)",
+                &|unit| remote(unit).then(|| unit.1[3].saturating_sub(unit.1[5])),
+            ),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        Some(format!(
+            "fusion: where the time went (E1):\n{}",
+            lines.join("\n")
+        ))
+    }
+}
+
 /// Maximum cache size: `FUSION_CACHE_SIZE` (e.g. `10G`) or 5 GiB.
 pub fn max_cache_bytes() -> Result<u64> {
     match std::env::var("FUSION_CACHE_SIZE") {
@@ -124,6 +205,48 @@ pub async fn run(command: Vec<OsString>, master: Option<PathBuf>) -> Result<i32>
     )
     .context("building PATH")?;
 
+    // What the last builds here compiled: the expensive units the build
+    // will ask for again start now (distributed builds only: the other
+    // nodes take them while this machine starts the build).
+    // Without a cache directory (no HOME) the build runs as it is.
+    let cache_root = Cache::default_root();
+    let history_path = match (&cache_root, std::env::current_dir()) {
+        (Ok(root), Ok(project)) => Some(history::path(root, &project)),
+        _ => None,
+    };
+    let _running = cache_root
+        .as_deref()
+        .ok()
+        .and_then(ahead::hold_build_marker);
+    let mut started_ahead = Vec::new();
+    if let (Some(history_path), Some(_)) = (&history_path, &master) {
+        let slots = std::thread::available_parallelism().map_or(1, usize::from);
+        let options = ahead::Options {
+            exe: exe.clone(),
+            master: master.clone(),
+            color: std::io::IsTerminal::is_terminal(&std::io::stderr()),
+            idle: false,
+        };
+        let expensive = History::load(history_path).expensive_out_of_date(slots);
+        for unit in &expensive {
+            match ahead::spawn(unit, &options) {
+                Ok(running) => started_ahead.push(running),
+                Err(error) => eprintln!("fusion build: {error:#}"),
+            }
+        }
+        if !started_ahead.is_empty() {
+            let units: Vec<_> = started_ahead
+                .iter()
+                .map(|running| running.unit.clone())
+                .collect();
+            eprintln!(
+                "fusion build: {} expensive unit(s) out of date since the last build start now: {}.",
+                units.len(),
+                ahead::describe(&units)
+            );
+        }
+    }
+
     let mut child = tokio::process::Command::new(program);
     child
         .args(&command[1..])
@@ -146,13 +269,29 @@ pub async fn run(command: Vec<OsString>, master: Option<PathBuf>) -> Result<i32>
         }
     };
 
-    let summary = Summary::parse(&fs::read_to_string(&log).unwrap_or_default());
+    // What the build did not ask for is not needed.
+    drop(started_ahead);
+    let log = fs::read_to_string(&log).unwrap_or_default();
+    let summary = Summary::parse(&log);
     if let Some(report) = summary.report() {
         eprintln!("{report}");
     }
+    if std::env::var_os("FUSION_TIMINGS").is_some_and(|value| !value.is_empty() && value != "0") {
+        if let Some(report) = Timings::parse(&log).report() {
+            eprintln!("{report}");
+        }
+    }
+    let units = ahead::units_in_log(&log);
+    if let (Some(history_path), false) = (&history_path, units.is_empty()) {
+        let mut history = History::load(history_path);
+        history.merge(units);
+        if let Err(error) = history.save(history_path) {
+            eprintln!("fusion: could not save the build history: {error:#}");
+        }
+    }
     // The build's own result is what counts: problems trimming the cache
     // are reported, never turned into a failed build.
-    match (Cache::default_root(), max_cache_bytes()) {
+    match (cache_root, max_cache_bytes()) {
         (Ok(root), Ok(max)) => {
             if let Err(error) = Cache::open(root).trim(max) {
                 eprintln!("fusion: could not trim the cache: {error:#}");
@@ -176,6 +315,37 @@ fn exit_code(status: ExitStatus) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn where_the_time_went_is_summarised() {
+        let timings = Timings::parse(
+            "timing\thit\t12\t10\t2\t0\t0\t0\n\
+             timing\tremote\t900\t40\t1\t850\t0\t700\n\
+             timing\there\t600\t30\t1\t20\t540\t0\n\
+             timing\tbroken\t1\n",
+        );
+        assert_eq!(timings.units.len(), 3);
+        let report = timings.report().expect("report");
+        assert!(
+            report.contains("whole unit: median 600 ms, total 1.5 s (3 units)"),
+            "{report}"
+        );
+        assert!(report.contains("compiling here: median 540 ms"), "{report}");
+        assert!(
+            report
+                .contains("waiting for the Master's answer: median 850 ms, total 0.9 s (2 units)"),
+            "{report}"
+        );
+        assert!(
+            report.contains("compiling on a Worker: median 700 ms"),
+            "{report}"
+        );
+        assert!(
+            report.contains("transfer and queue (answer minus compiling there): median 150 ms"),
+            "{report}"
+        );
+        assert_eq!(Timings::parse("hit\ta.c\n").report(), None);
+    }
 
     #[test]
     fn the_log_is_summarised() {

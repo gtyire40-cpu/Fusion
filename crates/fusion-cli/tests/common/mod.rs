@@ -215,6 +215,30 @@ pub fn start_worker(
     String,
     String,
 ) {
+    start_named_worker(
+        data_dir,
+        worker_dir,
+        ports,
+        fingerprint,
+        "e2e-worker",
+        extra_args,
+    )
+}
+
+/// [`start_worker`] with another name (to run several Workers).
+pub fn start_named_worker(
+    data_dir: &Path,
+    worker_dir: &Path,
+    ports: [u16; 4],
+    fingerprint: &str,
+    name: &str,
+    extra_args: &[&str],
+) -> (
+    ChildGuard,
+    BufReader<std::process::ChildStdout>,
+    String,
+    String,
+) {
     let mut worker = ChildGuard(
         Command::new(BINARY)
             .args([
@@ -231,7 +255,7 @@ pub fn start_worker(
                 "--ca-port",
                 &ports[2].to_string(),
                 "--name",
-                "e2e-worker",
+                name,
                 "--approval-timeout-secs",
                 "30",
                 "--data-dir",
@@ -254,4 +278,105 @@ pub fn start_worker(
     fusion(data_dir, &["master", "approve", &node_id]);
     startup.push_str(&read_until_collect(&mut lines, "Job channel open."));
     (worker, lines, node_id, startup)
+}
+
+/// A TCP proxy in front of the Master's node port that can cut the link
+/// the way a Wi-Fi drop does: nothing passes and nobody is told, until the
+/// cut ends; then the connections of before are closed (both sides gave up
+/// on them) and new ones pass again.
+pub struct Proxy {
+    pub port: u16,
+    cut: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Proxy {
+    pub fn start(target: u16) -> Self {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicU64, Ordering},
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").expect("proxy port");
+        let port = listener.local_addr().expect("proxy address").port();
+        let cut = Arc::new(AtomicBool::new(false));
+        let epoch = Arc::new(AtomicU64::new(0));
+        let (accept_cut, accept_epoch) = (Arc::clone(&cut), Arc::clone(&epoch));
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let Ok(client) = client else { continue };
+                if accept_cut.load(Ordering::SeqCst) {
+                    // No route: the connection attempt fails.
+                    drop(client);
+                    continue;
+                }
+                let Ok(server) = std::net::TcpStream::connect(("127.0.0.1", target)) else {
+                    continue;
+                };
+                let born = accept_epoch.load(Ordering::SeqCst);
+                for (from, to) in [
+                    (
+                        client.try_clone().expect("clone"),
+                        server.try_clone().expect("clone"),
+                    ),
+                    (server, client),
+                ] {
+                    let (cut, epoch) = (Arc::clone(&accept_cut), Arc::clone(&accept_epoch));
+                    std::thread::spawn(move || pump(from, to, &cut, &epoch, born));
+                }
+            }
+        });
+        Self { port, cut, epoch }
+    }
+
+    /// Starts a silent cut.
+    pub fn cut(&self) {
+        use std::sync::atomic::Ordering;
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.cut.store(true, Ordering::SeqCst);
+    }
+
+    /// Ends the cut.
+    pub fn restore(&self) {
+        self.cut.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn pump(
+    mut from: std::net::TcpStream,
+    mut to: std::net::TcpStream,
+    cut: &std::sync::atomic::AtomicBool,
+    epoch: &std::sync::atomic::AtomicU64,
+    born: u64,
+) {
+    use std::{
+        io::{Read, Write},
+        sync::atomic::Ordering,
+    };
+    let _ = from.set_read_timeout(Some(Duration::from_millis(50)));
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        if cut.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        if epoch.load(Ordering::SeqCst) != born {
+            break;
+        }
+        match from.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                if to.write_all(&buffer[..read]).is_err() {
+                    break;
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => break,
+        }
+    }
+    let _ = from.shutdown(std::net::Shutdown::Both);
+    let _ = to.shutdown(std::net::Shutdown::Both);
 }

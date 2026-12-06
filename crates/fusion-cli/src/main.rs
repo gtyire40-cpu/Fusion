@@ -4,7 +4,7 @@ use fusion_master::MasterCommand;
 use fusion_worker::WorkerCommand;
 
 #[derive(Debug, Parser)]
-#[command(name = "fusion", about = "Distributed computing for Linux")]
+#[command(name = "fusion", version, about = "Distributed computing for Linux")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -44,6 +44,20 @@ enum Command {
         /// The build command and its arguments.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         command: Vec<std::ffi::OsString>,
+    },
+    /// Compile ahead while editing: watches the files of the last build in
+    /// this directory and compiles the units an edit touches, in the
+    /// background, so the next build finds them in the cache.
+    Watch {
+        /// Compile only on this machine, even if a Master is running here.
+        #[arg(long)]
+        local: bool,
+        /// Data directory of the Master (or Worker) that distributes builds.
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+        /// Keep compiling on battery (it pauses by default).
+        #[arg(long)]
+        on_battery: bool,
     },
     /// Compile through Fusion: fusion cc <compiler> <arguments> (what
     /// `fusion build` uses; also a CMake compiler launcher: "fusion;cc").
@@ -200,6 +214,21 @@ enum JobCommand {
 
 #[derive(Debug, Subcommand)]
 enum NodesCommand {
+    /// Let a paired node launch builds that the Master distributes
+    /// (`fusion build` on that machine, with its Worker running).
+    AllowBuild {
+        /// Node ID or name.
+        node: String,
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
+    /// Stop a node from launching builds through the Master.
+    DenyBuild {
+        /// Node ID or name.
+        node: String,
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
     /// List paired workers and their current status.
     List {
         #[arg(long)]
@@ -246,31 +275,51 @@ fn compile(args: Vec<std::ffi::OsString>) -> i32 {
     }
 }
 
-/// The build socket of a Master running on this machine, if there is one
-/// (an explicit `--data-dir` must have it).
-fn master_socket(data_dir: Option<std::path::PathBuf>) -> Result<Option<std::path::PathBuf>> {
+/// The socket that distributes a build: the Master's if one runs on this
+/// machine, otherwise the Worker's, which relays it to its Master. An
+/// explicit `--data-dir` must have one of them.
+fn master_socket(
+    data_dir: Option<std::path::PathBuf>,
+    who: &str,
+) -> Result<Option<std::path::PathBuf>> {
     let explicit = data_dir.is_some();
-    let socket = fusion_master::build::socket_path(&fusion_master::resolve_data_dir(data_dir)?);
-    if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+    let dir = fusion_master::resolve_data_dir(data_dir)?;
+    let master = fusion_master::build::socket_path(&dir);
+    let worker = fusion_worker::build_relay::socket_path(&dir);
+    let answers =
+        |socket: &std::path::Path| std::os::unix::net::UnixStream::connect(socket).is_ok();
+    if answers(&master) {
         eprintln!(
-            "fusion build: the Master on this machine distributes the build (--local to compile only here)."
+            "{who}: the Master on this machine distributes the build (--local to compile only here)."
         );
-        Ok(Some(socket))
-    } else if socket.exists() {
-        // Left by a Master that did not stop cleanly.
-        eprintln!(
-            "fusion build: no Master answers on {}; compiling only here.",
-            socket.display()
-        );
-        Ok(None)
-    } else if explicit {
-        anyhow::bail!(
-            "no Master running with that data directory ({} does not exist)",
-            socket.display()
-        )
-    } else {
-        Ok(None)
+        return Ok(Some(master));
     }
+    if answers(&worker) {
+        eprintln!(
+            "{who}: the Worker on this machine sends the build to its Master, which \
+             distributes it if this node may launch builds (--local to compile only here)."
+        );
+        return Ok(Some(worker));
+    }
+    // Left by a Master or a Worker that did not stop cleanly.
+    for (socket, kind) in [(&master, "Master"), (&worker, "Worker")] {
+        if socket.exists() {
+            eprintln!(
+                "{who}: no {kind} answers on {}; compiling only here.",
+                socket.display()
+            );
+            return Ok(None);
+        }
+    }
+    if explicit {
+        anyhow::bail!(
+            "no Master running with that data directory ({} does not exist), and no Worker \
+             either ({})",
+            master.display(),
+            worker.display()
+        )
+    }
+    Ok(None)
 }
 
 #[tokio::main]
@@ -278,6 +327,20 @@ async fn run() -> Result<()> {
     match Cli::parse().command {
         Command::Master { command } => fusion_master::run(command).await,
         Command::Worker { command } => fusion_worker::run(command).await,
+        Command::Nodes {
+            command: NodesCommand::AllowBuild { node, data_dir },
+        } => fusion_master::build::set_build_permission(
+            &fusion_master::resolve_data_dir(data_dir)?,
+            &node,
+            true,
+        ),
+        Command::Nodes {
+            command: NodesCommand::DenyBuild { node, data_dir },
+        } => fusion_master::build::set_build_permission(
+            &fusion_master::resolve_data_dir(data_dir)?,
+            &node,
+            false,
+        ),
         Command::Nodes {
             command: NodesCommand::List { data_dir },
         } => fusion_master::list_nodes(&fusion_master::resolve_data_dir(data_dir)?),
@@ -298,10 +361,22 @@ async fn run() -> Result<()> {
             let master = if local {
                 None
             } else {
-                master_socket(data_dir)?
+                master_socket(data_dir, "fusion build")?
             };
             let code = fusion_build::build::run(command, master).await?;
             std::process::exit(code)
+        }
+        Command::Watch {
+            local,
+            data_dir,
+            on_battery,
+        } => {
+            let master = if local {
+                None
+            } else {
+                master_socket(data_dir, "fusion watch")?
+            };
+            fusion_build::watch::run(fusion_build::watch::Options { master, on_battery }).await
         }
         // Handled in main(); kept here for the help text.
         Command::Cc { args } => std::process::exit(compile(args)),

@@ -10,6 +10,8 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 fusion-resources = { path = "../fusion-resources" }
+libc = "0.2"
+nix = { workspace = true, features = ["fs", "inotify"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

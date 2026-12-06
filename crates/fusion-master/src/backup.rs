@@ -1,0 +1,439 @@
+//! Copies of the Master's database (S1).
+//!
+//! Hot copies with SQLite's backup API: consistent even while the Master
+//! writes, and checked with `PRAGMA integrity_check` before being kept.
+//! The running Master makes one a day and keeps the last [`KEEP`]; one is
+//! made before every schema change; `fusion master backup` makes one when
+//! asked and `fusion master restore` puts one back, keeping the database it
+//! replaces.
+//!
+//! The database holds nodes, pairing requests, jobs and their output. The
+//! CA (`ca.pem`, `ca-key.pem`) and the Master's certificate are files next
+//! to it and are not in these copies: back them up apart, and keep
+//! `ca-key.pem` private (whoever has it can create nodes).
+
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OpenFlags};
+
+/// Daily copies kept.
+pub const KEEP: usize = 7;
+/// How old the newest daily copy may get.
+const EVERY: Duration = Duration::from_secs(24 * 3600);
+const DAILY_PREFIX: &str = "fusion-";
+
+pub fn database_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("fusion.sqlite3")
+}
+
+pub fn backups_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("backups")
+}
+
+/// `2026-12-06T10-20-30Z` for a moment (UTC), usable in file names.
+fn timestamp(moment: SystemTime) -> String {
+    let seconds = moment
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let (days, rest) = (seconds / 86_400, seconds % 86_400);
+    // Days since 1970-01-01 to a civil date (H. Hinnant's algorithm).
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}-{:02}-{:02}Z",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
+}
+
+/// Copies the database to `target` (which must not exist), checks the
+/// copy and makes it private to the user.
+pub fn copy_to(data_dir: &Path, target: &Path) -> Result<()> {
+    let source = database_path(data_dir);
+    if !source.is_file() {
+        bail!("no database at {}", source.display());
+    }
+    if target.exists() {
+        bail!("{} already exists", target.display());
+    }
+    if let Some(dir) = target.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .create(dir)
+            .with_context(|| format!("creating {}", dir.display()))?;
+    }
+    // Written under another name and renamed when complete and checked: a
+    // copy cut short is never taken for a good one.
+    let partial = target.with_extension("partial");
+    let _ = fs::remove_file(&partial);
+    let result = (|| -> Result<()> {
+        let from = Connection::open_with_flags(&source, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("opening {}", source.display()))?;
+        from.busy_timeout(Duration::from_secs(5))?;
+        let mut to = Connection::open(&partial)?;
+        fs::set_permissions(&partial, fs::Permissions::from_mode(0o600))?;
+        {
+            let backup = rusqlite::backup::Backup::new(&from, &mut to)?;
+            backup.run_to_completion(256, Duration::from_millis(5), None)?;
+        }
+        check(&to)?;
+        drop(to);
+        fs::rename(&partial, target)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    result.with_context(|| format!("copying the database to {}", target.display()))
+}
+
+/// `PRAGMA integrity_check` must say `ok`.
+fn check(connection: &Connection) -> Result<()> {
+    let verdict: String = connection.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+    if verdict != "ok" {
+        bail!("the copy is damaged: {verdict}");
+    }
+    Ok(())
+}
+
+/// A copy in the backups directory named `<prefix><time>.sqlite3`.
+pub fn make(data_dir: &Path, prefix: &str) -> Result<PathBuf> {
+    let dir = backups_dir(data_dir);
+    fs::DirBuilder::new()
+        .recursive(true)
+        .create(&dir)
+        .with_context(|| format!("creating {}", dir.display()))?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    let stamp = timestamp(SystemTime::now());
+    let mut target = dir.join(format!("{prefix}{stamp}.sqlite3"));
+    // Two in the same second (a test, a script): another name.
+    let mut count = 1;
+    while target.exists() {
+        count += 1;
+        target = dir.join(format!("{prefix}{stamp}-{count}.sqlite3"));
+    }
+    copy_to(data_dir, &target)?;
+    Ok(target)
+}
+
+/// The daily copies, oldest first.
+fn daily(data_dir: &Path) -> Vec<(SystemTime, PathBuf)> {
+    let Ok(entries) = fs::read_dir(backups_dir(data_dir)) else {
+        return Vec::new();
+    };
+    let mut copies: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with(DAILY_PREFIX) && name.ends_with(".sqlite3")
+        })
+        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+        .collect();
+    // A copy dated more than a day ahead was made while the clock was
+    // wrong (a flat CMOS battery): taken as the oldest, so it neither
+    // stops the daily copies until that date nor stays forever.
+    let now = SystemTime::now();
+    for (modified, _) in &mut copies {
+        if modified
+            .duration_since(now)
+            .is_ok_and(|ahead| ahead > EVERY)
+        {
+            *modified = UNIX_EPOCH;
+        }
+    }
+    copies.sort();
+    copies
+}
+
+/// Makes the daily copy if the newest one is older than a day, and keeps
+/// only the last [`KEEP`]. Returns the new copy, if one was made.
+pub fn daily_if_due(data_dir: &Path) -> Result<Option<PathBuf>> {
+    let copies = daily(data_dir);
+    let due = copies.last().is_none_or(|(modified, _)| {
+        SystemTime::now()
+            .duration_since(*modified)
+            .is_ok_and(|age| age >= EVERY)
+    });
+    if !due {
+        return Ok(None);
+    }
+    let made = make(data_dir, DAILY_PREFIX)?;
+    let copies = daily(data_dir);
+    for (_, old) in copies.iter().take(copies.len().saturating_sub(KEEP)) {
+        let _ = fs::remove_file(old);
+    }
+    Ok(Some(made))
+}
+
+/// Runs in the Master: a daily copy, checked every hour.
+pub async fn run_daily(data_dir: PathBuf) {
+    let mut tick = tokio::time::interval(Duration::from_secs(3600));
+    loop {
+        tick.tick().await;
+        let dir = data_dir.clone();
+        match tokio::task::spawn_blocking(move || daily_if_due(&dir)).await {
+            Ok(Ok(Some(path))) => println!("Database backed up to {}.", path.display()),
+            Ok(Ok(None)) => {}
+            Ok(Err(error)) => eprintln!("WARNING: the daily database backup failed: {error:#}"),
+            Err(error) => eprintln!("WARNING: the daily database backup failed: {error}"),
+        }
+    }
+}
+
+/// `fusion master restore <copy>`: puts a copy back as the database. The
+/// Master must be stopped. The database it replaces is kept next to it
+/// (with its journal) under a `.before-restore-<time>` name.
+pub fn restore(data_dir: &Path, copy: &Path) -> Result<PathBuf> {
+    if crate::master_running(data_dir)
+        || std::os::unix::net::UnixStream::connect(crate::build::socket_path(data_dir)).is_ok()
+    {
+        bail!("the Master is running with this data directory: stop it first");
+    }
+    {
+        let connection = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("opening {}", copy.display()))?;
+        check(&connection).with_context(|| format!("checking {}", copy.display()))?;
+        let has_nodes: bool = connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nodes')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_nodes {
+            bail!("{} is not a Fusion Master database", copy.display());
+        }
+    }
+    let database = database_path(data_dir);
+    let stamp = timestamp(SystemTime::now());
+    let kept = data_dir.join(format!("fusion.sqlite3.before-restore-{stamp}"));
+    if database.exists() {
+        // With its journal: changes not yet in the main file live there.
+        for suffix in ["", "-wal", "-shm"] {
+            let from = PathBuf::from(format!("{}{suffix}", database.display()));
+            if from.exists() {
+                let to = PathBuf::from(format!("{}{suffix}", kept.display()));
+                fs::rename(&from, &to)
+                    .with_context(|| format!("moving {} aside", from.display()))?;
+            }
+        }
+    }
+    let temporary = data_dir.join(".fusion.sqlite3.restoring");
+    let _ = fs::remove_file(&temporary);
+    fs::copy(copy, &temporary).with_context(|| format!("copying {}", copy.display()))?;
+    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
+    fs::rename(&temporary, &database)?;
+    Ok(kept)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nodes(path: &Path) -> Vec<String> {
+        let connection = Connection::open(path).expect("open");
+        let mut statement = connection
+            .prepare("SELECT node_name FROM nodes ORDER BY node_name")
+            .expect("query");
+        statement
+            .query_map([], |row| row.get(0))
+            .expect("rows")
+            .collect::<rusqlite::Result<_>>()
+            .expect("names")
+    }
+
+    fn add_node(data_dir: &Path, name: &str) {
+        let connection = crate::open_database(data_dir).expect("database");
+        connection
+            .execute(
+                "INSERT INTO nodes (node_id, node_name, protocol_version, last_seen_ms)
+                 VALUES (?1, ?1, '4', 0)",
+                [name],
+            )
+            .expect("insert");
+    }
+
+    #[test]
+    fn a_copy_is_consistent_checked_and_private() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        add_node(dir.path(), "a");
+        // A writer holds the database open in WAL mode meanwhile.
+        let writer = crate::open_database(dir.path()).expect("database");
+        writer
+            .execute_batch("PRAGMA journal_mode = WAL;")
+            .expect("wal");
+        writer
+            .execute(
+                "INSERT INTO nodes (node_id, node_name, protocol_version, last_seen_ms)
+                 VALUES ('b', 'b', '4', 0)",
+                [],
+            )
+            .expect("insert");
+        let copy = make(dir.path(), "manual-").expect("backup");
+        assert_eq!(nodes(&copy), ["a", "b"]);
+        let mode = fs::metadata(&copy).expect("copy").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // Never over an existing file; nothing half-written left behind.
+        assert!(copy_to(dir.path(), &copy).is_err());
+        assert!(
+            !fs::read_dir(backups_dir(dir.path()))
+                .expect("dir")
+                .flatten()
+                .any(|entry| entry.path().extension().is_some_and(|ext| ext == "partial"))
+        );
+        assert!(copy_to(&dir.path().join("none"), &dir.path().join("x")).is_err());
+    }
+
+    #[test]
+    fn daily_copies_are_made_once_a_day_and_the_last_ones_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        add_node(dir.path(), "a");
+        assert!(daily_if_due(dir.path()).expect("first").is_some());
+        assert!(
+            daily_if_due(dir.path()).expect("again").is_none(),
+            "one a day"
+        );
+        // Ten older copies: a new one is due and only the last KEEP stay.
+        let backups = backups_dir(dir.path());
+        for day in 1..=10_u64 {
+            let old = backups.join(format!("{DAILY_PREFIX}old-{day:02}.sqlite3"));
+            fs::write(&old, b"x").expect("old copy");
+            fs::File::options()
+                .write(true)
+                .open(&old)
+                .expect("open")
+                .set_modified(SystemTime::now() - EVERY * (12 - day as u32))
+                .expect("age");
+        }
+        for (_, path) in daily(dir.path()) {
+            if !path.to_string_lossy().contains("old-") {
+                fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .expect("open")
+                    .set_modified(SystemTime::now() - EVERY * 2)
+                    .expect("age");
+            }
+        }
+        let made = daily_if_due(dir.path()).expect("due").expect("made");
+        let left: Vec<PathBuf> = daily(dir.path())
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect();
+        assert_eq!(left.len(), KEEP);
+        assert_eq!(left.last(), Some(&made));
+        assert!(
+            !left
+                .iter()
+                .any(|path| path.ends_with("fusion-old-01.sqlite3"))
+        );
+        // Other copies (manual, before a schema change) are never rotated.
+        let manual = make(dir.path(), "manual-").expect("manual");
+        daily_if_due(dir.path()).expect("not due");
+        assert!(manual.exists());
+    }
+
+    #[test]
+    fn a_copy_made_with_the_clock_far_ahead_does_not_stop_the_daily_ones() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        add_node(dir.path(), "a");
+        let ahead = daily_if_due(dir.path()).expect("first").expect("made");
+        fs::File::options()
+            .write(true)
+            .open(&ahead)
+            .expect("open")
+            .set_modified(SystemTime::now() + EVERY * 365)
+            .expect("date ahead");
+        let made = daily_if_due(dir.path()).expect("due").expect("made");
+        assert!(
+            daily_if_due(dir.path()).expect("again").is_none(),
+            "then one a day again"
+        );
+        let order: Vec<PathBuf> = daily(dir.path()).into_iter().map(|(_, p)| p).collect();
+        assert_eq!(
+            order,
+            [ahead, made],
+            "the copy dated ahead counts as the oldest"
+        );
+    }
+
+    #[test]
+    fn a_restore_puts_the_copy_back_and_keeps_the_database_it_replaces() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        add_node(dir.path(), "a");
+        let copy = make(dir.path(), "manual-").expect("backup");
+        add_node(dir.path(), "after-the-copy");
+        let kept = restore(dir.path(), &copy).expect("restore");
+        assert_eq!(nodes(&database_path(dir.path())), ["a"]);
+        assert_eq!(nodes(&kept), ["a", "after-the-copy"]);
+        // Not a Fusion database, or damaged: refused, nothing touched.
+        let other = dir.path().join("other.sqlite3");
+        Connection::open(&other)
+            .expect("open")
+            .execute_batch("CREATE TABLE t (x INTEGER);")
+            .expect("table");
+        assert!(restore(dir.path(), &other).is_err());
+        let junk = dir.path().join("junk.sqlite3");
+        fs::write(&junk, b"not a database at all, just text").expect("junk");
+        assert!(restore(dir.path(), &junk).is_err());
+        assert_eq!(nodes(&database_path(dir.path())), ["a"]);
+        // Never while the Master runs.
+        let _listener =
+            std::os::unix::net::UnixListener::bind(crate::build::socket_path(dir.path()))
+                .expect("socket");
+        let error = restore(dir.path(), &copy).expect_err("Master running");
+        assert!(error.to_string().contains("stop it first"), "{error}");
+    }
+
+    #[test]
+    fn a_database_is_copied_before_its_schema_changes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        add_node(dir.path(), "a");
+        let before = |dir: &Path| -> Vec<PathBuf> {
+            fs::read_dir(backups_dir(dir))
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .map(|entry| entry.path())
+                        .filter(|path| path.to_string_lossy().contains("before-schema-"))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert!(
+            before(dir.path()).is_empty(),
+            "a new database needs no copy"
+        );
+        // As a database from an older Fusion: copied once, when opened.
+        Connection::open(database_path(dir.path()))
+            .expect("open")
+            .pragma_update(None, "user_version", 0)
+            .expect("version");
+        crate::open_database(dir.path()).expect("open");
+        crate::open_database(dir.path()).expect("open again");
+        let copies = before(dir.path());
+        assert_eq!(copies.len(), 1);
+        assert_eq!(nodes(&copies[0]), ["a"]);
+    }
+
+    #[test]
+    fn timestamps_are_utc_civil_dates() {
+        assert_eq!(timestamp(UNIX_EPOCH), "1970-01-01T00-00-00Z");
+        let moment = UNIX_EPOCH + Duration::from_secs(1_796_552_430);
+        assert_eq!(timestamp(moment), "2026-12-06T10-20-30Z");
+        let leap = UNIX_EPOCH + Duration::from_secs(951_782_400);
+        assert_eq!(timestamp(leap), "2000-02-29T00-00-00Z");
+    }
+}

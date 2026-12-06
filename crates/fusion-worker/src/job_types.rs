@@ -31,6 +31,10 @@ pub struct JobTypeSpec {
     /// Upper bound for the job timeout requested by the Master.
     #[serde(default)]
     pub max_timeout_secs: Option<u64>,
+    /// Version of the job type, recorded with every job it processes, to
+    /// know later which results came from which version (D2).
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -43,6 +47,7 @@ pub struct ResolvedJob {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub timeout_secs: u64,
+    pub version: Option<String>,
 }
 
 impl JobRegistry {
@@ -68,6 +73,7 @@ impl JobRegistry {
                     fixed_args: Vec::new(),
                     allow_args: true,
                     max_timeout_secs: None,
+                    version: None,
                 },
             );
         }
@@ -87,6 +93,14 @@ impl JobRegistry {
             for argument in &spec.fixed_args {
                 validate_argument(argument)
                     .with_context(|| format!("job type {name:?}: invalid fixed argument"))?;
+            }
+            if let Some(version) = &spec.version {
+                if version.is_empty()
+                    || version.len() > 128
+                    || version.chars().any(char::is_control)
+                {
+                    bail!("job type {name:?}: version must be 1-128 printable characters");
+                }
             }
         }
         Ok(Self { types })
@@ -134,6 +148,7 @@ impl JobRegistry {
             program: spec.program.clone(),
             args: spec.fixed_args.iter().chain(args).cloned().collect(),
             timeout_secs,
+            version: spec.version.clone(),
         })
     }
 }
@@ -186,6 +201,26 @@ mod tests {
         assert!(registry.resolve("fixed", &["x".into()], 1).is_err());
         assert!(registry.resolve("fixed", &[], 6).is_err());
         assert!(registry.resolve("fixed", &[], 5).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn a_declared_version_travels_with_the_job() -> Result<()> {
+        let registry = JobRegistry::from_json(
+            r#"{
+                "primes": { "program": "/bin/echo", "allow_args": true, "version": "2.1" },
+                "plain": { "program": "/bin/echo" }
+            }"#,
+        )?;
+        assert_eq!(
+            registry.resolve("primes", &[], 5)?.version.as_deref(),
+            Some("2.1")
+        );
+        assert_eq!(registry.resolve("plain", &[], 5)?.version, None);
+        for bad in ["\"\"", "\"a\\nb\"", &format!("\"{}\"", "v".repeat(129))] {
+            let json = format!(r#"{{ "x": {{ "program": "/bin/echo", "version": {bad} }} }}"#);
+            assert!(JobRegistry::from_json(&json).is_err(), "{bad}");
+        }
         Ok(())
     }
 

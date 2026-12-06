@@ -28,6 +28,27 @@ fn jobs_run_cancel_and_recover_after_master_restart() {
     wait_for_state(data_dir.path(), &echo, "completed");
     let logs = fusion(data_dir.path(), &["job", "logs", &echo]);
     assert_eq!(logs, "hola desde fusion\n");
+    // D2: what processed it is recorded with it.
+    let show = fusion(data_dir.path(), &["job", "show", &echo]);
+    assert!(
+        show.contains(&format!(
+            "Processed by: Fusion {}",
+            env!("CARGO_PKG_VERSION")
+        )),
+        "{show}"
+    );
+    assert!(
+        show.contains("Job type version: not declared in the Worker's job-types.json"),
+        "{show}"
+    );
+    let program = show
+        .lines()
+        .find_map(|line| line.strip_prefix("Program SHA-256: "))
+        .unwrap_or_default();
+    assert!(
+        program.len() == 64 && program.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "{show}"
+    );
 
     // Unregistered job types are refused by the Worker.
     let shell = submit(data_dir.path(), &["sh", "-c", "id"]);
@@ -84,8 +105,40 @@ fn jobs_run_cancel_and_recover_after_master_restart() {
     let slow = submit(data_dir.path(), &["--timeout", "1", "sleep", "30"]);
     wait_for_state(data_dir.path(), &slow, "timed_out");
 
-    // The Master dies mid-run: the Worker stops the job, reconnects when the
-    // Master returns and the job is retried to completion.
+    // The Master dies mid-run: the Worker keeps the job (protocol 4), and
+    // when the Master returns it hands the job back, finished meanwhile. It
+    // completes in its first attempt, with its output.
+    let kept = submit(data_dir.path(), &["--retries", "1", "sleep", "4"]);
+    wait_for_state(data_dir.path(), &kept, "running");
+    drop(master);
+    read_until(&mut worker_lines, "Keeping 1 running job(s)");
+    let (_master, _master_out2, _) = start_master(data_dir.path(), ports);
+    read_until(&mut worker_lines, "Told the Master about");
+    let show = wait_for_state(data_dir.path(), &kept, "completed");
+    assert!(show.contains("Attempts: 1/2"), "{show}");
+}
+
+/// Workers without protocol 4 keep the old behaviour: they stop their jobs
+/// when the Master goes away, and the Master retries them.
+#[test]
+fn older_workers_stop_their_jobs_and_the_master_retries_them() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let worker_dir = tempfile::tempdir().expect("tempdir");
+    let ports = common::free_ports();
+    let (master, _master_out, fingerprint) = start_master(data_dir.path(), ports);
+    let (_worker, mut worker_lines, _, startup) = start_worker(
+        data_dir.path(),
+        worker_dir.path(),
+        ports,
+        &fingerprint,
+        &[
+            "--allow-unlimited",
+            "--no-systemd-scope",
+            "--simulate-protocol",
+            "2-3",
+        ],
+    );
+    assert!(startup.contains("Protocol version: 3"), "{startup}");
     let retried = submit(data_dir.path(), &["--retries", "1", "sleep", "3"]);
     wait_for_state(data_dir.path(), &retried, "running");
     drop(master);

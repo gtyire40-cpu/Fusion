@@ -1,6 +1,7 @@
+mod common;
+
 use std::{
     io::{BufRead, BufReader},
-    net::TcpListener,
     process::{Child, Command, Stdio},
     time::Duration,
 };
@@ -12,19 +13,6 @@ impl Drop for ChildGuard {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
-}
-
-/// Reserves all four ports at once so none of them can repeat.
-fn free_ports() -> [u16; 4] {
-    let listeners = (0..4)
-        .map(|_| TcpListener::bind("127.0.0.1:0").expect("reserve a local port"))
-        .collect::<Vec<_>>();
-    [0, 1, 2, 3].map(|index| {
-        listeners[index]
-            .local_addr()
-            .expect("get local port")
-            .port()
-    })
 }
 
 fn read_until<R: BufRead>(reader: &mut R, prefix: &str) -> String {
@@ -42,7 +30,7 @@ fn read_until<R: BufRead>(reader: &mut R, prefix: &str) -> String {
 fn worker_requires_approval_then_registers_with_mtls() -> Result<(), Box<dyn std::error::Error>> {
     let data_dir = tempfile::tempdir()?;
     let worker_dir = tempfile::tempdir()?;
-    let [pairing_port, node_port, ca_port, code_port] = free_ports();
+    let [pairing_port, node_port, ca_port, code_port] = common::free_ports();
     let binary = env!("CARGO_BIN_EXE_fusion");
     let mut master = ChildGuard(
         Command::new(binary)

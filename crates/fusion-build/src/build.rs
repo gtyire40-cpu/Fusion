@@ -5,13 +5,16 @@ use std::{ffi::OsString, fs, path::PathBuf, process::ExitStatus};
 
 use anyhow::{Context, Result, bail};
 
-use crate::{LOG_ENV, MASQUERADE_ENV, cache::Cache, compiler::MASQUERADE_NAMES};
+use crate::{LOG_ENV, MASQUERADE_ENV, MASTER_ENV, cache::Cache, compiler::MASQUERADE_NAMES};
 
 /// What the compiler calls of one build did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Summary {
     pub hits: u64,
+    /// Compiled here.
     pub misses: u64,
+    /// Compiled on other nodes, per node.
+    pub remote: std::collections::BTreeMap<String, u64>,
     pub errors: u64,
     pub passthrough: u64,
     pub fallbacks: u64,
@@ -27,6 +30,10 @@ impl Summary {
             match kind {
                 "hit" => summary.hits += 1,
                 "miss" => summary.misses += 1,
+                "remote" => {
+                    let node = detail.split('\t').next().unwrap_or_default();
+                    *summary.remote.entry(node.to_owned()).or_default() += 1;
+                }
                 "error" => summary.errors += 1,
                 "passthrough" => summary.passthrough += 1,
                 "fallback" => {
@@ -42,14 +49,24 @@ impl Summary {
     }
 
     pub fn report(&self) -> Option<String> {
-        let units = self.hits + self.misses + self.errors + self.fallbacks;
+        let remote: u64 = self.remote.values().sum();
+        let units = self.hits + self.misses + remote + self.errors + self.fallbacks;
         if units == 0 {
             return None;
         }
         let mut text = format!(
             "fusion: {units} compilations: {} from the cache, {} compiled",
-            self.hits, self.misses
+            self.hits,
+            self.misses + remote
         );
+        if remote > 0 {
+            let nodes: Vec<String> = self
+                .remote
+                .iter()
+                .map(|(node, count)| format!("{count} on {node}"))
+                .collect();
+            text.push_str(&format!(" ({} here, {})", self.misses, nodes.join(", ")));
+        }
         if self.errors > 0 {
             text.push_str(&format!(", {} with errors", self.errors));
         }
@@ -81,8 +98,9 @@ pub fn max_cache_bytes() -> Result<u64> {
 }
 
 /// Runs `command` with Fusion's compiler names first in `PATH` and returns
-/// the exit code to use.
-pub async fn run(command: Vec<OsString>) -> Result<i32> {
+/// the exit code to use. With `master`, the Master's build socket, units
+/// are distributed (they compile here whenever it cannot help).
+pub async fn run(command: Vec<OsString>, master: Option<PathBuf>) -> Result<i32> {
     let Some(program) = command.first() else {
         bail!("nothing to run: fusion build -- <command> (for example: fusion build -- make -j8)");
     };
@@ -106,11 +124,17 @@ pub async fn run(command: Vec<OsString>) -> Result<i32> {
     )
     .context("building PATH")?;
 
-    let mut child = tokio::process::Command::new(program)
+    let mut child = tokio::process::Command::new(program);
+    child
         .args(&command[1..])
         .env("PATH", path)
         .env(MASQUERADE_ENV, masquerade.path())
-        .env(LOG_ENV, &log)
+        .env(LOG_ENV, &log);
+    match &master {
+        Some(socket) => child.env(MASTER_ENV, socket),
+        None => child.env_remove(MASTER_ENV),
+    };
+    let mut child = child
         .spawn()
         .with_context(|| format!("running {}", program.to_string_lossy()))?;
     // Ctrl+C reaches the build itself (same terminal): wait for it to stop
@@ -164,6 +188,7 @@ mod tests {
             Summary {
                 hits: 2,
                 misses: 1,
+                remote: Default::default(),
                 errors: 1,
                 passthrough: 1,
                 fallbacks: 2,
@@ -178,5 +203,12 @@ mod tests {
         assert!(report.contains("1 with errors"), "{report}");
         assert!(report.contains("2 without the cache"), "{report}");
         assert_eq!(Summary::parse("passthrough\tx\n").report(), None);
+        let report = Summary::parse("miss\t5\ta.c\nremote\tt410\tb.c\nremote\tt410\tc.c\n")
+            .report()
+            .expect("report");
+        assert!(
+            report.contains("3 compilations: 0 from the cache, 3 compiled (1 here, 2 on t410)"),
+            "{report}"
+        );
     }
 }

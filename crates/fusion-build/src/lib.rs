@@ -19,6 +19,8 @@ use std::{ffi::OsString, path::Path};
 pub const MASQUERADE_ENV: &str = "FUSION_MASQUERADE_DIR";
 /// Where `fusion cc` reports what each compiler call did, for the summary.
 pub const LOG_ENV: &str = "FUSION_BUILD_LOG";
+/// The Master's build socket, when `fusion build` distributes the build.
+pub const MASTER_ENV: &str = "FUSION_MASTER_SOCKET";
 
 /// If this process was started through one of the compiler names of the
 /// masquerade directory (`cc`, `gcc`…), the compiler call to run.

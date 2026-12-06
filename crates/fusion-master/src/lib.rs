@@ -1,6 +1,7 @@
 pub mod build;
 pub mod code_pairing;
 pub mod jobs;
+pub mod placement;
 
 use std::{
     net::SocketAddr,

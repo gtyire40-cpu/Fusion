@@ -96,11 +96,12 @@ impl Project {
         output
     }
 
-    /// `fusion build -- make -s -j4`; returns its error output.
+    /// `fusion build --local -- make -s -j4` (never through a Master that
+    /// may be running on this machine); returns its error output.
     fn fusion_build(&self) -> String {
         let output = self
             .command(BINARY)
-            .args(["build", "--", "make", "-s", "-j4"])
+            .args(["build", "--local", "--", "make", "-s", "-j4"])
             .output()
             .expect("fusion build");
         assert!(output.status.success(), "{}", text(&output.stderr));

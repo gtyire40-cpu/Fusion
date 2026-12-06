@@ -2,10 +2,12 @@
 #![allow(dead_code)]
 
 use std::{
+    collections::BTreeSet,
     io::{BufRead, BufReader},
     net::TcpListener,
     path::Path,
     process::{Child, Command, Stdio},
+    sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -21,11 +23,61 @@ impl Drop for ChildGuard {
 pub const BINARY: &str = env!("CARGO_BIN_EXE_fusion");
 
 /// Pairing (TLS), node (mTLS), CA download and code pairing ports.
+///
+/// Not from the kernel's ephemeral range (what `bind(0)` gives): outgoing
+/// connections take their local port from there, so a Worker of a test
+/// running in parallel could take the port between its reservation here
+/// and the Master binding it ("Address already in use", seen in CI). And
+/// never the same port twice in one test process.
 pub fn free_ports() -> [u16; 4] {
-    let listeners = (0..4)
-        .map(|_| TcpListener::bind("127.0.0.1:0").expect("reserve a local port"))
-        .collect::<Vec<_>>();
-    [0, 1, 2, 3].map(|index| listeners[index].local_addr().expect("local port").port())
+    static GIVEN: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+    let mut given = GIVEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let (low, high) = ephemeral_range();
+    let candidates: Vec<u16> = if low > 11_024 {
+        (10_000..low).collect()
+    } else if high < 64_511 {
+        (high + 1..=65_535).collect()
+    } else {
+        Vec::new()
+    };
+    let mut ports = Vec::with_capacity(4);
+    if !candidates.is_empty() {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |time| time.subsec_nanos() as usize)
+            ^ std::process::id() as usize;
+        let start = seed % candidates.len();
+        for offset in 0..candidates.len() {
+            let port = candidates[(start + offset) % candidates.len()];
+            if !given.contains(&port) && TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                ports.push(port);
+                if ports.len() == 4 {
+                    break;
+                }
+            }
+        }
+    }
+    // No room outside the ephemeral range: let the kernel choose.
+    while ports.len() < 4 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a local port");
+        let port = listener.local_addr().expect("local port").port();
+        if !given.contains(&port) && !ports.contains(&port) {
+            ports.push(port);
+        }
+    }
+    given.extend(&ports);
+    [ports[0], ports[1], ports[2], ports[3]]
+}
+
+/// The kernel's range for the local port of outgoing connections.
+fn ephemeral_range() -> (u16, u16) {
+    std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|text| {
+            let mut numbers = text.split_whitespace().map(str::parse::<u16>);
+            Some((numbers.next()?.ok()?, numbers.next()?.ok()?))
+        })
+        .unwrap_or((32_768, 60_999))
 }
 
 pub fn read_until<R: BufRead>(reader: &mut R, needle: &str) -> String {

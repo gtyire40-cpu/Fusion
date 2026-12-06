@@ -536,6 +536,7 @@ dependencies = [
  "fusion-network",
  "fusion-proto",
  "fusion-resources",
+ "fusion-scheduler",
  "hyper-util",
  "rcgen",
  "rusqlite",

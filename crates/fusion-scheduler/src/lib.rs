@@ -388,6 +388,11 @@ impl Scheduler {
         }
     }
 
+    /// The nodes it knows.
+    pub fn node_ids(&self) -> Vec<String> {
+        self.nodes.keys().cloned().collect()
+    }
+
     /// The node's current speed factor.
     pub fn speed(&self, id: &str) -> Option<f64> {
         self.nodes.get(id).and_then(|node| node.speed)

@@ -543,6 +543,16 @@ impl ConnectedWorkers {
             .map(|link| (link.session.clone(), link.commands.clone()))
     }
 
+    /// The nodes with an open job channel now.
+    pub(crate) fn node_ids(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .expect("worker map lock")
+            .keys()
+            .cloned()
+            .collect()
+    }
+
     fn snapshot(&self) -> Vec<(String, String, CommandSender)> {
         self.0
             .lock()

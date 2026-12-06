@@ -15,16 +15,17 @@ use std::{
 use anyhow::{Context, Result};
 use fusion_network::protocol;
 use fusion_proto::v1::{
-    CompileSupport, JobCancel, JobFailureKind, JobSubmit, MasterJobCommand, UnitRequest,
-    UnitResult,
+    CompileSupport, JobCancel, JobFailureKind, JobSubmit, MasterJobCommand, PlaceMessage,
+    PlaceReply, UnitRequest, UnitResult,
     build_service_server::{BuildService, BuildServiceServer},
     master_job_command::Command,
+    place_message,
     worker_job_event::Event,
 };
 use tokio::sync::oneshot;
-use tonic::{Request, Response, Status};
+use tonic::{Request, Response, Status, Streaming};
 
-use crate::{jobs::ConnectedWorkers, open_database};
+use crate::{jobs::ConnectedWorkers, open_database, placement::Planner};
 
 /// Where the Master keeps compiler packages.
 pub fn toolchain_dir(data_dir: &Path) -> PathBuf {
@@ -41,9 +42,9 @@ const DOWNLOAD_ALLOWANCE: Duration = Duration::from_secs(120);
 const MAX_UNIT_TIMEOUT_SECS: u64 = 3600;
 
 #[derive(Clone, Debug)]
-struct NodeFeatures {
-    protocol: u32,
-    compile: CompileSupport,
+pub(crate) struct NodeFeatures {
+    pub(crate) protocol: u32,
+    pub(crate) compile: CompileSupport,
 }
 
 /// A unit sent to a Worker and waiting for its result.
@@ -178,7 +179,7 @@ impl UnitHub {
             .copied()
     }
 
-    fn features(&self, node_id: &str) -> Option<NodeFeatures> {
+    pub(crate) fn features(&self, node_id: &str) -> Option<NodeFeatures> {
         self.features
             .lock()
             .expect("features lock")
@@ -222,7 +223,7 @@ pub struct BuildApi {
 }
 
 impl BuildApi {
-    async fn compile(&self, request: UnitRequest) -> Result<UnitResult, String> {
+    pub(crate) async fn compile(&self, request: UnitRequest) -> Result<UnitResult, String> {
         let unit = request.unit.ok_or("the request has no unit")?;
         let (node_id, node_name) = {
             let connection = open_database(&self.data_dir).map_err(|e| format!("{e:#}"))?;
@@ -340,8 +341,14 @@ impl Drop for PendingGuard<'_> {
     }
 }
 
+/// The build socket's service: single units and distributed builds.
+struct BuildServer {
+    api: BuildApi,
+    planner: Arc<Planner>,
+}
+
 #[tonic::async_trait]
-impl BuildService for BuildApi {
+impl BuildService for BuildServer {
     async fn compile_unit(
         &self,
         request: Request<UnitRequest>,
@@ -350,10 +357,33 @@ impl BuildService for BuildApi {
         let node = request.node.clone();
         // Fusion's own failures travel in the result, so the client can
         // tell them from the compiler's verdict and compile locally.
-        Ok(Response::new(match self.compile(request).await {
+        Ok(Response::new(match self.api.compile(request).await {
             Ok(result) => result,
             Err(error) => error_result(&node, error),
         }))
+    }
+
+    type PlaceStream = tokio_stream::wrappers::ReceiverStream<Result<PlaceReply, Status>>;
+
+    async fn place(
+        &self,
+        request: Request<Streaming<PlaceMessage>>,
+    ) -> Result<Response<Self::PlaceStream>, Status> {
+        let mut inbound = request.into_inner();
+        let first = inbound
+            .message()
+            .await?
+            .ok_or_else(|| Status::invalid_argument("no unit"))?;
+        let Some(place_message::Kind::Request(request)) = first.kind else {
+            return Err(Status::invalid_argument(
+                "the first message must be the unit",
+            ));
+        };
+        let (out, replies) = tokio::sync::mpsc::channel(2);
+        tokio::spawn(Arc::clone(&self.planner).handle(request, inbound, out));
+        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
+            replies,
+        )))
     }
 }
 
@@ -378,9 +408,12 @@ pub async fn serve(api: BuildApi) -> Result<()> {
         .with_context(|| format!("restricting {}", path.display()))?;
     tonic::transport::Server::builder()
         .add_service(
-            BuildServiceServer::new(api)
-                .max_decoding_message_size(protocol::MAX_MESSAGE_BYTES)
-                .max_encoding_message_size(protocol::MAX_MESSAGE_BYTES),
+            BuildServiceServer::new(BuildServer {
+                planner: Planner::new(api.clone()),
+                api,
+            })
+            .max_decoding_message_size(protocol::MAX_MESSAGE_BYTES)
+            .max_encoding_message_size(protocol::MAX_MESSAGE_BYTES),
         )
         .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(listener))
         .await
@@ -427,7 +460,14 @@ pub fn list_command(data_dir: &Path) -> Result<()> {
 async fn connect(
     data_dir: &Path,
 ) -> Result<fusion_proto::v1::build_service_client::BuildServiceClient<tonic::transport::Channel>> {
-    let path = socket_path(data_dir);
+    connect_socket(&socket_path(data_dir)).await
+}
+
+/// A client of the build socket at `path`.
+pub(crate) async fn connect_socket(
+    path: &Path,
+) -> Result<fusion_proto::v1::build_service_client::BuildServiceClient<tonic::transport::Channel>> {
+    let path = path.to_path_buf();
     let channel = tonic::transport::Endpoint::try_from("http://fusion-master.local")?
         .connect_with_connector(tower::service_fn(move |_: tonic::transport::Uri| {
             let path = path.clone();

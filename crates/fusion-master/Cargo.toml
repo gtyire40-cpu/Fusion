@@ -15,6 +15,7 @@ fusion-network = { path = "../fusion-network" }
 fusion-proto = { path = "../fusion-proto" }
 fusion-discovery = { path = "../fusion-discovery" }
 fusion-resources = { path = "../fusion-resources" }
+fusion-scheduler = { path = "../fusion-scheduler" }
 rcgen.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

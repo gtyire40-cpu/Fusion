@@ -27,6 +27,13 @@ service NodeService {
 // over a Unix socket only its user can open (see fusion-master build.rs).
 service BuildService {
   rpc CompileUnit(UnitRequest) returns (UnitResult);
+  // Phase 4c: one unit of a build; the Master decides where it compiles.
+  // The stream stays open while the unit is in flight: if it closes, the
+  // Master knows the unit is gone. Messages: the client sends a
+  // PlaceRequest; the Master answers with the result of a remote
+  // compilation, or with CompileHere, after which the client compiles and
+  // sends LocalDone.
+  rpc Place(stream PlaceMessage) returns (stream PlaceReply);
 }
 
 // Long-lived bidirectional channel opened by an authenticated Worker. The
@@ -149,6 +156,48 @@ message UnitResult {
   bytes object_zstd = 4;
   bytes diagnostics = 5;
   uint64 run_millis = 6;
+}
+
+// Phase 4c: a build's unit, from fusion cc to the Master on the same
+// machine.
+message PlaceRequest {
+  // Absolute path of the real compiler, and its identity (SHA-256).
+  string compiler = 1;
+  string compiler_identity = 2;
+  // Stable name of the unit across builds (directory, source, options),
+  // for the cost it had last time.
+  string unit_key = 3;
+  // The unit; toolchain_id is filled in by the Master.
+  CompileUnit unit = 4;
+  uint64 timeout_secs = 5;
+  // For messages: the source file as the build named it.
+  string unit_name = 6;
+}
+
+message LocalDone {
+  uint64 run_millis = 1;
+  // Whether the compiler succeeded.
+  bool ok = 2;
+}
+
+message PlaceMessage {
+  oneof kind {
+    PlaceRequest request = 1;
+    LocalDone done = 2;
+  }
+}
+
+message CompileHere {
+  // Why (for the build log): this machine was the best choice, no node
+  // can take it, a node failed…
+  string reason = 1;
+}
+
+message PlaceReply {
+  oneof kind {
+    CompileHere here = 1;
+    UnitResult result = 2;
+  }
 }
 
 message HeartbeatRequest {

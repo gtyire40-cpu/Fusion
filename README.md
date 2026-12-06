@@ -470,7 +470,17 @@ fusion unit calibrate --node <worker>
 
 Las dos máquinas compilan la misma unidad de referencia, generada por Fusion. El Master guarda el tiempo del Worker para el reparto. *(Salida de ejemplo; la medida real entre los dos equipos está pendiente.)*
 
-Repartir un build entero entre equipos llega con el resto de la parte 4c: el algoritmo de reparto ya está implementado y probado con simulaciones (crate `fusion-scheduler`).
+### Repartir un build entre equipos (Fase 4c)
+
+En el equipo del Master, con Workers que aceptan unidades (`--compile-units`):
+
+```bash
+fusion build -- make -j24
+# fusion build: the Master on this machine distributes the build (--local to compile only here).
+# fusion: 36 compilations: 0 from the cache, 36 compiled (20 here, 16 on t410)
+```
+
+Si hay un Master en marcha en el mismo equipo, `fusion build` le pregunta dónde compilar cada fichero. La primera vez que ve un compilador, el Master lo empaqueta y mide cada equipo con la unidad de referencia, sin suponer nada de su hardware. Después reparte con un algoritmo que aprende de los tiempos reales. Los objetos son idénticos a los de una compilación local. Si algo falla (un Worker se desconecta, el Master no responde), ese fichero se compila aquí: el build nunca se rompe. Conviene un `-j` del orden de la suma de los hilos de todos los equipos. `fusion build --local` compila solo en este equipo. *(Por ahora probado con Master y Worker en el mismo equipo; la validación entre dos equipos está pendiente.)*
 
 ## 10. Contribuir
 

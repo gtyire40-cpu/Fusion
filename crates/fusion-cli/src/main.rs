@@ -35,6 +35,12 @@ enum Command {
     /// Run a build with every compiler call going through Fusion's cache
     /// (for example: fusion build -- make -j8).
     Build {
+        /// Compile only on this machine, even if a Master is running here.
+        #[arg(long)]
+        local: bool,
+        /// Data directory of the Master that distributes the build.
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
         /// The build command and its arguments.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         command: Vec<std::ffi::OsString>,
@@ -214,14 +220,57 @@ fn main() -> Result<()> {
     // parser: a build makes hundreds of them.
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if let Some(call) = fusion_build::masquerade_call(args.clone()) {
-        std::process::exit(fusion_build::cc::run(call));
+        std::process::exit(compile(call));
     }
     if args.get(1).is_some_and(|arg| arg == "cc") {
-        std::process::exit(fusion_build::cc::run(args[2..].to_vec()));
+        std::process::exit(compile(args[2..].to_vec()));
     }
     // Must run before the async runtime starts: it may exec a job program.
     fusion_worker::maybe_run_job_exec_shim();
     run()
+}
+
+/// A compiler call: through the Master of this machine when `fusion build`
+/// distributes the build, otherwise locally with the cache.
+fn compile(args: Vec<std::ffi::OsString>) -> i32 {
+    let placer = std::env::var_os(fusion_build::MASTER_ENV)
+        .filter(|socket| !socket.is_empty())
+        .and_then(|socket| {
+            fusion_master::placement::SocketPlacer::new(socket.into())
+                .map_err(|error| eprintln!("fusion: compiling locally: {error:#}"))
+                .ok()
+        });
+    match &placer {
+        Some(placer) => fusion_build::cc::run_with(args, Some(placer)),
+        None => fusion_build::cc::run(args),
+    }
+}
+
+/// The build socket of a Master running on this machine, if there is one
+/// (an explicit `--data-dir` must have it).
+fn master_socket(data_dir: Option<std::path::PathBuf>) -> Result<Option<std::path::PathBuf>> {
+    let explicit = data_dir.is_some();
+    let socket = fusion_master::build::socket_path(&fusion_master::resolve_data_dir(data_dir)?);
+    if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+        eprintln!(
+            "fusion build: the Master on this machine distributes the build (--local to compile only here)."
+        );
+        Ok(Some(socket))
+    } else if socket.exists() {
+        // Left by a Master that did not stop cleanly.
+        eprintln!(
+            "fusion build: no Master answers on {}; compiling only here.",
+            socket.display()
+        );
+        Ok(None)
+    } else if explicit {
+        anyhow::bail!(
+            "no Master running with that data directory ({} does not exist)",
+            socket.display()
+        )
+    } else {
+        Ok(None)
+    }
 }
 
 #[tokio::main]
@@ -241,12 +290,21 @@ async fn run() -> Result<()> {
                 },
         } => fusion_master::show_node(&fusion_master::resolve_data_dir(data_dir)?, &node_id, json),
         Command::Job { command } => run_job_command(command).await,
-        Command::Build { command } => {
-            let code = fusion_build::build::run(command).await?;
+        Command::Build {
+            local,
+            data_dir,
+            command,
+        } => {
+            let master = if local {
+                None
+            } else {
+                master_socket(data_dir)?
+            };
+            let code = fusion_build::build::run(command, master).await?;
             std::process::exit(code)
         }
         // Handled in main(); kept here for the help text.
-        Command::Cc { args } => std::process::exit(fusion_build::cc::run(args)),
+        Command::Cc { args } => std::process::exit(compile(args)),
         Command::Cache {
             command: CacheCommand::Stats,
         } => fusion_build::cache_stats(),

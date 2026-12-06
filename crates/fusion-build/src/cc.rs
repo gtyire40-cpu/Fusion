@@ -23,10 +23,58 @@ use crate::{
     cache::{self, Cache, Entry},
     compiler,
     invocation::{self, Compilation, Language, Passthrough},
+    remote, toolchain,
 };
 
 /// Version of the key format: changing what goes into the key changes it.
 const KEY_VERSION: &str = "fusion-cc-key-1";
+/// Key format of distributed builds: the unit is compiled from its
+/// directives-only preprocessed form, wherever it compiles, and with -g that
+/// object differs from a direct compilation (GCC records the option).
+const KEY_VERSION_DISTRIBUTED: &str = "fusion-cc-key-1-directives-only";
+
+/// One unit of a distributed build, for the [`Placer`].
+pub struct PlaceRequest<'a> {
+    pub compiler: &'a Path,
+    pub identity: &'a str,
+    /// Stable name across builds: directory, source and options.
+    pub unit_key: String,
+    /// The options that travel ([`remote::remote_args`]).
+    pub args: Vec<String>,
+    pub cxx: bool,
+    /// Preprocessed with `-fdirectives-only`.
+    pub source: &'a [u8],
+    /// The source file as the build named it, for messages.
+    pub name: &'a str,
+}
+
+/// Where a unit compiled, according to the [`Placer`].
+pub enum Placement {
+    /// On another node: the compiler's verdict, object and messages.
+    Compiled {
+        node: String,
+        exit_code: i32,
+        object: Vec<u8>,
+        diagnostics: Vec<u8>,
+    },
+    /// Here: compile it and report how it went to `turn`.
+    Here {
+        reason: String,
+        turn: Box<dyn LocalTurn>,
+    },
+}
+
+/// A unit the placer asked this machine to compile.
+pub trait LocalTurn {
+    /// Reports the local compilation: compiler time and success.
+    fn done(self: Box<Self>, run_millis: u64, ok: bool);
+}
+
+/// Decides where the units of a distributed build compile (the Master).
+pub trait Placer {
+    /// `Err`: the placer is not available; the unit compiles here.
+    fn place(&self, request: PlaceRequest<'_>) -> Result<Placement>;
+}
 /// Environment variables that change the compiler's messages, or which
 /// programs GCC runs (and so the object it produces).
 const MESSAGE_ENV: &[&str] = &[
@@ -57,7 +105,13 @@ fn log(line: &str) {
 
 /// Runs one compiler invocation. `args` starts with the compiler. Returns
 /// the exit code to use (unless the process is replaced by the compiler).
-pub fn run(mut args: Vec<OsString>) -> i32 {
+pub fn run(args: Vec<OsString>) -> i32 {
+    run_with(args, None)
+}
+
+/// [`run`], with a placer for distributed builds (`fusion build` with a
+/// Master on this machine).
+pub fn run_with(mut args: Vec<OsString>, placer: Option<&dyn Placer>) -> i32 {
     // `fusion cc fusion cc gcc …` (a launcher on top of the masquerade).
     while args.len() >= 2 && args[1] == "cc" && compiler::resolve(&args[0]).is_err() {
         args.drain(..2);
@@ -94,7 +148,13 @@ pub fn run(mut args: Vec<OsString>) -> i32 {
             return exec(&compiler, &rest);
         }
     };
-    match compile(&name, &compiler, &unit) {
+    // Some units always compile here (-g3…).
+    let distributed = placer.filter(|_| remote::local_only_reason(&unit).is_none());
+    let result = match distributed {
+        Some(placer) => compile_distributed(&name, &compiler, &unit, placer),
+        None => compile(&name, &compiler, &unit),
+    };
+    match result {
         Ok(code) => code,
         Err(error) => {
             // Nothing has run yet: the compiler, untouched, does the job.
@@ -192,8 +252,194 @@ fn compile(name: &OsStr, compiler: &Path, unit: &Compilation) -> Result<i32> {
     Ok(code)
 }
 
+/// The distributed path: the unit is preprocessed with `-fdirectives-only`,
+/// looked up in the cache and, on a miss, compiled where the placer says
+/// (here when it is not available). Every unit of a distributed build is
+/// compiled from that form, so its object does not depend on where it
+/// compiled.
+fn compile_distributed(
+    name: &OsStr,
+    compiler: &Path,
+    unit: &Compilation,
+    placer: &dyn Placer,
+) -> Result<i32> {
+    let cache = Cache::open(Cache::default_root()?);
+    let identity = compiler::identity(&cache, compiler)?;
+    if !is_gcc(&cache, compiler, &identity) {
+        // Only GCC compiles on other nodes (and has -fdirectives-only).
+        return compile(name, compiler, unit);
+    }
+    let color = std::io::stderr().is_terminal() && !unit.sets_color();
+    let source = unit.args[unit.source_index].clone();
+
+    let preprocessed = Command::new(compiler)
+        .args(remote::preprocess_args(unit))
+        .stdin(Stdio::null())
+        .output()
+        .context("running the preprocessor")?;
+    if !preprocessed.status.success() {
+        bail!("the preprocessor failed for {source}");
+    }
+    let code = preprocessed.stdout;
+    let key = key_with(KEY_VERSION_DISTRIBUTED, name, &identity, unit, color, &code)?;
+    if let Some(entry) = cache.get(&key).unwrap_or_else(|error| {
+        debug(|| format!("ignoring unreadable cache entry: {error:#}"));
+        None
+    }) {
+        cache::write_atomically(&unit.output, &entry.object, None)
+            .with_context(|| format!("writing {}", unit.output.display()))?;
+        let _ = std::io::stderr().write_all(&entry.stderr);
+        log(&format!("hit\t{source}"));
+        return Ok(0);
+    }
+
+    let args = remote::remote_args(unit);
+    if let Err(reason) = remote::check_remote_args(&args) {
+        // A Worker would refuse it: no point in asking.
+        debug(|| format!("{source}: compiling here ({reason})"));
+        return compile(name, compiler, unit);
+    }
+    let cxx = remote::is_cxx(unit);
+    let request = PlaceRequest {
+        compiler,
+        identity: &identity,
+        unit_key: unit_key(&identity, unit)?,
+        args: args.clone(),
+        cxx,
+        source: &code,
+        name: &source,
+    };
+    let (turn, reason) = match placer.place(request) {
+        Ok(Placement::Compiled {
+            node,
+            exit_code,
+            object,
+            diagnostics,
+        }) => {
+            let _ = std::io::stderr().write_all(&diagnostics);
+            if exit_code != 0 {
+                // As GCC does: no old object left behind to look current.
+                let _ = fs::remove_file(&unit.output);
+                log(&format!("error\t{source}"));
+                return Ok(exit_code);
+            }
+            cache::write_atomically(&unit.output, &object, None)
+                .with_context(|| format!("writing {}", unit.output.display()))?;
+            let entry = Entry {
+                stderr: diagnostics,
+                object,
+            };
+            if let Err(error) = cache.put(&key, &entry) {
+                debug(|| format!("could not store the result: {error:#}"));
+            }
+            log(&format!("remote\t{node}\t{source}"));
+            return Ok(0);
+        }
+        Ok(Placement::Here { reason, turn }) => (Some(turn), reason),
+        Err(error) => (None, format!("{error:#}")),
+    };
+    debug(|| format!("{source}: compiling here ({reason})"));
+
+    // Here, from the same preprocessed form.
+    let work = tempfile::tempdir().context("creating a temporary directory")?;
+    let work_text = work
+        .path()
+        .to_str()
+        .context("temporary path is not UTF-8")?;
+    fs::write(work.path().join(remote::input_name(cxx)), &code)?;
+    let mut command = Command::new(compiler);
+    command
+        .args(remote::compile_args(&args, cxx, work_text))
+        .stdin(Stdio::null());
+    if color {
+        command.arg(COLOR_OPTION);
+    }
+    let started = Instant::now();
+    let output = command
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::piped())
+        .output();
+    let millis = started.elapsed().as_millis() as u64;
+    let output = match output {
+        Ok(output) => output,
+        Err(error) => {
+            if let Some(turn) = turn {
+                turn.done(millis, false);
+            }
+            bail!("running the compiler: {error}");
+        }
+    };
+    if let Some(turn) = turn {
+        turn.done(millis, output.status.success());
+    }
+    let _ = std::io::stderr().write_all(&output.stderr);
+    if !output.status.success() {
+        let _ = fs::remove_file(&unit.output);
+        log(&format!("error\t{source}"));
+        return Ok(output.status.code().unwrap_or(1));
+    }
+    let object =
+        fs::read(work.path().join(remote::OUTPUT_NAME)).context("reading the compiled object")?;
+    cache::write_atomically(&unit.output, &object, None)
+        .with_context(|| format!("writing {}", unit.output.display()))?;
+    let entry = Entry {
+        stderr: output.stderr,
+        object,
+    };
+    if let Err(error) = cache.put(&key, &entry) {
+        debug(|| format!("could not store the result: {error:#}"));
+    }
+    log(&format!("miss\t{millis}\t{source}"));
+    Ok(0)
+}
+
+/// Whether the compiler with `identity` is GCC, remembered in the cache
+/// next to its identity (asking it costs a process per unit otherwise).
+fn is_gcc(cache: &Cache, compiler: &Path, identity: &str) -> bool {
+    let dir = cache.root().join("compilers");
+    let memo = dir.join(format!("{identity}.kind"));
+    if let Ok(kind) = fs::read_to_string(&memo) {
+        return kind.trim() == "gcc";
+    }
+    let gcc = fs::canonicalize(compiler).is_ok_and(|real| toolchain::is_gcc(&real));
+    if Cache::create_private_dir(&dir).is_ok() {
+        let kind: &[u8] = if gcc { b"gcc\n" } else { b"other\n" };
+        let _ = cache::write_atomically(&memo, kind, Some(0o600));
+    }
+    gcc
+}
+
+/// Stable name of a unit across builds: compiler, directory, source and
+/// options. Its cost last time predicts its cost next time.
+fn unit_key(identity: &str, unit: &Compilation) -> Result<String> {
+    let mut hash = Sha256::new();
+    let mut field = |bytes: &[u8]| {
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    };
+    field(identity.as_bytes());
+    let cwd = std::env::current_dir().context("reading the working directory")?;
+    field(cwd.as_os_str().as_encoded_bytes());
+    field(unit.args[unit.source_index].as_bytes());
+    for arg in unit.key_args() {
+        field(arg.as_bytes());
+    }
+    Ok(compiler::hex(&hash.finalize()))
+}
+
 /// The cache key (design section 3.2).
 fn key(
+    name: &OsStr,
+    identity: &str,
+    unit: &Compilation,
+    color: bool,
+    preprocessed: &[u8],
+) -> Result<String> {
+    key_with(KEY_VERSION, name, identity, unit, color, preprocessed)
+}
+
+fn key_with(
+    version: &str,
     name: &OsStr,
     identity: &str,
     unit: &Compilation,
@@ -205,7 +451,7 @@ fn key(
         hash.update((bytes.len() as u64).to_le_bytes());
         hash.update(bytes);
     };
-    field(KEY_VERSION.as_bytes());
+    field(version.as_bytes());
     field(identity.as_bytes());
     // The same binary can behave differently by name (clang and clang++).
     let invoked = Path::new(name)

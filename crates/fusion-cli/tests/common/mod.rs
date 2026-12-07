@@ -205,6 +205,18 @@ pub fn start_master(
         .1
         .trim()
         .to_owned();
+    // The fingerprint comes before the build socket is in place; a build
+    // started in between would find no Master (slow CI machines).
+    let socket = data_dir.join("build.sock");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !socket.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the Master never opened {}",
+            socket.display()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
     (master, stdout, fingerprint)
 }
 

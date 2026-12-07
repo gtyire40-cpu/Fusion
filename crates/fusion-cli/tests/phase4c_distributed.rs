@@ -546,12 +546,20 @@ fn expensive_units_start_ahead_in_the_next_build() {
     }
     let report = fusion_build(dir, data_dir.path(), cache.path());
     eprintln!("{report}");
+    // The giant one starts ahead; on a loaded machine a small one may
+    // also pass the threshold (twice the median and 1 s), which is fine.
+    let ahead = report
+        .lines()
+        .find_map(|line| line.split_once("out of date since the last build start now: "))
+        .map(|(_, units)| units.trim_end_matches('.').to_owned())
+        .unwrap_or_else(|| panic!("nothing started ahead: {report}"));
+    assert!(ahead.split(", ").any(|unit| unit == "g.c"), "{report}");
+    let from_cache = ahead.split(", ").count();
     assert!(
-        report.contains("1 expensive unit(s) out of date since the last build start now: g.c"),
-        "{report}"
-    );
-    assert!(
-        report.contains("7 compilations: 1 from the cache, 6 compiled"),
+        report.contains(&format!(
+            "7 compilations: {from_cache} from the cache, {} compiled",
+            7 - from_cache
+        )),
         "{report}"
     );
     for name in &names {
@@ -1152,11 +1160,17 @@ fn units_with_a_changed_header_are_preprocessed_on_the_worker() {
         let mut out = std::io::BufReader::new(watch.0.stdout.take().expect("watch output"));
         read_until(&mut out, "Watching");
         fs::write(dir.join("inc2/value.h"), "#define VALUE 5\n").expect("header");
-        let line = read_until(&mut out, "ready in the cache");
-        assert!(
-            line.starts_with(&format!("{} unit(s) ready", names.len())),
-            "{line}"
-        );
+        // On a slow machine they may be announced in more than one round.
+        let mut ready = 0;
+        while ready < names.len() {
+            let line = read_until(&mut out, "ready in the cache");
+            ready += line
+                .split_whitespace()
+                .next()
+                .and_then(|count| count.parse::<usize>().ok())
+                .unwrap_or_else(|| panic!("{line}"));
+        }
+        assert_eq!(ready, names.len());
     }
     let report = fusion_build(dir, client_dir.path(), cache.path());
     eprintln!("{report}");

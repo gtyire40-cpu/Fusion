@@ -506,9 +506,30 @@ fusion build -- make -j16              # en el X280, con `fusion worker join` en
 
 El Worker pasa cada unidad al Master por su conexión mTLS de siempre (no hay que abrir nada nuevo) y envía una vez su compilador empaquetado. Su parte la compila ese mismo equipo y el resto va a los demás Workers que aceptan unidades; nunca recibe como Worker sus propias unidades. Sin permiso, el build se compila entero en ese equipo y el Worker dice por qué. Los paquetes de otros equipos se guardan aparte en el Master (`toolchains/received/`, como mucho 8 GB) y nunca se usan para sus propios builds. Da este permiso solo a equipos en los que confíes como en el del Master: el compilador que envían se ejecuta en el sandbox de los demás Workers. `fusion build` tiene que ejecutarse con el mismo usuario que el Worker.
 
+**Quién compila.** Las unidades solo van a **Workers conectados con `--compile-units`**. El equipo del Master no compila unidades de otros por ser el Master: para que el ASUS ayude a los builds del X280, arranca también un Worker en el ASUS, con su propio directorio de datos, y emparéjalo como cualquier otro:
+
+```bash
+fusion master pair                                                     # en el ASUS, en una terminal
+fusion worker join --compile-units --data-dir ~/.local/share/fusion-worker   # en el ASUS, en otra
+```
+
+Ese Worker no recibe unidades de los builds que se lanzan en el propio ASUS: compartiría los mismos procesadores con ellos. Fusion lo reconoce por el `machine-id` del sistema. Si dos equipos clonados comparten `machine-id`, `FUSION_MACHINE_ID` les da identidades distintas. Cada Worker compila a la vez tantas unidades como procesadores tiene, o menos si su límite de CPU para trabajos es menor (`--max-job-cpus`).
+
+Si ningún otro equipo puede ayudar a un build, el Master lo dice una vez en su salida y el resumen de `fusion build` explica qué hacer. Las unidades se compilan en el equipo que lanzó el build sin esperar turno. Desde otro equipo, durante unos segundos ni siquiera se pregunta al Master, para no pagar un viaje por la red por cada fichero.
+
+**Cuántos `-j`.** Si hay Workers que pueden ayudar, `fusion build` dice cuántas unidades pueden compilarse a la vez y lo pasa al build en `$FUSION_JOBS`: `fusion build -- sh -c 'make -j$FUSION_JOBS'` los usa todos.
+
+**En redes lentas.**
+- Las unidades de otro equipo van al Master por una conexión mTLS aparte de la de los latidos y los trabajos.
+- Viajan comprimidas contra una unidad anterior del mismo build. Repiten casi todas las cabeceras: con Git ocupan una quinta parte.
+- El Master mide a qué velocidad le llegan. Si una unidad tardaría en llegar más de lo que cuesta compilarla en el equipo, se compila en el equipo. En una red muy mala, el build tarda lo mismo que sin ayuda, no varias veces más.
+- El Master guarda los resultados de los Workers en su caché compartida: lo que ya compiló un equipo no se vuelve a compilar para otro.
+
+**Aciertos sin preprocesar.** Tras compilar una unidad, Fusion recuerda qué ficheros usó, tal como los ve `stat`. Si en el siguiente build ninguno ha cambiado, la saca de la caché sin preprocesarla, con el mismo `.o` y el mismo `.d`. Esto no se aplica a las unidades que usan `__DATE__`/`__TIME__` ni a las que tienen ficheros cambiados en los últimos segundos. El resumen dice cuántas salieron así.
+
 **Las unidades caras, primero.** `fusion build` recuerda lo que compiló cada build en ese directorio. En un build repartido, las unidades caras que hay que recompilar (al menos el doble de la mediana y un segundo) empiezan nada más arrancar, aunque `make` las pida al final; cuando `make` llega a ellas, las encuentra en la caché o espera a que terminen. Nunca se compila nada dos veces ni se usa un resultado de otro código: el resultado entra en la caché con la huella de lo que de verdad se compiló.
 
-Con `FUSION_TIMINGS=1`, `fusion build` dice además en qué se fue el tiempo de las unidades (preprocesar, buscar en la caché, esperar al Master, compilar aquí o en un Worker y, por diferencia, la red y la cola). `bench/bench.sh` mide un build de Git o AWS-LC sin Fusion, con la caché vacía y llena y repartido; los resultados medidos están en [docs/resultados-compilacion.md](docs/resultados-compilacion.md) (en un equipo, con Git: la caché llena hace el build 3,2 veces más rápido y la vacía cuesta un 16 % más). *(Probado de extremo a extremo con Master y Workers en el mismo equipo; la validación entre dos equipos está pendiente.)*
+Con `FUSION_TIMINGS=1`, `fusion build` dice además en qué se fue el tiempo de las unidades (preprocesar, buscar en la caché, esperar al Master, compilar aquí o en un Worker y, por diferencia, la red y la cola). `bench/bench.sh` mide un build de Git o AWS-LC sin Fusion, con la caché vacía y llena y repartido (los casos de un solo equipo con `-j` igual a sus hilos, `LOCAL_JOBS`, y el repartido con `JOBS`); los resultados medidos están en [docs/resultados-compilacion.md](docs/resultados-compilacion.md) (en un equipo, con Git: la caché llena hace el build 3,2 veces más rápido y la vacía cuesta un 16 % más). *(Probado de extremo a extremo con Master y Workers en el mismo equipo; la validación entre dos equipos está pendiente.)*
 
 ### Compilar mientras editas (Fase 4d)
 

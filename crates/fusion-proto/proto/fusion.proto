@@ -34,6 +34,8 @@ service BuildService {
   // compilation, or with CompileHere, after which the client compiles and
   // sends LocalDone.
   rpc Place(stream PlaceMessage) returns (stream PlaceReply);
+  // How many units can compile at once for a build of this machine.
+  rpc Capacity(CapacityRequest) returns (CapacityReply);
 }
 
 // Phase 4c: builds launched from another paired node. Its Worker relays
@@ -47,6 +49,9 @@ service RemoteBuildService {
   // As BuildService.Place; the PlaceRequest carries toolchain_id,
   // local_seconds and local_slots.
   rpc Place(stream PlaceMessage) returns (stream PlaceReply);
+  // Protocol 5: the Workers that can take this node's units (not its own
+  // processors, which it knows).
+  rpc Capacity(CapacityRequest) returns (CapacityReply);
 }
 
 message ToolchainPresence {
@@ -141,6 +146,13 @@ message CompileSupport {
   string unavailable_reason = 2;
   // Architecture as Rust names it (x86_64, aarch64...).
   string arch = 3;
+  // Which machine this is (a hash of its machine-id; empty if unknown): a
+  // Worker on the Master's machine gets no units of the Master's own
+  // builds (they would share the same processors twice).
+  string machine = 4;
+  // How many units it compiles at once: its processors, or fewer when its
+  // CPU budget for jobs is smaller (0 from older Workers: their processors).
+  uint32 slots = 5;
 }
 
 message ToolchainRequest {
@@ -161,6 +173,12 @@ message CompileUnit {
   // Source preprocessed with -fdirectives-only, zstd-compressed.
   bytes source_zstd = 4;
   uint64 source_size = 5;
+  // Protocol 5: source_zstd was compressed against an earlier unit from the
+  // same sender (the SHA-256 of its source), which the receiver kept
+  // because it came with keep_as_base. Empty: compressed alone.
+  string source_base = 6;
+  // Keep this unit's source as a reference for the next units.
+  bool keep_as_base = 7;
 }
 
 message UnitRequest {
@@ -178,6 +196,9 @@ message UnitResult {
   bytes object_zstd = 4;
   bytes diagnostics = 5;
   uint64 run_millis = 6;
+  // Protocol 5: the Master had compiled this unit before (for any node):
+  // nothing was compiled now.
+  bool from_cache = 7;
 }
 
 // Phase 4c: a build's unit, from fusion cc to the Master on the same
@@ -208,6 +229,16 @@ message LocalDone {
   bool ok = 2;
 }
 
+message CapacityRequest {}
+
+message CapacityReply {
+  // Units at once: the asking machine's processors (BuildService only)
+  // and what the Workers that can take its units compile at once.
+  uint32 slots = 1;
+  // How many Workers those are.
+  uint32 workers = 2;
+}
+
 message PlaceMessage {
   oneof kind {
     PlaceRequest request = 1;
@@ -219,6 +250,10 @@ message CompileHere {
   // Why (for the build log): this machine was the best choice, no node
   // can take it, a node failed…
   string reason = 1;
+  // No other machine can take units of this build right now: the client
+  // compiles without reporting back, and may compile the next units here
+  // for a few seconds without asking.
+  bool alone = 2;
 }
 
 message PlaceReply {

@@ -406,6 +406,11 @@ impl Scheduler {
         self.nodes.keys().cloned().collect()
     }
 
+    /// How many units the node runs at once.
+    pub fn slots(&self, id: &str) -> Option<usize> {
+        self.nodes.get(id).map(|node| node.slots)
+    }
+
     /// The node's current speed factor.
     pub fn speed(&self, id: &str) -> Option<f64> {
         self.nodes.get(id).and_then(|node| node.speed)

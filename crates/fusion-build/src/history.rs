@@ -180,6 +180,21 @@ impl History {
 pub fn deps_from_preprocessed(code: &[u8], cwd: &Path) -> Vec<PathBuf> {
     let mut seen = std::collections::HashSet::new();
     let mut deps = Vec::new();
+    for name in marked_files(code) {
+        let path = normalize(&cwd.join(&name));
+        if seen.insert(path.clone()) {
+            deps.push(path);
+        }
+    }
+    deps
+}
+
+/// The file names in the line markers of preprocessed code, each once, in
+/// order of appearance and as the preprocessor wrote them (at most
+/// [`MAX_DEPS`] + 1).
+pub fn marked_files(code: &[u8]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut names = Vec::new();
     for line in code.split(|byte| *byte == b'\n') {
         let Some(rest) = line.strip_prefix(b"# ") else {
             continue;
@@ -194,18 +209,19 @@ pub fn deps_from_preprocessed(code: &[u8], cwd: &Path) -> Vec<PathBuf> {
         let Some(name) = unquote(quoted) else {
             continue;
         };
-        if name.is_empty() || name.starts_with('<') {
+        // `<built-in>` and the like; with -g, the working directory
+        // (`"/dir//"`), which is not a file of the unit.
+        if name.is_empty() || name.starts_with('<') || name.ends_with('/') {
             continue;
         }
-        let path = normalize(&cwd.join(&name));
-        if seen.insert(path.clone()) {
-            deps.push(path);
-            if deps.len() > MAX_DEPS {
+        if seen.insert(name.clone()) {
+            names.push(name);
+            if names.len() > MAX_DEPS {
                 break;
             }
         }
     }
-    deps
+    names
 }
 
 /// `path` without `.` and `dir/..` components (as the build named its
@@ -289,7 +305,7 @@ mod tests {
 
     #[test]
     fn the_files_of_a_unit_come_from_its_line_markers() {
-        let code = b"# 1 \"a.c\"\n# 1 \"<built-in>\"\n# 1 \"<command-line>\"\n\
+        let code = b"# 1 \"a.c\"\n# 1 \"/p//\"\n# 1 \"<built-in>\"\n# 1 \"<command-line>\"\n\
             # 1 \"/usr/include/stdio.h\" 1 3 4\nint x;\n# 12 \"inc/my \\\"h\\\".h\" 1\n\
             # 40 \"a.c\" 2\n#define X 1\n#pragma once\n# 3 \"src/../inc/./my \\\"h\\\".h\" 1\n";
         assert_eq!(

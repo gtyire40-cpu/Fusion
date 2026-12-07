@@ -17,6 +17,7 @@ fusion-resources = { path = "../fusion-resources" }
 tokio.workspace = true
 
 [dev-dependencies]
+fusion-network = { path = "../fusion-network" }
 serde_json.workspace = true
 tempfile = "3"
 

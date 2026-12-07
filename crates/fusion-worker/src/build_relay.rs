@@ -10,13 +10,14 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use fusion_build::{cache::Cache, calibration, toolchain};
 use fusion_network::protocol;
 use fusion_proto::v1::{
-    CompileHere, PlaceMessage, PlaceReply, PlaceRequest, ToolchainRequest, ToolchainUpload,
-    UnitRequest, UnitResult,
+    CapacityReply, CapacityRequest, CompileHere, PlaceMessage, PlaceReply, PlaceRequest,
+    ToolchainRequest, ToolchainUpload, UnitRequest, UnitResult,
     build_service_server::{BuildService, BuildServiceServer},
     place_message, place_reply,
     remote_build_service_client::RemoteBuildServiceClient,
@@ -33,6 +34,200 @@ pub fn socket_path(data_dir: &Path) -> PathBuf {
 
 const CHUNK_BYTES: usize = 1 << 20;
 
+/// After the Master says no other machine can take units of these builds,
+/// how long units compile here without asking it again (each question
+/// crosses the network, and on a poor Wi-Fi costs more than the unit).
+const ALONE_FOR: Duration = Duration::from_secs(10);
+
+/// Units sent to the Master at once when a connection starts (open: the
+/// Master must see a build's parallelism to share it; a slow link closes
+/// it within seconds), and at most.
+const START_WINDOW: f64 = 64.0;
+const MAX_WINDOW: f64 = 256.0;
+/// The window shrinks at most this often (the units in flight when the
+/// link turned slow all come back slow: one cut is enough for them).
+const CUT_EVERY: Duration = Duration::from_secs(1);
+
+/// How many units are in flight to the Master and how many may be: grows
+/// by one with each unit that comes back in good time, halves when one is
+/// slow (its trip took longer than compiling it here would) or fails. The
+/// units beyond it compile here at once instead of waiting on the link:
+/// on a cable the window grows past what the build ever has in flight, on
+/// a poor Wi-Fi it shrinks to a few and this machine compiles the rest.
+#[derive(Debug)]
+struct Window {
+    size: f64,
+    in_flight: usize,
+    last_cut: Option<Instant>,
+}
+
+impl Default for Window {
+    fn default() -> Self {
+        Self {
+            size: START_WINDOW,
+            in_flight: 0,
+            last_cut: None,
+        }
+    }
+}
+
+impl Window {
+    fn admit(&mut self) -> bool {
+        if (self.in_flight as f64) < self.size.floor().max(1.0) {
+            self.in_flight += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn observe(&mut self, slow: bool, now: Instant) {
+        if !slow {
+            self.size = (self.size + 1.0).min(MAX_WINDOW);
+        } else if self
+            .last_cut
+            .is_none_or(|cut| now.duration_since(cut) >= CUT_EVERY)
+        {
+            self.size = (self.size / 2.0).max(1.0);
+            self.last_cut = Some(now);
+        }
+    }
+}
+
+/// Every so many units, one goes against a reference whatever the costs
+/// say, so that what it saves stays measured.
+const MEASURE_EVERY: u64 = 16;
+/// On a link too slow to send units, one goes anyway this often.
+const PROBE_EVERY: Duration = Duration::from_secs(5);
+
+/// Bytes on their way to the Master, counted while a unit is sent.
+struct Pending {
+    costs: Arc<Mutex<Costs>>,
+    bytes: usize,
+}
+
+impl Pending {
+    fn new(costs: Arc<Mutex<Costs>>, bytes: usize) -> Self {
+        costs.lock().expect("costs lock").pending += bytes;
+        Self { costs, bytes }
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        let mut costs = self.costs.lock().expect("costs lock");
+        costs.pending = costs.pending.saturating_sub(self.bytes);
+    }
+}
+
+/// Whether compressing a unit against a reference pays on this link, from
+/// what this machine and this link measured: the time it takes here, the
+/// share of the unit it saves, and how fast the link carries bytes. On a
+/// fast cable, sending the unit as `fusion cc` compressed it is quicker
+/// than the work of shrinking it; on a Wi-Fi the bytes saved win by far.
+/// The speed is the Master's: it measures how fast this node's units
+/// reach it ([`fusion_build::delta::Throughput`]) and says it with each
+/// answer.
+#[derive(Debug, Default)]
+struct Costs {
+    /// Bytes per second, as the Master last measured it.
+    bandwidth: Option<f64>,
+    /// Bytes sent that the Master has not taken yet.
+    pending: usize,
+    /// Last unit sent although the link looked too slow (to keep its
+    /// speed measured).
+    last_probe: Option<Instant>,
+    /// Seconds per byte of the unit as `fusion cc` sent it.
+    packing: Option<f64>,
+    /// Size against a reference over size alone.
+    ratio: Option<f64>,
+    units: u64,
+}
+
+fn average(old: Option<f64>, new: f64) -> f64 {
+    old.map_or(new, |old| old * 0.8 + new * 0.2)
+}
+
+impl Costs {
+    fn use_reference(&mut self, alone_bytes: usize) -> bool {
+        self.units += 1;
+        if self.units % MEASURE_EVERY == 0 {
+            return true;
+        }
+        match (self.bandwidth, self.packing, self.ratio) {
+            (Some(bandwidth), Some(packing), Some(ratio)) if bandwidth > 0.0 => {
+                let bytes = alone_bytes as f64;
+                let saved = bytes * (1.0 - ratio).max(0.0) / bandwidth;
+                saved > packing * bytes
+            }
+            // Not measured yet.
+            _ => true,
+        }
+    }
+
+    fn packed(&mut self, alone_bytes: usize, packed_bytes: usize, seconds: f64, referenced: bool) {
+        if alone_bytes == 0 {
+            return;
+        }
+        self.packing = Some(average(self.packing, seconds / alone_bytes as f64));
+        if referenced {
+            self.ratio = Some(average(
+                self.ratio,
+                packed_bytes as f64 / alone_bytes as f64,
+            ));
+        }
+    }
+
+    /// Whether a unit of `alone_bytes` would reach the Master sooner than
+    /// it compiles here (`local_seconds`), behind the bytes already on
+    /// their way. On a link that carries a few KB per second, sending is
+    /// slower than compiling: the unit stays here, and only every
+    /// [`PROBE_EVERY`] one goes anyway, alone on the link, so the speed
+    /// stays measured. Not measured yet: sent.
+    fn worth_sending(&mut self, alone_bytes: usize, local_seconds: f64, now: Instant) -> bool {
+        let Some(bandwidth) = self.bandwidth.filter(|bandwidth| *bandwidth > 0.0) else {
+            return true;
+        };
+        let bytes = alone_bytes as f64 * self.ratio.unwrap_or(1.0).min(1.0);
+        let arrival = (self.pending as f64 + bytes) / bandwidth;
+        if arrival <= local_seconds {
+            return true;
+        }
+        let probe = self.pending == 0
+            && self
+                .last_probe
+                .is_none_or(|last| now.saturating_duration_since(last) >= PROBE_EVERY);
+        if probe {
+            self.last_probe = Some(now);
+        }
+        probe
+    }
+
+    /// The Master's measure of the link.
+    fn link(&mut self, bandwidth: f64) {
+        if bandwidth > 0.0 {
+            self.bandwidth = Some(bandwidth);
+        }
+    }
+}
+
+/// A place in the window, given back when the unit ends in any way.
+struct InFlight(Arc<Mutex<Window>>);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let mut window = self.0.lock().expect("window lock");
+        window.in_flight = window.in_flight.saturating_sub(1);
+    }
+}
+
+/// Whether a unit's trip to the Master and back (beyond its compilation
+/// there) was slow: longer than twice what compiling it here takes (the
+/// calibration unit's time stands for that), and at least a second.
+fn slow_trip(trip: Duration, local_seconds: f64) -> bool {
+    trip.as_secs_f64() > (2.0 * local_seconds).max(1.0)
+}
+
 /// A compiler of this machine, packed and timed.
 #[derive(Clone, Debug)]
 struct Prepared {
@@ -47,6 +242,16 @@ struct Link {
     on_master: HashSet<String>,
     /// A refusal from the Master was already shown for this connection.
     refusal_shown: bool,
+    /// Per compiler identity (the Master decides per compiler): until
+    /// when its units compile here without asking (see [`ALONE_FOR`]).
+    alone_until: HashMap<String, Instant>,
+    /// Units compressed against earlier ones (if the Master negotiated
+    /// protocol 5): what the Master of this connection kept.
+    bases: Option<Arc<fusion_build::delta::Sender>>,
+    /// How many units go to the Master at once on this connection.
+    window: Arc<Mutex<Window>>,
+    /// What compressing against a reference costs and saves on it.
+    costs: Arc<Mutex<Costs>>,
 }
 
 struct Inner {
@@ -75,11 +280,27 @@ impl Relay {
     }
 
     /// The Worker reached its Master over `channel`.
-    pub(crate) fn connected(&self, channel: Channel) {
+    pub(crate) fn connected(&self, channel: Channel, protocol: u32) {
         *self.0.link.lock().expect("link lock") = Link {
             channel: Some(channel),
+            bases: (protocol >= protocol::SOURCE_BASES)
+                .then(|| Arc::new(fusion_build::delta::Sender::default())),
             ..Link::default()
         };
+    }
+
+    fn bases(&self) -> Option<(Arc<fusion_build::delta::Sender>, Arc<Mutex<Costs>>)> {
+        let link = self.0.link.lock().expect("link lock");
+        link.bases
+            .clone()
+            .map(|bases| (bases, Arc::clone(&link.costs)))
+    }
+
+    /// A place for one more unit in flight to the Master, if there is one.
+    fn admit(&self) -> Option<InFlight> {
+        let window = Arc::clone(&self.0.link.lock().expect("link lock").window);
+        let admitted = window.lock().expect("window lock").admit();
+        admitted.then_some(InFlight(window))
     }
 
     /// The connection ended: units are compiled here until it is back.
@@ -89,6 +310,27 @@ impl Relay {
 
     fn channel(&self) -> Option<Channel> {
         self.0.link.lock().expect("link lock").channel.clone()
+    }
+
+    /// Whether the Master said moments ago that nobody can help with the
+    /// units of this compiler.
+    fn alone_now(&self, compiler_identity: &str) -> bool {
+        self.0
+            .link
+            .lock()
+            .expect("link lock")
+            .alone_until
+            .get(compiler_identity)
+            .is_some_and(|until| Instant::now() < *until)
+    }
+
+    fn mark_alone(&self, compiler_identity: &str) {
+        self.0
+            .link
+            .lock()
+            .expect("link lock")
+            .alone_until
+            .insert(compiler_identity.to_owned(), Instant::now() + ALONE_FOR);
     }
 
     /// Shows a refusal from the Master once per connection, on the
@@ -239,21 +481,79 @@ impl Relay {
         mut request: PlaceRequest,
         inbound: Streaming<PlaceMessage>,
         out: &mpsc::Sender<Result<PlaceReply, Status>>,
+        in_flight: InFlight,
     ) -> Result<(), String> {
+        let window = Arc::clone(&in_flight.0);
+        // Held while the unit uses the link: until the Master answers.
+        let mut in_flight = Some(in_flight);
         let channel = self
             .channel()
             .ok_or_else(|| "this Worker is not connected to its Master".to_owned())?;
+        let identity = request.compiler_identity.clone();
         let prepared = self
             .prepare(&request.compiler, &request.compiler_identity)
             .await?;
         self.ensure_on_master(&channel, &prepared.toolchain_id)
             .await?;
+        // A link that would take longer to carry the unit than this
+        // machine takes to compile it.
+        if let (Some((_, link_costs)), Some(unit)) = (self.bases(), request.unit.as_ref()) {
+            let worth = link_costs.lock().expect("costs lock").worth_sending(
+                unit.source_zstd.len(),
+                prepared.local_seconds,
+                Instant::now(),
+            );
+            if !worth {
+                return Err("the link to the Master is slower than compiling here".to_owned());
+            }
+        }
+        // Against what the Master kept of this compiler's units: most of a
+        // unit is the same headers as the last one.
+        let costs: Option<Arc<Mutex<Costs>>>;
+        let packed = match (self.bases(), request.unit.take()) {
+            (Some((bases, link_costs)), Some(unit))
+                if link_costs
+                    .lock()
+                    .expect("costs lock")
+                    .use_reference(unit.source_zstd.len()) =>
+            {
+                let slot = format!("{}:{}", prepared.toolchain_id, unit.cxx);
+                let alone = unit.source_zstd.len();
+                let started = Instant::now();
+                let (unit, keep) = tokio::task::spawn_blocking({
+                    let bases = Arc::clone(&bases);
+                    let slot = slot.clone();
+                    move || pack(&bases, &slot, unit)
+                })
+                .await
+                .map_err(|error| format!("compressing the unit: {error}"))??;
+                link_costs.lock().expect("costs lock").packed(
+                    alone,
+                    unit.source_zstd.len(),
+                    started.elapsed().as_secs_f64(),
+                    !unit.source_base.is_empty(),
+                );
+                request.unit = Some(unit);
+                costs = Some(link_costs);
+                Some((bases, slot, keep))
+            }
+            (bases, unit) => {
+                costs = bases.map(|(_, costs)| costs);
+                request.unit = unit;
+                None
+            }
+        };
         request.toolchain_id = prepared.toolchain_id;
         request.local_seconds = prepared.local_seconds;
+        let request_seconds = prepared.local_seconds;
         request.local_slots = std::thread::available_parallelism()
             .map_or(1, usize::from)
             .try_into()
             .unwrap_or(u32::MAX);
+        let unit_bytes = request
+            .unit
+            .as_ref()
+            .map_or(0, |unit| unit.source_zstd.len());
         let first = PlaceMessage {
             kind: Some(place_message::Kind::Request(request)),
         };
@@ -263,23 +563,87 @@ impl Relay {
         let mut client = RemoteBuildServiceClient::new(channel)
             .max_decoding_message_size(protocol::MAX_MESSAGE_BYTES)
             .max_encoding_message_size(protocol::MAX_MESSAGE_BYTES);
-        let mut replies = client
-            .place(outbound)
-            .await
-            .map_err(|status| self.describe(&status))?
-            .into_inner();
+        let local_seconds = request_seconds;
+        // Counted until the Master has taken the unit.
+        let pending = costs
+            .as_ref()
+            .map(|costs| Pending::new(Arc::clone(costs), unit_bytes));
+        let sent = Instant::now();
+        let observe = |slow: bool| {
+            window
+                .lock()
+                .expect("window lock")
+                .observe(slow, Instant::now());
+        };
+        let mut replies = match client.place(outbound).await {
+            Ok(replies) => {
+                // The Master answers once it has taken the whole unit.
+                let measured = replies
+                    .metadata()
+                    .get(fusion_build::delta::LINK_HEADER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<f64>().ok());
+                if let (Some(costs), Some(bandwidth)) = (&costs, measured) {
+                    costs.lock().expect("costs lock").link(bandwidth);
+                }
+                replies.into_inner()
+            }
+            Err(status) => {
+                observe(true);
+                if status
+                    .message()
+                    .starts_with(fusion_build::delta::UNKNOWN_BASE)
+                {
+                    // The Master lost what it kept: start over.
+                    if let Some((bases, slot, _)) = &packed {
+                        bases.forget(slot);
+                    }
+                }
+                return Err(self.describe(&status));
+            }
+        };
+        drop(pending);
+        // The Master answers only after it opened (and kept) the unit.
+        if let Some((bases, slot, Some(id))) = &packed {
+            bases.arrived(slot, id);
+        }
         let mut answered = false;
         loop {
             tokio::select! {
                 reply = replies.message() => match reply {
                     Ok(Some(reply)) => {
+                        // The trip of a unit compiled elsewhere: all the
+                        // wait but its compilation there. (A unit placed
+                        // here may wait for a free slot of this machine:
+                        // that says nothing about the link.)
+                        if let (false, Some(place_reply::Kind::Result(result))) =
+                            (answered, &reply.kind)
+                        {
+                            let trip = sent
+                                .elapsed()
+                                .saturating_sub(Duration::from_millis(result.run_millis));
+                            observe(slow_trip(trip, local_seconds));
+                        }
                         answered = true;
+                        // Placed here: the unit no longer uses the link.
+                        if matches!(&reply.kind, Some(place_reply::Kind::Here(_))) {
+                            in_flight.take();
+                        }
+                        if matches!(
+                            &reply.kind,
+                            Some(place_reply::Kind::Here(CompileHere { alone: true, .. }))
+                        ) {
+                            self.mark_alone(&identity);
+                        }
                         if out.send(Ok(reply)).await.is_err() {
                             return Ok(());
                         }
                     }
                     Ok(None) => return Ok(()),
-                    Err(status) if !answered => return Err(self.describe(&status)),
+                    Err(status) if !answered => {
+                        observe(true);
+                        return Err(self.describe(&status));
+                    }
                     Err(status) => {
                         let _ = out.send(Err(status)).await;
                         return Ok(());
@@ -303,6 +667,36 @@ impl BuildService for Relay {
         ))
     }
 
+    /// This machine's processors and, if its Master answers in a moment,
+    /// what the Workers that can take its units compile at once.
+    async fn capacity(
+        &self,
+        _request: Request<CapacityRequest>,
+    ) -> Result<Response<CapacityReply>, Status> {
+        let here = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .try_into()
+            .unwrap_or(u32::MAX);
+        let mut reply = CapacityReply {
+            slots: here,
+            workers: 0,
+        };
+        if let Some(channel) = self.channel() {
+            let mut client = RemoteBuildServiceClient::new(channel);
+            let asked =
+                tokio::time::timeout(Duration::from_secs(3), client.capacity(CapacityRequest {}))
+                    .await;
+            // A Master from before protocol 5, or one that does not answer:
+            // only this machine is counted.
+            if let Ok(Ok(remote)) = asked {
+                let remote = remote.into_inner();
+                reply.slots = reply.slots.saturating_add(remote.slots);
+                reply.workers = remote.workers;
+            }
+        }
+        Ok(Response::new(reply))
+    }
+
     type PlaceStream = tokio_stream::wrappers::ReceiverStream<Result<PlaceReply, Status>>;
 
     async fn place(
@@ -320,11 +714,40 @@ impl BuildService for Relay {
             ));
         };
         let (out, replies) = mpsc::channel(2);
+        if self.alone_now(&request.compiler_identity) {
+            let here = PlaceReply {
+                kind: Some(place_reply::Kind::Here(CompileHere {
+                    reason: "no other machine can take units of this build".to_owned(),
+                    alone: true,
+                })),
+            };
+            let _ = out.send(Ok(here)).await;
+            return Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
+                replies,
+            )));
+        }
+        // The link carries as many units as it takes in good time; the
+        // rest compile here at once.
+        let Some(in_flight) = self.admit() else {
+            let here = PlaceReply {
+                kind: Some(place_reply::Kind::Here(CompileHere {
+                    reason: "the link to the Master is busy or slow".to_owned(),
+                    alone: false,
+                })),
+            };
+            let _ = out.send(Ok(here)).await;
+            return Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
+                replies,
+            )));
+        };
         let relay = self.clone();
         tokio::spawn(async move {
-            if let Err(reason) = relay.relay(request, inbound, &out).await {
+            if let Err(reason) = relay.relay(request, inbound, &out, in_flight).await {
                 let here = PlaceReply {
-                    kind: Some(place_reply::Kind::Here(CompileHere { reason })),
+                    kind: Some(place_reply::Kind::Here(CompileHere {
+                        reason,
+                        alone: false,
+                    })),
                 };
                 let _ = out.send(Ok(here)).await;
             }
@@ -334,6 +757,32 @@ impl BuildService for Relay {
         )))
     }
 }
+
+/// Recompresses a unit from `fusion cc` (alone) against what the Master
+/// kept; returns it and, if the Master must keep it, its id.
+fn pack(
+    bases: &fusion_build::delta::Sender,
+    slot: &str,
+    mut unit: fusion_proto::v1::CompileUnit,
+) -> Result<(fusion_proto::v1::CompileUnit, Option<String>), String> {
+    if !unit.source_base.is_empty() || unit.keep_as_base {
+        return Err("fusion cc sent a unit compressed against another".to_owned());
+    }
+    if unit.source_size > MAX_UNIT_SOURCE {
+        return Err("the preprocessed unit is too large".to_owned());
+    }
+    let source = fusion_build::delta::decompress(&unit.source_zstd, None, unit.source_size)?;
+    let packed = bases
+        .pack(slot, &source, fusion_build::delta::LEVEL)
+        .map_err(|error| format!("compressing the unit: {error}"))?;
+    unit.source_zstd = packed.data;
+    unit.source_base = packed.base;
+    unit.keep_as_base = packed.keep.is_some();
+    Ok((unit, packed.keep))
+}
+
+/// Largest unit the relay recompresses (the Worker's own bound).
+const MAX_UNIT_SOURCE: u64 = 512 << 20;
 
 /// Removes the socket when the Worker stops.
 pub(crate) struct SocketGuard(PathBuf);
@@ -382,4 +831,121 @@ pub(crate) fn start(relay: Relay) -> Option<(tokio::task::JoinHandle<()>, Socket
         }
     });
     Some((task, guard))
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    #[test]
+    fn the_window_grows_on_a_good_link_and_shrinks_on_a_slow_one() {
+        let start = Instant::now();
+        let mut window = Window::default();
+        // As many as it allows, then no more until one comes back.
+        let allowed = (0..100).take_while(|_| window.admit()).count();
+        assert_eq!(allowed, START_WINDOW as usize);
+        window.in_flight -= 1;
+        window.observe(false, start);
+        assert!(window.admit() && window.admit());
+        assert!(!window.admit());
+        // Slow: halved, once for all the units of the same moment.
+        window.observe(true, start);
+        assert_eq!(window.size, (START_WINDOW + 1.0) / 2.0);
+        window.observe(true, start + Duration::from_millis(500));
+        assert_eq!(window.size, (START_WINDOW + 1.0) / 2.0);
+        for second in 1..=10 {
+            window.observe(true, start + Duration::from_secs(second));
+        }
+        assert_eq!(window.size, 1.0, "never below one unit");
+        window.in_flight = 0;
+        assert!(window.admit() && !window.admit());
+        // A good link brings it back, up to the most.
+        for _ in 0..1000 {
+            window.observe(false, start);
+        }
+        assert_eq!(window.size, MAX_WINDOW);
+    }
+
+    #[test]
+    fn a_trip_is_slow_beyond_twice_a_local_compilation() {
+        // A machine that compiles the calibration unit in 1.2 s.
+        assert!(!slow_trip(Duration::from_millis(300), 1.2));
+        assert!(!slow_trip(Duration::from_millis(2300), 1.2));
+        assert!(slow_trip(Duration::from_millis(2500), 1.2));
+        // A fast machine still allows a second.
+        assert!(!slow_trip(Duration::from_millis(900), 0.2));
+        assert!(slow_trip(Duration::from_millis(1100), 0.2));
+    }
+
+    #[test]
+    fn references_are_used_where_the_bytes_they_save_take_longer_than_the_work() {
+        // A unit of 640 KB alone, 130 KB against a reference, 12 ms to pack.
+        let measured = |bandwidth: f64| {
+            let mut costs = Costs::default();
+            assert!(costs.use_reference(640_000), "not measured yet");
+            costs.packed(640_000, 130_000, 0.012, true);
+            costs.link(bandwidth);
+            costs
+        };
+        // Gigabit cable (~100 MB/s): sending 510 KB more takes 5 ms.
+        let mut cable = measured(100e6);
+        let choices: Vec<bool> = (0..32).map(|_| cable.use_reference(640_000)).collect();
+        assert_eq!(
+            choices.iter().filter(|used| **used).count(),
+            2,
+            "only to keep measuring: {choices:?}"
+        );
+        // Wi-Fi (~3 MB/s): 170 ms more.
+        let mut wifi = measured(3e6);
+        assert!((0..32).all(|_| wifi.use_reference(640_000)));
+    }
+
+    #[test]
+    fn a_unit_stays_here_when_the_link_would_carry_it_slower_than_compiling_it() {
+        let now = Instant::now();
+        // Not measured yet: sent.
+        let mut costs = Costs::default();
+        assert!(costs.worth_sending(640_000, 0.5, now));
+        // A cable (200 MB/s): units of 640 KB arrive in 3 ms, even behind
+        // 16 others.
+        costs.link(200e6);
+        costs.pending = 16 * 640_000;
+        assert!(costs.worth_sending(640_000, 0.5, now));
+        // A poor Wi-Fi (40 KB/s), units of 130 KB against a reference
+        // (3 s each) and 0.5 s to compile one here: they stay here, but
+        // with nothing on its way, one goes every few seconds to keep the
+        // link measured.
+        let mut poor = Costs::default();
+        poor.packed(640_000, 130_000, 0.012, true);
+        poor.link(40e3);
+        assert!(poor.worth_sending(640_000, 0.5, now), "first probe");
+        poor.pending = 130_000;
+        assert!(!poor.worth_sending(640_000, 0.5, now + PROBE_EVERY));
+        poor.pending = 0;
+        assert!(!poor.worth_sending(640_000, 0.5, now + Duration::from_secs(1)));
+        assert!(poor.worth_sending(640_000, 0.5, now + PROBE_EVERY));
+        // A slower machine (3 s per unit) still sends them.
+        assert!(poor.worth_sending(640_000, 3.5, now + Duration::from_secs(6)));
+        // Bytes counted while on their way, given back however it ends.
+        let shared = Arc::new(Mutex::new(Costs::default()));
+        {
+            let _on_its_way = Pending::new(Arc::clone(&shared), 1000);
+            assert_eq!(shared.lock().expect("costs").pending, 1000);
+        }
+        assert_eq!(shared.lock().expect("costs").pending, 0);
+    }
+
+    #[test]
+    fn places_in_the_window_are_given_back_however_the_unit_ends() {
+        let window = Arc::new(Mutex::new(Window::default()));
+        let held: Vec<InFlight> = (0..3)
+            .map(|_| {
+                assert!(window.lock().expect("window").admit());
+                InFlight(Arc::clone(&window))
+            })
+            .collect();
+        assert_eq!(window.lock().expect("window").in_flight, 3);
+        drop(held);
+        assert_eq!(window.lock().expect("window").in_flight, 0);
+    }
 }

@@ -25,6 +25,12 @@ pub struct Summary {
     pub fallbacks: u64,
     /// The first reason the cache could not be used, if any.
     pub first_fallback: Option<String>,
+    /// Units the Master said no other machine could take.
+    pub alone: u64,
+    /// From the Master's cache (compiled before, for any node).
+    pub shared: u64,
+    /// Hits found without preprocessing (their files were unchanged).
+    pub direct: u64,
 }
 
 impl Summary {
@@ -40,6 +46,9 @@ impl Summary {
                     *summary.remote.entry(node.to_owned()).or_default() += 1;
                 }
                 "error" => summary.errors += 1,
+                "alone" => summary.alone += 1,
+                "shared" => summary.shared += 1,
+                "direct" => summary.direct += 1,
                 "passthrough" => summary.passthrough += 1,
                 "fallback" => {
                     summary.fallbacks += 1;
@@ -55,15 +64,15 @@ impl Summary {
 
     pub fn report(&self) -> Option<String> {
         let remote: u64 = self.remote.values().sum();
-        let units = self.hits + self.misses + remote + self.errors + self.fallbacks;
+        let units = self.hits + self.shared + self.misses + remote + self.errors + self.fallbacks;
         if units == 0 {
             return None;
         }
-        let mut text = format!(
-            "fusion: {units} compilations: {} from the cache, {} compiled",
-            self.hits,
-            self.misses + remote
-        );
+        let mut text = format!("fusion: {units} compilations: {} from the cache", self.hits);
+        if self.shared > 0 {
+            text.push_str(&format!(", {} from the Master's cache", self.shared));
+        }
+        text.push_str(&format!(", {} compiled", self.misses + remote));
         if remote > 0 {
             let nodes: Vec<String> = self
                 .remote
@@ -82,11 +91,24 @@ impl Summary {
                 self.first_fallback.as_deref().unwrap_or("unknown")
             ));
         }
+        if self.direct > 0 {
+            text.push_str(&format!(
+                "; {} found in the cache without preprocessing",
+                self.direct
+            ));
+        }
         if self.passthrough > 0 {
             text.push_str(&format!(
                 "; {} other compiler calls (linking, checks) ran as usual",
                 self.passthrough
             ));
+        }
+        if self.alone > 0 && remote == 0 {
+            text.push_str(
+                "\nfusion: no other machine could take units of this build, so it compiled here \
+                 (the Master's output says why). Start `fusion worker join --compile-units` on \
+                 other machines to share it.",
+            );
         }
         Some(text)
     }
@@ -181,7 +203,12 @@ pub fn max_cache_bytes() -> Result<u64> {
 /// Runs `command` with Fusion's compiler names first in `PATH` and returns
 /// the exit code to use. With `master`, the Master's build socket, units
 /// are distributed (they compile here whenever it cannot help).
-pub async fn run(command: Vec<OsString>, master: Option<PathBuf>) -> Result<i32> {
+/// What `make -j$FUSION_JOBS` reads: units that can compile at once.
+pub const JOBS_ENV: &str = "FUSION_JOBS";
+
+/// Runs `command` with its compiler calls through Fusion; `jobs` (units
+/// that can compile at once, for `-j`) is given to it as [`JOBS_ENV`].
+pub async fn run(command: Vec<OsString>, master: Option<PathBuf>, jobs: usize) -> Result<i32> {
     let Some(program) = command.first() else {
         bail!("nothing to run: fusion build -- <command> (for example: fusion build -- make -j8)");
     };
@@ -252,7 +279,8 @@ pub async fn run(command: Vec<OsString>, master: Option<PathBuf>) -> Result<i32>
         .args(&command[1..])
         .env("PATH", path)
         .env(MASQUERADE_ENV, masquerade.path())
-        .env(LOG_ENV, &log);
+        .env(LOG_ENV, &log)
+        .env(JOBS_ENV, jobs.max(1).to_string());
     match &master {
         Some(socket) => child.env(MASTER_ENV, socket),
         None => child.env_remove(MASTER_ENV),
@@ -350,7 +378,7 @@ mod tests {
     #[test]
     fn the_log_is_summarised() {
         let summary = Summary::parse(
-            "hit\ta.c\nhit\tb.c\nmiss\t120\tc.c\npassthrough\tnot a compilation\n\
+            "hit\ta.c\ndirect\nhit\tb.c\nmiss\t120\tc.c\npassthrough\tnot a compilation\n\
              fallback\tthe preprocessor failed for d.c\nfallback\tother\nerror\te.c\n",
         );
         assert_eq!(
@@ -363,9 +391,16 @@ mod tests {
                 passthrough: 1,
                 fallbacks: 2,
                 first_fallback: Some("the preprocessor failed for d.c".to_owned()),
+                alone: 0,
+                shared: 0,
+                direct: 1,
             }
         );
         let report = summary.report().expect("report");
+        assert!(
+            report.contains("; 1 found in the cache without preprocessing"),
+            "{report}"
+        );
         assert!(
             report.contains("6 compilations: 2 from the cache, 1 compiled"),
             "{report}"
@@ -373,6 +408,34 @@ mod tests {
         assert!(report.contains("1 with errors"), "{report}");
         assert!(report.contains("2 without the cache"), "{report}");
         assert_eq!(Summary::parse("passthrough\tx\n").report(), None);
+        // From the Master's cache: counted, and said apart from this
+        // machine's cache.
+        let report = Summary::parse("hit\ta.c\nshared\tb.c\nshared\tc.c\nmiss\t5\td.c\n")
+            .report()
+            .expect("report");
+        assert!(
+            report.contains(
+                "4 compilations: 1 from the cache, 2 from the Master's cache, 1 compiled"
+            ),
+            "{report}"
+        );
+        // The Master said nobody could help: said once, with what to do.
+        let report = Summary::parse("alone\ta.c\nmiss\t5\ta.c\nalone\tb.c\nmiss\t5\tb.c\n")
+            .report()
+            .expect("report");
+        assert_eq!(
+            report.matches("no other machine could take units").count(),
+            1
+        );
+        assert!(
+            report.contains("fusion worker join --compile-units"),
+            "{report}"
+        );
+        // Not when some units did go elsewhere (the others were busy).
+        let report = Summary::parse("alone\ta.c\nmiss\t5\ta.c\nremote\tt410\tb.c\n")
+            .report()
+            .expect("report");
+        assert!(!report.contains("no other machine"), "{report}");
         let report = Summary::parse("miss\t5\ta.c\nremote\tt410\tb.c\nremote\tt410\tc.c\n")
             .report()
             .expect("report");

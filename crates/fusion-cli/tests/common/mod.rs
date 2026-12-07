@@ -160,6 +160,13 @@ pub fn wait_for_state(data_dir: &Path, job_id: &str, state: &str) -> String {
     }
 }
 
+/// The machine identity (`FUSION_MACHINE_ID`) of the Master of a test: each
+/// process of a test is its own machine, as on separate computers, unless
+/// a test places a Worker on the Master's machine on purpose.
+pub fn master_machine(ports: [u16; 4]) -> String {
+    format!("e2e-master-{}", ports[1])
+}
+
 /// Returns the Master, its stdout (kept open so the Master can keep printing)
 /// and the CA fingerprint.
 pub fn start_master(
@@ -185,6 +192,7 @@ pub fn start_master(
                 "--data-dir",
                 data_dir.to_str().expect("UTF-8 path"),
             ])
+            .env("FUSION_MACHINE_ID", master_machine(ports))
             .stdout(Stdio::piped())
             .spawn()
             .expect("start Master"),
@@ -239,6 +247,33 @@ pub fn start_named_worker(
     String,
     String,
 ) {
+    let machine = format!("e2e-{name}-{}", ports[1]);
+    start_worker_on(
+        data_dir,
+        worker_dir,
+        ports,
+        fingerprint,
+        name,
+        extra_args,
+        &machine,
+    )
+}
+
+/// [`start_named_worker`] on the given machine (`FUSION_MACHINE_ID`).
+pub fn start_worker_on(
+    data_dir: &Path,
+    worker_dir: &Path,
+    ports: [u16; 4],
+    fingerprint: &str,
+    name: &str,
+    extra_args: &[&str],
+    machine: &str,
+) -> (
+    ChildGuard,
+    BufReader<std::process::ChildStdout>,
+    String,
+    String,
+) {
     let mut worker = ChildGuard(
         Command::new(BINARY)
             .args([
@@ -262,6 +297,7 @@ pub fn start_named_worker(
                 worker_dir.to_str().expect("UTF-8 path"),
             ])
             .args(extra_args)
+            .env("FUSION_MACHINE_ID", machine)
             .stdout(Stdio::piped())
             .spawn()
             .expect("start Worker"),

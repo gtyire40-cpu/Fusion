@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     AHEAD_COLOR_ENV, LOG_ENV,
     cache::{self, Cache, Entry},
-    compiler, history,
+    compiler, direct, history,
     invocation::{self, Compilation, Language, Passthrough},
     remote, toolchain,
 };
@@ -59,11 +59,16 @@ pub enum Placement {
         /// How long the compiler ran there (the rest of the wait is the
         /// transfer and the queue).
         run_millis: u64,
+        /// From the Master's cache: compiled before, for any node.
+        shared: bool,
     },
     /// Here: compile it and report how it went to `turn`.
     Here {
         reason: String,
         turn: Box<dyn LocalTurn>,
+        /// No other machine can take units of this build: said once in
+        /// the build's summary.
+        alone: bool,
     },
 }
 
@@ -193,7 +198,16 @@ fn compile(name: &OsStr, compiler: &Path, unit: &Compilation) -> Result<i32> {
     let identity = compiler::identity(&cache, compiler)?;
     let color = stderr_is_terminal() && !unit.sets_color();
     let source = &unit.args[unit.source_index];
+    let cwd = std::env::current_dir().context("reading the working directory")?;
+    let direct_key = direct::key("local", &identity, name, unit, color, &cwd, MESSAGE_ENV);
+    if let Some(entry) = direct_hit(&cache, direct_key.as_deref(), name, unit)? {
+        timing.preprocessed();
+        timing.looked_up();
+        timing.log("hit");
+        return serve(unit, &entry, source);
+    }
 
+    let preprocess_started = std::time::SystemTime::now();
     let preprocessed = Command::new(compiler)
         .args(unit.preprocess_args())
         .stdin(Stdio::null())
@@ -205,6 +219,22 @@ fn compile(name: &OsStr, compiler: &Path, unit: &Compilation) -> Result<i32> {
     }
     let key = key(name, &identity, unit, color, &preprocessed.stdout)?;
     let preprocessed = preprocessed.stdout;
+    if let Some(direct_key) = &direct_key {
+        direct::remember(
+            cache.root(),
+            direct_key,
+            &key,
+            &direct::Preprocessed {
+                code: &preprocessed,
+                started: preprocess_started,
+                macros_kept: false,
+            },
+            unit,
+            &cwd,
+            compiler,
+            &identity,
+        );
+    }
     timing.preprocessed();
     let (hit, _compiling) = lookup(&cache, &key);
     timing.looked_up();
@@ -276,7 +306,24 @@ fn compile_distributed(
     }
     let color = stderr_is_terminal() && !unit.sets_color();
     let source = unit.args[unit.source_index].clone();
+    let cwd = std::env::current_dir().context("reading the working directory")?;
+    let direct_key = direct::key(
+        "distributed",
+        &identity,
+        name,
+        unit,
+        color,
+        &cwd,
+        MESSAGE_ENV,
+    );
+    if let Some(entry) = direct_hit(&cache, direct_key.as_deref(), name, unit)? {
+        timing.preprocessed();
+        timing.looked_up();
+        timing.log("hit");
+        return serve(unit, &entry, &source);
+    }
 
+    let preprocess_started = std::time::SystemTime::now();
     let preprocessed = Command::new(compiler)
         .args(remote::preprocess_args(unit))
         .stdin(Stdio::null())
@@ -287,6 +334,22 @@ fn compile_distributed(
     }
     let code = preprocessed.stdout;
     let key = key_with(KEY_VERSION_DISTRIBUTED, name, &identity, unit, color, &code)?;
+    if let Some(direct_key) = &direct_key {
+        direct::remember(
+            cache.root(),
+            direct_key,
+            &key,
+            &direct::Preprocessed {
+                code: &code,
+                started: preprocess_started,
+                macros_kept: true,
+            },
+            unit,
+            &cwd,
+            compiler,
+            &identity,
+        );
+    }
     let started = Instant::now();
     timing.preprocessed();
     let (hit, _compiling) = lookup(&cache, &key);
@@ -322,6 +385,7 @@ fn compile_distributed(
             object,
             diagnostics,
             run_millis,
+            shared,
         }) => {
             timing.remote_run = run_millis;
             let _ = std::io::stderr().write_all(&diagnostics);
@@ -341,16 +405,33 @@ fn compile_distributed(
                 debug(|| format!("could not store the result: {error:#}"));
             }
             // An empty node: the Master compiled a copy on this machine.
-            if node.is_empty() {
+            if shared {
+                log(&format!("shared\t{source}"));
+            } else if node.is_empty() {
                 log(&format!("miss\t0\t{source}"));
             } else {
                 log(&format!("remote\t{node}\t{source}"));
             }
             record(name, unit, &code, Some(started));
-            timing.log(if node.is_empty() { "here" } else { "remote" });
+            timing.log(if shared {
+                "shared"
+            } else if node.is_empty() {
+                "here"
+            } else {
+                "remote"
+            });
             return Ok(0);
         }
-        Ok(Placement::Here { reason, turn }) => (Some(turn), reason),
+        Ok(Placement::Here {
+            reason,
+            turn,
+            alone,
+        }) => {
+            if alone {
+                log(&format!("alone\t{source}"));
+            }
+            (Some(turn), reason)
+        }
         Err(error) => (None, format!("{error:#}")),
     };
     debug(|| format!("{source}: compiling here ({reason})"));
@@ -472,6 +553,31 @@ impl Timing {
     }
 }
 
+/// The cached result of a unit whose files are all as when it was last
+/// preprocessed (direct mode), with its dependency file written. `Ok(None)`
+/// when it must be preprocessed.
+fn direct_hit(
+    cache: &Cache,
+    direct_key: Option<&str>,
+    name: &OsStr,
+    unit: &Compilation,
+) -> Result<Option<Entry>> {
+    let Some(manifest) = direct_key.and_then(|key| direct::check(cache.root(), key)) else {
+        return Ok(None);
+    };
+    let Some(entry) = cache.get(&manifest.result).ok().flatten() else {
+        return Ok(None);
+    };
+    manifest
+        .write_depfile()
+        .context("writing the dependency file")?;
+    if let Ok(cwd) = std::env::current_dir() {
+        record_deps(name, unit, cwd, manifest.deps(), None);
+    }
+    log("direct");
+    Ok(Some(entry))
+}
+
 /// Looks `key` up in the cache. On a miss, also returns the lock held
 /// while this unit compiles: if another compilation of it was running (one
 /// compiled ahead), this waits for it and looks again.
@@ -516,6 +622,20 @@ fn record(name: &OsStr, unit: &Compilation, code: &[u8], started: Option<Instant
         return;
     };
     let deps = history::deps_from_preprocessed(code, &cwd);
+    record_deps(name, unit, cwd, deps, started);
+}
+
+/// [`record`] with the files already known.
+fn record_deps(
+    name: &OsStr,
+    unit: &Compilation,
+    cwd: std::path::PathBuf,
+    deps: Vec<std::path::PathBuf>,
+    started: Option<Instant>,
+) {
+    if std::env::var_os(LOG_ENV).is_none() {
+        return;
+    }
     if deps.is_empty() || deps.len() > history::MAX_DEPS {
         return;
     }

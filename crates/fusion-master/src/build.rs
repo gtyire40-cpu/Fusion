@@ -9,14 +9,15 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
 use fusion_network::protocol;
 use fusion_proto::v1::{
-    CompileSupport, JobCancel, JobFailureKind, JobSubmit, MasterJobCommand, PlaceMessage,
-    PlaceReply, ToolchainPresence, ToolchainRequest, ToolchainUpload, UnitRequest, UnitResult,
+    CapacityReply, CapacityRequest, CompileSupport, JobCancel, JobFailureKind, JobSubmit,
+    MasterJobCommand, PlaceMessage, PlaceReply, ToolchainPresence, ToolchainRequest,
+    ToolchainUpload, UnitRequest, UnitResult,
     build_service_server::{BuildService, BuildServiceServer},
     master_job_command::Command,
     place_message,
@@ -87,9 +88,49 @@ pub struct UnitHub {
     /// Seconds each node took to compile the calibration unit, per
     /// compiler package: (node, package) → fastest time seen.
     calibrations: Mutex<HashMap<(String, String), f64>>,
+    /// What each node that launches builds asked this Master to keep: its
+    /// next units come compressed against it (protocol 5).
+    received: Mutex<HashMap<String, Arc<fusion_build::delta::Bases>>>,
+    /// What each Worker kept of the units sent to it, per session (a new
+    /// session is a Worker that starts with nothing kept).
+    sending: Mutex<HashMap<String, (String, Arc<fusion_build::delta::Sender>)>>,
+    /// How fast the units of each node that launches builds reach this
+    /// Master: told to it, to decide whether compressing them pays.
+    links: Mutex<HashMap<String, Arc<Mutex<fusion_build::delta::Throughput>>>>,
 }
 
 impl UnitHub {
+    fn received(&self, node_id: &str) -> Arc<fusion_build::delta::Bases> {
+        Arc::clone(
+            self.received
+                .lock()
+                .expect("received lock")
+                .entry(node_id.to_owned())
+                .or_default(),
+        )
+    }
+
+    fn link(&self, node_id: &str) -> Arc<Mutex<fusion_build::delta::Throughput>> {
+        Arc::clone(
+            self.links
+                .lock()
+                .expect("links lock")
+                .entry(node_id.to_owned())
+                .or_default(),
+        )
+    }
+
+    fn sending(&self, node_id: &str, session: &str) -> Arc<fusion_build::delta::Sender> {
+        let mut sending = self.sending.lock().expect("sending lock");
+        let entry = sending
+            .entry(node_id.to_owned())
+            .or_insert_with(|| (session.to_owned(), Arc::default()));
+        if entry.0 != session {
+            *entry = (session.to_owned(), Arc::default());
+        }
+        Arc::clone(&entry.1)
+    }
+
     /// Called when a node registers: its negotiated protocol and whether it
     /// accepts units.
     pub fn set_node(&self, node_id: &str, protocol: u32, compile: Option<CompileSupport>) {
@@ -97,7 +138,7 @@ impl UnitHub {
             available: false,
             unavailable_reason: "this Worker runs a Fusion version without compilation units"
                 .to_owned(),
-            arch: String::new(),
+            ..CompileSupport::default()
         });
         self.features
             .lock()
@@ -135,6 +176,7 @@ impl UnitHub {
                 object_zstd: complete.object_zstd.clone(),
                 diagnostics: complete.diagnostics.clone(),
                 run_millis: complete.run_millis,
+                from_cache: false,
             }),
             // The compiler's own verdict: an error in the code.
             Event::Failed(failed) if failed.kind == JobFailureKind::NonzeroExit as i32 => {
@@ -145,6 +187,7 @@ impl UnitHub {
                     object_zstd: Vec::new(),
                     diagnostics: failed.diagnostics.clone(),
                     run_millis: 0,
+                    from_cache: false,
                 })
             }
             Event::Failed(failed) => Some(UnitResult {
@@ -211,6 +254,51 @@ impl UnitHub {
     }
 }
 
+/// A unit as the Master holds it (compressed alone) recompressed against
+/// what the receiver kept; returns it and, if it must be kept, its id.
+fn pack(
+    bases: &fusion_build::delta::Sender,
+    slot: &str,
+    mut unit: fusion_proto::v1::CompileUnit,
+) -> Result<(fusion_proto::v1::CompileUnit, Option<String>), String> {
+    let source = fusion_build::delta::decompress(&unit.source_zstd, None, unit.source_size)?;
+    let packed = bases
+        .pack(slot, &source, fusion_build::delta::LEVEL)
+        .map_err(|error| format!("compressing the unit: {error}"))?;
+    unit.source_zstd = packed.data;
+    unit.source_base = packed.base;
+    unit.keep_as_base = packed.keep.is_some();
+    Ok((unit, packed.keep))
+}
+
+/// A unit from a node, possibly compressed against one it sent before
+/// (kept if it asks): back to a unit compressed alone, as every other
+/// part of the Master expects.
+fn open_from(
+    bases: &fusion_build::delta::Bases,
+    mut unit: fusion_proto::v1::CompileUnit,
+) -> Result<fusion_proto::v1::CompileUnit, String> {
+    if unit.source_base.is_empty() && !unit.keep_as_base {
+        return Ok(unit);
+    }
+    if unit.source_size > MAX_RELAYED_SOURCE {
+        return Err("the preprocessed unit is too large".to_owned());
+    }
+    let source = bases.open(
+        &unit.source_zstd,
+        unit.source_size,
+        &unit.source_base,
+        unit.keep_as_base,
+    )?;
+    unit.source_zstd = zstd::encode_all(&source[..], 1).map_err(|error| error.to_string())?;
+    unit.source_base.clear();
+    unit.keep_as_base = false;
+    Ok(unit)
+}
+
+/// Largest unit a node may send (a Worker's own bound).
+const MAX_RELAYED_SOURCE: u64 = 512 << 20;
+
 /// Whether `unit` is Fusion's calibration unit (cheap size check first).
 fn is_calibration_unit(unit: &fusion_proto::v1::CompileUnit) -> bool {
     use fusion_build::calibration;
@@ -276,15 +364,74 @@ impl BuildApi {
         if stored_package(&self.data_dir, &unit.toolchain_id).is_none() {
             return Err("unknown compiler package (run fusion toolchain pack first)".to_owned());
         }
-        let (session, sender) = self
+        let (session, _) = self
             .workers
             .sender(&node_id)
             .ok_or_else(|| format!("{node_name} is not connected"))?;
 
         // The calibration unit is an ordinary unit; its time is recorded.
         let calibrating = is_calibration_unit(&unit);
-        let toolchain_id = unit.toolchain_id.clone();
         let timeout_secs = request.timeout_secs.clamp(1, MAX_UNIT_TIMEOUT_SECS);
+        // Against what this Worker kept, if it speaks protocol 5: most of a
+        // unit is the same headers as the last one. If it lost it (it
+        // restarted), once more alone. Not to a Worker on this machine:
+        // no network to save, only processor time to spend.
+        if features.protocol < protocol::SOURCE_BASES
+            || crate::placement::same_machine(&features.compile.machine)
+        {
+            return self
+                .dispatch(&node_id, &node_name, unit, timeout_secs, calibrating)
+                .await;
+        }
+        let bases = self.hub.sending(&node_id, &session);
+        let slot = format!("{}:{}", unit.toolchain_id, unit.cxx);
+        let mut retried = false;
+        loop {
+            let (packed, keep): (fusion_proto::v1::CompileUnit, Option<String>) = {
+                let (bases, slot, unit) = (Arc::clone(&bases), slot.clone(), unit.clone());
+                tokio::task::spawn_blocking(move || pack(&bases, &slot, unit))
+                    .await
+                    .map_err(|error| format!("compressing the unit: {error}"))??
+            };
+            let packed_base = packed.source_base.clone();
+            let result = self
+                .dispatch(&node_id, &node_name, packed, timeout_secs, calibrating)
+                .await?;
+            if result.error.contains(fusion_build::delta::UNKNOWN_BASE) && !retried {
+                bases.forget(&slot);
+                retried = true;
+                continue;
+            }
+            if result.error.is_empty() {
+                if let Some(id) = keep {
+                    bases.arrived(&slot, &id);
+                }
+                if !packed_base.is_empty() && bases.first_success() {
+                    println!(
+                        "Units for {node_name} now go compressed against an earlier unit (most \
+                         of each is the same headers as the last one)."
+                    );
+                }
+            }
+            return Ok(result);
+        }
+    }
+
+    /// Sends one unit to a Worker and waits for its result.
+    async fn dispatch(
+        &self,
+        node_id: &str,
+        node_name: &str,
+        unit: fusion_proto::v1::CompileUnit,
+        timeout_secs: u64,
+        calibrating: bool,
+    ) -> Result<UnitResult, String> {
+        let (session, sender) = self
+            .workers
+            .sender(node_id)
+            .ok_or_else(|| format!("{node_name} is not connected"))?;
+        let node_id = node_id.to_owned();
+        let toolchain_id = unit.toolchain_id.clone();
         let job_id = uuid::Uuid::new_v4().to_string();
         let (done, result) = oneshot::channel();
         self.hub.pending.lock().expect("pending lock").insert(
@@ -382,6 +529,18 @@ impl BuildService for BuildServer {
         Ok(Response::new(match self.api.compile(request).await {
             Ok(result) => result,
             Err(error) => error_result(&node, error),
+        }))
+    }
+
+    async fn capacity(
+        &self,
+        _request: Request<CapacityRequest>,
+    ) -> Result<Response<CapacityReply>, Status> {
+        let (slots, workers) = self.planner.helpers(None);
+        let here = std::thread::available_parallelism().map_or(1, usize::from);
+        Ok(Response::new(CapacityReply {
+            slots: slots.saturating_add(u32::try_from(here).unwrap_or(u32::MAX)),
+            workers,
         }))
     }
 
@@ -593,6 +752,15 @@ impl RemoteBuildService for RemoteBuildServer {
         Ok(Response::new(ToolchainPresence { stored: true }))
     }
 
+    async fn capacity(
+        &self,
+        request: Request<CapacityRequest>,
+    ) -> Result<Response<CapacityReply>, Status> {
+        let (id, _) = self.allowed(&request)?;
+        let (slots, workers) = self.planner.helpers(Some(&id));
+        Ok(Response::new(CapacityReply { slots, workers }))
+    }
+
     type PlaceStream = tokio_stream::wrappers::ReceiverStream<Result<PlaceReply, Status>>;
 
     async fn place(
@@ -601,11 +769,28 @@ impl RemoteBuildService for RemoteBuildServer {
     ) -> Result<Response<Self::PlaceStream>, Status> {
         let (id, name) = self.allowed(&request)?;
         let mut inbound = request.into_inner();
-        let first = inbound
-            .message()
-            .await?
-            .ok_or_else(|| Status::invalid_argument("no unit"))?;
-        let Some(place_message::Kind::Request(request)) = first.kind else {
+        // How fast this node's units arrive (only the arrival: opening the
+        // unit below may wait for this machine's processors).
+        let link = self.planner.api.hub.link(&id);
+        link.lock().expect("link lock").arriving(Instant::now());
+        let first = inbound.message().await;
+        let bandwidth = {
+            // The unit is nearly all of the message.
+            let bytes = match &first {
+                Ok(Some(PlaceMessage {
+                    kind: Some(place_message::Kind::Request(request)),
+                })) => request
+                    .unit
+                    .as_ref()
+                    .map_or(0, |unit| unit.source_zstd.len()),
+                _ => 0,
+            };
+            let mut link = link.lock().expect("link lock");
+            link.arrived(bytes, Instant::now());
+            link.bandwidth()
+        };
+        let first = first?.ok_or_else(|| Status::invalid_argument("no unit"))?;
+        let Some(place_message::Kind::Request(mut request)) = first.kind else {
             return Err(Status::invalid_argument(
                 "the first message must be the unit",
             ));
@@ -615,6 +800,25 @@ impl RemoteBuildService for RemoteBuildServer {
                 "the Master does not have this compiler package",
             ));
         }
+        // Opened (and kept, if asked) before answering: the node takes the
+        // answer as the sign that what it asked to keep is here.
+        if let Some(unit) = request.unit.take() {
+            let bases = self.planner.api.hub.received(&id);
+            let unit = tokio::task::spawn_blocking({
+                let bases = Arc::clone(&bases);
+                move || open_from(&bases, unit)
+            })
+            .await
+            .map_err(|error| Status::internal(error.to_string()))?
+            .map_err(Status::invalid_argument)?;
+            request.unit = Some(unit);
+            if bases.first_reference() {
+                println!(
+                    "Units from {name} now arrive compressed against an earlier unit (most of \
+                     each is the same headers as the last one)."
+                );
+            }
+        }
         let (out, replies) = tokio::sync::mpsc::channel(2);
         tokio::spawn(Arc::clone(&self.planner).handle(
             Client::Node { id, name },
@@ -622,9 +826,14 @@ impl RemoteBuildService for RemoteBuildServer {
             inbound,
             out,
         ));
-        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
-            replies,
-        )))
+        let mut response = Response::new(tokio_stream::wrappers::ReceiverStream::new(replies));
+        if let Some(value) = bandwidth.and_then(|bandwidth| format!("{bandwidth:.0}").parse().ok())
+        {
+            response
+                .metadata_mut()
+                .insert(fusion_build::delta::LINK_HEADER, value);
+        }
+        Ok(response)
     }
 }
 
@@ -699,6 +908,25 @@ async fn connect(
 }
 
 /// A client of the build socket at `path`.
+/// How many units can compile at once for a build of this machine (its
+/// processors and the Workers that can take its units), and how many
+/// Workers, asked on the build socket; `None` if nobody answers.
+pub async fn capacity(socket: &Path) -> Option<(u32, u32)> {
+    let ask = async {
+        let mut client = connect_socket(socket).await.ok()?;
+        let reply = client
+            .capacity(fusion_proto::v1::CapacityRequest {})
+            .await
+            .ok()?
+            .into_inner();
+        Some((reply.slots, reply.workers))
+    };
+    tokio::time::timeout(Duration::from_secs(5), ask)
+        .await
+        .ok()
+        .flatten()
+}
+
 pub(crate) async fn connect_socket(
     path: &Path,
 ) -> Result<fusion_proto::v1::build_service_client::BuildServiceClient<tonic::transport::Channel>> {
@@ -771,6 +999,8 @@ pub async fn calibrate_command(
         cxx: false,
         source_zstd: zstd::encode_all(source.as_bytes(), 3)?,
         source_size: source.len() as u64,
+        source_base: String::new(),
+        keep_as_base: false,
     };
     eprintln!("Timing it on {node} (the first time it also downloads the compiler)…");
     let mut client = connect(data_dir).await?;
@@ -867,6 +1097,8 @@ pub async fn compile_command(
             cxx,
             source_zstd: zstd::encode_all(&source[..], 3)?,
             source_size: source.len() as u64,
+            source_base: String::new(),
+            keep_as_base: false,
         }),
         timeout_secs,
     };
@@ -974,6 +1206,8 @@ mod tests {
             cxx: false,
             source_zstd: zstd::encode_all(source.as_bytes(), 3).expect("zstd"),
             source_size: source.len() as u64,
+            source_base: String::new(),
+            keep_as_base: false,
         };
         assert!(is_calibration_unit(&unit));
         unit.args.push("-g".to_owned());

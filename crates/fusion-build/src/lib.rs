@@ -9,6 +9,8 @@ pub mod cache;
 pub mod calibration;
 pub mod cc;
 pub mod compiler;
+pub mod delta;
+pub mod direct;
 pub mod history;
 pub mod invocation;
 pub mod remote;

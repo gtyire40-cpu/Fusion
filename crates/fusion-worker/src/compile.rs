@@ -10,7 +10,6 @@ use std::{
     collections::HashMap,
     ffi::OsString,
     future::Future,
-    io::Read,
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
@@ -23,8 +22,6 @@ use tokio::sync::Mutex;
 
 /// Bounds that reject nonsense before using it.
 const MAX_SOURCE_BYTES: u64 = 512 << 20;
-const MAX_ARGS: usize = 1024;
-const MAX_ARG_BYTES: usize = 4096;
 /// Most compiler messages kept per unit.
 pub const MAX_DIAGNOSTICS: usize = 1 << 20;
 
@@ -41,6 +38,9 @@ pub struct CompileContext {
     fetch: Fetcher,
     /// One download at a time per package.
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Units the Master asked to keep: the next ones come compressed
+    /// against them (protocol 5).
+    bases: fusion_build::delta::Bases,
 }
 
 /// Decides at start-up whether this Worker accepts units and why not.
@@ -54,6 +54,9 @@ pub fn support(enabled: bool) -> (CompileSupport, Option<PathBuf>) {
                                      fusion worker join --compile-units)"
                     .to_owned(),
                 arch,
+                machine: remote::machine_id(),
+                // Set by the Worker from its CPU budget.
+                slots: 0,
             },
             None,
         );
@@ -64,6 +67,9 @@ pub fn support(enabled: bool) -> (CompileSupport, Option<PathBuf>) {
                 available: true,
                 unavailable_reason: String::new(),
                 arch,
+                machine: remote::machine_id(),
+                // Set by the Worker from its CPU budget.
+                slots: 0,
             },
             Some(bwrap),
         ),
@@ -72,6 +78,9 @@ pub fn support(enabled: bool) -> (CompileSupport, Option<PathBuf>) {
                 available: false,
                 unavailable_reason: reason,
                 arch,
+                machine: remote::machine_id(),
+                // Set by the Worker from its CPU budget.
+                slots: 0,
             },
             None,
         ),
@@ -85,6 +94,7 @@ impl CompileContext {
             store,
             fetch,
             locks: Mutex::new(HashMap::new()),
+            bases: fusion_build::delta::Bases::default(),
         }
     }
 
@@ -132,16 +142,20 @@ pub fn validate(unit: &CompileUnit) -> Result<(), String> {
     if unit.source_size > MAX_SOURCE_BYTES {
         return Err("the preprocessed unit is too large".to_owned());
     }
-    if unit.args.len() > MAX_ARGS || unit.args.iter().any(|arg| arg.len() > MAX_ARG_BYTES) {
-        return Err("too many or too long compiler options".to_owned());
+    if !unit.source_base.is_empty()
+        && (unit.source_base.len() != 64
+            || !unit.source_base.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err("invalid reference unit id".to_owned());
     }
+    // Options: the same check (and bounds) as the machine that compiles.
     remote::check_remote_args(&unit.args)
 }
 
 /// Prepares `work` (package installed, unit written) and returns the
 /// sandboxed compiler command.
 pub async fn stage(
-    context: &CompileContext,
+    context: &Arc<CompileContext>,
     unit: &CompileUnit,
     work: &Path,
 ) -> Result<(PathBuf, Vec<OsString>), String> {
@@ -156,17 +170,22 @@ pub async fn stage(
             std::env::consts::ARCH
         ));
     }
-    let mut source = Vec::new();
-    zstd::stream::read::Decoder::new(&unit.source_zstd[..])
-        .and_then(|decoder| {
-            decoder
-                .take(unit.source_size.min(MAX_SOURCE_BYTES) + 1)
-                .read_to_end(&mut source)
+    // Alone or against a unit kept before; kept itself if asked. Off the
+    // runtime: a large unit takes a moment.
+    let source = {
+        let unit = unit.clone();
+        let context = Arc::clone(context);
+        tokio::task::spawn_blocking(move || {
+            context.bases.open(
+                &unit.source_zstd,
+                unit.source_size.min(MAX_SOURCE_BYTES),
+                &unit.source_base,
+                unit.keep_as_base,
+            )
         })
-        .map_err(|error| format!("decompressing the unit: {error}"))?;
-    if source.len() as u64 != unit.source_size {
-        return Err("the unit does not have the announced size".to_owned());
-    }
+        .await
+        .map_err(|error| format!("decompressing the unit: {error}"))??
+    };
     tokio::fs::write(work.join(remote::input_name(unit.cxx)), source)
         .await
         .map_err(|error| format!("writing the unit: {error}"))?;

@@ -919,6 +919,24 @@ fn store_new_identity(
     )
 }
 
+/// How many units this Worker compiles at once: its processors, or fewer
+/// when the CPU budget of its jobs is smaller (more would only share it).
+fn unit_slots(policy: &ExecutionPolicy) -> u32 {
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let cpu_limited = policy
+        .cgroups
+        .as_ref()
+        .is_some_and(|cgroups| cgroups.controllers().cpu);
+    slots_within(threads, cpu_limited.then_some(policy.budget.cpu_millicores))
+}
+
+fn slots_within(threads: usize, cpu_millicores: Option<u32>) -> u32 {
+    let budget = cpu_millicores.map_or(usize::MAX, |millicores| {
+        usize::try_from(millicores / 1000).unwrap_or(usize::MAX)
+    });
+    u32::try_from(threads.min(budget).max(1)).unwrap_or(u32::MAX)
+}
+
 /// Held while a Worker runs with this data directory.
 const INSTANCE_LOCK: &str = "worker.lock";
 
@@ -1013,6 +1031,8 @@ async fn join(options: JoinOptions) -> Result<()> {
             ),
         }
     }
+    let mut compile_support = compile_support;
+    compile_support.slots = unit_slots(&options.policy);
     let policy = Arc::new(options.policy);
     let (event_tx, event_rx) = mpsc::channel(256);
     let executor = Executor::new(
@@ -1213,7 +1233,22 @@ impl Session {
                 ))
             });
         let resumable = negotiated >= protocol::RESUMABLE_JOBS;
-        self.relay.connected(node_channel.clone());
+        // Builds go over a connection of their own (see build_channel); if
+        // it cannot be opened, over this one, as before.
+        let relay_channel = match build_channel(
+            master_addr,
+            &self.ca_pem,
+            (&self.certificate_pem, &self.private_key_pem),
+        )
+        .await
+        {
+            Ok(channel) => channel,
+            Err(error) => {
+                say_err!("Builds share the main connection: {error:#}");
+                node_channel.clone()
+            }
+        };
+        self.relay.connected(relay_channel, negotiated);
         let result = self
             .job_session(
                 &mut node_client,
@@ -1791,6 +1826,37 @@ async fn tls_channel(
     ca_pem: &str,
     identity: Option<(&str, &str)>,
 ) -> Result<Channel> {
+    let endpoint = master_endpoint(address, ca_pem, identity)?
+        // Detect a cut network on the long-lived job stream.
+        .http2_keep_alive_interval(Duration::from_secs(5))
+        .keep_alive_timeout(Duration::from_secs(10))
+        .keep_alive_while_idle(true);
+    connect_master(endpoint, address).await
+}
+
+/// A connection of its own for the builds this Worker relays: a build's
+/// units (megabytes on a slow Wi-Fi) must not wait in front of the
+/// heartbeats and job channel of the main connection, or the Master is
+/// taken for dead and the connection cut, with the jobs on it. Same mTLS
+/// identity; its keepalive is patient (a unit in flight may hold up the
+/// pings for a while) and only runs while units are in flight.
+async fn build_channel(
+    address: SocketAddr,
+    ca_pem: &str,
+    identity: (&str, &str),
+) -> Result<Channel> {
+    let endpoint = master_endpoint(address, ca_pem, Some(identity))?
+        .http2_keep_alive_interval(Duration::from_secs(10))
+        .keep_alive_timeout(Duration::from_secs(20))
+        .keep_alive_while_idle(false);
+    connect_master(endpoint, address).await
+}
+
+fn master_endpoint(
+    address: SocketAddr,
+    ca_pem: &str,
+    identity: Option<(&str, &str)>,
+) -> Result<Endpoint> {
     // The Master is verified by its stable name, whatever address it has
     // now; only a certificate signed by the saved Fusion CA is accepted.
     let mut tls = ClientTlsConfig::new()
@@ -1799,16 +1865,16 @@ async fn tls_channel(
     if let Some((certificate_pem, key_pem)) = identity {
         tls = tls.identity(tonic_identity(certificate_pem, key_pem));
     }
-    let endpoint =
+    Ok(
         Endpoint::from_shared(format!("https://{MASTER_SERVER_NAME}:{}", address.port()))?
             .tls_config(tls)?
             // On a LAN a live Master answers in milliseconds; a short timeout
             // keeps dead addresses (and fake announcements) from stalling.
-            .connect_timeout(CONNECT_TIMEOUT)
-            // Detect a cut network on the long-lived job stream.
-            .http2_keep_alive_interval(Duration::from_secs(5))
-            .keep_alive_timeout(Duration::from_secs(10))
-            .keep_alive_while_idle(true);
+            .connect_timeout(CONNECT_TIMEOUT),
+    )
+}
+
+async fn connect_master(endpoint: Endpoint, address: SocketAddr) -> Result<Channel> {
     connect_to(endpoint, address).await.map_err(|error| {
         let error = anyhow::Error::new(error);
         let detail = format!("{error:#} {error:?}");
@@ -1865,7 +1931,7 @@ mod tests {
     use super::{
         DiscoveredMaster, MasterAddress, WorkerIdentity, hold_instance_lock, load_worker_identity,
         master_candidates, remember_master_address, save_worker_identity, select_master,
-        select_recovery_candidate,
+        select_recovery_candidate, slots_within,
     };
 
     fn candidates(first: Option<&str>, dir: &std::path::Path) -> Vec<IpAddr> {
@@ -2153,5 +2219,22 @@ mod tests {
         assert!(second.to_string().contains("stop it first"), "{second}");
         drop(held);
         hold_instance_lock(dir.path()).expect("after the first stopped");
+    }
+
+    #[test]
+    fn units_at_once_follow_the_cpu_budget() {
+        assert_eq!(slots_within(4, None), 4, "no CPU limit: the processors");
+        assert_eq!(slots_within(4, Some(3000)), 3);
+        assert_eq!(
+            slots_within(4, Some(3500)),
+            3,
+            "a part of a CPU runs no unit"
+        );
+        assert_eq!(
+            slots_within(4, Some(8000)),
+            4,
+            "never more than the processors"
+        );
+        assert_eq!(slots_within(4, Some(500)), 1, "always at least one");
     }
 }

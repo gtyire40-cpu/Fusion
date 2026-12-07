@@ -5,7 +5,7 @@
 #   bench/bench.sh [git|aws-lc] [work directory]
 #
 # Builds the reference project at a fixed version, RUNS times each (median):
-#   1. without Fusion:                 make clean; make -jJOBS
+#   1. without Fusion:                 make clean; make -jLOCAL_JOBS
 #   2. Fusion, this machine, empty cache
 #   3. Fusion, this machine, full cache (after make clean)
 #   4. Fusion distributed, empty cache, if a Master (or a Worker allowed
@@ -14,8 +14,11 @@
 # Prints the machine (CPU, memory, compiler, distribution) with the results.
 # Results are published as they are, good or bad.
 #
-# Environment: RUNS (3), JOBS (logical CPUs; distributed, the sum of the
-# slots of all the nodes is better: set it), FUSION (the fusion binary).
+# Environment: RUNS (3), LOCAL_JOBS (the -j of the cases on this machine
+# alone: its logical CPUs, the best for a build without Fusion), JOBS (the
+# -j of the distributed case: the sum of the slots of all the nodes is
+# best; LOCAL_JOBS if unset), FUSION (the fusion binary; a relative path
+# is fine).
 # Needs git, make and gcc; Git needs the zlib headers, AWS-LC needs cmake.
 set -eu
 
@@ -23,7 +26,17 @@ project=${1:-git}
 work=${2:-${HOME}/.cache/fusion-bench}
 runs=${RUNS:-3}
 fusion=${FUSION:-fusion}
-jobs=${JOBS:-$(nproc)}
+# The script changes directory: a relative path to the binary must not
+# break (a bare name is looked up in PATH as usual).
+case $fusion in
+/*) ;;
+*/*) fusion=$(cd "$(dirname "$fusion")" && pwd)/$(basename "$fusion") ;;
+esac
+local_jobs=${LOCAL_JOBS:-$(nproc)}
+jobs=${JOBS:-$local_jobs}
+# The -j of each build command, set before each case.
+J=$local_jobs
+export J
 
 say() { printf '%s\n' "$*" >&2; }
 now() { cut -d' ' -f1 /proc/uptime; }
@@ -38,7 +51,7 @@ case $project in
 git)
     src=$work/git-2.47.1
     [ -d "$src" ] || git clone --quiet --depth 1 --branch v2.47.1 https://github.com/git/git "$src"
-    plain_build="make -j$jobs NO_CURL=1 NO_OPENSSL=1 NO_EXPAT=1 NO_TCLTK=1 NO_GETTEXT=1 >/dev/null"
+    plain_build='make -j"$J" NO_CURL=1 NO_OPENSSL=1 NO_EXPAT=1 NO_TCLTK=1 NO_GETTEXT=1 >/dev/null'
     plain_clean="make clean >/dev/null 2>&1 || true"
     plain_check="./git --version >/dev/null"
     fusion_build=$plain_build
@@ -54,10 +67,10 @@ aws-lc)
     [ -f "$src/plain/CMakeCache.txt" ] || cmake -S "$src" -B "$src/plain" $options >/dev/null
     [ -f "$src/with-fusion/CMakeCache.txt" ] || cmake -S "$src" -B "$src/with-fusion" $options \
         -DCMAKE_C_COMPILER_LAUNCHER="$fusion;cc" -DCMAKE_CXX_COMPILER_LAUNCHER="$fusion;cc" >/dev/null
-    plain_build="cmake --build plain -j $jobs >/dev/null"
+    plain_build='cmake --build plain -j "$J" >/dev/null'
     plain_clean="cmake --build plain --target clean >/dev/null 2>&1 || true"
     plain_check="test -f plain/crypto/libcrypto.a"
-    fusion_build="cmake --build with-fusion -j $jobs >/dev/null"
+    fusion_build='cmake --build with-fusion -j "$J" >/dev/null'
     fusion_clean="cmake --build with-fusion --target clean >/dev/null 2>&1 || true"
     fusion_check="test -f with-fusion/crypto/libcrypto.a"
     ;;
@@ -103,7 +116,7 @@ say "  Memory: $(awk '/^MemTotal/ { printf "%.1f GiB", $2 / 1048576 }' /proc/mem
 say "  Compiler: GCC $(gcc -dumpfullversion 2>/dev/null || echo unknown)"
 say "  System: $( (. /etc/os-release && echo "$PRETTY_NAME") 2>/dev/null || uname -sr)"
 say "  Fusion: $("$fusion" --version 2>/dev/null || echo "$fusion")"
-say "Project: $project, $runs runs per case, -j$jobs"
+say "Project: $project, $runs runs per case, -j$local_jobs on this machine alone, -j$jobs distributed"
 
 cache=$work/cache
 printf '| Case | Time (median) | CPU of this machine (median) |\n|---|---|---|\n'
@@ -117,6 +130,7 @@ measure "Fusion here, full cache" ":" \
 
 # Distributed only if this machine's Master (or Worker) answers.
 if "$fusion" build -- true 2>&1 | grep -q "distributes\|sends the build"; then
+    J=$jobs
     measure "Fusion distributed, empty cache" "rm -rf '$cache'" \
         env FUSION_CACHE_DIR="$cache" "$fusion" build -- sh -c "$fusion_build"
     say "Where the time went in one more distributed run (E1):"

@@ -10,7 +10,7 @@ mod common;
 
 use std::{fs, path::Path, process::Command};
 
-use common::{BINARY, read_until, start_master, start_named_worker, start_worker};
+use common::{BINARY, read_until, start_master, start_named_worker, start_worker, start_worker_on};
 
 fn gcc_available() -> bool {
     Command::new("gcc")
@@ -263,9 +263,21 @@ fn a_worker_that_dies_mid_build_does_not_break_it() {
     assert!(report.contains("on e2e-b"), "{report}");
     same_as_reference("two Workers");
 
-    // Second build from an empty cache; one Worker dies during it.
+    // Second build from an empty cache, of units changed since (none in
+    // the Master's cache: all compile, while one Worker dies).
     for name in &names {
         fs::remove_file(project_dir.path().join(format!("{name}.o"))).expect("remove");
+        let path = project_dir.path().join(format!("{name}.c"));
+        let mut text = fs::read_to_string(&path).expect("source");
+        text.push_str(&format!("unsigned long changed_{name} = 2;\n"));
+        fs::write(&path, text).expect("source");
+        let status = Command::new("cc")
+            .current_dir(project_dir.path())
+            .args(["-O2", "-c", &format!("{name}.c"), "-o"])
+            .arg(reference.join(format!("{name}.o")))
+            .status()
+            .expect("cc");
+        assert!(status.success());
     }
     let cache = tempfile::tempdir().expect("tempdir");
     let build = Command::new(BINARY)
@@ -550,4 +562,431 @@ fn expensive_units_start_ahead_in_the_next_build() {
             "{object} differs from the edited source compiled without Fusion"
         );
     }
+}
+
+/// A Worker on the Master's own machine shares its processors with the
+/// Master's builds: it takes none of their units, and those builds say
+/// that nobody could help (and compile at once, without waiting for a
+/// turn). It does help the builds that other machines launch.
+#[test]
+fn a_worker_on_the_masters_machine_helps_only_other_machines() {
+    if !gcc_available() {
+        eprintln!("skipped: needs gcc");
+        return;
+    }
+    if let Err(reason) = fusion_build::remote::probe_sandbox() {
+        assert!(
+            std::env::var_os("FUSION_REQUIRE_SANDBOX").is_none(),
+            "FUSION_REQUIRE_SANDBOX is set but: {reason}"
+        );
+        eprintln!("skipped: no sandbox here ({reason})");
+        return;
+    }
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let project_dir = tempfile::tempdir().expect("tempdir");
+    let ports = common::free_ports();
+    let (master, mut master_out, fingerprint) = start_master(data_dir.path(), ports);
+    let same_dir = tempfile::tempdir().expect("tempdir");
+    let (_same, _same_lines, _, _) = start_worker_on(
+        data_dir.path(),
+        same_dir.path(),
+        ports,
+        &fingerprint,
+        "e2e-same",
+        &["--allow-unlimited", "--no-systemd-scope", "--compile-units"],
+        &common::master_machine(ports),
+    );
+    let threads = std::thread::available_parallelism().map_or(2, usize::from);
+    let units = (2 * threads + 4).min(48);
+    project(project_dir.path(), units, 1);
+    let build = |launcher_dir: &Path| -> String {
+        let cache = tempfile::tempdir().expect("tempdir");
+        let report = fusion_build(project_dir.path(), launcher_dir, cache.path());
+        assert!(
+            report.contains(&format!(
+                "{units} compilations: 0 from the cache, {units} compiled"
+            )),
+            "{report}"
+        );
+        report
+    };
+
+    // Launched on the Master's machine: all here, and said once.
+    let report = build(data_dir.path());
+    assert!(!report.contains("on e2e-same"), "{report}");
+    assert_eq!(
+        report.matches("no other machine could take units").count(),
+        1,
+        "{report}"
+    );
+    read_until(
+        &mut master_out,
+        "No other machine can take units of the builds of this machine",
+    );
+
+    // Launched on another machine: the Worker of the Master's machine helps.
+    let client_dir = tempfile::tempdir().expect("tempdir");
+    let (_client, _client_lines, _, _) = start_named_worker(
+        data_dir.path(),
+        client_dir.path(),
+        ports,
+        &fingerprint,
+        "e2e-client",
+        &["--allow-unlimited", "--no-systemd-scope"],
+    );
+    common::fusion(data_dir.path(), &["nodes", "allow-build", "e2e-client"]);
+    let report = build(client_dir.path());
+    assert!(report.contains("on e2e-same"), "{report}");
+    assert!(!report.contains("no other machine"), "{report}");
+    // Units for a Worker on the Master's machine go as they are: no
+    // network to save, only processor time to spend compressing them.
+    drop(master);
+    let mut rest = String::new();
+    let _ = std::io::Read::read_to_string(&mut master_out, &mut rest);
+    assert!(
+        !rest.contains("Units for e2e-same now go compressed"),
+        "{rest}"
+    );
+}
+
+/// A machine allowed to launch builds, with nobody else to help: the
+/// Master says so once, and every unit compiles on that machine.
+#[test]
+fn with_nobody_to_help_a_relayed_build_compiles_where_it_was_launched() {
+    if !gcc_available() {
+        eprintln!("skipped: needs gcc");
+        return;
+    }
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let project_dir = tempfile::tempdir().expect("tempdir");
+    let ports = common::free_ports();
+    let (_master, mut master_out, fingerprint) = start_master(data_dir.path(), ports);
+    let client_dir = tempfile::tempdir().expect("tempdir");
+    let (_client, _client_lines, _, _) = start_named_worker(
+        data_dir.path(),
+        client_dir.path(),
+        ports,
+        &fingerprint,
+        "e2e-client",
+        &["--allow-unlimited", "--no-systemd-scope"],
+    );
+    common::fusion(data_dir.path(), &["nodes", "allow-build", "e2e-client"]);
+    let units = 24;
+    project(project_dir.path(), units, 1);
+    let cache = tempfile::tempdir().expect("tempdir");
+    let report = fusion_build(project_dir.path(), client_dir.path(), cache.path());
+    assert!(
+        report.contains(&format!(
+            "{units} compilations: 0 from the cache, {units} compiled"
+        )),
+        "{report}"
+    );
+    assert_eq!(
+        report.matches("no other machine could take units").count(),
+        1,
+        "{report}"
+    );
+    read_until(
+        &mut master_out,
+        "No other machine can take units of the builds of e2e-client",
+    );
+}
+
+/// A project whose units share a large header, as real ones do: built
+/// first one unit alone (so the next ones can go against it), then the
+/// rest at once. Returns the unit names.
+fn project_with_header(dir: &Path, units: usize) -> Vec<String> {
+    let mut header = String::from("#ifndef COMMON_H\n#define COMMON_H\n");
+    for i in 0..4000 {
+        header.push_str(&format!(
+            "extern unsigned long common_function_{i}(unsigned long value, const char *name);\n"
+        ));
+    }
+    header.push_str("#endif\n");
+    fs::write(dir.join("common.h"), header).expect("header");
+    let names: Vec<String> = (0..units).map(|index| format!("u{index}")).collect();
+    for (index, name) in names.iter().enumerate() {
+        fs::write(
+            dir.join(format!("{name}.c")),
+            format!("#include \"common.h\"\n{}", source(index)),
+        )
+        .expect("source");
+    }
+    let mut script = format!("set -e\ncc -O2 -c {0}.c -o {0}.o\npids=\n", names[0]);
+    for name in &names[1..] {
+        script.push_str(&format!(
+            "cc -O2 -c {name}.c -o {name}.o & pids=\"$pids $!\"\n"
+        ));
+    }
+    script.push_str("for pid in $pids; do wait $pid; done\n");
+    fs::write(dir.join("build.sh"), script).expect("script");
+    names
+}
+
+/// The objects of a build without Fusion, in `reference/`.
+fn reference_objects(dir: &Path, names: &[String]) -> std::path::PathBuf {
+    let reference = dir.join("reference");
+    fs::create_dir(&reference).expect("reference dir");
+    for name in names {
+        let status = Command::new("cc")
+            .current_dir(dir)
+            .args(["-O2", "-c", &format!("{name}.c"), "-o"])
+            .arg(reference.join(format!("{name}.o")))
+            .status()
+            .expect("cc");
+        assert!(status.success());
+    }
+    reference
+}
+
+/// A build relayed from another node, with or without units compressed
+/// against earlier ones (`protocol` simulated by both Workers, or theirs):
+/// the objects are those of a build without Fusion, and the Master's output
+/// says whether units travelled against earlier ones.
+fn relayed_build_with_header(protocol: Option<&str>) -> String {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let project_dir = tempfile::tempdir().expect("tempdir");
+    let ports = common::free_ports();
+    let (master, mut master_out, fingerprint) = start_master(data_dir.path(), ports);
+    let mut builder_args = vec!["--allow-unlimited", "--no-systemd-scope", "--compile-units"];
+    let mut client_args = vec!["--allow-unlimited", "--no-systemd-scope"];
+    if let Some(protocol) = protocol {
+        builder_args.extend(["--simulate-protocol", protocol]);
+        client_args.extend(["--simulate-protocol", protocol]);
+    }
+    let builder_dir = tempfile::tempdir().expect("tempdir");
+    let (_builder, _builder_lines, _, _) = start_named_worker(
+        data_dir.path(),
+        builder_dir.path(),
+        ports,
+        &fingerprint,
+        "e2e-builder",
+        &builder_args,
+    );
+    let client_dir = tempfile::tempdir().expect("tempdir");
+    let (_client, _client_lines, _, _) = start_named_worker(
+        data_dir.path(),
+        client_dir.path(),
+        ports,
+        &fingerprint,
+        "e2e-client",
+        &client_args,
+    );
+    common::fusion(data_dir.path(), &["nodes", "allow-build", "e2e-client"]);
+    let units = 24;
+    let names = project_with_header(project_dir.path(), units);
+    let reference = reference_objects(project_dir.path(), &names);
+    let cache = tempfile::tempdir().expect("tempdir");
+    let report = fusion_build(project_dir.path(), client_dir.path(), cache.path());
+    assert!(
+        report.contains(&format!(
+            "{units} compilations: 0 from the cache, {units} compiled"
+        )),
+        "{report}"
+    );
+    assert!(report.contains("on e2e-builder"), "{report}");
+    for name in &names {
+        let object = format!("{name}.o");
+        assert!(
+            fs::read(project_dir.path().join(&object)).expect("object")
+                == fs::read(reference.join(&object)).expect("reference object"),
+            "{object} differs from the build without Fusion"
+        );
+    }
+    // Everything the Master said (it stops; its output ends).
+    drop(master);
+    let mut said = String::new();
+    std::io::Read::read_to_string(&mut master_out, &mut said).expect("Master output");
+    said
+}
+
+/// Units go compressed against an earlier unit of the build, both from the
+/// node that launched it to the Master and from the Master to the Worker,
+/// and arrive as they were: the same objects as without Fusion.
+#[test]
+fn units_travel_against_earlier_ones_and_build_the_same_objects() {
+    if !gcc_available() {
+        eprintln!("skipped: needs gcc");
+        return;
+    }
+    if let Err(reason) = fusion_build::remote::probe_sandbox() {
+        assert!(
+            std::env::var_os("FUSION_REQUIRE_SANDBOX").is_none(),
+            "FUSION_REQUIRE_SANDBOX is set but: {reason}"
+        );
+        eprintln!("skipped: no sandbox here ({reason})");
+        return;
+    }
+    let said = relayed_build_with_header(None);
+    assert!(
+        said.contains("Units from e2e-client now arrive compressed against an earlier unit"),
+        "{said}"
+    );
+    assert!(
+        said.contains("Units for e2e-builder now go compressed against an earlier unit"),
+        "{said}"
+    );
+}
+
+/// Workers that speak only protocol 4 get units compressed alone, as
+/// before, and the build is the same.
+#[test]
+fn workers_of_protocol_4_get_units_as_before() {
+    if !gcc_available() {
+        eprintln!("skipped: needs gcc");
+        return;
+    }
+    if let Err(reason) = fusion_build::remote::probe_sandbox() {
+        assert!(
+            std::env::var_os("FUSION_REQUIRE_SANDBOX").is_none(),
+            "FUSION_REQUIRE_SANDBOX is set but: {reason}"
+        );
+        eprintln!("skipped: no sandbox here ({reason})");
+        return;
+    }
+    let said = relayed_build_with_header(Some("2-4"));
+    assert!(
+        !said.contains("compressed against an earlier unit"),
+        "{said}"
+    );
+}
+
+/// What a Worker compiled for one build is not compiled again for the next
+/// one that has the same units, even from another cache (another machine,
+/// or this one after clearing its own): it comes from the Master's cache,
+/// with the same objects.
+#[test]
+fn units_compiled_once_come_from_the_masters_cache() {
+    if !gcc_available() {
+        eprintln!("skipped: needs gcc");
+        return;
+    }
+    if let Err(reason) = fusion_build::remote::probe_sandbox() {
+        assert!(
+            std::env::var_os("FUSION_REQUIRE_SANDBOX").is_none(),
+            "FUSION_REQUIRE_SANDBOX is set but: {reason}"
+        );
+        eprintln!("skipped: no sandbox here ({reason})");
+        return;
+    }
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let project_dir = tempfile::tempdir().expect("tempdir");
+    let ports = common::free_ports();
+    let (_master, _master_out, fingerprint) = start_master(data_dir.path(), ports);
+    let builder_dir = tempfile::tempdir().expect("tempdir");
+    let (_builder, _builder_lines, _, _) = start_named_worker(
+        data_dir.path(),
+        builder_dir.path(),
+        ports,
+        &fingerprint,
+        "e2e-builder",
+        &["--allow-unlimited", "--no-systemd-scope", "--compile-units"],
+    );
+    let client_dir = tempfile::tempdir().expect("tempdir");
+    let (_client, _client_lines, _, _) = start_named_worker(
+        data_dir.path(),
+        client_dir.path(),
+        ports,
+        &fingerprint,
+        "e2e-client",
+        &["--allow-unlimited", "--no-systemd-scope"],
+    );
+    common::fusion(data_dir.path(), &["nodes", "allow-build", "e2e-client"]);
+    let units = 24;
+    let names = project_with_header(project_dir.path(), units);
+    let reference = reference_objects(project_dir.path(), &names);
+    let build = || -> String {
+        for name in &names {
+            let _ = fs::remove_file(project_dir.path().join(format!("{name}.o")));
+        }
+        // Each build with an empty cache of its own.
+        let cache = tempfile::tempdir().expect("tempdir");
+        let report = fusion_build(project_dir.path(), client_dir.path(), cache.path());
+        for name in &names {
+            let object = format!("{name}.o");
+            assert!(
+                fs::read(project_dir.path().join(&object)).expect("object")
+                    == fs::read(reference.join(&object)).expect("reference object"),
+                "{object} differs from the build without Fusion"
+            );
+        }
+        report
+    };
+    let first = build();
+    // "… (3 here, 21 on e2e-builder)": the number before the node.
+    let on_builder: u64 = first
+        .find(" on e2e-builder")
+        .and_then(|at| first[..at].rsplit(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|count| count.parse().ok())
+        .unwrap_or_else(|| panic!("nothing compiled on the Worker: {first}"));
+    assert!(on_builder > 0, "{first}");
+    assert!(!first.contains("from the Master's cache"), "{first}");
+    // The units the Worker compiled come back from the Master's cache.
+    let second = build();
+    assert!(
+        second.contains(&format!("{on_builder} from the Master's cache")),
+        "first: {first}\nsecond: {second}"
+    );
+}
+
+/// `fusion build` says how many units can compile at once (this machine
+/// and the Workers that can take its units) and gives it to the build as
+/// $FUSION_JOBS, for builds of the Master's machine and of other nodes.
+#[test]
+fn the_build_is_told_how_many_units_can_compile_at_once() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let project_dir = tempfile::tempdir().expect("tempdir");
+    let ports = common::free_ports();
+    let (_master, _master_out, fingerprint) = start_master(data_dir.path(), ports);
+    fs::write(
+        project_dir.path().join("build.sh"),
+        "echo \"jobs=$FUSION_JOBS\" >&2\n",
+    )
+    .expect("script");
+    let jobs = |launcher: &Path| -> (String, u64) {
+        let cache = tempfile::tempdir().expect("tempdir");
+        let report = fusion_build(project_dir.path(), launcher, cache.path());
+        let jobs = report
+            .lines()
+            .find_map(|line| line.strip_prefix("jobs="))
+            .and_then(|jobs| jobs.trim().parse().ok())
+            .unwrap_or_else(|| panic!("no $FUSION_JOBS: {report}"));
+        (report, jobs)
+    };
+    let threads = std::thread::available_parallelism().map_or(1, usize::from) as u64;
+    // Nobody to help: this machine.
+    let (report, alone) = jobs(data_dir.path());
+    assert_eq!(alone, threads, "{report}");
+    assert!(!report.contains("units can compile at once"), "{report}");
+
+    let builder_dir = tempfile::tempdir().expect("tempdir");
+    let (_builder, _builder_lines, _, _) = start_named_worker(
+        data_dir.path(),
+        builder_dir.path(),
+        ports,
+        &fingerprint,
+        "e2e-builder",
+        &["--allow-unlimited", "--no-systemd-scope", "--compile-units"],
+    );
+    // With a Worker that compiles as many at once as it has processors.
+    let (report, both) = jobs(data_dir.path());
+    assert_eq!(both, 2 * threads, "{report}");
+    assert!(
+        report.contains(&format!("make -j{} uses them all", 2 * threads)),
+        "{report}"
+    );
+    // From another node: its own processors and the Worker's (not its own
+    // twice).
+    let client_dir = tempfile::tempdir().expect("tempdir");
+    let (_client, _client_lines, _, _) = start_named_worker(
+        data_dir.path(),
+        client_dir.path(),
+        ports,
+        &fingerprint,
+        "e2e-client",
+        &["--allow-unlimited", "--no-systemd-scope", "--compile-units"],
+    );
+    common::fusion(data_dir.path(), &["nodes", "allow-build", "e2e-client"]);
+    let (report, relayed) = jobs(client_dir.path());
+    assert_eq!(relayed, 2 * threads, "{report}");
 }

@@ -3,6 +3,7 @@ pub mod build;
 pub mod code_pairing;
 pub mod jobs;
 pub mod placement;
+pub mod shared_cache;
 
 use std::{
     fs,

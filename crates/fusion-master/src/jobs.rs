@@ -923,6 +923,17 @@ fn record_event(
         if finished {
             return Ok(());
         }
+        // Not a job at all: a compilation unit (units are not stored) that
+        // the Master already settled, such as the copy that lost or one
+        // from before a reconnection. Its late events change nothing.
+        let known: bool = connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM jobs WHERE job_id = ?1)",
+            [&job_id],
+            |row| row.get(0),
+        )?;
+        if !known {
+            return Ok(());
+        }
         bail!("job {job_id} is not active on this Worker session");
     };
     let finish = |state: &str, exit_code: Option<i32>, message: &str| -> Result<()> {
@@ -1426,6 +1437,16 @@ mod tests {
         }));
         assert!(record_event(&connection, "node-b", "s9", forged.clone()).is_err());
         assert!(record_event(&connection, "node-a", "old-session", forged).is_err());
+        assert_eq!(state(&connection, &job_id), "dispatched");
+        // A late event of a settled compilation unit (not a job) is quietly
+        // ignored and changes nothing.
+        let unit = event(Event::Complete(JobComplete {
+            job_id: "a-unit-already-settled".to_owned(),
+            exit_code: 0,
+            finished_unix_ms: 0,
+            ..JobComplete::default()
+        }));
+        record_event(&connection, "node-a", "s1", unit)?;
         assert_eq!(state(&connection, &job_id), "dispatched");
         Ok(())
     }

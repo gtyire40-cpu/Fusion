@@ -98,6 +98,19 @@ Es el "modo preprocesador" de ccache: el más seguro, porque no depende de adivi
 - Escritura atómica (fichero temporal + renombrado): varios procesos del build pueden escribir a la vez sin corromper nada, y un corte a mitad no deja entradas a medias. El `.o` del proyecto también se escribe así (R3).
 - Tamaño máximo (5 GB por defecto, `FUSION_CACHE_SIZE`). Al pasarse, se borra primero lo que lleva más tiempo sin usarse.
 - `fusion cache stats` y `fusion cache clear`.
+- **Aciertos sin preprocesar (modo directo, `fusion-build/src/direct.rs`).**
+  - **Por qué:** preprocesar cada unidad para calcular su huella es casi todo lo que cuesta un acierto. En un equipo lento, es casi todo un build con la caché llena.
+  - **Cómo funciona:** tras preprocesar una unidad, Fusion guarda su *manifiesto*: qué ficheros leyó el preprocesador, cómo los vio `stat` (dispositivo, inodo, tamaño, fecha de modificación y *ctime*), qué huella dio y el `.d` que pidió el build. La próxima vez, si el mismo comando encuentra todos esos ficheros igual, la huella se conoce sin preprocesar. El `.d` se escribe tal cual lo escribió el compilador.
+  - **Por qué basta con `stat`:** ningún programa puede fijar el ctime de un fichero, que cambia con cualquier escritura, renombrado o sustitución. Por eso el mismo estado significa el mismo contenido, sin leer el fichero.
+  - **Lo que cubre la huella directa:** comando, compilador, directorio de trabajo y variables que cambian el preprocesado (`CPATH`, `C_INCLUDE_PATH`, `CPLUS_INCLUDE_PATH`, `OBJC_INCLUDE_PATH`, `SOURCE_DATE_EPOCH`).
+  - **Cabeceras nuevas que tapan a otras.** En cada directorio que tenía un fichero de la unidad, en los directorios `-I`, `-iquote`, `-isystem` e `-idirafter`, y en los del compilador, el manifiesto guarda cuáles de los nombres de las rutas de la unidad existen (por ejemplo `value.h` o `sys`). Los demás ficheros del directorio, como los `.o` que escribe el build, no cuentan. Un directorio que lleva más de 10 minutos sin cambios (los del sistema) se comprueba por su fecha de modificación, que cambia al crear, borrar o renombrar una entrada.
+  - **Cuándo no hay manifiesto** (la unidad se preprocesa como siempre):
+    - si la unidad usa `__DATE__`, `__TIME__` o `__TIMESTAMP__`;
+    - si algún fichero cambió en los 3 s anteriores a preprocesar (pudo cambiar mientras se leía);
+    - con opciones que el módulo no modela: `--sysroot`, `-isysroot`, `-iprefix`, `-nostdinc`, `-I-`, `-Wp,…`, `-Xpreprocessor`, o `DEPENDENCIES_OUTPUT`/`SUNPRO_DEPENDENCIES`.
+  - **Límite (como el modo directo de ccache):** no detecta una cabecera que solo buscaba un `__has_include` y aparece después.
+  - **Los fallos de caché se siguen preprocesando.** GCC solo escribe un fichero de dependencias, así que compilar sin preprocesar obligaría a reescribir el `.d` del build. El resumen de `fusion build` dice cuántos aciertos fueron sin preprocesar.
+  - **Lo que se gana (laboratorio, simulado):** con la caché del "X280" llena, Git tarda 5,1 s y 511 de 518 unidades salen sin preprocesar.
 
 ### 3.4 Medir la velocidad sin suponer nada del hardware
 
@@ -205,15 +218,35 @@ Para que pueda **preprocesar** él mismo, con resultados idénticos a los del eq
 
 ---
 
-## 4. Protocolo (versión 4)
+## 4. Protocolo (versión 5)
 
-Gracias a D1, los nodos que hablan la versión 2 siguen funcionando y nunca reciben unidades. La versión 3 añade las unidades de compilación. La 4 añade la conservación de trabajos durante un corte (R5): el Worker los mantiene hasta 120 s y, al reconectar, dice cuáles conserva y entrega los resultados de los que terminaron.
+Gracias a D1, los nodos que hablan la versión 2 siguen funcionando y nunca reciben unidades. La versión 3 añade las unidades de compilación. La 4 añade la conservación de trabajos durante un corte (R5): el Worker los mantiene hasta 120 s y, al reconectar, dice cuáles conserva y entrega los resultados de los que terminaron. La 5 añade las unidades comprimidas contra otra anterior.
 
 - **`compile_unit`:** identificador del toolchain, opciones, código preprocesado comprimido (zstd) y prioridad (primer plano o anticipada). Resultado: `.o` comprimido, mensajes del compilador, código de salida y tiempo de compilación (alimenta el algoritmo 3.4).
 - **Datos grandes:** en trozos, sin el límite de 4 MB por mensaje de gRPC.
 - **Toolchains:** el equipo que compila sube su toolchain al Master por contenido, y cada Worker lo descarga la primera vez y lo verifica con SHA-256.
 - **Peticiones de compilación:** en el equipo del Master, `BuildService` en un socket Unix (`build.sock` en su directorio de datos, permisos `0600`), que atiende `fusion unit compile` y los builds. **Desde otro nodo**, `fusion build` usa el socket local de su Worker (`worker-build.sock`, `0600`), y el Worker pasa las peticiones a `RemoteBuildService`, en el puerto de nodos del Master, por su conexión mTLS. El Master identifica el nodo por su certificado y mira la tabla `build_permissions` (`fusion nodes allow-build` / `deny-build`). El paquete del compilador del nodo se sube una vez (`ToolchainPresence` y luego `ToolchainUpload`, como mucho 1 GiB por paquete y 8 GiB en total) y se guarda en `toolchains/received/`, que nunca se usa para los builds del propio Master. Cada nodo cliente tiene su planificador (clave `paquete@nodo`) y nunca recibe como Worker sus propias unidades. No hace falta una versión nueva del protocolo: un Master anterior responde `Unimplemented` y el build se compila en el equipo.
 - **Las unidades no se guardan en la base de datos de trabajos:** son cortas y muchas, y alguien espera su resultado. Viajan por el mismo canal que los trabajos, con un identificador propio, y si el Worker se desconecta, quien esperaba recibe el error al momento.
+- **Quién puede ayudar** (campos añadidos sin cambiar la versión; los binarios anteriores los ignoran):
+  - `CompileSupport.machine`: hash del `machine-id` del Worker. Un Worker en la máquina del Master no recibe unidades de los builds del propio Master.
+  - `CompileSupport.slots`: cuántas unidades compila a la vez dentro de su límite de CPU.
+  - `CompileHere.alone`: nadie más puede ayudar a ese build. El equipo compila sin turno y, desde otro nodo, no vuelve a preguntar durante 10 s.
+- **Versión 5: unidades comprimidas contra otra anterior** (`CompileUnit.source_base` y `keep_as_base`). Las unidades de un proyecto repiten casi todo su contenido (las mismas cabeceras). Quien envía marca una unidad para que el receptor la guarde (hasta 8 por emisor, de 8 MiB como mucho). Cuando sabe que llegó, comprime las siguientes con zstd usando esa como referencia (`ref_prefix` y *long distance matching*). Con unidades reales de Git, 640 KB pasan a 128 KB por unidad, por unos 10 ms. Se usa en los dos saltos, del equipo que compila al Master y del Master al Worker. Si el receptor ya no tiene la referencia (se reinició), responde `unknown reference unit` y la unidad se reenvía sola. Los nodos de la versión 4 o anteriores reciben las unidades como siempre.
+- **Conexión propia para los builds:** el relé del Worker abre una segunda conexión mTLS al Master (mismo certificado y la misma CA) solo para las unidades, de modo que los latidos y el canal de trabajos no esperan detrás de megabytes de unidades en una red lenta. En el laboratorio, esa cola cortaba la conexión. Si no puede abrirla, usa la de siempre y lo dice.
+- **La velocidad de la red la mide el Master:** cuenta solo lo que tarda en *recibir* las unidades de cada nodo, no lo que tarda después en abrirlas (en una máquina ocupada eso parecería una red lenta). Como muchas unidades comparten la red a la vez, divide los bytes recibidos entre el tiempo con alguna unidad llegando, no los de cada unidad entre su propio tiempo. Con cable, eso daba 1–12 MB/s en vez de los GB/s reales. Lo dice en la cabecera `fusion-link-bytes-per-second` de cada respuesta. La velocidad **baja rápido y sube despacio**: dos muestras seguidas por debajo de la mitad se toman tal cual (la mejor de las dos), porque una red que empeora (cable desenchufado, Wi-Fi peor) debe notarse antes de que se acumulen unidades en ella; una sola muestra lenta es un pico de retardo, que en Wi-Fi hay muchos, y solo cuenta en la media. Una red que mejora se cree poco a poco. En el laboratorio (simulado), la primera build tras pasar a Wi-Fi malo bajó de 84 s a 67 s.
+- **Enviar o compilar aquí** (relé del Worker):
+  - Con esa velocidad, antes de enviar una unidad el relé estima cuándo llegaría, detrás de los bytes que ya van por delante.
+  - Si tardaría más que compilarla en el equipo (tiempo de calibración), se compila en el equipo. Cada 5 s se envía una de todos modos, sola en la red, para seguir midiendo.
+  - Además, una ventana AIMD limita las unidades en vuelo (empieza en 64, máximo 256): crece con cada resultado rápido y se reduce a la mitad, como mucho una vez por segundo, cuando un viaje tarda más del doble de lo que costaría compilar en el equipo.
+  - Con esa misma velocidad y lo que cuesta comprimir, el relé decide si comprime contra otra unidad. Con cable solo comprime una de cada 16, para seguir midiendo.
+  - En el laboratorio, con el Wi-Fi malo, la ventana sola dejaba amontonarse docenas de unidades: 15 s de espera por unidad y 411–514 s por build. Con la estimación son 60–66 s, lo mismo que el equipo solo.
+- **Sin comprimir para un Worker en la máquina del Master:** no hay red que ahorrar, solo CPU que gastar (en el laboratorio, ~0,3 s por build de Git).
+- **Caché compartida en el Master:** el Master guarda los resultados correctos que devuelven los Workers (`shared-cache/`, como mucho 2 GiB) con una huella que calcula él mismo (versión de Fusion, toolchain, compilador, opciones y código), así que ningún cliente puede envenenarla. Una unidad que ya compiló cualquier equipo vuelve al momento sin ocupar a ningún Worker. El resumen de `fusion build` dice cuántas salieron de ahí.
+- **`Capacity`** (en `BuildService` y `RemoteBuildService`): cuántas unidades pueden compilar a la vez el equipo que lanza el build y los Workers que pueden ayudarle. `fusion build` lo dice y lo pasa al build en `$FUSION_JOBS` (`make -j$FUSION_JOBS`). Un Master anterior responde `Unimplemented` y se usan los hilos del equipo.
+- **Medido y descartado:**
+  - Con nadie ayudando, usar el camino local (`--local`) en vez del repartido es más lento: 71,4–71,8 s frente a 67,1–67,5 s en el laboratorio.
+  - Preguntar a la caché del Master por la huella antes de enviar la unidad no compensa. En una red tan lenta que valdría la pena, bajar el objeto (~100 KB) ya tarda más que compilarlo. En una red buena, el Master ya consulta su caché antes de compilar.
+  - Comprimir los objetos devueltos contra otro anterior no gana nada con objetos reales de Git (729,8 KB frente a 730,6 KB por 2,2 MB): el código máquina y la información de depuración son distintos en cada fichero. Subir del nivel 1 al 3 de zstd ahorra un 5 % y cuesta un 33 % más de tiempo.
 - **D2:** el inicio de cada trabajo lleva la versión de Fusion del Worker, la versión declarada del tipo de trabajo y el SHA-256 del programa; el Master los guarda con el trabajo.
 - **S1:** el Master copia su base de datos con la API de backup de SQLite cada día (guarda 7) y antes de cada cambio del esquema (`PRAGMA user_version`); `fusion master backup` y `restore`.
 

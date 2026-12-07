@@ -118,6 +118,13 @@ impl Project {
     }
 }
 
+/// Waits until the files just written count as settled for direct mode
+/// (a file changed in the last 3 s may have changed while it was
+/// preprocessed: its unit gets no manifest yet).
+fn settle() {
+    std::thread::sleep(std::time::Duration::from_millis(3200));
+}
+
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
@@ -305,4 +312,139 @@ fn the_cache_can_be_inspected_and_cleared() {
     project.make("clean");
     let report = project.fusion_build();
     assert!(report.contains("3 compiled"), "{report}");
+}
+
+/// Direct mode: once a unit was preprocessed, an unchanged unit comes from
+/// the cache without preprocessing it, with the same object and dependency
+/// files; a changed header is never missed.
+#[test]
+fn unchanged_units_come_from_the_cache_without_preprocessing() {
+    let Some(project) = Project::new() else {
+        return;
+    };
+    project.make("app");
+    let plain = outputs(&project);
+    project.make("clean");
+    settle();
+    let report = project.fusion_build();
+    assert!(!report.contains("without preprocessing"), "{report}");
+
+    // Nothing changed: all three without preprocessing, identical files
+    // (the dependency files too, which the preprocessor used to write).
+    project.make("clean");
+    let report = project.fusion_build();
+    assert!(
+        report.contains("3 from the cache, 0 compiled")
+            && report.contains("3 found in the cache without preprocessing"),
+        "{report}"
+    );
+    assert!(report.contains("unused"), "warning lost: {report}");
+    assert_same(&project, &plain, "without preprocessing");
+
+    // util.h changes: main.c and util.c include it, so neither may skip
+    // the preprocessor; warn.c may.
+    let header = fs::read_to_string(project.path("util.h")).expect("header");
+    fs::write(
+        project.path("util.h"),
+        header.replace("FACTOR 2", "FACTOR 3"),
+    )
+    .expect("edit");
+    project.make("clean");
+    let report = project.fusion_build();
+    assert!(
+        report.contains("1 found in the cache without preprocessing"),
+        "{report}"
+    );
+    assert_eq!(project.run_app(), "63\n");
+}
+
+/// A header created in an earlier include directory takes the place of the
+/// one used before: the unit is preprocessed again, never answered with
+/// the old object.
+#[test]
+fn a_new_header_that_shadows_the_old_one_is_seen() {
+    let Some(project) = Project::new() else {
+        return;
+    };
+    for dir in ["inc1", "inc2"] {
+        fs::create_dir(project.path(dir)).expect("dir");
+    }
+    fs::write(project.path("inc2/value.h"), "#define VALUE 1\n").expect("header");
+    fs::write(
+        project.path("shadow.c"),
+        "#include <value.h>\nint value(void) { return VALUE; }\n",
+    )
+    .expect("source");
+    let command = "cc -O2 -Iinc1 -Iinc2 -c shadow.c -o shadow.o";
+    let build = || -> String {
+        let output = project
+            .command(BINARY)
+            .args(["build", "--local", "--", "sh", "-c", command])
+            .output()
+            .expect("fusion build");
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        text(&output.stderr)
+    };
+    let reference = || -> Vec<u8> {
+        let output = project
+            .command("sh")
+            .args(["-c", &command.replace("shadow.o", "reference.o")])
+            .output()
+            .expect("cc");
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        project.read("reference.o")
+    };
+    // Files written moments ago may still be changing: no manifest yet.
+    build();
+    let report = build();
+    assert!(!report.contains("without preprocessing"), "{report}");
+    settle();
+    build();
+    let report = build();
+    assert!(
+        report.contains("1 found in the cache without preprocessing"),
+        "{report}"
+    );
+    assert!(project.read("shadow.o") == reference());
+
+    fs::write(project.path("inc1/value.h"), "#define VALUE 2\n").expect("shadow");
+    let report = build();
+    assert!(!report.contains("without preprocessing"), "{report}");
+    assert!(
+        project.read("shadow.o") == reference(),
+        "the object of the old header was used"
+    );
+}
+
+/// A unit that uses __TIME__ (or __DATE__) changes with every compilation:
+/// it never skips the preprocessor.
+#[test]
+fn units_with_time_macros_are_always_preprocessed() {
+    let Some(project) = Project::new() else {
+        return;
+    };
+    fs::write(
+        project.path("stamp.c"),
+        "const char *stamp(void) { return __TIME__; }\n",
+    )
+    .expect("source");
+    let build = || -> String {
+        let output = project
+            .command(BINARY)
+            .args([
+                "build",
+                "--local",
+                "--",
+                "sh",
+                "-c",
+                "cc -O2 -c stamp.c -o stamp.o",
+            ])
+            .output()
+            .expect("fusion build");
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        text(&output.stderr)
+    };
+    build();
+    let report = build();
+    assert!(!report.contains("without preprocessing"), "{report}");
 }

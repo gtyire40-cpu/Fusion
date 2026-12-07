@@ -22,6 +22,38 @@ Mediciones reales con `bench/bench.sh` (parte 4f). Se publican tal como salen, b
 
 **Lo que falta medir:** no hay todavía ningún caso repartido. Hace falta un Master con al menos un Worker en otro equipo (T410 o X280), por cable y por Wi-Fi, y lo mismo con AWS-LC. Hasta tener esos números no se puede decir cuánto acelera el reparto.
 
+## Laboratorio repartido en Docker (07-12-2026, simulado)
+
+**Esto no es una validación:** los dos "equipos" son contenedores en el ASUS y las redes son simuladas con `tc netem`. Sirve para comparar versiones en las mismas condiciones, no para decir cuánto acelera Fusion en equipos reales.
+
+- **"ASUS":** Master y Worker, 12 hilos. **"X280":** Worker que lanza el build, 4 hilos limitados a la potencia medida del X280 (2,8 veces más lento por hilo).
+- **Redes:** cable (1 ms); Wi-Fi (60 ms de media, picos de hasta 230 ms); Wi-Fi malo (190 ms de media, picos de 1,2 s, 6,7 % de pérdidas), copiadas de los pings reales.
+- **Build:** Git 2.47.1, `make -j16`, 518 unidades. Sin Fusion, en el X280: 54,7 s.
+- **Versiones:** la "anterior" es la del commit 544c5c3; la "actual" incluye el modo directo, la medición de la red en el Master, la decisión de enviar o compilar en el equipo y la velocidad que baja rápido.
+
+| Caso (desde el X280) | Anterior | Actual |
+|---|---|---|
+| Cable, caché vacía (mediana de 10, A/B alternado) | 19,5 s | 19,4 s |
+| Cable, caché del Master llena (mediana de 5) | 16,4 s | 16,4 s |
+| Cable, caché del X280 llena | — | 4,7 s (511 de 518 sin preprocesar) |
+| Wi-Fi, primera build tras el cable | 43 s | 23,2 s |
+| Wi-Fi, siguientes | 43 s | 20,3–20,9 s |
+| Wi-Fi malo, primera build tras el cable | 860 s | 64,5 s |
+| Wi-Fi malo, siguientes | 860 s | 67,5–70,3 s |
+| Wi-Fi malo, caché del X280 llena | — | 5,1 s |
+| Nadie ayuda (Worker del ASUS parado) | ~67 s | 67,2–69,3 s |
+| Conexiones perdidas | muchas | 0 |
+
+**Qué dicen estos números:**
+
+- **Cable:** igual que antes. La prueba A/B (anterior y actual alternados, 5 rondas) no muestra diferencias por encima del ruido.
+- **Wi-Fi malo:** de 860 s a unos 67 s. Ahora el X280 compila él mismo lo que tardaría más en llegar al Master que en compilarse, y solo envía lo que compensa. Queda cerca del caso "nadie ayuda": con esa red, ayudar casi no compensa.
+- **Cambio de red:** la primera build tras pasar del cable a una red peor ya no espera a que la medida se ponga al día (antes 34 s en Wi-Fi y 84 s en Wi-Fi malo).
+- **Caché del X280 llena:** unos 5 s en cualquier red, porque 511 de las 518 unidades salen de la caché sin preprocesar.
+- **Lo que no mejora:** en Wi-Fi malo, la caché del Master llena no ayuda (66 s), porque las unidades se compilan en el X280 antes de llegar a preguntarle.
+
+**Lo que falta:** repetir esto en los equipos reales (ASUS, X280 y T410) por cable y por Wi-Fi.
+
 ## Cómo repetirlo
 
 ```bash

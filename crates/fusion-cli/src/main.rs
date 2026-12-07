@@ -275,6 +275,29 @@ fn compile(args: Vec<std::ffi::OsString>) -> i32 {
     }
 }
 
+/// Units that can compile at once for this build: this machine's
+/// processors, plus what the Workers that can take its units compile at
+/// once when the build is distributed. Said when Workers help, with the
+/// `-j` that uses them all.
+async fn build_jobs(master: Option<&std::path::Path>) -> usize {
+    let here = std::thread::available_parallelism().map_or(1, usize::from);
+    let Some(socket) = master else {
+        return here;
+    };
+    match fusion_master::build::capacity(socket).await {
+        Some((slots, workers)) if workers > 0 => {
+            let slots = usize::try_from(slots).unwrap_or(usize::MAX).max(here);
+            eprintln!(
+                "fusion build: {slots} units can compile at once ({here} on this machine, the \
+                 rest on {workers} Worker(s)): make -j{slots} uses them all \
+                 ($FUSION_JOBS in the build)."
+            );
+            slots
+        }
+        _ => here,
+    }
+}
+
 /// The socket that distributes a build: the Master's if one runs on this
 /// machine, otherwise the Worker's, which relays it to its Master. An
 /// explicit `--data-dir` must have one of them.
@@ -363,7 +386,8 @@ async fn run() -> Result<()> {
             } else {
                 master_socket(data_dir, "fusion build")?
             };
-            let code = fusion_build::build::run(command, master).await?;
+            let jobs = build_jobs(master.as_deref()).await;
+            let code = fusion_build::build::run(command, master, jobs).await?;
             std::process::exit(code)
         }
         Command::Watch {

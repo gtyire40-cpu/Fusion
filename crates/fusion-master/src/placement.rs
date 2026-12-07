@@ -91,7 +91,8 @@ struct State {
     waiters: HashMap<(String, Ticket), oneshot::Sender<bool>>,
     /// Workers being calibrated, per package.
     calibrating: HashSet<(String, String)>,
-    /// Slots and display name of each Worker seen.
+    /// Logical CPUs and display name of each Worker seen (its slots when it
+    /// does not announce them).
     workers: HashMap<String, (usize, String)>,
     /// Workers left out until a moment, per package.
     benched: HashMap<(String, String), Instant>,
@@ -106,6 +107,9 @@ struct State {
     /// Schedulers whose [`LOCAL`] is another machine: no copies there (the
     /// Master cannot compile for it).
     remote: HashSet<String>,
+    /// Schedulers already told (on the Master's output) that no other
+    /// machine can take their units; forgotten when one can again.
+    alone: HashSet<String>,
 }
 
 /// An order for the handler of a unit compiling on a Worker.
@@ -152,17 +156,20 @@ fn short(id: &str) -> &str {
 }
 
 pub struct Planner {
-    api: BuildApi,
+    pub(crate) api: BuildApi,
     clock: Instant,
     state: Mutex<State>,
     /// Per compiler identity (or package and client, for builds from
     /// other nodes): packed and calibrated once.
     setups: Mutex<HashMap<String, Arc<SetupCell>>>,
+    /// Units Workers compiled, for any node that builds the same again.
+    shared: Arc<crate::shared_cache::SharedCache>,
 }
 
 impl Planner {
     pub fn new(api: BuildApi) -> Arc<Self> {
         let planner = Arc::new(Self {
+            shared: Arc::new(crate::shared_cache::SharedCache::open(&api.data_dir)),
             api,
             clock: Instant::now(),
             state: Mutex::new(State::default()),
@@ -383,6 +390,8 @@ impl Planner {
             cxx: false,
             source_zstd: zstd::encode_all(source.as_bytes(), 3).unwrap_or_default(),
             source_size: source.len() as u64,
+            source_base: String::new(),
+            keep_as_base: false,
         };
         let name = self.name_of(node_id);
         // Twice: the fastest counts (the first may read from a cold disk).
@@ -485,6 +494,10 @@ impl Planner {
                     features.protocol >= fusion_network::protocol::COMPILE_UNITS
                         && features.compile.available
                         && features.compile.arch == setup.arch
+                        // A Worker on this machine shares its processors
+                        // with LOCAL: not for this machine's own builds.
+                        && !(setup.client.is_none()
+                            && same_machine(&features.compile.machine))
                 })
             })
             .collect();
@@ -504,18 +517,30 @@ impl Planner {
         let details: Vec<(String, usize, String)> = unknown
             .into_iter()
             .map(|node| {
-                let (slots, name) = worker_details(&self.api.data_dir, &node);
-                (node, slots, name)
+                let (threads, name) = worker_details(&self.api.data_dir, &node);
+                (node, threads, name)
             })
             .collect();
         let mut state = self.state.lock().expect("state lock");
-        for (node, slots, name) in details {
-            state.workers.insert(node, (slots, name));
+        for (node, threads, name) in details {
+            state.workers.insert(node, (threads, name));
         }
         let mut to_calibrate = Vec::new();
         let mut known: Vec<(String, usize, Option<f64>)> = Vec::new();
         for node in &eligible {
-            let slots = state.workers.get(node).map_or(1, |(slots, _)| *slots);
+            // What it says it compiles at once now (within its CPU budget:
+            // one that came back with another budget is not held to the
+            // old one); older Workers do not say: their processors.
+            let announced = self
+                .api
+                .hub
+                .features(node)
+                .map_or(0, |features| features.compile.slots as usize);
+            let slots = if announced > 0 {
+                announced
+            } else {
+                state.workers.get(node).map_or(1, |(threads, _)| *threads)
+            };
             // A speed learned before a restart counts as a calibration.
             let remembered = state
                 .remembered
@@ -549,6 +574,85 @@ impl Planner {
         }
         forget_nodes(state, &setup.key, |node| eligible.iter().any(|e| e == node));
         to_calibrate
+    }
+
+    /// The Workers that can take units of builds of `client` (this
+    /// machine if `None`) now, and how many units they compile at once.
+    pub(crate) fn helpers(&self, client: Option<&str>) -> (u32, u32) {
+        let state = self.state.lock().expect("state lock");
+        let mut slots = 0_u32;
+        let mut workers = 0_u32;
+        for node in self.api.workers.node_ids() {
+            if client == Some(node.as_str()) {
+                continue;
+            }
+            let Some(features) = self.api.hub.features(&node) else {
+                continue;
+            };
+            let able = features.protocol >= fusion_network::protocol::COMPILE_UNITS
+                && features.compile.available
+                && !(client.is_none() && same_machine(&features.compile.machine))
+                && !state
+                    .benched
+                    .iter()
+                    .any(|((benched, _), until)| *benched == node && Instant::now() < *until);
+            if !able {
+                continue;
+            }
+            let announced = features.compile.slots;
+            let node_slots = if announced > 0 {
+                announced
+            } else {
+                state.workers.get(&node).map_or(1, |(threads, _)| {
+                    u32::try_from(*threads).unwrap_or(u32::MAX)
+                })
+            };
+            slots = slots.saturating_add(node_slots);
+            workers += 1;
+        }
+        (slots, workers)
+    }
+
+    /// Whether no other machine can take units of `setup` now: its
+    /// scheduler has only [`LOCAL`] and no Worker is being calibrated for
+    /// it. Said once on the Master's output, until that changes.
+    fn alone(&self, setup: &Setup, client: &Client) -> bool {
+        let mut state = self.state.lock().expect("state lock");
+        let alone = state
+            .schedulers
+            .get(&setup.key)
+            .is_some_and(|scheduler| scheduler.node_ids().iter().all(|node| node == LOCAL))
+            && !state
+                .calibrating
+                .iter()
+                .any(|(_, toolchain)| *toolchain == setup.toolchain_id);
+        if !alone {
+            state.alone.remove(&setup.key);
+        } else if state.alone.insert(setup.key.clone()) {
+            // Workers left out for a while after failures are not missing.
+            let toolchain = &setup.toolchain_id;
+            let benched = state
+                .benched
+                .iter()
+                .any(|((_, package), until)| package == toolchain && Instant::now() < *until);
+            let what = if benched {
+                "the Workers that could are left out for a minute after failing units"
+            } else {
+                "start `fusion worker join --compile-units` on other machines"
+            };
+            match client {
+                Client::Here => println!(
+                    "No other machine can take units of the builds of this machine right now: \
+                     they compile here ({what})."
+                ),
+                Client::Node { name, .. } => println!(
+                    "No other machine can take units of the builds of {name} right now: they \
+                     compile there ({what}; this machine helps only with a Worker of its own, \
+                     started with its own --data-dir)."
+                ),
+            }
+        }
+        alone
     }
 
     /// Wakes the units whose turn came.
@@ -687,7 +791,10 @@ impl Planner {
         out: mpsc::Sender<Result<PlaceReply, Status>>,
     ) {
         let here = |reason: String| PlaceReply {
-            kind: Some(place_reply::Kind::Here(CompileHere { reason })),
+            kind: Some(place_reply::Kind::Here(CompileHere {
+                reason,
+                alone: false,
+            })),
         };
         let Some(mut unit) = request.unit.clone() else {
             let _ = out.send(Err(Status::invalid_argument("no unit"))).await;
@@ -702,9 +809,48 @@ impl Planner {
                 return;
             }
         };
+        unit.toolchain_id = setup.toolchain_id.clone();
+        // Compiled before, for this node or another: nothing to compile.
+        let shared_key = {
+            let unit = unit.clone();
+            tokio::task::spawn_blocking(move || crate::shared_cache::SharedCache::key(&unit))
+                .await
+                .ok()
+                .and_then(Result::ok)
+        };
+        if let Some(key) = &shared_key {
+            let found = {
+                let (shared, key) = (Arc::clone(&self.shared), key.clone());
+                tokio::task::spawn_blocking(move || shared.lookup(&key))
+                    .await
+                    .ok()
+                    .flatten()
+            };
+            if let Some(result) = found {
+                let _ = out
+                    .send(Ok(PlaceReply {
+                        kind: Some(place_reply::Kind::Result(result)),
+                    }))
+                    .await;
+                return;
+            }
+        }
         // Workers that connected since: calibrated in the background.
         drop(self.calibrate_new(&setup));
-        unit.toolchain_id = setup.toolchain_id.clone();
+        // Nobody to share with: the client compiles at once, without a turn
+        // (its own `make -j` limits it, as without Fusion) and, relayed from
+        // another node, without asking again for a while.
+        if self.alone(&setup, &client) {
+            let _ = out
+                .send(Ok(PlaceReply {
+                    kind: Some(place_reply::Kind::Here(CompileHere {
+                        reason: "no other machine can take units of this build".to_owned(),
+                        alone: true,
+                    })),
+                }))
+                .await;
+            return;
+        }
         let scheduled = Unit {
             key: request.unit_key.clone(),
             source_bytes: unit.source_size,
@@ -822,13 +968,21 @@ impl Planner {
                                 } else {
                                     self.name_of(&on)
                                 };
+                                let result = UnitResult { node_id, ..result };
+                                // Kept for the next build that has it, once
+                                // the client has its answer.
+                                let keep = shared_key.clone().map(|key| (key, result.clone()));
                                 let reply = PlaceReply {
-                                    kind: Some(place_reply::Kind::Result(UnitResult {
-                                        node_id,
-                                        ..result
-                                    })),
+                                    kind: Some(place_reply::Kind::Result(result)),
                                 };
                                 let _ = out.send(Ok(reply)).await;
+                                if let Some((key, result)) = keep {
+                                    let shared = Arc::clone(&self.shared);
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        shared.store(&key, &result);
+                                    })
+                                    .await;
+                                }
                                 return;
                             }
                             Ok(UnitResult { error, .. }) | Err(error) => {
@@ -1107,7 +1261,14 @@ fn load_learned(data_dir: &Path, toolchain_id: &str) -> Option<Learned> {
     })
 }
 
-/// Slots (logical CPUs it reported) and name of a Worker.
+/// Whether `machine` (as a Worker reported it) is this machine.
+pub(crate) fn same_machine(machine: &str) -> bool {
+    static THIS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let this = THIS.get_or_init(fusion_build::remote::machine_id);
+    !machine.is_empty() && machine == this
+}
+
+/// Logical CPUs (as it reported them) and name of a Worker.
 fn worker_details(data_dir: &Path, node_id: &str) -> (usize, String) {
     let found = open_database(data_dir).ok().and_then(|connection| {
         connection
@@ -1177,6 +1338,8 @@ impl fusion_build::cc::Placer for SocketPlacer {
                     cxx: request.cxx,
                     source_zstd: zstd::encode_all(request.source, 1)?,
                     source_size: request.source.len() as u64,
+                    source_base: String::new(),
+                    keep_as_base: false,
                 }),
                 timeout_secs: 600,
                 unit_name: request.name.to_owned(),
@@ -1218,17 +1381,21 @@ impl fusion_build::cc::Placer for SocketPlacer {
                         object,
                         diagnostics: result.diagnostics,
                         run_millis: result.run_millis,
+                        shared: result.from_cache,
                     })
                 }
-                Some(place_reply::Kind::Here(CompileHere { reason })) => Ok(Placement::Here {
-                    reason,
-                    turn: Box::new(Turn {
-                        runtime,
-                        _client: client,
-                        sender,
-                        replies,
-                    }),
-                }),
+                Some(place_reply::Kind::Here(CompileHere { reason, alone })) => {
+                    Ok(Placement::Here {
+                        reason,
+                        alone,
+                        turn: Box::new(Turn {
+                            runtime,
+                            _client: client,
+                            sender,
+                            replies,
+                        }),
+                    })
+                }
                 None => anyhow::bail!("empty answer from the Master"),
             }
         })
@@ -1269,6 +1436,7 @@ impl fusion_build::cc::LocalTurn for Turn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fusion_proto::v1::CompileSupport;
 
     fn planner() -> (tempfile::TempDir, Arc<Planner>) {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1387,6 +1555,92 @@ mod tests {
         let scheduler = &state.schedulers[&setup.toolchain_id];
         assert!(!scheduler.is_running(second));
         assert!(!scheduler.anything_waiting());
+    }
+
+    #[test]
+    fn the_nodes_of_a_build_follow_what_the_workers_announce() {
+        let (_dir, planner) = planner();
+        let setup = setup();
+        {
+            let mut state = planner.state.lock().expect("state lock");
+            let mut scheduler = Scheduler::new(1000);
+            scheduler.add_node(LOCAL, 4, true);
+            state.schedulers.insert(setup.key.clone(), scheduler);
+        }
+        // Nobody else: alone.
+        planner.sync_scheduler(&setup);
+        assert!(planner.alone(&setup, &Client::Here));
+
+        let support = |slots: u32, machine: String| CompileSupport {
+            available: true,
+            arch: "x86_64".to_owned(),
+            slots,
+            machine,
+            ..CompileSupport::default()
+        };
+        // A Worker that compiles 3 at once (its CPU budget) on another machine.
+        planner.api.workers.connect_for_test("w");
+        planner.api.hub.set_node(
+            "w",
+            fusion_network::protocol::RESUMABLE_JOBS,
+            Some(support(3, "another machine".to_owned())),
+        );
+        planner
+            .api
+            .hub
+            .record_calibration("w", &setup.toolchain_id, 1.0);
+        planner.sync_scheduler(&setup);
+        let slots = |planner: &Planner, node: &str| {
+            planner.state.lock().expect("state lock").schedulers[&setup.key].slots(node)
+        };
+        assert_eq!(slots(&planner, "w"), Some(3));
+        assert!(!planner.alone(&setup, &Client::Here));
+        // Back with another CPU budget: the new one counts.
+        planner.api.hub.set_node(
+            "w",
+            fusion_network::protocol::RESUMABLE_JOBS,
+            Some(support(2, "another machine".to_owned())),
+        );
+        planner.sync_scheduler(&setup);
+        assert_eq!(slots(&planner, "w"), Some(2));
+
+        // A Worker on this very machine is left out of this machine's builds,
+        // but not of another node's.
+        let this = fusion_build::remote::machine_id();
+        if this.is_empty() {
+            eprintln!("skipped the same-machine part: no machine-id here");
+            return;
+        }
+        planner.api.workers.connect_for_test("same");
+        planner.api.hub.set_node(
+            "same",
+            fusion_network::protocol::RESUMABLE_JOBS,
+            Some(support(4, this)),
+        );
+        planner
+            .api
+            .hub
+            .record_calibration("same", &setup.toolchain_id, 1.0);
+        planner.sync_scheduler(&setup);
+        let nodes = |planner: &Planner, key: &str| {
+            let mut nodes = planner.state.lock().expect("state lock").schedulers[key].node_ids();
+            nodes.sort();
+            nodes
+        };
+        assert_eq!(nodes(&planner, &setup.key), [LOCAL, "w"]);
+        let remote = Setup {
+            key: format!("{}@client", setup.toolchain_id),
+            client: Some("client".to_owned()),
+            ..setup.clone()
+        };
+        {
+            let mut state = planner.state.lock().expect("state lock");
+            let mut scheduler = Scheduler::new(1000);
+            scheduler.add_node(LOCAL, 4, true);
+            state.schedulers.insert(remote.key.clone(), scheduler);
+        }
+        planner.sync_scheduler(&remote);
+        assert_eq!(nodes(&planner, &remote.key), [LOCAL, "same", "w"]);
     }
 
     /// A scheduler with this machine (`local_seconds`, one slot) and a
@@ -1580,6 +1834,8 @@ mod tests {
             cxx: false,
             source_zstd: zstd::encode_all(source.as_bytes(), 1).expect("zstd"),
             source_size: source.len() as u64,
+            source_base: String::new(),
+            keep_as_base: false,
         };
         let result = compile_here(&gcc, &unit).await.expect("compile");
         assert_eq!(
@@ -1612,6 +1868,8 @@ mod tests {
         let broken = CompileUnit {
             source_zstd: zstd::encode_all(&b"int broken( {"[..], 1).expect("zstd"),
             source_size: 13,
+            source_base: String::new(),
+            keep_as_base: false,
             ..unit.clone()
         };
         let result = compile_here(&gcc, &broken).await.expect("verdict");

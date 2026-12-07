@@ -124,9 +124,30 @@ pub fn remote_args(unit: &Compilation) -> Vec<String> {
     out
 }
 
-/// Checks, on the Worker, the options a unit brought: only compiler
-/// options, none that names files, loads code or writes extra output.
+/// Most options a unit may bring, and the longest one: bounds that reject
+/// nonsense on the Worker.
+pub const MAX_ARGS: usize = 1024;
+pub const MAX_ARG_BYTES: usize = 4096;
+
+/// Checks the options a unit brings: only compiler options, none that
+/// names files, loads code or writes extra output, within the bounds. The
+/// Worker refuses what fails it; the machine that compiles checks the same
+/// first, so it never sends a unit a Worker would refuse (and the Master
+/// does not take the refusal for a broken Worker).
 pub fn check_remote_args(args: &[String]) -> Result<(), String> {
+    if args.len() > MAX_ARGS {
+        return Err(format!(
+            "too many compiler options for a unit ({}, at most {MAX_ARGS})",
+            args.len()
+        ));
+    }
+    if let Some(long) = args.iter().find(|arg| arg.len() > MAX_ARG_BYTES) {
+        return Err(format!(
+            "a compiler option is too long for a unit ({} bytes, at most {MAX_ARG_BYTES}): {}…",
+            long.len(),
+            long.chars().take(40).collect::<String>()
+        ));
+    }
     for arg in args {
         let bad = !arg.starts_with('-')
             || arg.starts_with('@')
@@ -169,6 +190,34 @@ pub fn compile_args(remote: &[String], cxx: bool, work: &str) -> Vec<String> {
 /// compiler does not need it, it would show the Worker's processes, and
 /// containers (Docker, Podman, LXC) often forbid mounting it.
 const SANDBOX_MOUNTS: &[&str] = &["--dev", "/dev", "--tmpfs", "/tmp"];
+
+/// Which machine this is, for the Master to tell whether a Worker runs on
+/// its own machine: a hash (the machine-id itself is not sent) of
+/// `/etc/machine-id`, or of `FUSION_MACHINE_ID` when set (containers or
+/// cloned systems that share one machine-id). Empty if unknown.
+pub fn machine_id() -> String {
+    // An empty value (set but blank, or an empty file in a container)
+    // says nothing: the next source is asked.
+    let given = |id: String| {
+        let id = id.trim().to_owned();
+        (!id.is_empty()).then_some(id)
+    };
+    let id = std::env::var("FUSION_MACHINE_ID")
+        .ok()
+        .and_then(given)
+        .or_else(|| {
+            ["/etc/machine-id", "/var/lib/dbus/machine-id"]
+                .iter()
+                .find_map(|path| std::fs::read_to_string(path).ok().and_then(given))
+        });
+    match id {
+        Some(id) => {
+            use sha2::{Digest, Sha256};
+            crate::compiler::hex(&Sha256::digest(format!("fusion-machine\n{id}")))
+        }
+        None => String::new(),
+    }
+}
 
 /// Finds bubblewrap and checks that it can create a sandbox here: it needs
 /// user namespaces (or a setuid bwrap). Returns why not, otherwise.
@@ -409,6 +458,20 @@ mod tests {
         }
         // What a real unit sends passes the Worker's check.
         let unit = unit("-O2 -g -Wall -Iinc -DX -c foo.c -o foo.o");
+        assert!(check_remote_args(&remote_args(&unit)).is_ok());
+    }
+
+    #[test]
+    fn units_beyond_the_workers_bounds_are_not_sent() {
+        let long = format!("-ffile-prefix-map={}=.", "d/".repeat(MAX_ARG_BYTES));
+        let reason = check_remote_args(&[long]).expect_err("too long");
+        assert!(reason.contains("too long"), "{reason}");
+        assert!(check_remote_args(&vec!["-g".to_owned(); MAX_ARGS]).is_ok());
+        let reason = check_remote_args(&vec!["-g".to_owned(); MAX_ARGS + 1]).expect_err("too many");
+        assert!(reason.contains("too many"), "{reason}");
+        // A long -D is fine: it stays in the preprocessor, on this machine.
+        let define = format!("-DVERSION=\"{}\"", "x".repeat(2 * MAX_ARG_BYTES));
+        let unit = unit(&format!("-O2 {define} -c foo.c -o foo.o"));
         assert!(check_remote_args(&remote_args(&unit)).is_ok());
     }
 

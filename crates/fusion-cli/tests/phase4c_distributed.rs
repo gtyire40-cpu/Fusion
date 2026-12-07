@@ -1038,8 +1038,10 @@ fn units_with_a_changed_header_are_preprocessed_on_the_worker() {
         "e2e-builder",
         &["--allow-unlimited", "--no-systemd-scope", "--compile-units"],
     );
+    // A small client (one slot of its own), as a laptop: its units go to
+    // the Worker, as trees when they can.
     let client_dir = tempfile::tempdir().expect("tempdir");
-    let (_client, _client_lines, _, _) = start_named_worker(
+    let (_client, _client_lines, _, _) = common::start_small_worker(
         data_dir.path(),
         client_dir.path(),
         ports,
@@ -1127,6 +1129,42 @@ fn units_with_a_changed_header_are_preprocessed_on_the_worker() {
     );
     assert!(!report.contains("could not be there"), "{report}");
     check("trees");
+
+    // 2b. With `fusion watch` (part 4g in the background): once the header
+    //     changes, the watch has the Worker preprocess and compile the
+    //     units, filed as the build asks for them, so the build finds them
+    //     without preprocessing (with its dependency file). On a busy
+    //     machine the Master may have had some compiled here instead: the
+    //     build sends those again.
+    {
+        let mut watch = common::ChildGuard(
+            Command::new(BINARY)
+                .current_dir(dir)
+                .env("FUSION_CACHE_DIR", cache.path())
+                .env("LC_ALL", "C")
+                .args(["watch", "--on-battery", "--data-dir"])
+                .arg(client_dir.path())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("fusion watch"),
+        );
+        let mut out = std::io::BufReader::new(watch.0.stdout.take().expect("watch output"));
+        read_until(&mut out, "Watching");
+        fs::write(dir.join("inc2/value.h"), "#define VALUE 5\n").expect("header");
+        let line = read_until(&mut out, "ready in the cache");
+        assert!(
+            line.starts_with(&format!("{} unit(s) ready", names.len())),
+            "{line}"
+        );
+    }
+    let report = fusion_build(dir, client_dir.path(), cache.path());
+    eprintln!("{report}");
+    assert!(
+        report.contains("found in the cache without preprocessing"),
+        "{report}"
+    );
+    check("compiled ahead as trees");
 
     // 3. A value.h appears in the first directory, here only: it would be
     //    the one taken, so nothing goes as a tree.

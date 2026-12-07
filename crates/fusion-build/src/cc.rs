@@ -559,17 +559,44 @@ fn compile_distributed(
             direct_key.is_some()
         )
     });
-    if let (true, Some(direct_key)) = (trees, &direct_key) {
+    // Compiled ahead: as the build will ask for it (its manifest, never its
+    // outputs). Its own arguments write elsewhere and leave out the
+    // dependency file, so their manifest would never serve the build.
+    // shortcut: when the Master answers that it compiles here, it does
+    // with its own arguments, and the build sends that unit again as a
+    // tree; file it under the build's key too if that shows up often.
+    let ahead_of = std::env::var(crate::AHEAD_OF_ENV)
+        .ok()
+        .and_then(|json| serde_json::from_str::<Vec<String>>(&json).ok())
+        .and_then(|args| invocation::classify_str(args).ok());
+    let (tree_unit, tree_key, outputs) = match &ahead_of {
+        Some(build_unit) => (
+            build_unit,
+            direct::key(
+                "distributed",
+                &identity,
+                name,
+                build_unit,
+                color,
+                &cwd,
+                MESSAGE_ENV,
+            ),
+            false,
+        ),
+        None => (unit, direct_key.clone(), true),
+    };
+    if let (true, Some(tree_key)) = (trees, &tree_key) {
         let sent = send_tree(
             name,
             compiler,
-            unit,
+            tree_unit,
             placer,
             &cache,
             &identity,
-            direct_key,
+            tree_key,
             color,
             &cwd,
+            outputs,
             &mut timing,
         )?;
         match sent {
@@ -804,6 +831,7 @@ fn send_tree(
     direct_key: &str,
     color: bool,
     cwd: &Path,
+    outputs: bool,
     timing: &mut Timing,
 ) -> Result<TreeOutcome> {
     let source = &unit.args[unit.source_index];
@@ -878,18 +906,22 @@ fn send_tree(
     timing.remote_run = run_millis;
     let _ = std::io::stderr().write_all(&diagnostics);
     if exit_code != 0 {
-        let _ = fs::remove_file(&unit.output);
+        if outputs {
+            let _ = fs::remove_file(&unit.output);
+        }
         log(&format!("error\t{source}"));
         return Ok(TreeOutcome::Done(exit_code));
     }
-    if unit.dependencies.is_some() {
+    if outputs && unit.dependencies.is_some() {
         if let Some(path) = direct::depfile_path(unit) {
             cache::write_atomically(&cwd.join(path), &reply.depfile, None)
                 .context("writing the dependency file")?;
         }
     }
-    cache::write_atomically(&unit.output, &object, None)
-        .with_context(|| format!("writing {}", unit.output.display()))?;
+    if outputs {
+        cache::write_atomically(&unit.output, &object, None)
+            .with_context(|| format!("writing {}", unit.output.display()))?;
+    }
     let key = distributed_key(name, identity, unit, color, &reply.code_sha256)?;
     let entry = Entry {
         stderr: diagnostics,
@@ -904,6 +936,7 @@ fn send_tree(
         reply.files.clone(),
         sent,
         started_at,
+        Some(&reply.depfile),
         unit,
         cwd,
         compiler,

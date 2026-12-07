@@ -78,7 +78,7 @@ const MAX_BYTES: u64 = 1 << 30;
 /// be preprocessed, may have changed while it was read (and file systems
 /// keep times with a coarse clock, FAT to two seconds): such a unit gets
 /// no manifest this time.
-const UNSETTLED: Duration = Duration::from_secs(3);
+pub(crate) const UNSETTLED: Duration = Duration::from_secs(3);
 /// A directory unchanged for this long (the system's include directories)
 /// is checked by its modification time, which changes whenever an entry is
 /// added, removed or renamed, instead of being listed: listing them is most
@@ -297,6 +297,7 @@ fn try_remember(
         preprocessed.started,
         !preprocessed.macros_kept,
         None,
+        None,
         unit,
         cwd,
         compiler,
@@ -324,7 +325,7 @@ pub fn from_depfile(
 ) -> Option<Manifest> {
     let names = depfile_prerequisites(depfile)?;
     let mut manifest = build(
-        root, names, started, true, None, unit, cwd, compiler, identity,
+        root, names, started, true, None, None, unit, cwd, compiler, identity,
     )?;
     let mut hash = Sha256::new();
     hash.update(b"fusion-depend-1\0");
@@ -374,6 +375,7 @@ pub fn from_states(
     names: Vec<String>,
     states: &std::collections::BTreeMap<PathBuf, FileState>,
     started: SystemTime,
+    depfile: Option<&[u8]>,
     unit: &Compilation,
     cwd: &Path,
     compiler: &Path,
@@ -385,6 +387,7 @@ pub fn from_states(
         started,
         false,
         Some(states),
+        depfile,
         unit,
         cwd,
         compiler,
@@ -448,6 +451,7 @@ fn build(
     started: SystemTime,
     read_for_macros: bool,
     expected: Option<&std::collections::BTreeMap<PathBuf, FileState>>,
+    depfile: Option<&[u8]>,
     unit: &Compilation,
     cwd: &Path,
     compiler: &Path,
@@ -491,10 +495,14 @@ fn build(
     for dir in compiler_dirs(root, compiler, identity, unit)? {
         dirs.insert(dir);
     }
+    let given = depfile;
     let depfile = match depfile_path(unit) {
         Some(path) => {
             let path = cwd.join(path);
-            let content = fs::read(&path).ok()?;
+            let content = match given {
+                Some(content) => content.to_vec(),
+                None => fs::read(&path).ok()?,
+            };
             Some((path, content))
         }
         None => None,

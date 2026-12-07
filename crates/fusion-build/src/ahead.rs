@@ -32,6 +32,9 @@ pub struct Options {
     pub color: bool,
     /// At the lowest priority (`fusion watch`: the machine is the user's).
     pub idle: bool,
+    /// Units with changed files go to the Workers as trees (part 4g), so
+    /// the Workers also do their preprocessing.
+    pub trees: bool,
 }
 
 /// A unit compiling ahead; stopped when dropped.
@@ -100,6 +103,15 @@ pub fn spawn(unit: &Unit, options: &Options) -> Result<Running> {
         Some(socket) => command.env(MASTER_ENV, socket),
         None => command.env_remove(MASTER_ENV),
     };
+    if options.trees {
+        command
+            .env(crate::TREES_ENV, "1")
+            .env(crate::AHEAD_OF_ENV, serde_json::to_string(&unit.args)?);
+    } else {
+        command
+            .env_remove(crate::TREES_ENV)
+            .env_remove(crate::AHEAD_OF_ENV);
+    }
     let child = command
         .spawn()
         .with_context(|| format!("compiling {} ahead", unit.name()))?;

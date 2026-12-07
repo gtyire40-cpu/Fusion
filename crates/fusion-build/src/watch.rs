@@ -40,6 +40,11 @@ pub struct Options {
     pub master: Option<PathBuf>,
     /// Keep compiling on battery.
     pub on_battery: bool,
+    /// Whether the Master's Workers preprocess trees (part 4g).
+    pub trees: bool,
+    /// Units compiling at once with `trees` (as `fusion build` would run
+    /// them): this machine only gathers their files.
+    pub jobs: usize,
 }
 
 /// The project as the history knows it: its units and, for each file
@@ -231,8 +236,21 @@ pub async fn run(options: Options) -> Result<()> {
         // The next build most likely runs in a terminal like this one.
         color: std::io::IsTerminal::is_terminal(&std::io::stdout()),
         idle: true,
+        trees: options.trees,
     };
-    let slots = std::thread::available_parallelism().map_or(1, usize::from);
+    let here = std::thread::available_parallelism().map_or(1, usize::from);
+    let slots = if options.trees {
+        options.jobs.max(here)
+    } else {
+        here
+    };
+    // A tree only goes with files settled (`direct::UNSETTLED`): sooner,
+    // after a `git pull`, every unit would be preprocessed here.
+    let quiet = if options.trees {
+        crate::direct::UNSETTLED + Duration::from_millis(250)
+    } else {
+        SETTLE
+    };
 
     let mut changed: HashSet<PathBuf> = HashSet::new();
     let mut settle_at: Option<Instant> = None;
@@ -294,7 +312,7 @@ pub async fn run(options: Options) -> Result<()> {
                     continue;
                 }
                 changed.insert(path);
-                settle_at = Some(Instant::now() + SETTLE);
+                settle_at = Some(Instant::now() + quiet);
             }
             () = settle => {
                 settle_at = None;

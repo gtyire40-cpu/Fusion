@@ -278,6 +278,7 @@ pub async fn run(
             master: master.clone(),
             color: std::io::IsTerminal::is_terminal(&std::io::stderr()),
             idle: false,
+            trees,
         };
         let expensive = History::load(history_path).expensive_out_of_date(slots);
         for unit in &expensive {

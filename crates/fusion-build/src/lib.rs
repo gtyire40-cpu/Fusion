@@ -34,6 +34,10 @@ pub const AHEAD_COLOR_ENV: &str = "FUSION_AHEAD_COLOR";
 /// Set (`1`) by `fusion build` when a Worker takes units as file trees
 /// (part 4g): the compiler calls may send them.
 pub const TREES_ENV: &str = "FUSION_TREES";
+/// For a unit compiled ahead: the build's own arguments (JSON), so that a
+/// tree goes, and is filed, as the build will ask for it (its direct key
+/// and dependency file), without writing the build's outputs.
+pub const AHEAD_OF_ENV: &str = "FUSION_AHEAD_OF";
 
 /// If this process was started through one of the compiler names of the
 /// masquerade directory (`cc`, `gcc`…), the compiler call to run.

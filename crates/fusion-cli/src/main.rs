@@ -280,7 +280,7 @@ fn compile(args: Vec<std::ffi::OsString>) -> i32 {
 /// once when the build is distributed. Said when Workers help, with the
 /// `-j` that uses them all. Also whether some Worker takes units as file
 /// trees (part 4g).
-async fn build_jobs(master: Option<&std::path::Path>) -> (usize, bool) {
+async fn build_jobs(master: Option<&std::path::Path>, announce: bool) -> (usize, bool) {
     let here = std::thread::available_parallelism().map_or(1, usize::from);
     let Some(socket) = master else {
         return (here, false);
@@ -296,12 +296,14 @@ async fn build_jobs(master: Option<&std::path::Path>) -> (usize, bool) {
             } else {
                 slots
             };
-            eprintln!(
-                "fusion build: {slots} units can compile at once ({here} on this machine, the \
+            if announce {
+                eprintln!(
+                    "fusion build: {slots} units can compile at once ({here} on this machine, the \
                  rest on {} Worker(s)): make -j{jobs} uses them all \
                  ($FUSION_JOBS in the build).",
-                reply.workers
-            );
+                    reply.workers
+                );
+            }
             (jobs, reply.trees)
         }
         _ => (here, false),
@@ -396,7 +398,7 @@ async fn run() -> Result<()> {
             } else {
                 master_socket(data_dir, "fusion build")?
             };
-            let (jobs, trees) = build_jobs(master.as_deref()).await;
+            let (jobs, trees) = build_jobs(master.as_deref(), true).await;
             let code = fusion_build::build::run(command, master, jobs, trees).await?;
             std::process::exit(code)
         }
@@ -410,7 +412,16 @@ async fn run() -> Result<()> {
             } else {
                 master_socket(data_dir, "fusion watch")?
             };
-            fusion_build::watch::run(fusion_build::watch::Options { master, on_battery }).await
+            // shortcut: asked once at start; a Worker that accepts trees
+            // and joins later is used from the next `fusion watch`.
+            let (jobs, trees) = build_jobs(master.as_deref(), false).await;
+            fusion_build::watch::run(fusion_build::watch::Options {
+                master,
+                on_battery,
+                trees,
+                jobs,
+            })
+            .await
         }
         // Handled in main(); kept here for the help text.
         Command::Cc { args } => std::process::exit(compile(args)),

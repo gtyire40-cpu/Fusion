@@ -134,7 +134,36 @@ Git 2.47.1 lanzado desde el X280 (Wi-Fi), con el Master y un Worker en el ASUS. 
 
 **Medidas que descartaron otras causas:** el Master abre cada unidad en 3 ms y la reenvía en unos 6 ms; el Worker la prepara (desempaquetar y preprocesar) en unos 40 ms; comprimir los objetos de vuelta con más nivel solo ahorraría un 10 %.
 
-**Lo que falta:** probarla por cable, con el T410 y con AWS-LC.
+**Lo que falta:** probarla por cable y con el T410.
+
+## `fusion watch` con preprocesado en el Worker, desde el X280 (07-12-2026)
+
+Mismo montaje (Git en el X280, Master y Worker en el ASUS). Con `fusion watch` en marcha se añade un comentario a `git-compat-util.h` y se mide hasta que dice que las unidades están listas; después, el build. Dos rondas.
+
+| Caso | `fusion watch` termina | CPU del X280 | Build después |
+|---|---|---|---|
+| Con árboles | 17,7 s | 42 s | 6,6-6,9 s |
+| Sin árboles | 41,8-44,3 s | 54-59 s | 15,5 s |
+
+Los 518 objetos son idénticos byte a byte a los del caso sin árboles y Git funciona. Para que valga, el resultado anticipado se guarda con los argumentos que usará el build (su `.d` incluido), y `fusion watch` espera 3,25 s de calma (los ficheros más recientes no se envían como árbol).
+
+## AWS-LC 1.41.1 desde el X280, por Wi-Fi (07-12-2026)
+
+Mismo montaje, con AWS-LC (CMake, 383 objetos, muchas unidades pequeñas en C). Se añade un comentario a `include/openssl/base.h`. Sin Fusion, `-j4`: 49,0 s.
+
+| Caso | Sin árboles | Con árboles |
+|---|---|---|
+| Build tras el cambio (11 builds sin árboles, 13 con) | 14,6-17,2 s | 16,9-19,1 s |
+| `fusion watch` termina | 31,8 s | 21,7 s |
+| Build después de `fusion watch` | 8,5 s | 5,5 s |
+
+En todos los casos, 0 de 383 objetos distintos.
+
+- **Al principio casi no iban árboles** (55 de 305 unidades): AWS-LC usa `#include "../x.h"`, y esos nombres se descartaban. Ahora se buscan con la ruta normalizada si es el mismo fichero, y van 240. Quedan fuera sobre todo unidades de C++ con un `__has_include` de una cabecera de libstdc++ (`pstl_config.h`) que el Worker no tiene: descartarlas es lo correcto.
+- **En el build, los árboles pierden un 10-15 %:** las unidades se compilan en unos 90 ms, y preprocesarlas en el Worker casi le dobla el trabajo (168 ms de mediana por unidad), que es justo donde está el cuello de botella con un solo Worker. El X280 gasta algo menos de CPU (34 s frente a 39 s), pero no es el que va lento. Con Git es al revés, y por eso allí ganan.
+- **Se probó una regla intermedia** (preprocesar en el equipo mientras tenga un núcleo libre y enviar árboles solo cuando no): AWS-LC 15,5-18,5 s, Git 20,7-21,0 s (frente a 18,7-19,8 s con árboles y 22,2-22,5 s sin ellos). No gana en ninguno y se retiró.
+- **En segundo plano sí ganan:** `fusion watch` termina antes y el build siguiente encuentra todo sin preprocesar.
+- **El primer build** (caché vacía, sin manifiestos, así que sin árboles): 45,6 s frente a 49,0 s sin Fusion. No se investigó más.
 
 ## Laboratorio repartido en Docker (07-12-2026, simulado)
 

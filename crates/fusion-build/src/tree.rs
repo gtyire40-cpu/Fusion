@@ -381,22 +381,53 @@ fn check(
     base: &BTreeSet<PathBuf>,
     sent: &BTreeSet<PathBuf>,
 ) -> Result<(), String> {
+    // Most units name the same headers from many files: each path is
+    // looked at once.
+    let seen = std::cell::RefCell::new(std::collections::HashMap::<PathBuf, bool>::new());
+    let exists = |path: &PathBuf| -> bool {
+        if let Some(known) = seen.borrow().get(path) {
+            return *known;
+        }
+        let found = fs::symlink_metadata(path).is_ok();
+        seen.borrow_mut().insert(path.clone(), found);
+        found
+    };
     // The candidates of `name` in `dirs`: whether one was sent, and one
     // here that was not.
     let candidates = |name: &Path, dirs: &mut dyn Iterator<Item = &PathBuf>| {
-        if name
-            .components()
-            .any(|part| !matches!(part, Component::Normal(_)))
-        {
+        if name.components().any(|part| {
+            !matches!(
+                part,
+                Component::Normal(_) | Component::CurDir | Component::ParentDir
+            )
+        }) {
             return Err(format!("unusual include name {}", name.display()));
         }
+        // `dir/../x.h`: the Worker's directories are plain, so there it is
+        // the plain path; here too, unless `dir` is a link elsewhere.
+        let dotted = name
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)));
         let mut any_sent = false;
         let mut unsent = None;
         for dir in dirs {
             let candidate = history::normalize(&dir.join(name));
+            if dotted {
+                let as_named = dir.join(name);
+                let named_exists = fs::symlink_metadata(&as_named).is_ok();
+                if named_exists != exists(&candidate)
+                    || (named_exists && !same_file(&as_named, &candidate))
+                {
+                    return Err(format!(
+                        "{} is not the file {}",
+                        as_named.display(),
+                        candidate.display()
+                    ));
+                }
+            }
             if sent.contains(&candidate) {
                 any_sent = true;
-            } else if unsent.is_none() && fs::symlink_metadata(&candidate).is_ok() {
+            } else if unsent.is_none() && exists(&candidate) {
                 unsent = Some(candidate);
             }
         }
@@ -412,7 +443,7 @@ fn check(
     // working directory (part of base).
     // Files with an include named through a macro: where they are.
     let mut computed: BTreeSet<Option<PathBuf>> = BTreeSet::new();
-    let mut lookups: Vec<(PathBuf, Option<PathBuf>, bool)> = command_names
+    let mut lookups: BTreeSet<(PathBuf, Option<PathBuf>, bool)> = command_names
         .iter()
         .map(|name| (PathBuf::from(name), None, false))
         .collect();
@@ -423,14 +454,14 @@ fn check(
             computed.insert(next_to.clone());
         }
         for (name, quoted) in names {
-            lookups.push((
+            lookups.insert((
                 PathBuf::from(name),
                 next_to.clone().filter(|_| quoted),
                 false,
             ));
         }
         for (name, quoted) in has_include_names(content).map_err(|why| format!("{path}: {why}"))? {
-            lookups.push((
+            lookups.insert((
                 PathBuf::from(name),
                 next_to.clone().filter(|_| quoted),
                 true,
@@ -441,7 +472,7 @@ fn check(
         // An absolute name is looked for as it is.
         if name.is_absolute() {
             let name = history::normalize(name);
-            if *asked && !sent.contains(&name) && fs::symlink_metadata(&name).is_ok() {
+            if *asked && !sent.contains(&name) && exists(&name) {
                 return in_the_way(name);
             }
             continue;
@@ -784,6 +815,21 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("elsewhere/inner"), dir.join("link")).expect("symlink");
         let files = vec![dir.join("a.c"), dir.join("link/../x.h")];
         assert!(gather(&files, &[], &[], dir, i128::MAX).is_err());
+        // An include named with `..` from a plain directory: the same file
+        // there and here.
+        write(&dir.join("sub/b.h"), "#include \"../x.h\"\n");
+        write(&dir.join("b.c"), "#include \"sub/b.h\"\n");
+        let files = vec![dir.join("b.c"), dir.join("sub/b.h"), dir.join("x.h")];
+        assert!(gather(&files, &[], &[], dir, i128::MAX).is_ok());
+        // From the linked directory, `../x.h` is elsewhere/x.h here but
+        // x.h on the Worker.
+        write(&dir.join("elsewhere/inner/c.h"), "#include \"../x.h\"\n");
+        write(&dir.join("c.c"), "#include \"link/c.h\"\n");
+        let files = vec![dir.join("c.c"), dir.join("link/c.h"), dir.join("x.h")];
+        let refused = gather(&files, &[], &[], dir, i128::MAX)
+            .err()
+            .expect("refused");
+        assert!(refused.contains("is not the file"), "{refused}");
     }
 
     #[test]

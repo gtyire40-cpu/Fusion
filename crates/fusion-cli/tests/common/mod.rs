@@ -274,8 +274,76 @@ pub fn start_worker_on(
     String,
     String,
 ) {
-    let mut worker = ChildGuard(
+    start_worker_in(
+        Command::new(BINARY),
+        data_dir,
+        worker_dir,
+        ports,
+        fingerprint,
+        name,
+        extra_args,
+        machine,
+    )
+}
+
+/// [`start_named_worker`] on one processor (`taskset -c 0`, if there is
+/// one): a node with one slot of its own, as a small laptop, whose builds
+/// the Master sends to the Workers even on a busy test machine.
+pub fn start_small_worker(
+    data_dir: &Path,
+    worker_dir: &Path,
+    ports: [u16; 4],
+    fingerprint: &str,
+    name: &str,
+    extra_args: &[&str],
+) -> (
+    ChildGuard,
+    BufReader<std::process::ChildStdout>,
+    String,
+    String,
+) {
+    let taskset = Command::new("taskset")
+        .args(["-c", "0", "true"])
+        .status()
+        .is_ok_and(|status| status.success());
+    let command = if taskset {
+        let mut command = Command::new("taskset");
+        command.args(["-c", "0", BINARY]);
+        command
+    } else {
         Command::new(BINARY)
+    };
+    let machine = format!("e2e-{name}-{}", ports[1]);
+    start_worker_in(
+        command,
+        data_dir,
+        worker_dir,
+        ports,
+        fingerprint,
+        name,
+        extra_args,
+        &machine,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_worker_in(
+    mut command: Command,
+    data_dir: &Path,
+    worker_dir: &Path,
+    ports: [u16; 4],
+    fingerprint: &str,
+    name: &str,
+    extra_args: &[&str],
+    machine: &str,
+) -> (
+    ChildGuard,
+    BufReader<std::process::ChildStdout>,
+    String,
+    String,
+) {
+    let mut worker = ChildGuard(
+        command
             .args([
                 "worker",
                 "join",

@@ -1,6 +1,6 @@
 # Fase 4: compilación distribuida — diseño y algoritmos
 
-Estado (07-12-2026): **partes 4a a 4e implementadas y probadas de forma automática** (también en seis distribuciones); 4f con el script, las mediciones en un equipo, una primera prueba real entre el ASUS y el X280 por Wi-Fi sin mejora y un laboratorio simulado con Docker ([resultados](resultados-compilacion.md)); protocolo 5; 4g sin empezar. Nada de esto se da por cerrado hasta validarlo entre los equipos reales.
+Estado (07-12-2026): **partes 4a a 4e implementadas y probadas de forma automática** (también en seis distribuciones); 4f con el script, las mediciones en un equipo, una primera prueba real entre el ASUS y el X280 por Wi-Fi sin mejora (06-12), un laboratorio simulado con Docker y, el 07-12, Git desde el X280 en 24,2 s repartido frente a 97,5 s sin Fusion ([resultados](resultados-compilacion.md)); protocolo 5; 4g sin empezar. Nada de esto se da por cerrado hasta validarlo entre los equipos reales.
 
 Objetivo de la fase (ver [ROADMAP](../ROADMAP.md#fase-4-compilación-distribuida)): demostrar con un caso real que Fusion acelera una tarea, o documentar con datos por qué no y qué cambiar.
 

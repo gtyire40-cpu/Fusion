@@ -221,6 +221,11 @@ impl UnitHub {
                     .send(error_result(node_id, "the Worker disconnected".to_owned()));
             }
         }
+        drop(pending);
+        // Its next connection may take another path (another Wi-Fi, the
+        // cable): measured afresh, so that units stuck in this cut do not
+        // keep its builds compiling at home for many builds afterwards.
+        self.links.lock().expect("links lock").remove(node_id);
     }
 
     /// Records a node's time for the calibration unit with a package; the
@@ -1159,6 +1164,38 @@ pub async fn compile_command(
 mod tests {
     use super::*;
     use fusion_proto::v1::{JobAccept, JobComplete, JobFailed};
+
+    /// Units stuck in a Wi-Fi cut measured the link as almost dead; after
+    /// the node reconnects, its first good sample is the speed (not an
+    /// average with the cut that would take many builds to forget).
+    #[test]
+    fn a_node_that_reconnects_measures_its_link_again() {
+        let hub = UnitHub::default();
+        let start = std::time::Instant::now();
+        let sample = |hub: &UnitHub, node: &str, at: f64, seconds: f64, bytes: usize| {
+            let link = hub.link(node);
+            let mut link = link.lock().expect("link lock");
+            link.arriving(start + Duration::from_secs_f64(at));
+            link.arrived(bytes, start + Duration::from_secs_f64(at + seconds));
+            link.bandwidth().expect("measured")
+        };
+        let fast = 1_000_000.0;
+        assert_eq!(sample(&hub, "n", 0.0, 1.0, 1_000_000), fast);
+        // The cut: two slow samples in a row bring it down to them.
+        sample(&hub, "n", 1.0, 20.0, 1_000);
+        let cut = sample(&hub, "n", 21.0, 20.0, 1_000);
+        assert!(cut < 100.0, "{cut}");
+        // Another node going away changes nothing here.
+        hub.session_closed("other", "s1");
+        assert_eq!(
+            hub.link("n").lock().expect("link lock").bandwidth(),
+            Some(cut)
+        );
+        // This one reconnects: no speed until measured again, then the new.
+        hub.session_closed("n", "s1");
+        assert_eq!(hub.link("n").lock().expect("link lock").bandwidth(), None);
+        assert_eq!(sample(&hub, "n", 41.0, 1.0, 1_000_000), fast);
+    }
 
     fn hub_with(job_id: &str, node: &str) -> (UnitHub, oneshot::Receiver<UnitResult>) {
         let hub = UnitHub::default();

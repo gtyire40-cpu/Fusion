@@ -20,7 +20,7 @@ Mediciones reales con `bench/bench.sh` (parte 4f). Se publican tal como salen, b
 - **Caché llena:** con la caché llena, el build tarda 3,2 veces menos y usa 4,6 veces menos CPU. Las 518 unidades salen de la caché; el tiempo que queda es preprocesar, enlazar y los pasos de `make` que no compilan.
 - **Rentabilidad:** la caché compensa a partir del segundo build del mismo código, por ejemplo al cambiar de rama y volver o después de `make clean`.
 
-**Lo que falta medir:** con una red estable, ningún caso repartido (ver la prueba por Wi-Fi siguiente). Hace falta un Master con al menos un Worker en otro equipo (T410 o X280), por cable y por Wi-Fi, y lo mismo con AWS-LC. Hasta tener esos números no se puede decir cuánto acelera el reparto.
+**Lo que falta medir:** los casos repartidos están en las secciones siguientes; faltan el cable, el build lanzado desde el ASUS, el T410 y AWS-LC.
 
 ## Primera prueba repartida entre dos equipos, por Wi-Fi (06-12-2026)
 
@@ -37,6 +37,44 @@ Mediciones reales con `bench/bench.sh` (parte 4f). Se publican tal como salen, b
 - **Desde el ASUS:** el X280 solo recibió 4 unidades, y 2 de ellas las ganaron copias en el ASUS. Con esa red, el X280 no podía ayudar.
 - **Desde el X280:** el ASUS no tenía Worker, así que no compiló nada. Las 518 unidades se compilaron en el X280, pero antes cada una preguntó al Master por el Wi-Fi (840 ms de mediana). Por eso tardó el doble.
 - **No se demostró ninguna mejora.** Los cambios que vinieron después (no preguntar al Master si nadie puede ayudar, Worker en la máquina del Master, la red medida y las unidades comprimidas) se midieron en el laboratorio de la sección siguiente. Falta repetir esta prueba con un Worker en el ASUS y con una red estable.
+
+## Git repartido desde el X280, por Wi-Fi (07-12-2026)
+
+- **Equipos:**
+  - ASUS: Master y un Worker (`asus-worker`, 15 unidades a la vez).
+  - X280: Intel Core i3-8130U (4 hilos), 7,5 GiB de memoria, Linux Mint 22.3, GCC 13.3.0. Lanza los builds con `fusion nodes allow-build`.
+- **Red:** Wi-Fi, con el X280 fijado a un nodo de la malla y sin ahorro de energía; 4-40 ms de ping.
+- **Versión:** commit `7fd779e`, más el arreglo de la medida de la red en la última tabla.
+- **Build:** Git 2.47.1, 518 unidades. `bench/bench.sh` con `RUNS=3`, `-j4` sin repartir y `-j20` repartido.
+
+| Caso (desde el X280) | Tiempo (mediana) | CPU del X280 (mediana) |
+|---|---|---|
+| Sin Fusion | 97,46 s | 385,5 s |
+| Fusion en este equipo, caché vacía | 146,45 s | 580,4 s |
+| Fusion en este equipo, caché llena | 8,74 s | 31,1 s |
+| **Fusion repartido, caché vacía** | **24,22 s** | — |
+
+**El caso repartido** es la mediana de 3 rondas limpias (23,20, 25,35 y 24,22 s). En cada ronda se reiniciaron el Master y los Workers, con la caché compartida vacía. Las 518 unidades se compilaron en el ASUS. El programa resultante funciona. El banco de pruebas dio primero 132,0 s; la explicación está más abajo.
+
+**Qué dicen estos números:**
+
+- **Repartido:** 4 veces más rápido que sin Fusion. Es la primera vez que el reparto acelera un build entre dos equipos reales.
+- **Lo que queda:** sobre todo preprocesar en el X280 (535 ms de mediana por unidad) y preguntar al Master dónde compilar cada unidad (127 ms de mediana, en paralelo). Preprocesar en otro equipo (parte 4g) es lo que lo bajaría más.
+- **Caché llena:** 11 veces más rápido; 511 de las 518 unidades salen de la caché sin preprocesar.
+- **Caché vacía, sin repartir:** Fusion cuesta un 50 % más de tiempo en el X280 (un 16 % en el ASUS). Preprocesar cada unidad para calcular su huella pesa más en un equipo lento.
+
+**El primer intento (132,0 s).** El banco de pruebas se lanzó con un Master que llevaba en marcha toda la mañana, durante la cual el X280 había saltado entre dos redes Wi-Fi. En los tres primeros builds repartidos el ASUS no compiló nada, y en el del desglose solo 343 de 518 unidades. Tras reiniciar el Master, una prueba A/B dio unos 24 s tanto con la versión anterior como con un cambio que se estaba probando (descartado). La causa más probable es la velocidad de la red medida durante los saltos, que el Master guardaba aunque el nodo se reconectara. Ahora la olvida al reconectar, pero esa causa no se ha reproducido en los equipos.
+
+**Corte de Wi-Fi a mitad de un build** (Wi-Fi del X280 apagado 10 s, a los 10 s del build A; el Master no se reinicia entre builds):
+
+| Build | Versión anterior | Con el arreglo |
+|---|---|---|
+| A, con el corte | 43,11 s (45 unidades en el X280) | 46,64 s (22 en el X280) |
+| B, justo después | 22,81 s (0 en el X280) | 22,38 s (0 en el X280) |
+| C | 24,25 s | 23,07 s |
+
+- **Resultado:** el build con el corte termina bien y el siguiente vuelve a repartirse entero, con las dos versiones. Los builds B y C sacan casi todo de la caché compartida del Master.
+- **Por qué este corte no reproduce los 132 s:** al apagar la radio, la conexión se rompe enseguida y las unidades no se quedan atascadas.
 
 ## Laboratorio repartido en Docker (07-12-2026, simulado)
 
@@ -68,7 +106,7 @@ Mediciones reales con `bench/bench.sh` (parte 4f). Se publican tal como salen, b
 - **Caché del X280 llena:** unos 5 s en cualquier red, porque 511 de las 518 unidades salen de la caché sin preprocesar.
 - **Lo que no mejora:** en Wi-Fi malo, la caché del Master llena no ayuda (66 s), porque las unidades se compilan en el X280 antes de llegar a preguntarle.
 
-**Lo que falta:** repetir esto en los equipos reales (ASUS, X280 y T410) por cable y por Wi-Fi.
+**Lo que falta:** con el Wi-Fi normal, el 07-12-2026 ya se repitió en los equipos reales (sección anterior: 24,2 s, frente a los 20-21 s del laboratorio). Falta el Wi-Fi malo y el cable, también con el T410.
 
 ## Cómo repetirlo
 

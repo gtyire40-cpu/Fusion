@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 use fusion_network::protocol;
 use fusion_proto::v1::{
     CapacityReply, CapacityRequest, CompileSupport, JobCancel, JobFailureKind, JobSubmit,
-    MasterJobCommand, PlaceMessage, PlaceReply, ToolchainPresence, ToolchainRequest,
+    JobSupport, MasterJobCommand, PlaceMessage, PlaceReply, ToolchainPresence, ToolchainRequest,
     ToolchainUpload, UnitRequest, UnitResult,
     build_service_server::{BuildService, BuildServiceServer},
     master_job_command::Command,
@@ -68,6 +68,8 @@ const MAX_UNIT_TIMEOUT_SECS: u64 = 3600;
 pub(crate) struct NodeFeatures {
     pub(crate) protocol: u32,
     pub(crate) compile: CompileSupport,
+    /// Phase 5: its job types and budget (`None` from older Workers).
+    pub(crate) jobs: Option<JobSupport>,
 }
 
 /// A unit sent to a Worker and waiting for its result.
@@ -131,19 +133,29 @@ impl UnitHub {
         Arc::clone(&entry.1)
     }
 
-    /// Called when a node registers: its negotiated protocol and whether it
-    /// accepts units.
-    pub fn set_node(&self, node_id: &str, protocol: u32, compile: Option<CompileSupport>) {
+    /// Called when a node registers: its negotiated protocol, whether it
+    /// accepts units and the jobs it runs.
+    pub fn set_node(
+        &self,
+        node_id: &str,
+        protocol: u32,
+        compile: Option<CompileSupport>,
+        jobs: Option<JobSupport>,
+    ) {
         let compile = compile.unwrap_or_else(|| CompileSupport {
             available: false,
             unavailable_reason: "this Worker runs a Fusion version without compilation units"
                 .to_owned(),
             ..CompileSupport::default()
         });
-        self.features
-            .lock()
-            .expect("features lock")
-            .insert(node_id.to_owned(), NodeFeatures { protocol, compile });
+        self.features.lock().expect("features lock").insert(
+            node_id.to_owned(),
+            NodeFeatures {
+                protocol,
+                compile,
+                jobs,
+            },
+        );
     }
 
     /// Handles a job event if it belongs to a unit. Returns whether it did.

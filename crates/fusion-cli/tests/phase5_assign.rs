@@ -1,0 +1,149 @@
+//! End-to-end Phase 5a test: jobs sent without `--node` go to a Worker the
+//! Master chooses (one that runs the type, with room in its budget), wait
+//! while none can take them, and say why. Phase 5b: failures are retried
+//! only for the causes asked, and never a type that is not idempotent.
+
+mod common;
+
+use std::path::Path;
+
+use common::{fusion, fusion_output, start_master, start_named_worker, wait_for_state};
+
+/// `fusion job submit` without `--node`: the job ID.
+fn submit_anywhere(data_dir: &Path, args: &[&str]) -> String {
+    let mut full = vec!["job", "submit"];
+    full.extend_from_slice(args);
+    let output = fusion(data_dir, &full);
+    assert!(output.contains("the Master chooses its Worker"), "{output}");
+    output
+        .split_whitespace()
+        .nth(1)
+        .expect("job ID in submit output")
+        .to_owned()
+}
+
+#[test]
+fn the_master_chooses_a_worker_that_runs_the_job_and_has_room() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let dir_a = tempfile::tempdir().expect("tempdir");
+    let dir_b = tempfile::tempdir().expect("tempdir");
+    // Only e2e-a runs `only-a`; only e2e-b runs `sleep`.
+    std::fs::write(
+        dir_a.path().join("job-types.json"),
+        r#"{
+            "echo": { "program": "/bin/echo", "allow_args": true },
+            "only-a": { "program": "/bin/echo", "fixed_args": ["from-a"] },
+            "flaky": { "program": "/bin/false" },
+            "once": { "program": "/bin/false", "idempotent": false }
+        }"#,
+    )
+    .expect("job types");
+    std::fs::write(
+        dir_b.path().join("job-types.json"),
+        r#"{
+            "echo": { "program": "/bin/echo", "allow_args": true },
+            "sleep": { "program": "/bin/sleep", "allow_args": true },
+            "flaky": { "program": "/bin/false" }
+        }"#,
+    )
+    .expect("job types");
+    let ports = common::free_ports();
+    let (_master, _master_out, fingerprint) = start_master(data_dir.path(), ports);
+    let flags = ["--allow-unlimited", "--no-systemd-scope"];
+    let (_a, _a_lines, _, _) = start_named_worker(
+        data_dir.path(),
+        dir_a.path(),
+        ports,
+        &fingerprint,
+        "e2e-a",
+        &flags,
+    );
+    let (_b, _b_lines, _, _) = start_named_worker(
+        data_dir.path(),
+        dir_b.path(),
+        ports,
+        &fingerprint,
+        "e2e-b",
+        &flags,
+    );
+
+    // The only Worker that runs the type.
+    let only_a = submit_anywhere(data_dir.path(), &["only-a"]);
+    let show = wait_for_state(data_dir.path(), &only_a, "completed");
+    assert!(show.contains("Node: e2e-a ("), "{show}");
+    assert!(
+        show.contains("Placement: chosen by the Master: e2e-a"),
+        "{show}"
+    );
+    assert!(show.contains("e2e-b: does not run \"only-a\""), "{show}");
+    assert_eq!(
+        fusion(data_dir.path(), &["job", "logs", &only_a]),
+        "from-a\n"
+    );
+
+    // A job that asks for no limits takes e2e-b's whole budget: the next
+    // one waits, says why, and runs when the first ends.
+    let long = submit_anywhere(data_dir.path(), &["sleep", "4"]);
+    let show = wait_for_state(data_dir.path(), &long, "running");
+    assert!(show.contains("Node: e2e-b ("), "{show}");
+    let next = submit_anywhere(data_dir.path(), &["sleep", "1"]);
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let show = fusion(data_dir.path(), &["job", "show", &next]);
+    assert!(show.contains("State: queued"), "{show}");
+    assert!(show.contains("Node: not chosen yet"), "{show}");
+    assert!(
+        show.contains("Placement: waiting for a Worker: e2e-b with 0 of"),
+        "{show}"
+    );
+    let list = fusion(data_dir.path(), &["job", "list"]);
+    assert!(list.contains("(choosing)"), "{list}");
+    wait_for_state(data_dir.path(), &long, "completed");
+    let show = wait_for_state(data_dir.path(), &next, "completed");
+    assert!(show.contains("Node: e2e-b ("), "{show}");
+
+    // No Worker runs it: it waits (and can be cancelled).
+    let missing = submit_anywhere(data_dir.path(), &["missing"]);
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let show = fusion(data_dir.path(), &["job", "show", &missing]);
+    assert!(show.contains("e2e-a: does not run \"missing\""), "{show}");
+    assert!(show.contains("e2e-b: does not run \"missing\""), "{show}");
+    fusion(data_dir.path(), &["job", "cancel", &missing]);
+    wait_for_state(data_dir.path(), &missing, "cancelled");
+
+    // 5b: a non-zero exit is retried when asked, after a wait, and the
+    // logs tell each retry and why it stopped.
+    let flaky = submit_anywhere(
+        data_dir.path(),
+        &["--retries", "1", "--retry-on", "exit", "flaky"],
+    );
+    let show = wait_for_state(data_dir.path(), &flaky, "failed");
+    assert!(show.contains("Attempts: 2/2  Retry on: exit"), "{show}");
+    let (_, log) = fusion_output(data_dir.path(), &["job", "logs", &flaky]);
+    assert!(log.contains("retrying in 1 s (attempt 2 of 2)"), "{log}");
+    assert!(log.contains("no attempts left (2 of 2)"), "{log}");
+
+    // A type that is not idempotent on its Worker is not retried by
+    // itself; the user decides with `fusion job retry`.
+    let once = submit_anywhere(
+        data_dir.path(),
+        &[
+            "--retries",
+            "2",
+            "--retry-on",
+            "exit",
+            "--priority",
+            "high",
+            "once",
+        ],
+    );
+    let show = wait_for_state(data_dir.path(), &once, "failed");
+    assert!(show.contains("Priority: high"), "{show}");
+    assert!(show.contains("Attempts: 1/3"), "{show}");
+    assert!(show.contains("Not idempotent"), "{show}");
+    let (_, log) = fusion_output(data_dir.path(), &["job", "logs", &once]);
+    assert!(log.contains("not idempotent"), "{log}");
+    let retried = fusion(data_dir.path(), &["job", "retry", &once]);
+    assert!(retried.contains("queued again"), "{retried}");
+    let show = wait_for_state(data_dir.path(), &once, "failed");
+    assert!(show.contains("Attempts: 2/2"), "{show}");
+}

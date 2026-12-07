@@ -1,3 +1,4 @@
+mod assign;
 pub mod backup;
 pub mod build;
 pub mod code_pairing;
@@ -791,7 +792,7 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
     let build_api = build::BuildApi {
         data_dir: data_dir.clone(),
         workers: workers.clone(),
-        hub,
+        hub: Arc::clone(&hub),
     };
     // One planner for the builds of this machine and of other nodes: it
     // owns the Workers' slots.
@@ -828,7 +829,7 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
         ))
         .serve_with_incoming(TcpListenerStream::new(pairing_code_listener));
     let ca_server = serve_ca(ca_listener, Arc::new(identity.ca_pem));
-    let dispatcher = jobs::run_dispatcher(data_dir.clone(), workers);
+    let dispatcher = jobs::run_dispatcher(data_dir.clone(), workers, Arc::clone(&hub));
     tokio::pin!(
         pair_server,
         node_server,
@@ -1161,8 +1162,12 @@ impl NodeService for NodeApi {
             )
             .map_err(|error| Status::internal(format!("registering worker: {error}")))?;
 
-        self.hub
-            .set_node(&register.node_id, negotiated, register.compile.clone());
+        self.hub.set_node(
+            &register.node_id,
+            negotiated,
+            register.compile.clone(),
+            register.jobs.clone(),
+        );
         let mut status = node_status(register.node_id, register.node_name, last_seen);
         status.protocol = negotiated;
         Ok(Response::new(status))
@@ -1667,11 +1672,13 @@ mod tests {
             jobs::submit_job(
                 directory.path(),
                 jobs::SubmitOptions {
-                    node: node.to_owned(),
+                    node: Some(node.to_owned()),
                     job_type: "echo".to_owned(),
                     args: Vec::new(),
                     timeout_secs: Some(60),
                     retries: 3,
+                    retry_on: Vec::new(),
+                    priority: 0,
                     memory_max_bytes: None,
                     cpu_millicores: None,
                     pids_max: None,
@@ -1806,11 +1813,13 @@ mod tests {
             let job = jobs::submit_job(
                 directory.path(),
                 jobs::SubmitOptions {
-                    node: node.to_owned(),
+                    node: Some(node.to_owned()),
                     job_type: "echo".to_owned(),
                     args: Vec::new(),
                     timeout_secs: Some(60),
                     retries: 0,
+                    retry_on: Vec::new(),
+                    priority: 0,
                     memory_max_bytes: None,
                     cpu_millicores: None,
                     pids_max: None,

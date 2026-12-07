@@ -35,6 +35,10 @@ pub struct JobTypeSpec {
     /// know later which results came from which version (D2).
     #[serde(default)]
     pub version: Option<String>,
+    /// Whether running it again after a failure is safe (default: yes).
+    /// If not, the Master never retries it by itself (Phase 5b).
+    #[serde(default)]
+    pub idempotent: Option<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -74,6 +78,7 @@ impl JobRegistry {
                     allow_args: true,
                     max_timeout_secs: None,
                     version: None,
+                    idempotent: None,
                 },
             );
         }
@@ -108,6 +113,19 @@ impl JobRegistry {
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.types.keys().map(String::as_str)
+    }
+
+    /// Phase 5: the types and their longest timeout (0: no limit), for the
+    /// Master to choose this Worker.
+    pub fn announced(&self) -> Vec<fusion_proto::v1::JobTypeInfo> {
+        self.types
+            .iter()
+            .map(|(name, spec)| fusion_proto::v1::JobTypeInfo {
+                name: name.clone(),
+                max_timeout_secs: spec.max_timeout_secs.unwrap_or(0),
+                not_idempotent: spec.idempotent == Some(false),
+            })
+            .collect()
     }
 
     /// Checks a request from the Master against the registry.

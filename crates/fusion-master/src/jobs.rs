@@ -46,6 +46,15 @@ const RESUME_GRACE: Duration = Duration::from_secs(150);
 const MAX_RESUMED_JOBS: usize = 1024;
 
 pub(crate) const ACTIVE_STATES: &str = "('dispatched', 'running')";
+/// `node_id` of a job sent without `--node` until the Master chooses one
+/// (Phase 5a).
+const UNCHOSEN: &str = "";
+/// `placement` of such a job while it waits for that choice.
+const CHOOSING: &str = "waiting for the Master to choose a Worker";
+/// Failure causes `--retry-on` accepts.
+pub const RETRY_CAUSES: [&str; 6] = ["disconnect", "error", "exit", "timeout", "oom", "rejected"];
+/// Longest wait before retrying a job that failed.
+const MAX_RETRY_WAIT_MS: i64 = 60_000;
 const TERMINAL_STATES: [&str; 7] = [
     "completed",
     "oom_killed",
@@ -112,6 +121,19 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
         ("program_sha256", "TEXT"),
         // 1: submitted without --timeout (NULL in older jobs: it was given).
         ("timeout_default", "INTEGER"),
+        // Phase 5a: why the Master chose its Worker, or why it waits (NULL:
+        // sent with --node).
+        ("placement", "TEXT"),
+        // Phase 5b: -1 low, 0 normal (NULL in older jobs), 1 high.
+        ("priority", "INTEGER"),
+        // Comma-separated failure causes that are retried (NULL in older
+        // jobs: only `disconnect`).
+        ("retry_on", "TEXT"),
+        // Not sent again before this time (waiting after a failure).
+        ("not_before_ms", "INTEGER"),
+        // 1: its job type said, on the Worker that ran it, that running it
+        // twice is not safe; it is then never retried by itself.
+        ("not_idempotent", "INTEGER"),
     ] {
         if !columns.iter().any(|existing| existing == column) {
             connection.execute(
@@ -126,12 +148,18 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
 // ---------------------------------------------------------------- CLI side
 
 pub struct SubmitOptions {
-    pub node: String,
+    /// `None`: the Master chooses (Phase 5a).
+    pub node: Option<String>,
     pub job_type: String,
     pub args: Vec<String>,
     /// `None`: [`DEFAULT_TIMEOUT_SECS`], or less if the job type allows less.
     pub timeout_secs: Option<u64>,
     pub retries: u32,
+    /// Failure causes that use those retries ([`RETRY_CAUSES`]); empty:
+    /// only `disconnect`.
+    pub retry_on: Vec<String>,
+    /// -1 low, 0 normal, 1 high: higher goes first, then older.
+    pub priority: i64,
     pub memory_max_bytes: Option<u64>,
     pub cpu_millicores: Option<u32>,
     pub pids_max: Option<u64>,
@@ -162,6 +190,24 @@ pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
     if options.min_memory_bytes == Some(0) {
         bail!("--min-memory must be greater than zero");
     }
+    let mut retry_on: Vec<&str> = Vec::new();
+    for cause in &options.retry_on {
+        let Some(known) = RETRY_CAUSES.iter().find(|known| **known == cause.as_str()) else {
+            bail!(
+                "--retry-on: unknown cause {cause:?} (use {})",
+                RETRY_CAUSES.join(", ")
+            );
+        };
+        if !retry_on.contains(known) {
+            retry_on.push(known);
+        }
+    }
+    if retry_on.is_empty() {
+        retry_on.push("disconnect");
+    }
+    if !(-1..=1).contains(&options.priority) {
+        bail!("priority must be -1, 0 or 1");
+    }
     let mut architectures = Vec::new();
     for name in &options.architectures {
         let architecture =
@@ -171,8 +217,11 @@ pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
         }
     }
     let connection = open_database(data_dir)?;
-    let (node_id, node_name) = resolve_node(&connection, &options.node)?;
-    if is_revoked(&connection, &node_id)? {
+    let (node_id, node_name) = match &options.node {
+        Some(node) => resolve_node(&connection, node)?,
+        None => (UNCHOSEN.to_owned(), String::new()),
+    };
+    if options.node.is_some() && is_revoked(&connection, &node_id)? {
         bail!("{node_name} ({node_id}) has been revoked; it cannot receive jobs");
     }
     let job_id = uuid::Uuid::new_v4().to_string();
@@ -180,8 +229,9 @@ pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
         "INSERT INTO jobs (job_id, node_id, job_type, args_json, timeout_secs, state, max_attempts,
                            created_ms, memory_max_bytes, cpu_millicores, pids_max,
                            req_min_cpus, req_min_memory_bytes, req_architectures,
-                           timeout_default)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                           timeout_default, placement, priority, retry_on)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                 ?16, ?17)",
         params![
             job_id,
             node_id,
@@ -210,9 +260,17 @@ pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
                 .context("--min-memory is too large")?,
             (!architectures.is_empty()).then(|| architectures.join(",")),
             options.timeout_secs.is_none(),
+            options.node.is_none().then_some(CHOOSING),
+            options.priority,
+            retry_on.join(","),
         ],
     )?;
-    println!("Job {job_id} queued on {node_name}.");
+    if options.node.is_some() {
+        println!("Job {job_id} queued on {node_name}.");
+    } else {
+        println!("Job {job_id} queued; the Master chooses its Worker.");
+        println!("See where and why with: fusion job show {job_id}");
+    }
     println!("Follow it with: fusion job logs {job_id} --follow");
     Ok(job_id)
 }
@@ -220,7 +278,10 @@ pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
 pub fn list_jobs(data_dir: &Path, limit: u32) -> Result<()> {
     let connection = open_database(data_dir)?;
     let mut statement = connection.prepare(
-        "SELECT jobs.job_id, COALESCE(nodes.node_name, jobs.node_id), jobs.job_type, jobs.state,
+        "SELECT jobs.job_id,
+                CASE WHEN jobs.node_id = '' THEN '(choosing)'
+                     ELSE COALESCE(nodes.node_name, jobs.node_id) END,
+                jobs.job_type, jobs.state,
                 jobs.exit_code, jobs.attempts, jobs.created_ms
          FROM jobs LEFT JOIN nodes ON nodes.node_id = jobs.node_id
          ORDER BY jobs.created_ms DESC LIMIT ?1",
@@ -257,7 +318,9 @@ pub fn show_job(data_dir: &Path, job: &str) -> Result<()> {
     let row = connection.query_row(
         "SELECT jobs.node_id, COALESCE(nodes.node_name, ''), job_type, args_json, timeout_secs,
                 state, attempts, max_attempts, cancel_requested, exit_code, message,
-                created_ms, started_ms, finished_ms, log_bytes, COALESCE(timeout_default, 0)
+                created_ms, started_ms, finished_ms, log_bytes, COALESCE(timeout_default, 0),
+                placement, COALESCE(priority, 0), COALESCE(retry_on, 'disconnect'),
+                not_before_ms, COALESCE(not_idempotent, 0)
          FROM jobs LEFT JOIN nodes ON nodes.node_id = jobs.node_id WHERE job_id = ?1",
         [&job_id],
         |row| {
@@ -278,19 +341,47 @@ pub fn show_job(data_dir: &Path, job: &str) -> Result<()> {
                 row.get::<_, Option<i64>>(13)?,
                 row.get::<_, i64>(14)?,
                 row.get::<_, bool>(15)?,
+                row.get::<_, Option<String>>(16)?,
+                row.get::<_, i64>(17)?,
+                row.get::<_, String>(18)?,
+                row.get::<_, Option<i64>>(19)?,
+                row.get::<_, bool>(20)?,
             ))
         },
     )?;
     let args: Vec<String> = serde_json::from_str(&row.3).unwrap_or_default();
     println!("Job: {job_id}");
-    println!("Node: {} ({})", row.1, row.0);
+    if row.0 == UNCHOSEN {
+        println!("Node: not chosen yet");
+    } else {
+        println!("Node: {} ({})", row.1, row.0);
+    }
+    if let Some(placement) = &row.16 {
+        println!("Placement: {placement}");
+    }
     println!("Type: {}  Args: {args:?}", row.2);
     println!(
         "State: {}{}",
         row.5,
         if row.8 { " (cancel requested)" } else { "" }
     );
-    println!("Attempts: {}/{}", row.6, row.7);
+    println!(
+        "Priority: {}",
+        match row.17 {
+            ..0 => "low",
+            0 => "normal",
+            _ => "high",
+        }
+    );
+    println!("Attempts: {}/{}  Retry on: {}", row.6, row.7, row.18);
+    if row.20 {
+        println!("Not idempotent: never retried by itself (fusion job retry)");
+    }
+    if let Some(wait) = row.19.map(|at| at - now_unix_ms().unwrap_or(at)) {
+        if row.5 == "queued" && wait > 0 {
+            println!("Next attempt: in {:.1} s", wait as f64 / 1000.0);
+        }
+    }
     if row.15 {
         println!(
             "Timeout: {} s (default: less if the job type allows less)",
@@ -460,6 +551,40 @@ pub fn cancel_job(data_dir: &Path, job: &str) -> Result<()> {
         |row| row.get(0),
     )?;
     bail!("job {job_id} already finished ({state})")
+}
+
+/// R2: the user queues again a job that ended without completing (one
+/// more attempt, chosen again if the Master chose its Worker).
+pub fn retry_job(data_dir: &Path, job: &str) -> Result<()> {
+    let connection = open_database(data_dir)?;
+    let job_id = resolve_job_id(&connection, job)?;
+    let changed = connection.execute(
+        &format!(
+            "UPDATE jobs SET state = 'queued', max_attempts = attempts + 1, dispatch_session = NULL,
+                    cancel_requested = 0, cancel_sent = 0, exit_code = NULL, message = NULL,
+                    finished_ms = NULL, not_before_ms = NULL,
+                    node_id = CASE WHEN placement IS NULL THEN node_id ELSE '' END,
+                    placement = CASE WHEN placement IS NULL THEN NULL ELSE '{CHOOSING}' END
+             WHERE job_id = ?1 AND state NOT IN {ACTIVE_STATES} AND state NOT IN ('queued', 'completed')"
+        ),
+        [&job_id],
+    )?;
+    if changed == 0 {
+        let state: String = connection.query_row(
+            "SELECT state FROM jobs WHERE job_id = ?1",
+            [&job_id],
+            |row| row.get(0),
+        )?;
+        bail!("job {job_id} is {state}; only a job that ended without completing can be retried");
+    }
+    append_system_log(
+        &connection,
+        &job_id,
+        "queued again by the user (fusion job retry)",
+    )?;
+    println!("Job {job_id} queued again.");
+    println!("Follow it with: fusion job logs {job_id} --follow");
+    Ok(())
 }
 
 pub async fn job_logs(data_dir: &Path, job: &str, follow: bool) -> Result<()> {
@@ -767,13 +892,28 @@ impl JobService for JobApi {
     }
 }
 
-/// Sends queued jobs and pending cancellations to connected Workers.
-pub async fn run_dispatcher(data_dir: PathBuf, workers: ConnectedWorkers) -> Result<()> {
+/// Sends queued jobs and pending cancellations to connected Workers, after
+/// choosing one for the jobs sent without `--node`.
+pub async fn run_dispatcher(
+    data_dir: PathBuf,
+    workers: ConnectedWorkers,
+    hub: Arc<crate::build::UnitHub>,
+) -> Result<()> {
     let connection = open_database(&data_dir)?;
     let mut interval = tokio::time::interval(DISPATCH_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         interval.tick().await;
+        let connected: Vec<String> = workers
+            .snapshot()
+            .into_iter()
+            .map(|(node_id, _, _)| node_id)
+            .collect();
+        if let Err(error) = assign_waiting(&connection, &connected, |node_id| {
+            hub.features(node_id).and_then(|features| features.jobs)
+        }) {
+            eprintln!("Choosing Workers for jobs failed: {error:#}");
+        }
         for (node_id, session, sender) in workers.snapshot() {
             if is_revoked(&connection, &node_id).unwrap_or(false) {
                 // Revoked while connected: tell the Worker why (it stops
@@ -793,6 +933,14 @@ pub async fn run_dispatcher(data_dir: PathBuf, workers: ConnectedWorkers) -> Res
                     continue;
                 }
             };
+            let types = hub
+                .features(&node_id)
+                .and_then(|features| features.jobs)
+                .map(|jobs| jobs.types)
+                .unwrap_or_default();
+            if let Err(error) = mark_not_idempotent(&connection, &commands, &types) {
+                eprintln!("Job dispatch failed for {node_id}: {error:#}");
+            }
             for command in commands {
                 // On failure the session is closing; its end handler will
                 // interrupt or requeue the job.
@@ -802,6 +950,158 @@ pub async fn run_dispatcher(data_dir: PathBuf, workers: ConnectedWorkers) -> Res
             }
         }
     }
+}
+
+/// Phase 5a: gives the jobs sent without `--node` a Worker among the
+/// `connected` ones, by priority and then oldest first, and records why
+/// (or why they wait).
+// shortcut: a waiting high-priority job does not reserve a busy Worker, so
+// smaller jobs that fit (with --cpus/--memory) can keep it busy; add a
+// reservation if that starves anyone.
+fn assign_waiting(
+    connection: &Connection,
+    connected: &[String],
+    support: impl Fn(&str) -> Option<fusion_proto::v1::JobSupport>,
+) -> Result<()> {
+    use crate::assign::{Candidate, Choice, Wanted, choose, taken};
+    let waiting = connection
+        .prepare_cached(
+            "SELECT job_id, job_type, timeout_secs, COALESCE(timeout_default, 0), cpu_millicores,
+                    memory_max_bytes, req_min_cpus, req_min_memory_bytes, req_architectures,
+                    placement
+             FROM jobs WHERE node_id = '' AND state = 'queued' AND cancel_requested = 0
+                  AND COALESCE(not_before_ms, 0) <= ?1
+             ORDER BY COALESCE(priority, 0) DESC, created_ms LIMIT 64",
+        )?
+        .query_map([now_unix_ms()?], |row| {
+            let wanted = Wanted {
+                job_type: row.get(1)?,
+                timeout_secs: (!row.get::<_, bool>(3)?)
+                    .then(|| row.get::<_, i64>(2))
+                    .transpose()?
+                    .and_then(|value| u64::try_from(value).ok()),
+                cpu_millicores: row.get(4)?,
+                memory_max_bytes: row
+                    .get::<_, Option<i64>>(5)?
+                    .and_then(|value| u64::try_from(value).ok()),
+                min_cpus: row.get(6)?,
+                min_memory_bytes: row
+                    .get::<_, Option<i64>>(7)?
+                    .and_then(|value| u64::try_from(value).ok()),
+                architectures: row
+                    .get::<_, Option<String>>(8)?
+                    .map(|value| {
+                        value
+                            .split(',')
+                            .filter(|name| !name.is_empty())
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            };
+            Ok((
+                row.get::<_, String>(0)?,
+                wanted,
+                row.get::<_, Option<String>>(9)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    let mut candidates = Vec::new();
+    for node_id in connected {
+        if is_revoked(connection, node_id)? {
+            continue;
+        }
+        let (name, hardware): (String, Option<String>) = connection.query_row(
+            "SELECT node_name, capabilities_json FROM nodes WHERE node_id = ?1",
+            [node_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let jobs = support(node_id);
+        // What its jobs in flight (or already given to it) take.
+        let (mut used_millicores, mut used_memory_bytes) = (0, 0);
+        if let Some(budget) = &jobs {
+            let mut taking = connection.prepare_cached(
+                "SELECT cpu_millicores, memory_max_bytes FROM jobs
+                 WHERE node_id = ?1 AND state IN ('queued', 'dispatched', 'running')",
+            )?;
+            let rows = taking.query_map([node_id], |row| {
+                Ok((row.get::<_, Option<u32>>(0)?, row.get::<_, Option<i64>>(1)?))
+            })?;
+            for row in rows {
+                let (cpu, memory) = row?;
+                used_millicores += taken(cpu.map(u64::from), u64::from(budget.cpu_millicores));
+                used_memory_bytes += taken(
+                    memory.and_then(|value| u64::try_from(value).ok()),
+                    budget.memory_max_bytes,
+                );
+            }
+        }
+        candidates.push(Candidate {
+            node_id: node_id.clone(),
+            name,
+            jobs,
+            hardware: hardware.and_then(|json| serde_json::from_str(&json).ok()),
+            used_millicores,
+            used_memory_bytes,
+        });
+    }
+    for (job_id, wanted, placement) in waiting {
+        match choose(&wanted, &candidates) {
+            Choice::Chosen(node_id, why) => {
+                connection.execute(
+                    "UPDATE jobs SET node_id = ?2, placement = ?3
+                     WHERE job_id = ?1 AND node_id = '' AND state = 'queued'",
+                    params![job_id, node_id, why],
+                )?;
+                // Taken from now on, for the jobs after it.
+                if let Some(worker) = candidates.iter_mut().find(|c| c.node_id == node_id) {
+                    if let Some(budget) = &worker.jobs {
+                        worker.used_millicores += taken(
+                            wanted.cpu_millicores.map(u64::from),
+                            u64::from(budget.cpu_millicores),
+                        );
+                        worker.used_memory_bytes +=
+                            taken(wanted.memory_max_bytes, budget.memory_max_bytes);
+                    }
+                }
+            }
+            Choice::Wait(why) if placement.as_deref() != Some(why.as_str()) => {
+                connection.execute(
+                    "UPDATE jobs SET placement = ?2
+                     WHERE job_id = ?1 AND node_id = '' AND state = 'queued'",
+                    params![job_id, why],
+                )?;
+            }
+            Choice::Wait(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// R2: remembers which jobs just sent run a type that their Worker says is
+/// not idempotent, so a failure never sends them again by itself.
+fn mark_not_idempotent(
+    connection: &Connection,
+    commands: &[MasterJobCommand],
+    types: &[fusion_proto::v1::JobTypeInfo],
+) -> Result<()> {
+    for command in commands {
+        if let Some(Command::Submit(submit)) = &command.command {
+            if types
+                .iter()
+                .any(|info| info.name == submit.job_type && info.not_idempotent)
+            {
+                connection.execute(
+                    "UPDATE jobs SET not_idempotent = 1 WHERE job_id = ?1",
+                    [&submit.job_id],
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn collect_commands(
@@ -815,10 +1115,11 @@ fn collect_commands(
                 pids_max, req_min_cpus, req_min_memory_bytes, req_architectures,
                 COALESCE(timeout_default, 0)
          FROM jobs WHERE node_id = ?1 AND state = 'queued' AND cancel_requested = 0
-         ORDER BY created_ms LIMIT 16",
+              AND COALESCE(not_before_ms, 0) <= ?2
+         ORDER BY COALESCE(priority, 0) DESC, created_ms LIMIT 16",
     )?;
     let jobs = queued
-        .query_map([node_id], |row| {
+        .query_map(params![node_id, now_unix_ms()?], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -975,7 +1276,15 @@ fn record_event(
     match event {
         Event::Accept(accept) if accept.accepted => {}
         Event::Accept(accept) => {
-            finish("rejected", None, &truncate(&accept.reason, 1024))?;
+            let reason = truncate(&accept.reason, 1024);
+            if !requeue(
+                connection,
+                &job_id,
+                "rejected",
+                &format!("rejected: {reason}"),
+            )? {
+                finish("rejected", None, &reason)?;
+            }
         }
         Event::Start(start) => {
             let limits = start.effective_limits.unwrap_or_default();
@@ -1039,13 +1348,23 @@ fn record_event(
             finish("completed", Some(complete.exit_code), "")?;
         }
         Event::Failed(failed) => {
-            let state = match JobFailureKind::try_from(failed.kind) {
-                Ok(JobFailureKind::Timeout) => "timed_out",
-                Ok(JobFailureKind::Cancelled) => "cancelled",
-                Ok(JobFailureKind::MemoryLimit) => "oom_killed",
-                _ => "failed",
+            let (state, cause) = match JobFailureKind::try_from(failed.kind) {
+                Ok(JobFailureKind::Timeout) => ("timed_out", Some("timeout")),
+                Ok(JobFailureKind::Cancelled) => ("cancelled", None),
+                Ok(JobFailureKind::MemoryLimit) => ("oom_killed", Some("oom")),
+                Ok(JobFailureKind::NonzeroExit | JobFailureKind::Killed) => {
+                    ("failed", Some("exit"))
+                }
+                _ => ("failed", Some("error")),
             };
-            finish(state, failed.exit_code, &truncate(&failed.message, 1024))?;
+            let message = truncate(&failed.message, 1024);
+            let retried = match cause {
+                Some(cause) => requeue(connection, &job_id, cause, &format!("{state}: {message}"))?,
+                None => false,
+            };
+            if !retried {
+                finish(state, failed.exit_code, &message)?;
+            }
         }
         // Rejected above.
         Event::Resume(_) => {}
@@ -1214,10 +1533,10 @@ fn interrupt_jobs(
 
 fn interrupt_job(connection: &Connection, job_id: &str, reason: &str) -> Result<()> {
     let now = now_unix_ms()?;
-    let (attempts, max_attempts, cancel_requested): (i64, i64, bool) = connection.query_row(
-        "SELECT attempts, max_attempts, cancel_requested FROM jobs WHERE job_id = ?1",
+    let cancel_requested: bool = connection.query_row(
+        "SELECT cancel_requested FROM jobs WHERE job_id = ?1",
         [job_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        |row| row.get(0),
     )?;
     if cancel_requested {
         connection.execute(
@@ -1227,22 +1546,7 @@ fn interrupt_job(connection: &Connection, job_id: &str, reason: &str) -> Result<
             ),
             params![job_id, now, format!("cancelled ({reason})")],
         )?;
-    } else if attempts < max_attempts {
-        connection.execute(
-            &format!(
-                "UPDATE jobs SET state = 'queued', dispatch_session = NULL, cancel_sent = 0
-                 WHERE job_id = ?1 AND state IN {ACTIVE_STATES}"
-            ),
-            [job_id],
-        )?;
-        append_system_log(
-            connection,
-            job_id,
-            &format!(
-                "{reason}; retrying (attempt {} of {max_attempts})",
-                attempts + 1
-            ),
-        )?;
+    } else if requeue(connection, job_id, "disconnect", reason)? {
     } else {
         connection.execute(
             &format!(
@@ -1253,6 +1557,92 @@ fn interrupt_job(connection: &Connection, job_id: &str, reason: &str) -> Result<
         )?;
     }
     Ok(())
+}
+
+/// R1/R2: queues an active job that failed for `cause` again when its
+/// `--retry-on` includes it, it has attempts left and its type is
+/// idempotent; after a failure of the job itself (not `disconnect`), not
+/// before 1, 2, 4… s (at most 60). Logs each retry, and why not when the
+/// job had retries. Returns whether it was queued again.
+fn requeue(connection: &Connection, job_id: &str, cause: &str, reason: &str) -> Result<bool> {
+    let (attempts, max_attempts, cancel_requested, retry_on, not_idempotent): (
+        i64,
+        i64,
+        bool,
+        Option<String>,
+        bool,
+    ) = connection.query_row(
+        "SELECT attempts, max_attempts, cancel_requested, retry_on,
+                COALESCE(not_idempotent, 0)
+         FROM jobs WHERE job_id = ?1",
+        [job_id],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
+    )?;
+    let listed = retry_on
+        .as_deref()
+        .unwrap_or("disconnect")
+        .split(',')
+        .any(|listed| listed == cause);
+    if cancel_requested {
+        return Ok(false);
+    }
+    let why_not = if !listed {
+        format!("not retried: --retry-on does not include {cause}")
+    } else if attempts >= max_attempts {
+        format!("not retried: no attempts left ({attempts} of {max_attempts})")
+    } else if not_idempotent {
+        format!(
+            "not retried by itself: its job type is not idempotent on that Worker; \
+             to run it again: fusion job retry {job_id}"
+        )
+    } else {
+        let wait_ms = if cause == "disconnect" {
+            0
+        } else {
+            (1000_i64 << (attempts - 1).clamp(0, 6)).min(MAX_RETRY_WAIT_MS)
+        };
+        connection.execute(
+            &format!(
+                "UPDATE jobs SET state = 'queued', dispatch_session = NULL, cancel_sent = 0,
+                        not_before_ms = ?2,
+                        node_id = CASE WHEN placement IS NULL THEN node_id ELSE '' END,
+                        placement = CASE WHEN placement IS NULL THEN NULL ELSE '{CHOOSING}' END
+                 WHERE job_id = ?1 AND state IN {ACTIVE_STATES}"
+            ),
+            params![
+                job_id,
+                (wait_ms > 0)
+                    .then(|| now_unix_ms().map(|now| now + wait_ms))
+                    .transpose()?
+            ],
+        )?;
+        let after = if wait_ms > 0 {
+            format!(" in {} s", wait_ms / 1000)
+        } else {
+            String::new()
+        };
+        append_system_log(
+            connection,
+            job_id,
+            &format!(
+                "{reason}; retrying{after} (attempt {} of {max_attempts})",
+                attempts + 1
+            ),
+        )?;
+        return Ok(true);
+    };
+    if max_attempts > 1 {
+        append_system_log(connection, job_id, &format!("{reason}; {why_not}"))?;
+    }
+    Ok(false)
 }
 
 fn append_system_log(connection: &Connection, job_id: &str, message: &str) -> Result<()> {
@@ -1281,11 +1671,13 @@ mod tests {
 
     fn options(retries: u32) -> SubmitOptions {
         SubmitOptions {
-            node: "worker-a".to_owned(),
+            node: Some("worker-a".to_owned()),
             job_type: "echo".to_owned(),
             args: vec!["hi".to_owned()],
             timeout_secs: Some(60),
             retries,
+            retry_on: Vec::new(),
+            priority: 0,
             memory_max_bytes: None,
             cpu_millicores: None,
             pids_max: None,
@@ -1479,6 +1871,76 @@ mod tests {
         Ok(())
     }
 
+    /// Budget of the simulated Workers: 4 CPUs, 4 GiB, runs `echo`.
+    fn budget() -> fusion_proto::v1::JobSupport {
+        fusion_proto::v1::JobSupport {
+            types: vec![fusion_proto::v1::JobTypeInfo {
+                name: "echo".to_owned(),
+                max_timeout_secs: 0,
+                not_idempotent: false,
+            }],
+            cpu_millicores: 4000,
+            memory_max_bytes: 4 << 30,
+        }
+    }
+
+    fn node_of(connection: &Connection, job_id: &str) -> (String, Option<String>) {
+        connection
+            .query_row(
+                "SELECT node_id, placement FROM jobs WHERE job_id = ?1",
+                [job_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("job")
+    }
+
+    #[test]
+    fn the_master_chooses_a_worker_within_its_budget_and_again_on_retry() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let anywhere = |cpus: u32| SubmitOptions {
+            node: None,
+            cpu_millicores: Some(cpus * 1000),
+            memory_max_bytes: Some(1 << 30),
+            ..options(1)
+        };
+        let first = submit_job(dir.path(), anywhere(3))?;
+        let second = submit_job(dir.path(), anywhere(3))?;
+        let third = submit_job(dir.path(), anywhere(3))?;
+        assert_eq!(
+            node_of(&connection, &first),
+            ("".to_owned(), Some(CHOOSING.to_owned()))
+        );
+        // Only node-a is connected and runs echo: one 3-CPU job fits its 4.
+        let connected = ["node-a".to_owned(), "node-b".to_owned()];
+        let only_a = |node: &str| (node == "node-a").then(budget);
+        assign_waiting(&connection, &connected, only_a)?;
+        let (node, why) = node_of(&connection, &first);
+        assert_eq!(node, "node-a");
+        let why = why.unwrap_or_default();
+        assert!(why.contains("chosen by the Master: worker-a"), "{why}");
+        assert!(why.contains("worker-b: an older Fusion"), "{why}");
+        let (node, why) = node_of(&connection, &second);
+        assert_eq!(node, "");
+        assert!(why.unwrap_or_default().contains("not enough for this job"));
+        // node-b now runs echo too: the second goes there, the third waits.
+        assign_waiting(&connection, &connected, |_| Some(budget()))?;
+        assert_eq!(node_of(&connection, &second).0, "node-b");
+        assert_eq!(node_of(&connection, &third).0, "");
+        // node-a's job is retried after a disconnection: it is chosen again.
+        collect_commands(&connection, "node-a", "s1")?;
+        interrupt_session(&connection, "s1", false)?;
+        assert_eq!(
+            node_of(&connection, &first),
+            ("".to_owned(), Some(CHOOSING.to_owned()))
+        );
+        // A job sent with --node keeps it on retry.
+        let pinned = submit(dir.path(), 1)?;
+        collect_commands(&connection, "node-a", "s2")?;
+        interrupt_session(&connection, "s2", false)?;
+        assert_eq!(node_of(&connection, &pinned), ("node-a".to_owned(), None));
+        Ok(())
+    }
+
     #[test]
     fn disconnect_requeues_until_retries_are_exhausted() -> Result<()> {
         let (dir, connection) = setup()?;
@@ -1592,7 +2054,7 @@ mod tests {
         let never = submit_job(
             dir.path(),
             SubmitOptions {
-                node: "worker-b".to_owned(),
+                node: Some("worker-b".to_owned()),
                 ..options(0)
             },
         )?;
@@ -1824,6 +2286,169 @@ mod tests {
             submits[0].requirements.as_ref().map(|r| r.min_logical_cpus),
             Some(Some(4))
         );
+        Ok(())
+    }
+
+    fn system_log(connection: &Connection, job_id: &str) -> String {
+        connection
+            .prepare("SELECT data FROM job_logs WHERE job_id = ?1 AND stream = 'system'")
+            .and_then(|mut statement| {
+                statement
+                    .query_map([job_id], |row| row.get::<_, Vec<u8>>(0))?
+                    .map(|data| data.map(|data| String::from_utf8_lossy(&data).into_owned()))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .expect("logs")
+            .join("\n")
+    }
+
+    fn fail(job_id: &str, kind: JobFailureKind) -> WorkerJobEvent {
+        event(Event::Failed(fusion_proto::v1::JobFailed {
+            job_id: job_id.to_owned(),
+            kind: kind as i32,
+            message: "exited with code 3".to_owned(),
+            exit_code: Some(3),
+            ..Default::default()
+        }))
+    }
+
+    #[test]
+    fn higher_priority_goes_first_then_older() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let low = submit_job(
+            dir.path(),
+            SubmitOptions {
+                priority: -1,
+                ..options(0)
+            },
+        )?;
+        let normal = submit(dir.path(), 0)?;
+        let high = submit_job(
+            dir.path(),
+            SubmitOptions {
+                priority: 1,
+                ..options(0)
+            },
+        )?;
+        let normal_later = submit(dir.path(), 0)?;
+        let order: Vec<String> = dispatched(&collect_commands(&connection, "node-a", "s1")?)
+            .into_iter()
+            .map(|submit| submit.job_id)
+            .collect();
+        assert_eq!(order, [high, normal, normal_later, low]);
+        Ok(())
+    }
+
+    #[test]
+    fn failures_are_retried_only_for_the_listed_causes_after_a_wait() -> Result<()> {
+        let (dir, connection) = setup()?;
+        // Default policy: a non-zero exit is not retried, and it says why.
+        let default = submit(dir.path(), 2)?;
+        collect_commands(&connection, "node-a", "s1")?;
+        record_event(
+            &connection,
+            "node-a",
+            "s1",
+            fail(&default, JobFailureKind::NonzeroExit),
+        )?;
+        assert_eq!(state(&connection, &default), "failed");
+        assert!(system_log(&connection, &default).contains("--retry-on does not include exit"));
+
+        let listed = submit_job(
+            dir.path(),
+            SubmitOptions {
+                retry_on: vec!["exit".to_owned(), "oom".to_owned()],
+                ..options(1)
+            },
+        )?;
+        collect_commands(&connection, "node-a", "s1")?;
+        record_event(
+            &connection,
+            "node-a",
+            "s1",
+            fail(&listed, JobFailureKind::NonzeroExit),
+        )?;
+        assert_eq!(state(&connection, &listed), "queued");
+        assert!(system_log(&connection, &listed).contains("retrying in 1 s (attempt 2 of 2)"));
+        // It waits before being sent again.
+        assert!(dispatched(&collect_commands(&connection, "node-a", "s1")?).is_empty());
+        connection.execute(
+            "UPDATE jobs SET not_before_ms = 0 WHERE job_id = ?1",
+            [&listed],
+        )?;
+        assert_eq!(
+            dispatched(&collect_commands(&connection, "node-a", "s1")?).len(),
+            1
+        );
+        // No attempts left: it ends, and says so.
+        record_event(
+            &connection,
+            "node-a",
+            "s1",
+            fail(&listed, JobFailureKind::MemoryLimit),
+        )?;
+        assert_eq!(state(&connection, &listed), "oom_killed");
+        assert!(system_log(&connection, &listed).contains("no attempts left (2 of 2)"));
+
+        // A cancellation is never retried.
+        let cancelled = submit_job(
+            dir.path(),
+            SubmitOptions {
+                retry_on: RETRY_CAUSES.map(str::to_owned).to_vec(),
+                ..options(3)
+            },
+        )?;
+        collect_commands(&connection, "node-a", "s1")?;
+        record_event(
+            &connection,
+            "node-a",
+            "s1",
+            fail(&cancelled, JobFailureKind::Cancelled),
+        )?;
+        assert_eq!(state(&connection, &cancelled), "cancelled");
+
+        assert!(
+            submit_job(
+                dir.path(),
+                SubmitOptions {
+                    retry_on: vec!["never".to_owned()],
+                    ..options(1)
+                }
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_job_that_is_not_idempotent_waits_for_the_user_to_retry_it() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let job_id = submit(dir.path(), 3)?;
+        let commands = collect_commands(&connection, "node-a", "s1")?;
+        let types = [fusion_proto::v1::JobTypeInfo {
+            name: "echo".to_owned(),
+            max_timeout_secs: 0,
+            not_idempotent: true,
+        }];
+        mark_not_idempotent(&connection, &commands, &types)?;
+        interrupt_session(&connection, "s1", false)?;
+        assert_eq!(state(&connection, &job_id), "interrupted");
+        assert!(system_log(&connection, &job_id).contains("fusion job retry"));
+
+        retry_job(dir.path(), &job_id)?;
+        assert_eq!(state(&connection, &job_id), "queued");
+        assert_eq!(
+            dispatched(&collect_commands(&connection, "node-a", "s2")?).len(),
+            1
+        );
+        let (attempts, max_attempts): (i64, i64) = connection.query_row(
+            "SELECT attempts, max_attempts FROM jobs WHERE job_id = ?1",
+            [&job_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!((attempts, max_attempts), (2, 2));
+        // Only jobs that ended without completing.
+        assert!(retry_job(dir.path(), &job_id).is_err());
         Ok(())
     }
 }

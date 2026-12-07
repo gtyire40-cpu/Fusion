@@ -137,6 +137,27 @@ message NodeRegister {
   string software_version = 6;
   // Protocol 3: whether this Worker accepts compilation units.
   CompileSupport compile = 7;
+  // Phase 5: the jobs it runs, so the Master can choose it for a job sent
+  // without --node. Absent from older Workers (only chosen with --node).
+  JobSupport jobs = 8;
+}
+
+message JobSupport {
+  // Its allowed job types (its job-types.json, or the defaults).
+  repeated JobTypeInfo types = 1;
+  // Its budget for jobs: the most one job may use, and what the Master
+  // shares among the jobs it places there.
+  uint32 cpu_millicores = 2;
+  uint64 memory_max_bytes = 3;
+}
+
+message JobTypeInfo {
+  string name = 1;
+  // Longest timeout it allows (0: no limit).
+  uint64 max_timeout_secs = 2;
+  // Running it twice is not safe: the Master never retries it by itself
+  // (Phase 5b). False in Workers from before.
+  bool not_idempotent = 3;
 }
 
 message CompileSupport {

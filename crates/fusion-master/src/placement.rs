@@ -1634,6 +1634,7 @@ mod tests {
             "w",
             fusion_network::protocol::RESUMABLE_JOBS,
             Some(support(3, "another machine".to_owned())),
+            None,
         );
         planner
             .api
@@ -1650,6 +1651,7 @@ mod tests {
             "w",
             fusion_network::protocol::RESUMABLE_JOBS,
             Some(support(2, "another machine".to_owned())),
+            None,
         );
         planner.sync_scheduler(&setup);
         assert_eq!(slots(&planner, "w"), Some(2));
@@ -1666,6 +1668,7 @@ mod tests {
             "same",
             fusion_network::protocol::RESUMABLE_JOBS,
             Some(support(4, this)),
+            None,
         );
         planner
             .api

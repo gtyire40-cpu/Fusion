@@ -46,13 +46,13 @@ use fusion_network::{
 };
 use fusion_proto::v1::{
     CodePairingFinish, CodePairingStart, CompileSupport, ConnectionType as ProtoConnectionType,
-    CpuCapabilities as ProtoCpuCapabilities, HeartbeatRequest, JobResume, MasterJobCommand,
-    MemoryCapabilities as ProtoMemoryCapabilities, NetworkInterface as ProtoNetworkInterface,
-    NodeCapabilities as ProtoNodeCapabilities, NodeRegister, PairingRequest, PairingState,
-    PairingStatusRequest, ResourceUpdate, ToolchainRequest, WorkerJobEvent,
-    code_pairing_service_client::CodePairingServiceClient, job_service_client::JobServiceClient,
-    node_service_client::NodeServiceClient, pairing_service_client::PairingServiceClient,
-    worker_job_event::Event as JobEvent,
+    CpuCapabilities as ProtoCpuCapabilities, HeartbeatRequest, JobResume, JobSupport,
+    MasterJobCommand, MemoryCapabilities as ProtoMemoryCapabilities,
+    NetworkInterface as ProtoNetworkInterface, NodeCapabilities as ProtoNodeCapabilities,
+    NodeRegister, PairingRequest, PairingState, PairingStatusRequest, ResourceUpdate,
+    ToolchainRequest, WorkerJobEvent, code_pairing_service_client::CodePairingServiceClient,
+    job_service_client::JobServiceClient, node_service_client::NodeServiceClient,
+    pairing_service_client::PairingServiceClient, worker_job_event::Event as JobEvent,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -253,6 +253,7 @@ impl WorkerProtocol {
                 software_version: protocol::SOFTWARE_VERSION.to_owned(),
                 // Filled in by the session.
                 compile: None,
+                jobs: None,
             },
             Self::Legacy => NodeRegister {
                 node_id: node_id.to_owned(),
@@ -1033,6 +1034,11 @@ async fn join(options: JoinOptions) -> Result<()> {
     }
     let mut compile_support = compile_support;
     compile_support.slots = unit_slots(&options.policy);
+    let job_support = JobSupport {
+        types: registry.announced(),
+        cpu_millicores: options.policy.budget.cpu_millicores,
+        memory_max_bytes: options.policy.budget.memory_max_bytes,
+    };
     let policy = Arc::new(options.policy);
     let (event_tx, event_rx) = mpsc::channel(256);
     let executor = Executor::new(
@@ -1067,6 +1073,7 @@ async fn join(options: JoinOptions) -> Result<()> {
         pending_identity_save,
         protocol: options.protocol,
         compile: compile_support,
+        jobs: job_support,
         bwrap,
     };
 
@@ -1146,6 +1153,8 @@ struct Session {
     protocol: WorkerProtocol,
     /// Whether this Worker accepts compilation units, told to the Master.
     compile: CompileSupport,
+    /// The jobs it runs and its budget, told to the Master (Phase 5).
+    jobs: JobSupport,
     /// The sandbox program, when units are accepted.
     bwrap: Option<PathBuf>,
 }
@@ -1171,6 +1180,7 @@ impl Session {
             .register_message(&self.node_id, &self.node_name);
         if matches!(self.protocol, WorkerProtocol::Range(_)) {
             register.compile = Some(self.compile.clone());
+            register.jobs = Some(self.jobs.clone());
         }
         let status = node_client
             .register(register)

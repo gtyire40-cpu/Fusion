@@ -275,17 +275,20 @@ Diseño, algoritmos, mediciones y plan por partes (4a–4g) en [docs/compilacion
 
 **Objetivo:** que el Master decida automáticamente y que los usuarios fijen presupuestos.
 
+**Estado (07-12-2026): en curso.** Diseño y plan por partes (5a–5d) en [docs/planificador.md](docs/planificador.md). 5a (elegir Worker) y 5b (prioridades y reintentos) implementadas, con pruebas automáticas y probadas en los equipos.
+
 **Tareas**
-- [ ] Cola de trabajos con prioridades y estados (ver **P1**).
+- [ ] **5a** Elegir Worker: `fusion job submit` sin `--node`. *Implementado el 07-12-2026: cada Worker anuncia al registrarse sus tipos de trabajo (con su tiempo máximo) y su presupuesto; el Master, en su despachador, descarta los Workers que no tienen el tipo, no cumplen los requisitos o no tienen sitio en su presupuesto, elige el de más CPU libre en proporción y guarda por qué (`fusion job show`); el trabajo espera si no cabe en ninguno, y se vuelve a elegir si se reintenta. Tests con Workers simulados (`assign.rs`), con la base de datos (incluido que un trabajo no se asigne a un Worker ya lleno en la misma vuelta: falla si se quita) y de extremo a extremo con dos Workers (`phase5_assign`). En los equipos (ASUS y X280 por Wi-Fi): un tipo que solo tiene el X280 fue al X280; `echo` fue al ASUS; dos `sleep 15` sin límites corrieron a la vez, uno en cada equipo; un tercero esperó diciendo que los dos estaban llenos y corrió al quedar libre el ASUS; `--architectures aarch64` esperó diciendo que los dos son x86_64. Con el X280 en una versión anterior, un trabajo sin `--node` de un tipo que solo tiene él esperó diciendo "an older Fusion that does not list its job types (use --node)", y con `--node` se ejecutó como siempre. Falta: probarlo con el T410.*
+- [ ] Cola de trabajos con prioridades y estados (ver **P1**). *5b, 07-12-2026: `--priority low|normal|high`; la cola sale por prioridad y antigüedad. Probado en el ASUS y el X280: con los dos ocupados, tres trabajos enviados en orden baja, normal y alta arrancaron alta, normal y baja. Falta: probarlo con el T410.*
 - [ ] Tareas de Fiabilidad y operación de esta fase: **R1** y **R2** (política de reintentos e idempotencia), **R6** (pruebas de caos), **D3** (modo drenar), **P1** y **P2** (prioridades y expropiación) y **E2** (métricas de eficiencia).
-- [ ] Filtrado de nodos por requisitos (arquitectura, RAM, tipo de trabajo, disponibilidad).
-- [ ] Puntuación de nodos: CPU libre, RAM, latencia y velocidad de red.
+- [ ] Filtrado de nodos por requisitos (arquitectura, RAM, tipo de trabajo, disponibilidad). *Hecho en 5a; falta validarlo con el T410.*
+- [ ] Puntuación de nodos: CPU libre, RAM, latencia y velocidad de red. *CPU libre y memoria en 5a; latencia y red, cuando los trabajos transfieran datos (Fase 7).*
 - [ ] Presupuesto de CPU por Worker (hilos) y de memoria (GB) configurables.
 - [ ] Afinidad y prioridad de procesos (nice).
-- [ ] Reintentos y reasignación automáticos.
+- [ ] Reintentos y reasignación automáticos. *5a reasigna al reintentar; 5b añade la política por causa (R1) y los tipos no repetibles (R2). Falta: probarlo con el T410.*
 - [ ] Política cuando el usuario del Worker necesita su equipo: pausar o reducir trabajos.
-- [ ] Registro de decisiones del Scheduler para poder explicar por qué se eligió un nodo.
-- [ ] Pruebas con nodos simulados para validar el algoritmo sin hardware real.
+- [ ] Registro de decisiones del Scheduler para poder explicar por qué se eligió un nodo. *Hecho en 5a (`Placement:` en `fusion job show`); falta validarlo con el T410.*
+- [ ] Pruebas con nodos simulados para validar el algoritmo sin hardware real. *Para 5a en `fusion-master/src/assign.rs`; seguirán con cada parte.*
 
 **Entregable:** `fusion job submit` ya no necesita indicar el nodo.
 
@@ -368,8 +371,8 @@ Lo que necesita un entorno productivo además de las funcionalidades: qué pasa 
 - Solo hay CLI, sin dashboard.
 
 ### Resiliencia
-- [ ] **R1 → Fase 5.** Política de reintentos por tipo de fallo (no arranca, código distinto de 0, timeout, límite de memoria, desconexión), con máximo configurable y espera exponencial. Se registra el motivo de cada reintento y de cada renuncia.
-- [ ] **R2 → Fase 5.** Cada tipo de trabajo declara en `job-types.json` si es idempotente. Un trabajo no idempotente nunca se reintenta automáticamente: queda marcado para que el usuario decida.
+- [ ] **R1 → Fase 5.** Política de reintentos por tipo de fallo (no arranca, código distinto de 0, timeout, límite de memoria, desconexión), con máximo configurable y espera exponencial. Se registra el motivo de cada reintento y de cada renuncia. *5b, 07-12-2026: `--retry-on disconnect,error,exit,timeout,oom,rejected` (por defecto `disconnect`) con `--retries` como máximo; espera de 1, 2, 4… s (máximo 60) tras un fallo del trabajo; cada reintento y cada renuncia en `fusion job logs`. Probado en el ASUS y el X280. Falta: el T410.*
+- [ ] **R2 → Fase 5.** Cada tipo de trabajo declara en `job-types.json` si es idempotente. Un trabajo no idempotente nunca se reintenta automáticamente: queda marcado para que el usuario decida. *5b, 07-12-2026: `"idempotent": false`, anunciado por el Worker; el trabajo queda terminado y `fusion job retry` lo vuelve a encolar. Probado en el X280. Falta: el T410.*
 - [x] **R3 → Fase 4.** Salidas atómicas: el trabajo escribe en un directorio temporal y su resultado solo se publica (renombrado) al completarse. Un fallo o un reintento nunca deja ni ve una salida a medias. *Cada intento empieza en un directorio de trabajo vacío, aunque el anterior dejara ficheros, y al arrancar el Worker borra los que quedaron de una ejecución que se cortó (test `every_attempt_starts_in_an_empty_directory`). Hoy un trabajo devuelve su estado y sus registros, que el Master guarda al terminar; los objetos compilados y los paquetes se escriben en un fichero temporal y se renombran. Cuando los trabajos devuelvan ficheros (Fase 7), se publicarán igual.*
 - [ ] **R4 → Fase 7.** Comprobación de integridad (SHA-256) de todos los datos de entrada y salida transferidos (ya prevista en la Fase 7).
 - [x] **R5 → Fase 4.** Si un trabajo termina durante un corte de red, el Worker conserva su resultado y lo entrega al reconectar, en vez de perderlo y contarlo como intento interrumpido. *Protocolo 4: el Worker conserva sus trabajos hasta 120 s, guarda los resultados de los que terminan y al reconectar dice qué conserva; el Master los retoma sin contar un intento. Con un Worker o un Master anterior, el comportamiento de antes. Test `phase4e_disconnections`.*
@@ -387,7 +390,7 @@ Lo que necesita un entorno productivo además de las funcionalidades: qué pasa 
 - [ ] **D4 → Fase 6.** Distribución de nuevas versiones a los Workers desde el Master, firmadas y verificadas, por tandas (drenar, actualizar y comprobar). Vuelta atrás a la versión anterior, que se conserva.
 
 ### Prioridades
-- [ ] **P1 → Fase 5.** Niveles de prioridad en `fusion job submit --priority` y orden de la cola por prioridad y antigüedad.
+- [ ] **P1 → Fase 5.** Niveles de prioridad en `fusion job submit --priority` y orden de la cola por prioridad y antigüedad. *Hecho en 5b (ver Fase 5); falta el T410.*
 - [ ] **P2 → Fase 5.** Expropiación: si no hay recursos para un trabajo urgente, se congelan los de menor prioridad (`cgroup.freeze`, sin perder su progreso) y se reanudan después. Solo se cancelan y reencolan si son idempotentes.
 
 ### Dashboard y acceso remoto

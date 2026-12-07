@@ -141,19 +141,34 @@ enum CacheCommand {
 }
 
 #[derive(Debug, Subcommand)]
+// Parsed once per run: the size of `Submit` does not matter.
+#[allow(clippy::large_enum_variant)]
 enum JobCommand {
     /// Queue a job of a registered type on a Worker.
     Submit {
-        /// Worker node ID or name.
+        /// Worker node ID or name. Without it, the Master chooses one that
+        /// runs the job type and meets the requirements, with room in its
+        /// budget (see `fusion job show`).
         #[arg(long)]
-        node: String,
+        node: Option<String>,
         /// Maximum run time in seconds. Default: 3600, or the job type's
         /// maximum on the Worker if lower.
         #[arg(long)]
         timeout: Option<u64>,
-        /// Times to retry if the Worker disconnects mid-run.
+        /// Times to retry the job (on another Worker if the Master chose it)
+        /// when it fails for a cause in --retry-on.
         #[arg(long, default_value_t = 0)]
         retries: u32,
+        /// Failure causes that use --retries: disconnect (the Worker went
+        /// away), error (it could not start), exit (non-zero exit or killed),
+        /// timeout, oom (memory limit), rejected (the Worker refused it).
+        /// Default: disconnect. A job type marked not idempotent on the
+        /// Worker is never retried by itself (see `fusion job retry`).
+        #[arg(long, value_name = "CAUSE,...", value_delimiter = ',')]
+        retry_on: Vec<String>,
+        /// Queue priority: higher goes first, then older.
+        #[arg(long, default_value = "normal", value_parser = ["low", "normal", "high"])]
+        priority: String,
         /// Memory limit for the job (e.g. 512M, 2G). Default: the Worker budget.
         #[arg(long, value_name = "SIZE")]
         memory: Option<String>,
@@ -206,6 +221,14 @@ enum JobCommand {
     },
     /// Cancel a queued or running job.
     Cancel {
+        /// Job ID or a unique prefix.
+        job: String,
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
+    /// Queue again a job that failed, timed out, was interrupted, rejected
+    /// or cancelled (one more attempt).
+    Retry {
         /// Job ID or a unique prefix.
         job: String,
         #[arg(long)]
@@ -358,9 +381,40 @@ fn master_socket(
     Ok(None)
 }
 
+/// Short commands end quietly when their reader goes away, as other Unix
+/// tools (`fusion job list | head`): Rust ignores SIGPIPE, so printing then
+/// panics. 141 is what a shell reports for SIGPIPE. Servers and builds keep
+/// running when nobody reads their messages.
+fn quiet_broken_pipe() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info.payload();
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        if message.contains("Broken pipe") {
+            std::process::exit(141);
+        }
+        default(info);
+    }));
+}
+
 #[tokio::main]
 async fn run() -> Result<()> {
-    match Cli::parse().command {
+    let cli = Cli::parse();
+    if matches!(
+        cli.command,
+        Command::Nodes { .. }
+            | Command::Job { .. }
+            | Command::Cache { .. }
+            | Command::Toolchain { .. }
+            | Command::Unit { .. }
+    ) {
+        quiet_broken_pipe();
+    }
+    match cli.command {
         Command::Master { command } => fusion_master::run(command).await,
         Command::Worker { command } => fusion_worker::run(command).await,
         Command::Nodes {
@@ -486,6 +540,8 @@ async fn run_job_command(command: JobCommand) -> Result<()> {
             node,
             timeout,
             retries,
+            retry_on,
+            priority,
             memory,
             cpus,
             pids,
@@ -503,6 +559,12 @@ async fn run_job_command(command: JobCommand) -> Result<()> {
                 args,
                 timeout_secs: timeout,
                 retries,
+                retry_on,
+                priority: match priority.as_str() {
+                    "low" => -1,
+                    "high" => 1,
+                    _ => 0,
+                },
                 memory_max_bytes: memory
                     .as_deref()
                     .map(fusion_resources::parse_size)
@@ -533,5 +595,6 @@ async fn run_job_command(command: JobCommand) -> Result<()> {
         JobCommand::Cancel { job, data_dir } => {
             jobs::cancel_job(&resolve_data_dir(data_dir)?, &job)
         }
+        JobCommand::Retry { job, data_dir } => jobs::retry_job(&resolve_data_dir(data_dir)?, &job),
     }
 }

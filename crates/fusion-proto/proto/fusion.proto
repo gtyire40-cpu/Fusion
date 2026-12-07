@@ -378,6 +378,10 @@ message JobSubmit {
   JobRequirements requirements = 6;
   // Protocol 3: a compilation unit instead of a registered job type.
   CompileUnit compile = 7;
+  // Submitted without --timeout: timeout_secs is the default, and a Worker
+  // whose job type allows less runs it with that maximum. Older Workers
+  // ignore it (and refuse the default above their maximum, as before).
+  bool timeout_default = 8;
 }
 
 // Minimum hardware a job needs, unlike JobLimits (the most it may use).

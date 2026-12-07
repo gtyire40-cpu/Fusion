@@ -116,6 +116,7 @@ impl JobRegistry {
         job_type: &str,
         args: &[String],
         timeout_secs: u64,
+        timeout_default: bool,
     ) -> Result<ResolvedJob> {
         let spec = self
             .types
@@ -133,6 +134,11 @@ impl JobRegistry {
         if timeout_secs == 0 {
             bail!("timeout must be greater than zero");
         }
+        // Nobody asked for the default: the type's maximum is what it allows.
+        let timeout_secs = match spec.max_timeout_secs {
+            Some(max) if timeout_default => timeout_secs.min(max),
+            _ => timeout_secs,
+        };
         if let Some(max) = spec.max_timeout_secs {
             if timeout_secs > max {
                 bail!(
@@ -186,7 +192,7 @@ mod tests {
     fn unknown_types_are_rejected() {
         let registry = JobRegistry::defaults();
         let error = registry
-            .resolve("bash", &["-c".into(), "rm -rf ~".into()], 10)
+            .resolve("bash", &["-c".into(), "rm -rf ~".into()], 10, false)
             .expect_err("unregistered types must be rejected");
         assert!(error.to_string().contains("not allowed"));
     }
@@ -199,16 +205,26 @@ mod tests {
                 "fixed": { "program": "/bin/echo", "max_timeout_secs": 5 }
             }"#,
         )?;
-        let resolved = registry.resolve("greet", &["world".into()], 10)?;
+        let resolved = registry.resolve("greet", &["world".into()], 10, false)?;
         assert_eq!(resolved.args, vec!["hello", "world"]);
-        assert!(registry.resolve("fixed", &["x".into()], 1).is_err());
+        assert!(registry.resolve("fixed", &["x".into()], 1, false).is_err());
         // Too long: the refusal says which timeout would do.
-        let refusal = registry.resolve("fixed", &[], 6).expect_err("too long");
+        let refusal = registry
+            .resolve("fixed", &[], 6, false)
+            .expect_err("too long");
         assert!(
             refusal.to_string().contains("--timeout 5 or less"),
             "{refusal}"
         );
-        assert!(registry.resolve("fixed", &[], 5).is_ok());
+        assert!(registry.resolve("fixed", &[], 5, false).is_ok());
+        // Without --timeout the default fits in the type's maximum.
+        assert_eq!(registry.resolve("fixed", &[], 3600, true)?.timeout_secs, 5);
+        assert_eq!(
+            registry
+                .resolve("greet", &["x".into()], 3600, true)?
+                .timeout_secs,
+            3600
+        );
         Ok(())
     }
 
@@ -221,10 +237,13 @@ mod tests {
             }"#,
         )?;
         assert_eq!(
-            registry.resolve("primes", &[], 5)?.version.as_deref(),
+            registry
+                .resolve("primes", &[], 5, false)?
+                .version
+                .as_deref(),
             Some("2.1")
         );
-        assert_eq!(registry.resolve("plain", &[], 5)?.version, None);
+        assert_eq!(registry.resolve("plain", &[], 5, false)?.version, None);
         for bad in ["\"\"", "\"a\\nb\"", &format!("\"{}\"", "v".repeat(129))] {
             let json = format!(r#"{{ "x": {{ "program": "/bin/echo", "version": {bad} }} }}"#);
             assert!(JobRegistry::from_json(&json).is_err(), "{bad}");

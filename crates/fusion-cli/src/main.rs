@@ -147,9 +147,10 @@ enum JobCommand {
         /// Worker node ID or name.
         #[arg(long)]
         node: String,
-        /// Maximum run time in seconds.
-        #[arg(long, default_value_t = fusion_master::jobs::DEFAULT_TIMEOUT_SECS)]
-        timeout: u64,
+        /// Maximum run time in seconds. Default: 3600, or the job type's
+        /// maximum on the Worker if lower.
+        #[arg(long)]
+        timeout: Option<u64>,
         /// Times to retry if the Worker disconnects mid-run.
         #[arg(long, default_value_t = 0)]
         retries: u32,

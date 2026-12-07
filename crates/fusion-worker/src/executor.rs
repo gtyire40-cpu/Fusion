@@ -284,7 +284,12 @@ impl Executor {
             },
             None => self
                 .registry
-                .resolve(&submit.job_type, &submit.args, submit.timeout_secs)
+                .resolve(
+                    &submit.job_type,
+                    &submit.args,
+                    submit.timeout_secs,
+                    submit.timeout_default,
+                )
                 .map_err(|error| format!("{error:#}"))?,
         };
         // Requirements are checked before anything is created or run, with
@@ -991,6 +996,7 @@ mod tests {
                 limits: None,
                 requirements: None,
                 compile: None,
+                timeout_default: false,
             })),
         }
     }

@@ -110,6 +110,8 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
         ("worker_version", "TEXT"),
         ("job_type_version", "TEXT"),
         ("program_sha256", "TEXT"),
+        // 1: submitted without --timeout (NULL in older jobs: it was given).
+        ("timeout_default", "INTEGER"),
     ] {
         if !columns.iter().any(|existing| existing == column) {
             connection.execute(
@@ -127,7 +129,8 @@ pub struct SubmitOptions {
     pub node: String,
     pub job_type: String,
     pub args: Vec<String>,
-    pub timeout_secs: u64,
+    /// `None`: [`DEFAULT_TIMEOUT_SECS`], or less if the job type allows less.
+    pub timeout_secs: Option<u64>,
     pub retries: u32,
     pub memory_max_bytes: Option<u64>,
     pub cpu_millicores: Option<u32>,
@@ -144,7 +147,7 @@ pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
     if options.job_type.is_empty() || options.job_type.len() > 64 {
         bail!("job type must contain 1 to 64 characters");
     }
-    if options.timeout_secs == 0 {
+    if options.timeout_secs == Some(0) {
         bail!("--timeout must be greater than zero");
     }
     if options.retries > 10 {
@@ -176,14 +179,16 @@ pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
     connection.execute(
         "INSERT INTO jobs (job_id, node_id, job_type, args_json, timeout_secs, state, max_attempts,
                            created_ms, memory_max_bytes, cpu_millicores, pids_max,
-                           req_min_cpus, req_min_memory_bytes, req_architectures)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                           req_min_cpus, req_min_memory_bytes, req_architectures,
+                           timeout_default)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             job_id,
             node_id,
             options.job_type,
             serde_json::to_string(&options.args)?,
-            i64::try_from(options.timeout_secs).context("--timeout is too large")?,
+            i64::try_from(options.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS))
+                .context("--timeout is too large")?,
             i64::from(options.retries) + 1,
             now_unix_ms()?,
             options
@@ -204,6 +209,7 @@ pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
                 .transpose()
                 .context("--min-memory is too large")?,
             (!architectures.is_empty()).then(|| architectures.join(",")),
+            options.timeout_secs.is_none(),
         ],
     )?;
     println!("Job {job_id} queued on {node_name}.");
@@ -251,7 +257,7 @@ pub fn show_job(data_dir: &Path, job: &str) -> Result<()> {
     let row = connection.query_row(
         "SELECT jobs.node_id, COALESCE(nodes.node_name, ''), job_type, args_json, timeout_secs,
                 state, attempts, max_attempts, cancel_requested, exit_code, message,
-                created_ms, started_ms, finished_ms, log_bytes
+                created_ms, started_ms, finished_ms, log_bytes, COALESCE(timeout_default, 0)
          FROM jobs LEFT JOIN nodes ON nodes.node_id = jobs.node_id WHERE job_id = ?1",
         [&job_id],
         |row| {
@@ -271,6 +277,7 @@ pub fn show_job(data_dir: &Path, job: &str) -> Result<()> {
                 row.get::<_, Option<i64>>(12)?,
                 row.get::<_, Option<i64>>(13)?,
                 row.get::<_, i64>(14)?,
+                row.get::<_, bool>(15)?,
             ))
         },
     )?;
@@ -284,7 +291,14 @@ pub fn show_job(data_dir: &Path, job: &str) -> Result<()> {
         if row.8 { " (cancel requested)" } else { "" }
     );
     println!("Attempts: {}/{}", row.6, row.7);
-    println!("Timeout: {} s", row.4);
+    if row.15 {
+        println!(
+            "Timeout: {} s (default: less if the job type allows less)",
+            row.4
+        );
+    } else {
+        println!("Timeout: {} s", row.4);
+    }
     if let Some(code) = row.9 {
         println!("Exit code: {code}");
     }
@@ -798,7 +812,8 @@ fn collect_commands(
     let mut commands = Vec::new();
     let mut queued = connection.prepare_cached(
         "SELECT job_id, job_type, args_json, timeout_secs, memory_max_bytes, cpu_millicores,
-                pids_max, req_min_cpus, req_min_memory_bytes, req_architectures
+                pids_max, req_min_cpus, req_min_memory_bytes, req_architectures,
+                COALESCE(timeout_default, 0)
          FROM jobs WHERE node_id = ?1 AND state = 'queued' AND cancel_requested = 0
          ORDER BY created_ms LIMIT 16",
     )?;
@@ -828,10 +843,22 @@ fn collect_commands(
                         })
                         .unwrap_or_default(),
                 },
+                row.get::<_, bool>(10)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (job_id, job_type, args_json, timeout_secs, memory, cpu, pids, requirements) in jobs {
+    for (
+        job_id,
+        job_type,
+        args_json,
+        timeout_secs,
+        memory,
+        cpu,
+        pids,
+        requirements,
+        timeout_default,
+    ) in jobs
+    {
         let changed = connection.execute(
             "UPDATE jobs SET state = 'dispatched', dispatch_session = ?2, attempts = attempts + 1,
                     cancel_sent = 0
@@ -854,6 +881,7 @@ fn collect_commands(
                 }),
                 requirements: Some(requirements),
                 compile: None,
+                timeout_default,
             })),
         });
     }
@@ -1256,7 +1284,7 @@ mod tests {
             node: "worker-a".to_owned(),
             job_type: "echo".to_owned(),
             args: vec!["hi".to_owned()],
-            timeout_secs: 60,
+            timeout_secs: Some(60),
             retries,
             memory_max_bytes: None,
             cpu_millicores: None,

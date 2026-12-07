@@ -12,6 +12,16 @@ fn jobs_run_cancel_and_recover_after_master_restart() {
     let data_dir = tempfile::tempdir().expect("tempdir");
     let worker_dir = tempfile::tempdir().expect("tempdir");
     let ports = common::free_ports();
+    // The built-in types, and one that allows at most 5 s.
+    std::fs::write(
+        worker_dir.path().join("job-types.json"),
+        r#"{
+            "echo": { "program": "/bin/echo", "allow_args": true },
+            "sleep": { "program": "/bin/sleep", "allow_args": true },
+            "capped": { "program": "/bin/echo", "max_timeout_secs": 5 }
+        }"#,
+    )
+    .expect("job types");
     let (master, _master_out, fingerprint) = start_master(data_dir.path(), ports);
     // The test process shares its cgroup with cargo, so limits cannot be
     // enforced here; Phase 3b limits are covered by phase3b_limits.rs.
@@ -49,6 +59,15 @@ fn jobs_run_cancel_and_recover_after_master_restart() {
         program.len() == 64 && program.bytes().all(|byte| byte.is_ascii_hexdigit()),
         "{show}"
     );
+
+    // Without --timeout, a type that allows less than the default runs
+    // with its maximum; an explicit --timeout above it is still refused.
+    let capped = submit(data_dir.path(), &["capped"]);
+    let show = wait_for_state(data_dir.path(), &capped, "completed");
+    assert!(show.contains("Timeout: 3600 s (default"), "{show}");
+    let over = submit(data_dir.path(), &["--timeout", "3600", "capped"]);
+    let show = wait_for_state(data_dir.path(), &over, "rejected");
+    assert!(show.contains("--timeout 5 or less"), "{show}");
 
     // Unregistered job types are refused by the Worker.
     let shell = submit(data_dir.path(), &["sh", "-c", "id"]);

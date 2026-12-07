@@ -934,6 +934,15 @@ fn units_compiled_once_come_from_the_masters_cache() {
 /// $FUSION_JOBS, for builds of the Master's machine and of other nodes.
 #[test]
 fn the_build_is_told_how_many_units_can_compile_at_once() {
+    // Without a sandbox the Workers take no units and add no capacity.
+    if let Err(reason) = fusion_build::remote::probe_sandbox() {
+        assert!(
+            std::env::var_os("FUSION_REQUIRE_SANDBOX").is_none(),
+            "FUSION_REQUIRE_SANDBOX is set but: {reason}"
+        );
+        eprintln!("skipped: no sandbox here ({reason})");
+        return;
+    }
     let data_dir = tempfile::tempdir().expect("tempdir");
     let project_dir = tempfile::tempdir().expect("tempdir");
     let ports = common::free_ports();

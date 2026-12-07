@@ -20,7 +20,23 @@ Mediciones reales con `bench/bench.sh` (parte 4f). Se publican tal como salen, b
 - **Caché llena:** con la caché llena, el build tarda 3,2 veces menos y usa 4,6 veces menos CPU. Las 518 unidades salen de la caché; el tiempo que queda es preprocesar, enlazar y los pasos de `make` que no compilan.
 - **Rentabilidad:** la caché compensa a partir del segundo build del mismo código, por ejemplo al cambiar de rama y volver o después de `make clean`.
 
-**Lo que falta medir:** no hay todavía ningún caso repartido. Hace falta un Master con al menos un Worker en otro equipo (T410 o X280), por cable y por Wi-Fi, y lo mismo con AWS-LC. Hasta tener esos números no se puede decir cuánto acelera el reparto.
+**Lo que falta medir:** con una red estable, ningún caso repartido (ver la prueba por Wi-Fi siguiente). Hace falta un Master con al menos un Worker en otro equipo (T410 o X280), por cable y por Wi-Fi, y lo mismo con AWS-LC. Hasta tener esos números no se puede decir cuánto acelera el reparto.
+
+## Primera prueba repartida entre dos equipos, por Wi-Fi (06-12-2026)
+
+- **Equipos:** el ASUS (Master) y un ThinkPad X280 con Ubuntu 24.04 (Worker), por Wi-Fi: 200 ms de ping medio y un 6,7 % de pérdidas.
+- **Versión:** commit `544c5c3`. **Build:** Git 2.47.1, 518 unidades.
+
+| Caso | Sin Fusion | Repartido |
+|---|---|---|
+| Build lanzado desde el ASUS | 14,4 s | 15,2 s |
+| Build lanzado desde el X280 | 90,2 s | 189,5 s |
+
+**Qué dicen estos números:**
+
+- **Desde el ASUS:** el X280 solo recibió 4 unidades, y 2 de ellas las ganaron copias en el ASUS. Con esa red, el X280 no podía ayudar.
+- **Desde el X280:** el ASUS no tenía Worker, así que no compiló nada. Las 518 unidades se compilaron en el X280, pero antes cada una preguntó al Master por el Wi-Fi (840 ms de mediana). Por eso tardó el doble.
+- **No se demostró ninguna mejora.** Los cambios que vinieron después (no preguntar al Master si nadie puede ayudar, Worker en la máquina del Master, la red medida y las unidades comprimidas) se midieron en el laboratorio de la sección siguiente. Falta repetir esta prueba con un Worker en el ASUS y con una red estable.
 
 ## Laboratorio repartido en Docker (07-12-2026, simulado)
 

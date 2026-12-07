@@ -1,6 +1,6 @@
 # Descubrimiento y emparejamiento sin configuración
 
-Estado: **en curso** (Fase 3.5, adelanto de la Fase 6). Implementado: todas las secciones (3.1 identidad estable, 3.2 mDNS, 3.3 código con SPAKE2, 3.4 reconexión, 3.5 revocación y además `master forget`). También D1: el Worker y el Master negocian la versión del protocolo al registrarse (ver `crates/fusion-network/src/protocol.rs`). mDNS validado en los equipos el 01-12-2026; pendiente en los equipos: conexión solo por `fe80::` y D1 con un binario anterior. Diferencias con el diseño: el intercambio SPAKE2 son dos llamadas gRPC (`StartCodePairing` y `FinishCodePairing`) y el Master guarda la sesión en memoria durante 10 s como máximo; un Worker emparejado solo busca por mDNS cuando no responde ninguna dirección conocida (las recordadas se prueban antes, porque es más rápido).
+Estado: **criterio de finalización cumplido en los equipos el 01-12-2026**, con dos pruebas pendientes en los equipos (Fase 3.5, adelanto de la Fase 6). Implementado: todas las secciones (3.1 identidad estable, 3.2 mDNS, 3.3 código con SPAKE2, 3.4 reconexión, 3.5 revocación y además `master forget`). También D1: el Worker y el Master negocian la versión del protocolo al registrarse (ver `crates/fusion-network/src/protocol.rs`). mDNS validado en los equipos el 01-12-2026; pendiente en los equipos: conexión solo por `fe80::` y D1 con un binario anterior. Diferencias con el diseño: el intercambio SPAKE2 son dos llamadas gRPC (`StartCodePairing` y `FinishCodePairing`) y el Master guarda la sesión en memoria durante 10 s como máximo; un Worker emparejado solo busca por mDNS cuando no responde ninguna dirección conocida (las recordadas se prueban antes, porque es más rápido).
 
 ## 1. Situación actual
 
@@ -155,6 +155,6 @@ Un código de 6 dígitos no puede usarse como clave directa (por ejemplo con HMA
 | Fuerza bruta del código. | Emparejamiento no autorizado. | SPAKE2, 3 intentos por código, caducidad, un solo uso, 1 sesión/s. |
 | Madurez del crate `spake2`. | Error criptográfico. | Usar la versión estable 0.4 (no la 0.5-pre), fijada en `Cargo.lock`. Pruebas de vectores e interoperabilidad. Sin criptografía propia. |
 | Código guardado en claro en SQLite. | Quien lea la base puede emparejar mientras el código esté vigente. | La base está en el directorio privado del Master, que ya contiene la clave de la CA (riesgo mayor). Vida corta y un solo uso. |
-| Inundación de `RequestPairing` (flujo antiguo). | Tabla de pendientes llena. | Añadir el mismo límite de peticiones. |
+| Inundación de `RequestPairing` (flujo antiguo). | Tabla de pendientes llena. | Implementado: 1 petición por segundo y 32 pendientes como máximo. |
 | El entorno de desarrollo (VS Code en Flatpak) no permite multicast. | No se puede probar mDNS aquí. | Pruebas unitarias del orden y el filtrado de direcciones; integración con `--no-mdns --master 127.0.0.1`; validación real en el ASUS y el T410. |
 | Certificados de Worker de 1 año sin renovación. | Los nodos dejarán de conectar dentro de un año. | Fuera de esta fase, pero queda anotado en el ROADMAP. |

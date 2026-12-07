@@ -42,6 +42,10 @@ const PENDING_FOR: Duration = Duration::from_secs(30);
 /// source no longer resembles it: it becomes the next reference.
 const POOR: usize = 10;
 
+/// Compressed against its reference, a unit larger than this brings enough
+/// new files to grow the reference ([`Sender::pack_grown`]).
+const GROW_AFTER: usize = 32 << 10;
+
 /// The level units are compressed at against a reference: with long
 /// distance matching, level 1 finds the reference about as well as higher
 /// levels for a third less time (measured on units of Git: 128 KB against
@@ -242,6 +246,9 @@ impl Bases {
     }
 }
 
+/// See [`Sender::pack_grown`].
+pub type Grow = fn(&[u8], &[u8]) -> Option<Vec<u8>>;
+
 /// A unit ready to send.
 #[derive(Debug)]
 pub struct Packed {
@@ -250,6 +257,9 @@ pub struct Packed {
     pub base: String,
     /// Set when the receiver must keep it: its id, for [`Sender::arrived`].
     pub keep: Option<String>,
+    /// What was compressed, when `grow` replaced the unit
+    /// ([`Sender::pack_grown`]).
+    pub raw: Option<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -271,6 +281,22 @@ impl Sender {
     /// that the receiver has; marks it as the next reference if there is
     /// none yet or it no longer resembles this unit.
     pub fn pack(&self, slot: &str, raw: &[u8], level: i32) -> io::Result<Packed> {
+        self.pack_grown(slot, raw, level, None)
+    }
+
+    /// [`Sender::pack`], with `grow` choosing the next reference instead of
+    /// the [`POOR`] rule: given the unit and the current reference, it
+    /// returns what to send in place of the unit when the unit brings
+    /// something new, made so that the receiver keeps more than the unit
+    /// alone (part 4g trees: the files already sent travel once).
+    /// [`Packed::raw`] then holds what was sent.
+    pub fn pack_grown(
+        &self,
+        slot: &str,
+        raw: &[u8],
+        level: i32,
+        grow: Option<Grow>,
+    ) -> io::Result<Packed> {
         let reference = if raw.len() <= MAX_DELTA_SOURCE {
             let mut slots = self.slots.lock().expect("slots lock");
             let (slots, clock) = &mut *slots;
@@ -283,12 +309,24 @@ impl Sender {
         } else {
             None
         };
-        let data = compress(
-            raw,
-            reference.as_ref().map(|(_, base)| base.as_slice()),
-            level,
-        )?;
-        let poor = reference.is_none() || data.len().saturating_mul(POOR) > raw.len();
+        let base = reference.as_ref().map(|(_, base)| base.as_slice());
+        let mut data = compress(raw, base, level)?;
+        // Grown only when the unit brings much the reference lacks (its
+        // own source alone is always new).
+        let grown = match (grow, base) {
+            (Some(grow), Some(base)) if data.len() > GROW_AFTER && self.free(slot) => {
+                grow(raw, base).filter(|grown| grown.len() <= MAX_BASE_BYTES)
+            }
+            _ => None,
+        };
+        if let Some(grown) = &grown {
+            data = compress(grown, base, level)?;
+        }
+        let raw = grown.as_deref().unwrap_or(raw);
+        let poor = match (grow, &reference) {
+            (Some(_), Some(_)) => grown.is_some(),
+            _ => reference.is_none() || data.len().saturating_mul(POOR) > raw.len(),
+        };
         let mut keep = None;
         if poor && raw.len() <= MAX_BASE_BYTES {
             let id = source_id(raw);
@@ -319,6 +357,17 @@ impl Sender {
             data,
             base: reference.map(|(id, _)| id).unwrap_or_default(),
             keep,
+            raw: grown,
+        })
+    }
+
+    /// No kept unit of `slot` waiting to be confirmed.
+    fn free(&self, slot: &str) -> bool {
+        let slots = self.slots.lock().expect("slots lock");
+        slots.0.get(slot).is_none_or(|slot| {
+            slot.pending
+                .as_ref()
+                .is_none_or(|(_, _, since)| since.elapsed() > PENDING_FOR)
         })
     }
 
@@ -354,6 +403,87 @@ impl Sender {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tree_grows_the_reference_only_with_many_new_files() {
+        use crate::tree::{Tree, grow};
+        // Bytes that do not compress: a header the reference lacks.
+        let noise = |seed: u64, len: usize| -> Vec<u8> {
+            let mut state = seed;
+            (0..len)
+                .map(|_| {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    (state >> 33) as u8
+                })
+                .collect()
+        };
+        let tree = |files: Vec<(&str, Vec<u8>)>| {
+            Tree {
+                cwd: "/src".to_owned(),
+                dirs: vec![],
+                files: files.into_iter().map(|(p, c)| (p.to_owned(), c)).collect(),
+            }
+            .encode()
+        };
+        let headers = noise(1, 200_000);
+        let sender = Sender::default();
+        let receiver = Bases::default();
+        let send = |raw: &[u8]| {
+            let packed = sender.pack_grown("gcc", raw, 1, Some(grow)).expect("pack");
+            let sent = packed.raw.clone().unwrap_or_else(|| raw.to_vec());
+            let opened = receiver
+                .open(
+                    &packed.data,
+                    sent.len() as u64,
+                    &packed.base,
+                    packed.keep.is_some(),
+                )
+                .expect("open");
+            assert_eq!(
+                Tree::decode(&opened).expect("tree"),
+                Tree::decode(raw).expect("tree")
+            );
+            if let Some(id) = &packed.keep {
+                sender.arrived("gcc", id);
+            }
+            packed
+        };
+        assert!(
+            send(&tree(vec![
+                ("/src/a.c", b"a".to_vec()),
+                ("/inc/x.h", headers.clone())
+            ]))
+            .keep
+            .is_some()
+        );
+        // A new source only: against the reference, not grown.
+        let small = send(&tree(vec![
+            ("/src/b.c", noise(2, 2_000)),
+            ("/inc/x.h", headers.clone()),
+        ]));
+        assert!(
+            small.keep.is_none() && small.data.len() < 8_000,
+            "{}",
+            small.data.len()
+        );
+        // A large new header: grown, and the next unit with it is small.
+        let other = noise(3, 100_000);
+        let grown = send(&tree(vec![
+            ("/src/c.c", b"c".to_vec()),
+            ("/inc/y.h", other.clone()),
+        ]));
+        assert!(grown.keep.is_some() && grown.raw.is_some());
+        let both = send(&tree(vec![
+            ("/src/d.c", b"d".to_vec()),
+            ("/inc/x.h", headers),
+            ("/inc/y.h", other),
+        ]));
+        assert!(
+            both.keep.is_none() && both.data.len() < 4_000,
+            "{}",
+            both.data.len()
+        );
+    }
 
     /// A unit as a build makes them: the same long header part, then its
     /// own code.

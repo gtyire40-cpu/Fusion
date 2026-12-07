@@ -17,7 +17,7 @@ use std::{
 
 use anyhow::Context;
 use fusion_build::{remote, toolchain};
-use fusion_proto::v1::{CompileSupport, CompileUnit};
+use fusion_proto::v1::{CompileSupport, CompileUnit, TreeResult};
 use tokio::sync::Mutex;
 
 /// Bounds that reject nonsense before using it.
@@ -57,6 +57,7 @@ pub fn support(enabled: bool) -> (CompileSupport, Option<PathBuf>) {
                 machine: remote::machine_id(),
                 // Set by the Worker from its CPU budget.
                 slots: 0,
+                trees: false,
             },
             None,
         );
@@ -70,6 +71,7 @@ pub fn support(enabled: bool) -> (CompileSupport, Option<PathBuf>) {
                 machine: remote::machine_id(),
                 // Set by the Worker from its CPU budget.
                 slots: 0,
+                trees: true,
             },
             Some(bwrap),
         ),
@@ -81,6 +83,7 @@ pub fn support(enabled: bool) -> (CompileSupport, Option<PathBuf>) {
                 machine: remote::machine_id(),
                 // Set by the Worker from its CPU budget.
                 slots: 0,
+                trees: false,
             },
             None,
         ),
@@ -152,13 +155,26 @@ pub fn validate(unit: &CompileUnit) -> Result<(), String> {
     remote::check_remote_args(&unit.args)
 }
 
-/// Prepares `work` (package installed, unit written) and returns the
-/// sandboxed compiler command.
+/// What [`stage`] prepared.
+pub enum Staged {
+    /// The sandboxed compiler command, and the milliseconds a tree took
+    /// to preprocess (counted in the unit's run time).
+    Run(PathBuf, Vec<OsString>, u64),
+    /// A tree that cannot be preprocessed here (part 4g): nothing to
+    /// compile, the unit is preprocessed on its machine.
+    Unusable(String),
+}
+
+/// Where [`stage`] leaves a tree's [`TreeResult`] for [`collect`].
+const TREE_RESULT: &str = "tree-result";
+
+/// Prepares `work` (package installed, unit written; a tree preprocessed)
+/// and returns the sandboxed compiler command.
 pub async fn stage(
     context: &Arc<CompileContext>,
     unit: &CompileUnit,
     work: &Path,
-) -> Result<(PathBuf, Vec<OsString>), String> {
+) -> Result<Staged, String> {
     let (manifest, installed) = context
         .package(&unit.toolchain_id)
         .await
@@ -186,24 +202,140 @@ pub async fn stage(
         .await
         .map_err(|error| format!("decompressing the unit: {error}"))??
     };
+    let preprocessing = std::time::Instant::now();
+    let source = match &unit.tree {
+        None => source,
+        Some(tree) => {
+            match preprocess_tree(
+                context,
+                &tree.preprocess_args,
+                &source,
+                &installed,
+                &manifest,
+                work,
+            )
+            .await
+            {
+                Ok(code) => code,
+                Err(reason) => return Ok(Staged::Unusable(reason)),
+            }
+        }
+    };
     tokio::fs::write(work.join(remote::input_name(unit.cxx)), source)
         .await
         .map_err(|error| format!("writing the unit: {error}"))?;
     let args = remote::compile_args(&unit.args, unit.cxx, remote::SANDBOX_WORK);
-    remote::sandbox_command(
+    let (program, args) = remote::sandbox_command(
         &context.bwrap,
         &installed.join("root"),
         &manifest,
         &args,
         work,
     )
-    .map_err(|error| format!("preparing the sandbox: {error}"))
+    .map_err(|error| format!("preparing the sandbox: {error}"))?;
+    let tree_millis = if unit.tree.is_some() {
+        u64::try_from(preprocessing.elapsed().as_millis()).unwrap_or(u64::MAX)
+    } else {
+        0
+    };
+    Ok(Staged::Run(program, args, tree_millis))
 }
 
-/// The object file the compiler wrote, compressed.
-pub async fn collect(work: &Path) -> Result<Vec<u8>, String> {
+/// Part 4g: unpacks a tree in `work` and preprocesses it with the
+/// client's compiler, in the sandbox, at the client's paths. Returns the
+/// preprocessed code, and leaves the [`TreeResult`] for [`collect`].
+/// `Err`: why the client must preprocess it itself.
+// shortcut: the preprocessor runs before the job's cgroup is joined
+// (sandboxed and bounded by the stage timeout, not by the job's limits);
+// run it through the job shim if a tree ever needs those limits.
+async fn preprocess_tree(
+    context: &Arc<CompileContext>,
+    args: &[String],
+    data: &[u8],
+    installed: &Path,
+    manifest: &toolchain::Manifest,
+    work: &Path,
+) -> Result<Vec<u8>, String> {
+    remote::check_preprocess_args(args)?;
+    let tree = fusion_build::tree::Tree::decode(data)?;
+    let root = work.join("tree");
+    {
+        let root = root.clone();
+        let tree_owned = fusion_build::tree::Tree {
+            cwd: tree.cwd.clone(),
+            dirs: tree.dirs.clone(),
+            files: tree.files,
+        };
+        tokio::task::spawn_blocking(move || tree_owned.unpack(&root))
+            .await
+            .map_err(|error| format!("unpacking the tree: {error}"))??;
+    }
+    let (program, command) = remote::tree_command(
+        &context.bwrap,
+        &installed.join("root"),
+        manifest,
+        &root,
+        &tree.cwd,
+        args,
+        work,
+    )?;
+    let output = tokio::process::Command::new(program)
+        .args(command)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|error| format!("running the preprocessor: {error}"))?;
+    let _ = tokio::fs::remove_dir_all(&root).await;
+    if !output.status.success() {
+        let message = String::from_utf8_lossy(&output.stderr);
+        let first = message
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("");
+        return Err(format!(
+            "preprocessing the tree failed: {}",
+            first.chars().take(300).collect::<String>()
+        ));
+    }
+    let code = output.stdout;
+    let depfile_name = remote::TREE_DEPFILE
+        .trim_start_matches(remote::SANDBOX_WORK)
+        .trim_start_matches('/');
+    let result = TreeResult {
+        unusable: String::new(),
+        code_sha256: {
+            use sha2::Digest;
+            sha2::Sha256::digest(&code).to_vec()
+        },
+        files: fusion_build::history::marked_files(&code),
+        depfile: tokio::fs::read(work.join(depfile_name))
+            .await
+            .unwrap_or_default(),
+    };
+    tokio::fs::write(
+        work.join(TREE_RESULT),
+        prost::Message::encode_to_vec(&result),
+    )
+    .await
+    .map_err(|error| format!("writing the tree result: {error}"))?;
+    Ok(code)
+}
+
+/// The object file the compiler wrote, compressed, and for a tree what
+/// its preprocessing found.
+pub async fn collect(work: &Path) -> Result<(Vec<u8>, Option<TreeResult>), String> {
     let object = tokio::fs::read(work.join(remote::OUTPUT_NAME))
         .await
         .map_err(|error| format!("the compiler wrote no object file: {error}"))?;
-    zstd::encode_all(&object[..], 3).map_err(|error| format!("compressing the object: {error}"))
+    let tree = match tokio::fs::read(work.join(TREE_RESULT)).await {
+        Ok(data) => Some(
+            <TreeResult as prost::Message>::decode(&data[..])
+                .map_err(|error| format!("reading the tree result: {error}"))?,
+        ),
+        Err(_) => None,
+    };
+    let object = zstd::encode_all(&object[..], 3)
+        .map_err(|error| format!("compressing the object: {error}"))?;
+    Ok((object, tree))
 }

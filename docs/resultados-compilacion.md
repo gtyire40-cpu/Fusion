@@ -76,6 +76,66 @@ Mediciones reales con `bench/bench.sh` (parte 4f). Se publican tal como salen, b
 - **Resultado:** el build con el corte termina bien y el siguiente vuelve a repartirse entero, con las dos versiones. Los builds B y C sacan casi todo de la caché compartida del Master.
 - **Por qué este corte no reproduce los 132 s:** al apagar la radio, la conexión se rompe enseguida y las unidades no se quedan atascadas.
 
+## Git repartido desde el ASUS, por Wi-Fi (07-12-2026)
+
+- **Mismos equipos y versión** que en la sección anterior. Esta vez el build lo lanza el ASUS. El Worker del ASUS no recibe unidades de los builds de su propio equipo, así que solo puede ayudar el X280 (3 unidades a la vez).
+- `bench/bench.sh` con `RUNS=3`, `-j16` sin repartir y `-j19` repartido.
+
+| Caso (desde el ASUS) | Tiempo (mediana) | CPU del ASUS (mediana) |
+|---|---|---|
+| Sin Fusion | 11,10 s | 127,1 s |
+| Fusion en este equipo, caché vacía | 12,23 s | 152,6 s |
+| Fusion en este equipo, caché llena | 5,35 s | 9,9 s |
+| Fusion repartido, caché vacía | 14,12 s | 150,2 s |
+
+**Qué dicen estos números:**
+
+- **Repartir no ayuda desde el equipo rápido.** El Master no mandó ninguna unidad al X280. Cada unidad tarda 177 ms en el ASUS (mediana), y el X280 es 2,8 veces más lento por hilo, con 3 huecos frente a 16, más la red. La decisión es la correcta.
+- **Lo que se pierde** frente a compilar sin Fusion es su propio coste: preprocesar para la huella (50 ms de mediana por unidad) y preguntar al Master dónde compilar (9 ms).
+- **En resumen:** el reparto acelera el equipo lento (X280: de 97,5 s a 24,2 s) y no puede acelerar al rápido con un ayudante mucho más lento. Esto encaja con la conservación del trabajo de la sección 1 del diseño.
+
+## Modo depend en el X280 (07-12-2026)
+
+Lo que cuesta Fusion cuando compila solo, con la caché vacía. El modo depend (ver [3.3](compilacion-distribuida.md)) compila sin preprocesar antes las unidades que nunca se compilaron, si el build no usa `-MMD`. Git usa `-MMD`, así que para medirlo se compiló con `COMPUTE_HEADER_DEPENDENCIES=no` (sin `.d`). Cada caso con `make clean` y la caché vacía, `make -j4`, en el X280 solo (`--local`):
+
+| Caso | Ronda 1 | Ronda 2 |
+|---|---|---|
+| Sin Fusion | 63,5 s | 79,3 s |
+| Fusion antes del cambio | 94,8 s | 95,4 s |
+| Fusion con modo depend | 82,1 s | 82,7 s |
+
+- El modo depend ahorra unos 13 s (un 14 %) en las dos rondas.
+- El caso sin Fusion varió mucho entre rondas (63,5 y 79,3 s), probablemente por la temperatura del X280. Con la media, Fusion pasa de costar un 34 % más a un 16 % más.
+- El build siguiente tras `make clean`: 7,1 s, 511 de 518 unidades de la caché sin preprocesar.
+- En el ASUS (16 hilos), lo que Fusion añade fuera del compilador es ~10 ms por unidad (5,3 s sumando las 518, `FUSION_TIMINGS=1`); con el modo depend el build queda dentro del ruido del caso sin Fusion (11,2–12,6 s frente a 10,6–13,2 s).
+- Con `-MMD` (Git tal cual), nada cambia: esas unidades se siguen preprocesando.
+
+## Preprocesado en el Worker (4g) desde el X280 (07-12-2026)
+
+Git 2.47.1 lanzado desde el X280 (Wi-Fi), con el Master y un Worker en el ASUS. Antes de cada build se añade un comentario distinto a `git-compat-util.h`, que incluyen casi todas las unidades, y se hace `make clean`. Así ni la caché del X280 ni la del Master sirven. Se compara la 4g (el X280 envía los ficheros de cada unidad y el Worker preprocesa) con el binario anterior (el X280 preprocesa y envía el resultado). Cada caso usa el `-j` que propone `fusion build` (`$FUSION_JOBS`). Hubo dos rondas.
+
+| Caso | Ronda 1 | Ronda 2 | Unidades preprocesadas en el Worker |
+|---|---|---|---|
+| Con 4g (`-j28`) | 17,6 s | 17,6 s | 458 de 517 |
+| Sin 4g (`-j19`) | 19,6 s | 21,9 s | 0 |
+
+**Qué dicen estos números:**
+
+- **Es más rápido:** entre un 10 y un 20 %.
+- **Los resultados son correctos.** En las dos rondas, los 518 objetos son idénticos byte a byte a los del build sin 4g, y `./git --version` funciona.
+- **Por qué gana:** el X280 deja de preprocesar (por unidad, 114 ms en vez de 247 ms con la máquina cargada) y puede llevar más unidades en marcha. Sin 4g, subir el `-j` no ayuda: con `-j32` y `-j40` tarda lo mismo o más (19,2 y 20,4 s), porque el X280 ya va al límite preprocesando.
+
+**Cómo se llegó aquí (la primera versión era más lenta: 24 s frente a 21-23 s):**
+
+1. **Rutas con `./` y `dir/../`:** el `.d` las escribe así y se rechazaban, así que solo 172-204 unidades iban como árbol. Ahora se envían con su ruta normal si es el mismo fichero (test `dot_paths_are_sent_plain_unless_a_symlink_makes_them_another_file`).
+2. **Bytes por unidad:** cada árbol subía 173 KB de mediana, frente a 11 KB del código preprocesado, porque la referencia de compresión era la de las unidades preprocesadas, que no se parece a un árbol. Ahora los árboles tienen su propia referencia, y cuando una unidad trae muchas cabeceras nuevas (más de 32 KB comprimida), la referencia crece con todos los ficheros ya enviados, en una parte que el Worker no desempaqueta. Resultado: 3,6-5 KB por unidad (test `a_tree_grows_the_reference_only_with_many_new_files`).
+3. **El tiempo del Worker:** el tiempo que el Worker tarda en preprocesar ahora cuenta en el tiempo de la unidad, así el Master conoce su velocidad real.
+4. **Unidades en marcha:** con árboles, `fusion build` propone 1,5 veces las plazas (`-j28` en vez de `-j19`).
+
+**Medidas que descartaron otras causas:** el Master abre cada unidad en 3 ms y la reenvía en unos 6 ms; el Worker la prepara (desempaquetar y preprocesar) en unos 40 ms; comprimir los objetos de vuelta con más nivel solo ahorraría un 10 %.
+
+**Lo que falta:** probarla por cable, con el T410 y con AWS-LC.
+
 ## Laboratorio repartido en Docker (07-12-2026, simulado)
 
 **Esto no es una validación:** los dos "equipos" son contenedores en el ASUS y las redes son simuladas con `tc netem`. Sirve para comparar versiones en las mismas condiciones, no para decir cuánto acelera Fusion en equipos reales.

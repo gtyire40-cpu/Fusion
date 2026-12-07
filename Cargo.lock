@@ -614,6 +614,7 @@ dependencies = [
  "fusion-resources",
  "hyper-util",
  "nix",
+ "prost",
  "rcgen",
  "serde",
  "serde_json",

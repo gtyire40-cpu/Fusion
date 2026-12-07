@@ -18,6 +18,7 @@ fusion-resources = { path = "../fusion-resources" }
 rcgen.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+prost.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 tonic.workspace = true

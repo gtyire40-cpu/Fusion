@@ -102,16 +102,16 @@ pub struct Manifest {
 /// writing, renaming or replacing the file changes it, so the same state
 /// means the same content (given [`UNSETTLED`]), without reading the file.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct FileState {
+pub struct FileState {
     device: u64,
     inode: u64,
     size: u64,
     modified: i128,
-    changed: i128,
+    pub(crate) changed: i128,
 }
 
 impl FileState {
-    fn of(path: &Path) -> Option<Self> {
+    pub fn of(path: &Path) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
         let metadata = fs::metadata(path).ok()?;
         metadata.is_file().then(|| Self {
@@ -287,26 +287,193 @@ fn try_remember(
     compiler: &Path,
     identity: &str,
 ) -> Option<()> {
-    let names = history::marked_files(preprocessed.code);
-    if names.is_empty() || names.len() > history::MAX_DEPS {
-        return None;
-    }
     if preprocessed.macros_kept && uses_time_macros(preprocessed.code) {
         return None;
     }
-    let settled_before = nanos_of(preprocessed.started.checked_sub(UNSETTLED)?)?;
+    let names = history::marked_files(preprocessed.code);
+    let mut manifest = build(
+        root,
+        names,
+        preprocessed.started,
+        !preprocessed.macros_kept,
+        None,
+        unit,
+        cwd,
+        compiler,
+        identity,
+    )?;
+    manifest.result = result.to_owned();
+    store(root, key, &manifest)
+}
+
+/// Depend mode: the manifest of a unit compiled without preprocessing it
+/// first, from the files its dependency file lists (`depfile`, written by
+/// that compilation with `-MD`, so system headers included). Its result
+/// key is made from the direct key and the state of those files: the same
+/// state means the same content, so the same object.
+#[allow(clippy::too_many_arguments)]
+pub fn from_depfile(
+    root: &Path,
+    key: &str,
+    depfile: &[u8],
+    started: SystemTime,
+    unit: &Compilation,
+    cwd: &Path,
+    compiler: &Path,
+    identity: &str,
+) -> Option<Manifest> {
+    let names = depfile_prerequisites(depfile)?;
+    let mut manifest = build(
+        root, names, started, true, None, unit, cwd, compiler, identity,
+    )?;
+    let mut hash = Sha256::new();
+    hash.update(b"fusion-depend-1\0");
+    hash.update(key.as_bytes());
+    hash.update(serde_json::to_vec(&manifest.files).ok()?);
+    manifest.result = compiler::hex(&hash.finalize());
+    Some(manifest)
+}
+
+/// Whether direct key `key` has a manifest, current or not, or was
+/// [marked](mark_known).
+pub fn known(root: &Path, key: &str) -> bool {
+    let path = path_of(root, key);
+    path.exists() || path.with_extension("seen").exists()
+}
+
+/// Remembers that direct key `key` was compiled, for [`known`], when it
+/// got no manifest.
+pub fn mark_known(root: &Path, key: &str) {
+    let path = path_of(root, key).with_extension("seen");
+    if path
+        .parent()
+        .is_some_and(|parent| cache::Cache::create_private_dir(parent).is_ok())
+    {
+        let _ = cache::write_atomically(&path, b"", Some(0o600));
+    }
+}
+
+/// Whether every file in `names` exists and has not changed since
+/// `since` (by its change time, which no program can set).
+pub fn unchanged_since(names: &[String], cwd: &Path, since: SystemTime) -> bool {
+    let Some(since) = nanos_of(since) else {
+        return false;
+    };
+    names
+        .iter()
+        .all(|name| FileState::of(&cwd.join(name)).is_some_and(|state| state.changed < since))
+}
+
+/// Part 4g: the manifest of a unit preprocessed elsewhere from files read
+/// here in the `states` given (by normalized path): `names` are the files
+/// its code came from, each of which must still be in that state.
+#[allow(clippy::too_many_arguments)]
+pub fn from_states(
+    root: &Path,
+    result: &str,
+    names: Vec<String>,
+    states: &std::collections::BTreeMap<PathBuf, FileState>,
+    started: SystemTime,
+    unit: &Compilation,
+    cwd: &Path,
+    compiler: &Path,
+    identity: &str,
+) -> Option<Manifest> {
+    let mut manifest = build(
+        root,
+        names,
+        started,
+        false,
+        Some(states),
+        unit,
+        cwd,
+        compiler,
+        identity,
+    )?;
+    manifest.result = result.to_owned();
+    Some(manifest)
+}
+
+/// The files of the manifest of `key`, current or not (part 4g).
+pub fn files_of(root: &Path, key: &str) -> Option<Vec<PathBuf>> {
+    let data = fs::read(path_of(root, key)).ok()?;
+    let manifest: Manifest = serde_json::from_slice(&data).ok()?;
+    Some(manifest.files.into_iter().map(|(path, _)| path).collect())
+}
+
+/// Where the preprocessor looks for the unit's files besides next to
+/// each includer: the command's include directories, the source's and
+/// the compiler's own.
+pub fn search_dirs(
+    root: &Path,
+    compiler: &Path,
+    identity: &str,
+    unit: &Compilation,
+    cwd: &Path,
+) -> Option<Vec<PathBuf>> {
+    let mut dirs: Vec<PathBuf> = include_dirs(&unit.args)
+        .into_iter()
+        .map(|dir| cwd.join(dir))
+        .collect();
+    if let Some(parent) = cwd.join(&unit.args[unit.source_index]).parent() {
+        dirs.push(parent.to_path_buf());
+    }
+    dirs.push(cwd.to_path_buf());
+    dirs.extend(compiler_dirs(root, compiler, identity, unit)?);
+    Some(dirs)
+}
+
+/// The latest change time (nanoseconds) a file may have to count as
+/// settled for a unit started at `started`.
+pub fn settled_before(started: SystemTime) -> Option<i128> {
+    nanos_of(started.checked_sub(UNSETTLED)?)
+}
+
+/// Writes the manifest of direct key `key`.
+pub fn store(root: &Path, key: &str, manifest: &Manifest) -> Option<()> {
+    let path = path_of(root, key);
+    cache::Cache::create_private_dir(path.parent()?).ok()?;
+    let json = serde_json::to_vec(manifest).ok()?;
+    cache::write_atomically(&path, &json, Some(0o600)).ok()
+}
+
+/// The manifest of a unit made from the files `names` (as the compiler
+/// named them), without its result key. `None` when a file is missing,
+/// changed too recently or (with `read_for_macros`) uses a time macro, or
+/// (with `expected`, by normalized path) is not in the state given there.
+#[allow(clippy::too_many_arguments)]
+fn build(
+    root: &Path,
+    names: Vec<String>,
+    started: SystemTime,
+    read_for_macros: bool,
+    expected: Option<&std::collections::BTreeMap<PathBuf, FileState>>,
+    unit: &Compilation,
+    cwd: &Path,
+    compiler: &Path,
+    identity: &str,
+) -> Option<Manifest> {
+    if names.is_empty() || names.len() > history::MAX_DEPS {
+        return None;
+    }
+    let settled_before = nanos_of(started.checked_sub(UNSETTLED)?)?;
     let mut budget = MAX_BYTES;
     let mut files = Vec::with_capacity(names.len());
     let mut dirs = BTreeSet::new();
     for name in names {
-        // As the preprocessor named it: no normalisation, which could
+        // As the compiler named it: no normalisation, which could
         // name another file through a symbolic link.
         let path = cwd.join(&name);
         let state = FileState::of(&path)?;
         if state.changed >= settled_before {
             return None;
         }
-        if !preprocessed.macros_kept && file_uses_time_macros(&path, &mut budget)? {
+        if let Some(expected) = expected {
+            if expected.get(&history::normalize(&path)) != Some(&state) {
+                return None;
+            }
+        }
+        if read_for_macros && file_uses_time_macros(&path, &mut budget)? {
             return None;
         }
         if let Some(parent) = path.parent() {
@@ -333,8 +500,8 @@ fn try_remember(
         None => None,
     };
     let names = names_of(files.iter().map(|(path, _)| path.as_path()));
-    let manifest = Manifest {
-        result: result.to_owned(),
+    Some(Manifest {
+        result: String::new(),
         files,
         dirs: dirs
             .into_iter()
@@ -344,11 +511,78 @@ fn try_remember(
             })
             .collect(),
         depfile,
+    })
+}
+
+/// The prerequisites of the first rule of a dependency file as GCC writes
+/// it (`obj.o: a.c b.h \` and so on; `\ ` is a space, `\#` a `#`, `$$` a
+/// `$`). `None` if it does not look like one: then no manifest, never a
+/// list with a file missing.
+pub fn depfile_prerequisites(text: &[u8]) -> Option<Vec<String>> {
+    let text = std::str::from_utf8(text).ok()?;
+    let mut words: Vec<(String, bool)> = Vec::new();
+    let mut word = String::new();
+    let mut escaped_end = false;
+    let mut chars = text.chars().peekable();
+    let finish = |word: &mut String, escaped_end: &mut bool, words: &mut Vec<(String, bool)>| {
+        if !word.is_empty() {
+            words.push((std::mem::take(word), *escaped_end));
+        }
+        *escaped_end = false;
     };
-    let path = path_of(root, key);
-    cache::Cache::create_private_dir(path.parent()?).ok()?;
-    let json = serde_json::to_vec(&manifest).ok()?;
-    cache::write_atomically(&path, &json, Some(0o600)).ok()
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                let mut slashes = 1;
+                while chars.peek() == Some(&'\\') {
+                    chars.next();
+                    slashes += 1;
+                }
+                match chars.peek() {
+                    Some(' ') | Some('\t') => {
+                        word.extend(std::iter::repeat_n('\\', slashes / 2));
+                        if slashes % 2 == 1 {
+                            word.push(chars.next()?);
+                            escaped_end = true;
+                        }
+                    }
+                    Some('\n') if slashes == 1 => {
+                        chars.next();
+                        finish(&mut word, &mut escaped_end, &mut words);
+                    }
+                    Some('#') if slashes == 1 => {
+                        word.push(chars.next()?);
+                        escaped_end = true;
+                    }
+                    _ => word.extend(std::iter::repeat_n('\\', slashes)),
+                }
+            }
+            '$' if chars.peek() == Some(&'$') => {
+                chars.next();
+                word.push('$');
+                escaped_end = false;
+            }
+            ' ' | '\t' | '\r' => finish(&mut word, &mut escaped_end, &mut words),
+            '\n' => {
+                finish(&mut word, &mut escaped_end, &mut words);
+                break;
+            }
+            _ => {
+                word.push(c);
+                escaped_end = false;
+            }
+        }
+    }
+    finish(&mut word, &mut escaped_end, &mut words);
+    // The targets end at the first word ending in an unescaped colon.
+    let colon = words
+        .iter()
+        .position(|(word, escaped)| word.ends_with(':') && !escaped)?;
+    let out: Vec<String> = words[colon + 1..]
+        .iter()
+        .map(|(word, _)| word.clone())
+        .collect();
+    (!out.is_empty()).then_some(out)
 }
 
 /// Whether `code` mentions a time macro.
@@ -460,7 +694,7 @@ fn include_dirs(args: &[String]) -> Vec<PathBuf> {
 }
 
 /// The dependency file the build asked for, if any.
-fn depfile_path(unit: &Compilation) -> Option<PathBuf> {
+pub fn depfile_path(unit: &Compilation) -> Option<PathBuf> {
     let dependencies = unit.dependencies.as_ref()?;
     if let Some(file) = &dependencies.add_file {
         return Some(file.clone());
@@ -595,6 +829,25 @@ mod tests {
         assert!(unchanged(&dir, &settled, &names));
         fs::write(dir.join("other.h"), "").expect("new header");
         assert!(!unchanged(&dir, &settled, &names));
+    }
+
+    #[test]
+    fn a_dependency_file_gives_every_file_of_its_first_rule() {
+        let text = b"build/m.o: m.c /usr/include/stdc-predef.h a.h \\\n b\\ c$$\\#.h \\\n  d\\\\\\ e.h\n\na.h:\n";
+        assert_eq!(
+            depfile_prerequisites(text).expect("rule"),
+            [
+                "m.c",
+                "/usr/include/stdc-predef.h",
+                "a.h",
+                "b c$#.h",
+                "d\\ e.h"
+            ]
+        );
+        // Not a dependency file: no list at all.
+        assert!(depfile_prerequisites(b"").is_none());
+        assert!(depfile_prerequisites(b"no colon here\n").is_none());
+        assert!(depfile_prerequisites(b"m.o:\n").is_none());
     }
 
     #[test]

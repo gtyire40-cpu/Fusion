@@ -448,3 +448,125 @@ fn units_with_time_macros_are_always_preprocessed() {
     let report = build();
     assert!(!report.contains("without preprocessing"), "{report}");
 }
+
+/// Depend mode: a unit not in the cache is compiled once, without running
+/// the preprocessor first, when its dependency file (the build's with
+/// `-MD`, or Fusion's own when the build asks for none) can list every
+/// file it read. Same files as without Fusion, results found afterwards
+/// without preprocessing, and a changed header is never missed.
+#[test]
+fn units_not_in_the_cache_compile_without_preprocessing_first() {
+    for flags in ["-O2 -g -Wall -MD -MP", "-O2 -g -Wall"] {
+        let Some(project) = Project::new() else {
+            return;
+        };
+        // A `cc` that writes down every call, ahead of the real one.
+        let bin = project.path("bin");
+        fs::create_dir(&bin).expect("bin");
+        let real = String::from_utf8(
+            Command::new("sh")
+                .args(["-c", "command -v cc"])
+                .output()
+                .expect("cc path")
+                .stdout,
+        )
+        .expect("utf-8");
+        let calls = project.path("calls.log");
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> {}\nexec {} \"$@\"\n",
+            calls.display(),
+            real.trim()
+        );
+        fs::write(bin.join("cc"), script).expect("script");
+        Command::new("chmod")
+            .args(["755", &bin.join("cc").to_string_lossy()])
+            .status()
+            .expect("chmod");
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let cflags = format!("CFLAGS={flags}");
+        let build = || -> String {
+            let output = project
+                .command(BINARY)
+                .env("PATH", &path)
+                .args(["build", "--local", "--", "make", "-s", "-j4", &cflags])
+                .output()
+                .expect("fusion build");
+            assert!(output.status.success(), "{}", text(&output.stderr));
+            text(&output.stderr)
+        };
+        let clean = || {
+            let output = project
+                .command("make")
+                .args(["-s", "clean"])
+                .output()
+                .expect("clean");
+            assert!(output.status.success());
+        };
+        let names: &[&str] = if flags.contains("-MD") {
+            OUTPUTS
+        } else {
+            &OUTPUTS[..3]
+        };
+        let read_all = || -> Vec<Vec<u8>> { names.iter().map(|name| project.read(name)).collect() };
+
+        let output = project
+            .command("make")
+            .args(["-s", "app", &cflags])
+            .output()
+            .expect("make");
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        let plain = read_all();
+        clean();
+        settle();
+
+        // 1. Empty cache: compiled once each, never preprocessed; the same
+        //    files as without Fusion.
+        let _ = fs::remove_file(&calls);
+        let report = build();
+        assert!(report.contains("3 compiled"), "{flags}: {report}");
+        let log = fs::read_to_string(&calls).expect("calls");
+        // (Asking the compiler about itself, `-E -v -`, is not a unit.)
+        assert!(
+            !log.lines()
+                .any(|call| call.contains(" -E") && call.contains(".c")),
+            "{flags}: preprocessed: {log}"
+        );
+        assert!(
+            read_all() == plain,
+            "{flags}: files differ from the build without Fusion"
+        );
+        assert!(
+            !project.path("main.d").exists() || flags.contains("-MD"),
+            "{flags}: Fusion's own dependency file was left in the project"
+        );
+
+        // 2. After make clean: all from the cache, without preprocessing.
+        clean();
+        let report = build();
+        assert!(
+            report.contains("3 found in the cache without preprocessing"),
+            "{flags}: {report}"
+        );
+        assert!(report.contains("unused"), "{flags}: warning lost: {report}");
+        assert!(read_all() == plain, "{flags}: cached files differ");
+
+        // 3. A changed header: never the old object; warn.c still cached.
+        let header = fs::read_to_string(project.path("util.h")).expect("header");
+        fs::write(
+            project.path("util.h"),
+            header.replace("FACTOR 2", "FACTOR 3"),
+        )
+        .expect("edit");
+        clean();
+        let report = build();
+        assert!(
+            report.contains("1 found in the cache without preprocessing"),
+            "{flags}: {report}"
+        );
+        assert_eq!(project.run_app(), "63\n", "{flags}");
+    }
+}

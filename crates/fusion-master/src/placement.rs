@@ -392,6 +392,7 @@ impl Planner {
             source_size: source.len() as u64,
             source_base: String::new(),
             keep_as_base: false,
+            tree: None,
         };
         let name = self.name_of(node_id);
         // Twice: the fastest counts (the first may read from a cold disk).
@@ -577,11 +578,13 @@ impl Planner {
     }
 
     /// The Workers that can take units of builds of `client` (this
-    /// machine if `None`) now, and how many units they compile at once.
-    pub(crate) fn helpers(&self, client: Option<&str>) -> (u32, u32) {
+    /// machine if `None`) now, how many units they compile at once, and
+    /// whether some take units as file trees (part 4g).
+    pub(crate) fn helpers(&self, client: Option<&str>) -> (u32, u32, bool) {
         let state = self.state.lock().expect("state lock");
         let mut slots = 0_u32;
         let mut workers = 0_u32;
+        let mut trees = false;
         for node in self.api.workers.node_ids() {
             if client == Some(node.as_str()) {
                 continue;
@@ -609,8 +612,9 @@ impl Planner {
             };
             slots = slots.saturating_add(node_slots);
             workers += 1;
+            trees |= features.compile.trees;
         }
-        (slots, workers)
+        (slots, workers, trees)
     }
 
     /// Whether no other machine can take units of `setup` now: its
@@ -858,6 +862,26 @@ impl Planner {
             transfer_bytes: unit.source_zstd.len() as u64 * 2,
         };
         let mut excluded: Vec<String> = Vec::new();
+        // Part 4g: a tree only goes to Workers that preprocess trees (any
+        // other would compile it as code), and has no copies (the Master
+        // cannot compile one here).
+        let tree = unit.tree.is_some();
+        let unable: Vec<String> = if tree {
+            self.api
+                .workers
+                .node_ids()
+                .into_iter()
+                .filter(|node| {
+                    !self
+                        .api
+                        .hub
+                        .features(node)
+                        .is_some_and(|features| features.compile.trees)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut last_failure = String::new();
         // Placed at most twice: a unit that fails on two nodes compiles
         // here.
@@ -865,7 +889,8 @@ impl Planner {
             let now = self.now();
             let (assignment, turn) = {
                 let mut state = self.state.lock().expect("state lock");
-                let excluded: Vec<&str> = excluded.iter().map(String::as_str).collect();
+                let excluded: Vec<&str> =
+                    excluded.iter().chain(&unable).map(String::as_str).collect();
                 let Some(scheduler) = state.schedulers.get_mut(&setup.key) else {
                     break;
                 };
@@ -1016,6 +1041,17 @@ impl Planner {
                         }
                     }
                     Some(order) = orders.recv() => {
+                        if tree {
+                            if let CopyOrder::Run { ticket, .. } = order {
+                                let mut state = self.state.lock().expect("state lock");
+                                if let Some(scheduler) = state.schedulers.get_mut(&setup.key) {
+                                    scheduler.cancel(ticket);
+                                }
+                                drop(state);
+                                self.pump();
+                            }
+                            continue;
+                        }
                         let copy = match order {
                             CopyOrder::Run { ticket, node } => Some((ticket, node)),
                             CopyOrder::Late { ticket } => {
@@ -1340,6 +1376,9 @@ impl fusion_build::cc::Placer for SocketPlacer {
                     source_size: request.source.len() as u64,
                     source_base: String::new(),
                     keep_as_base: false,
+                    tree: request
+                        .tree
+                        .map(|preprocess_args| fusion_proto::v1::TreeUnit { preprocess_args }),
                 }),
                 timeout_secs: 600,
                 unit_name: request.name.to_owned(),
@@ -1369,7 +1408,12 @@ impl fusion_build::cc::Placer for SocketPlacer {
             match reply.kind {
                 Some(place_reply::Kind::Result(result)) => {
                     anyhow::ensure!(result.error.is_empty(), "{}", result.error);
-                    let object = if result.exit_code == 0 {
+                    // A tree the Worker could not preprocess has no object.
+                    let unusable = result
+                        .tree
+                        .as_ref()
+                        .is_some_and(|tree| !tree.unusable.is_empty());
+                    let object = if result.exit_code == 0 && !unusable {
                         zstd::decode_all(&result.object_zstd[..])
                             .context("reading the object file")?
                     } else {
@@ -1382,6 +1426,12 @@ impl fusion_build::cc::Placer for SocketPlacer {
                         diagnostics: result.diagnostics,
                         run_millis: result.run_millis,
                         shared: result.from_cache,
+                        tree: result.tree.map(|tree| fusion_build::cc::TreeReply {
+                            unusable: tree.unusable,
+                            code_sha256: tree.code_sha256,
+                            files: tree.files,
+                            depfile: tree.depfile,
+                        }),
                     })
                 }
                 Some(place_reply::Kind::Here(CompileHere { reason, alone })) => {
@@ -1836,6 +1886,7 @@ mod tests {
             source_size: source.len() as u64,
             source_base: String::new(),
             keep_as_base: false,
+            tree: None,
         };
         let result = compile_here(&gcc, &unit).await.expect("compile");
         assert_eq!(
@@ -1870,6 +1921,7 @@ mod tests {
             source_size: 13,
             source_base: String::new(),
             keep_as_base: false,
+            tree: None,
             ..unit.clone()
         };
         let result = compile_here(&gcc, &broken).await.expect("verdict");

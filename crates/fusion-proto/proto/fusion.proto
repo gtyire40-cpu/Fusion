@@ -153,6 +153,8 @@ message CompileSupport {
   // How many units it compiles at once: its processors, or fewer when its
   // CPU budget for jobs is smaller (0 from older Workers: their processors).
   uint32 slots = 5;
+  // Part 4g: it preprocesses units sent as file trees.
+  bool trees = 6;
 }
 
 message ToolchainRequest {
@@ -179,6 +181,28 @@ message CompileUnit {
   string source_base = 6;
   // Keep this unit's source as a reference for the next units.
   bool keep_as_base = 7;
+  // Part 4g: the source is a file tree (fusion_build::tree), preprocessed
+  // on the Worker. Only for Workers with CompileSupport.trees.
+  TreeUnit tree = 8;
+}
+
+message TreeUnit {
+  // The preprocessor command (with -E -fdirectives-only), run in the tree's
+  // working directory; a dependency file goes to /work/unit.d.
+  repeated string preprocess_args = 1;
+}
+
+// What the Worker found preprocessing a tree.
+message TreeResult {
+  // Not empty: the tree could not be preprocessed there (a file missing,
+  // say); the unit is preprocessed on its machine. Nothing was compiled.
+  string unusable = 1;
+  // SHA-256 of the preprocessed code that was compiled.
+  bytes code_sha256 = 2;
+  // The files in its line markers, as the preprocessor named them.
+  repeated string files = 3;
+  // The dependency file it wrote, if the command asked for one.
+  bytes depfile = 4;
 }
 
 message UnitRequest {
@@ -199,6 +223,8 @@ message UnitResult {
   // Protocol 5: the Master had compiled this unit before (for any node):
   // nothing was compiled now.
   bool from_cache = 7;
+  // Units with a tree only.
+  TreeResult tree = 8;
 }
 
 // Phase 4c: a build's unit, from fusion cc to the Master on the same
@@ -237,6 +263,8 @@ message CapacityReply {
   uint32 slots = 1;
   // How many Workers those are.
   uint32 workers = 2;
+  // Part 4g: whether some of them take units as file trees.
+  bool trees = 3;
 }
 
 message PlaceMessage {
@@ -435,6 +463,8 @@ message JobComplete {
   bytes object_zstd = 4;
   bytes diagnostics = 5;
   uint64 run_millis = 6;
+  // Units with a tree only.
+  TreeResult tree = 7;
 }
 
 enum JobFailureKind {

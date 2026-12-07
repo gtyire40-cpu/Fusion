@@ -517,7 +517,13 @@ impl Relay {
                     .expect("costs lock")
                     .use_reference(unit.source_zstd.len()) =>
             {
-                let slot = format!("{}:{}", prepared.toolchain_id, unit.cxx);
+                // Trees and preprocessed code do not resemble each other.
+                let slot = format!(
+                    "{}:{}:{}",
+                    prepared.toolchain_id,
+                    unit.cxx,
+                    unit.tree.is_some()
+                );
                 let alone = unit.source_zstd.len();
                 let started = Instant::now();
                 let (unit, keep) = tokio::task::spawn_blocking({
@@ -680,6 +686,7 @@ impl BuildService for Relay {
         let mut reply = CapacityReply {
             slots: here,
             workers: 0,
+            trees: false,
         };
         if let Some(channel) = self.channel() {
             let mut client = RemoteBuildServiceClient::new(channel);
@@ -692,6 +699,7 @@ impl BuildService for Relay {
                 let remote = remote.into_inner();
                 reply.slots = reply.slots.saturating_add(remote.slots);
                 reply.workers = remote.workers;
+                reply.trees = remote.trees;
             }
         }
         Ok(Response::new(reply))
@@ -772,9 +780,18 @@ fn pack(
         return Err("the preprocessed unit is too large".to_owned());
     }
     let source = fusion_build::delta::decompress(&unit.source_zstd, None, unit.source_size)?;
+    // A tree also carries, once, the files of earlier trees that the
+    // reference lacks: the next ones then find all their headers in it.
+    let grow = unit
+        .tree
+        .is_some()
+        .then_some(fusion_build::tree::grow as fusion_build::delta::Grow);
     let packed = bases
-        .pack(slot, &source, fusion_build::delta::LEVEL)
+        .pack_grown(slot, &source, fusion_build::delta::LEVEL, grow)
         .map_err(|error| format!("compressing the unit: {error}"))?;
+    if let Some(raw) = &packed.raw {
+        unit.source_size = raw.len() as u64;
+    }
     unit.source_zstd = packed.data;
     unit.source_base = packed.base;
     unit.keep_as_base = packed.keep.is_some();

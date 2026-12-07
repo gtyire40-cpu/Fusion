@@ -278,23 +278,33 @@ fn compile(args: Vec<std::ffi::OsString>) -> i32 {
 /// Units that can compile at once for this build: this machine's
 /// processors, plus what the Workers that can take its units compile at
 /// once when the build is distributed. Said when Workers help, with the
-/// `-j` that uses them all.
-async fn build_jobs(master: Option<&std::path::Path>) -> usize {
+/// `-j` that uses them all. Also whether some Worker takes units as file
+/// trees (part 4g).
+async fn build_jobs(master: Option<&std::path::Path>) -> (usize, bool) {
     let here = std::thread::available_parallelism().map_or(1, usize::from);
     let Some(socket) = master else {
-        return here;
+        return (here, false);
     };
     match fusion_master::build::capacity(socket).await {
-        Some((slots, workers)) if workers > 0 => {
-            let slots = usize::try_from(slots).unwrap_or(usize::MAX).max(here);
+        Some(reply) if reply.workers > 0 => {
+            let slots = usize::try_from(reply.slots).unwrap_or(usize::MAX).max(here);
+            // Units preprocessed on the Workers leave this machine room for
+            // more in flight, which hides their trips (measured on a
+            // 4-thread laptop over Wi-Fi: 17.6 s at 1.6x, 21.7 s at 1x).
+            let jobs = if reply.trees {
+                slots.saturating_add(slots / 2)
+            } else {
+                slots
+            };
             eprintln!(
                 "fusion build: {slots} units can compile at once ({here} on this machine, the \
-                 rest on {workers} Worker(s)): make -j{slots} uses them all \
-                 ($FUSION_JOBS in the build)."
+                 rest on {} Worker(s)): make -j{jobs} uses them all \
+                 ($FUSION_JOBS in the build).",
+                reply.workers
             );
-            slots
+            (jobs, reply.trees)
         }
-        _ => here,
+        _ => (here, false),
     }
 }
 
@@ -386,8 +396,8 @@ async fn run() -> Result<()> {
             } else {
                 master_socket(data_dir, "fusion build")?
             };
-            let jobs = build_jobs(master.as_deref()).await;
-            let code = fusion_build::build::run(command, master, jobs).await?;
+            let (jobs, trees) = build_jobs(master.as_deref()).await;
+            let code = fusion_build::build::run(command, master, jobs, trees).await?;
             std::process::exit(code)
         }
         Command::Watch {

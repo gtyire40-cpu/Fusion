@@ -30,8 +30,10 @@ use crate::{
 const KEY_VERSION: &str = "fusion-cc-key-1";
 /// Key format of distributed builds: the unit is compiled from its
 /// directives-only preprocessed form, wherever it compiles, and with -g that
-/// object differs from a direct compilation (GCC records the option).
-const KEY_VERSION_DISTRIBUTED: &str = "fusion-cc-key-1-directives-only";
+/// object differs from a direct compilation (GCC records the option). The
+/// key takes the SHA-256 of that code (see [`distributed_key`]): a Worker
+/// that preprocessed a tree (part 4g) sends only that.
+const KEY_VERSION_DISTRIBUTED: &str = "fusion-cc-key-2-directives-only-sha256";
 
 /// One unit of a distributed build, for the [`Placer`].
 pub struct PlaceRequest<'a> {
@@ -42,10 +44,26 @@ pub struct PlaceRequest<'a> {
     /// The options that travel ([`remote::remote_args`]).
     pub args: Vec<String>,
     pub cxx: bool,
-    /// Preprocessed with `-fdirectives-only`.
+    /// Preprocessed with `-fdirectives-only`; with `tree`, a file tree.
     pub source: &'a [u8],
     /// The source file as the build named it, for messages.
     pub name: &'a str,
+    /// Part 4g: `source` is a [`crate::tree::Tree`], to preprocess with
+    /// these arguments on a Worker that takes trees.
+    pub tree: Option<Vec<String>>,
+}
+
+/// What a Worker found preprocessing a tree (part 4g).
+#[derive(Debug, Default)]
+pub struct TreeReply {
+    /// Not empty: it could not; nothing was compiled.
+    pub unusable: String,
+    /// SHA-256 of the code it compiled.
+    pub code_sha256: Vec<u8>,
+    /// The files in the code's line markers.
+    pub files: Vec<String>,
+    /// The dependency file, if the command asked for one.
+    pub depfile: Vec<u8>,
 }
 
 /// Where a unit compiled, according to the [`Placer`].
@@ -61,6 +79,8 @@ pub enum Placement {
         run_millis: u64,
         /// From the Master's cache: compiled before, for any node.
         shared: bool,
+        /// Sent as a tree: what its preprocessing found.
+        tree: Option<TreeReply>,
     },
     /// Here: compile it and report how it went to `turn`.
     Here {
@@ -206,6 +226,22 @@ fn compile(name: &OsStr, compiler: &Path, unit: &Compilation) -> Result<i32> {
         timing.log("hit");
         return serve(unit, &entry, source);
     }
+    if let Some(direct_key) = &direct_key {
+        let depend = compile_depend(
+            name,
+            compiler,
+            unit,
+            &cache,
+            &identity,
+            direct_key,
+            color,
+            &cwd,
+            &mut timing,
+        )?;
+        if let Some(code) = depend {
+            return Ok(code);
+        }
+    }
 
     let preprocess_started = std::time::SystemTime::now();
     let preprocessed = Command::new(compiler)
@@ -286,6 +322,196 @@ fn compile(name: &OsStr, compiler: &Path, unit: &Compilation) -> Result<i32> {
     Ok(code)
 }
 
+/// Depend mode (see [`direct::from_depfile`]): a unit never compiled here
+/// is compiled straight away, without preprocessing it first, and its
+/// dependency file says what it was made from. Preprocessing every unit
+/// costs a slow machine half as much again as the build itself, and on a
+/// miss the key it gives is only used to store the result. `Ok(None)`:
+/// the unit's dependency options do not allow it; nothing has run.
+#[allow(clippy::too_many_arguments)]
+fn compile_depend(
+    name: &OsStr,
+    compiler: &Path,
+    unit: &Compilation,
+    cache: &Cache,
+    identity: &str,
+    direct_key: &str,
+    color: bool,
+    cwd: &Path,
+    timing: &mut Timing,
+) -> Result<Option<i32>> {
+    // Compiled here before, and something changed since: preprocessing
+    // may still find it (an edit undone, a unit compiled ahead moments
+    // after its header changed, too recently for a manifest).
+    if direct::known(cache.root(), direct_key) {
+        return Ok(None);
+    }
+    let scratch = cache.root().join("tmp");
+    let own_depfile = scratch.join(format!("{}.d", std::process::id()));
+    let Some((args, depfile)) = depend_command(unit, &own_depfile) else {
+        return Ok(None);
+    };
+    if depfile == own_depfile {
+        Cache::create_private_dir(&scratch).context("creating the cache's tmp directory")?;
+    }
+    let source = &unit.args[unit.source_index];
+    // Held while it compiles: a unit compiled ahead is waited for, not
+    // compiled twice.
+    let _lock = cache
+        .compiling(direct_key)
+        .map_err(|error| debug(|| format!("compiling without a lock: {error:#}")))
+        .ok();
+    if let Some(entry) = direct_hit(cache, Some(direct_key), name, unit)? {
+        timing.preprocessed();
+        timing.looked_up();
+        timing.log("hit");
+        return serve(unit, &entry, source).map(Some);
+    }
+    timing.preprocessed();
+    timing.looked_up();
+
+    let started_at = std::time::SystemTime::now();
+    let started = Instant::now();
+    let mut command = Command::new(compiler);
+    command.args(&args).stdin(Stdio::inherit());
+    if color {
+        command.arg(COLOR_OPTION);
+    }
+    let output = command
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::piped())
+        .output();
+    let output = match output {
+        Ok(output) => output,
+        Err(error) => bail!("running the compiler: {error}"),
+    };
+    let millis = started.elapsed().as_millis();
+    let _ = std::io::stderr().write_all(&output.stderr);
+    let code = output.status.code().unwrap_or(1);
+    let dependencies = fs::read(&depfile).ok();
+    if depfile == own_depfile {
+        let _ = fs::remove_file(&own_depfile);
+    }
+    if !output.status.success() {
+        log(&format!("error\t{source}"));
+        return Ok(Some(code));
+    }
+    let manifest = dependencies.as_deref().and_then(|content| {
+        direct::from_depfile(
+            cache.root(),
+            direct_key,
+            content,
+            started_at,
+            unit,
+            cwd,
+            compiler,
+            identity,
+        )
+    });
+    match (&manifest, fs::read(&unit.output)) {
+        (Some(manifest), Ok(object)) => {
+            let entry = Entry {
+                stderr: output.stderr,
+                object,
+            };
+            match cache.put(&manifest.result, &entry) {
+                Ok(()) => {
+                    direct::store(cache.root(), direct_key, manifest);
+                }
+                Err(error) => debug(|| format!("could not store the result: {error:#}")),
+            }
+        }
+        (None, Ok(object)) => {
+            direct::mark_known(cache.root(), direct_key);
+            let entry = Entry {
+                stderr: output.stderr,
+                object,
+            };
+            let names = dependencies
+                .as_deref()
+                .and_then(direct::depfile_prerequisites)
+                .unwrap_or_default();
+            store_preprocessed(
+                name, compiler, unit, cache, identity, color, &entry, &names, started_at,
+            );
+        }
+        (_, Err(error)) => {
+            debug(|| format!("could not read {}: {error}", unit.output.display()));
+        }
+    }
+    log(&format!("miss\t{millis}\t{source}"));
+    let deps = dependencies
+        .as_deref()
+        .and_then(direct::depfile_prerequisites)
+        .unwrap_or_default()
+        .iter()
+        .map(|name| history::normalize(&cwd.join(name)))
+        .collect();
+    record_deps(name, unit, cwd.to_path_buf(), deps, Some(started));
+    timing.compile = millis as u64;
+    timing.log("local");
+    Ok(Some(code))
+}
+
+/// Depend mode without a manifest (a file changed too recently): the
+/// result is stored under the key of the unit's preprocessed code, as
+/// without depend mode, if none of its files (`names`) changed since its
+/// compilation started, so the key is that of the code it compiled.
+#[allow(clippy::too_many_arguments)]
+fn store_preprocessed(
+    name: &OsStr,
+    compiler: &Path,
+    unit: &Compilation,
+    cache: &Cache,
+    identity: &str,
+    color: bool,
+    entry: &Entry,
+    names: &[String],
+    started: std::time::SystemTime,
+) {
+    let Ok(cwd) = std::env::current_dir() else {
+        return;
+    };
+    let preprocessed = Command::new(compiler)
+        .args(unit.preprocess_args())
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    let Ok(preprocessed) = preprocessed else {
+        return;
+    };
+    if !preprocessed.status.success()
+        || names.is_empty()
+        || !direct::unchanged_since(names, &cwd, started)
+    {
+        return;
+    }
+    let Ok(key) = key(name, identity, unit, color, &preprocessed.stdout) else {
+        return;
+    };
+    if let Err(error) = cache.put(&key, entry) {
+        debug(|| format!("could not store the result: {error:#}"));
+    }
+}
+
+/// The command of depend mode and the dependency file it writes, which
+/// must list every file the unit read: the build's own when it asks for
+/// one with `-MD`, `own` (added) when it asks for none. `None` with
+/// `-MMD`, which leaves the system headers out (and the build's file must
+/// stay as the compiler writes it), and with `-MG`.
+fn depend_command(unit: &Compilation, own: &Path) -> Option<(Vec<String>, std::path::PathBuf)> {
+    if unit.args.iter().any(|arg| arg == "-MMD" || arg == "-MG") {
+        return None;
+    }
+    if unit.dependencies.is_some() {
+        return Some((unit.args.clone(), direct::depfile_path(unit)?));
+    }
+    let mut args = unit.args.clone();
+    args.extend(["-MD".to_owned(), "-MF".to_owned()]);
+    args.push(own.to_string_lossy().into_owned());
+    Some((args, own.to_path_buf()))
+}
+
 /// The distributed path: the unit is preprocessed with `-fdirectives-only`,
 /// looked up in the cache and, on a miss, compiled where the placer says
 /// (here when it is not available). Every unit of a distributed build is
@@ -322,6 +548,36 @@ fn compile_distributed(
         timing.log("hit");
         return serve(unit, &entry, &source);
     }
+    // Part 4g: a unit compiled here before, with a file changed since,
+    // may go as a tree. The Master may answer that it compiles here: it
+    // does, preprocessed here, with that turn.
+    let mut turn_given = None;
+    let trees = std::env::var_os(crate::TREES_ENV).is_some_and(|value| value == "1");
+    debug(|| {
+        format!(
+            "{source}: trees {trees}, direct key {}",
+            direct_key.is_some()
+        )
+    });
+    if let (true, Some(direct_key)) = (trees, &direct_key) {
+        let sent = send_tree(
+            name,
+            compiler,
+            unit,
+            placer,
+            &cache,
+            &identity,
+            direct_key,
+            color,
+            &cwd,
+            &mut timing,
+        )?;
+        match sent {
+            TreeOutcome::Done(code) => return Ok(code),
+            TreeOutcome::Here(turn, reason) => turn_given = Some((turn, reason)),
+            TreeOutcome::NotSent => {}
+        }
+    }
 
     let preprocess_started = std::time::SystemTime::now();
     let preprocessed = Command::new(compiler)
@@ -333,7 +589,7 @@ fn compile_distributed(
         bail!("the preprocessor failed for {source}");
     }
     let code = preprocessed.stdout;
-    let key = key_with(KEY_VERSION_DISTRIBUTED, name, &identity, unit, color, &code)?;
+    let key = distributed_key(name, &identity, unit, color, &Sha256::digest(&code))?;
     if let Some(direct_key) = &direct_key {
         direct::remember(
             cache.root(),
@@ -355,6 +611,10 @@ fn compile_distributed(
     let (hit, _compiling) = lookup(&cache, &key);
     timing.looked_up();
     if let Some(entry) = hit {
+        if let Some((turn, _)) = turn_given {
+            // Nothing compiled: the Master forgets the turn (no time).
+            turn.done(0, true);
+        }
         record(name, unit, &code, None);
         timing.log("hit");
         return serve(unit, &entry, &source);
@@ -375,8 +635,16 @@ fn compile_distributed(
         cxx,
         source: &code,
         name: &source,
+        tree: None,
     };
-    let placed = placer.place(request);
+    let placed = match turn_given {
+        Some((turn, reason)) => Ok(Placement::Here {
+            reason,
+            turn,
+            alone: false,
+        }),
+        None => placer.place(request),
+    };
     timing.placed();
     let (turn, reason) = match placed {
         Ok(Placement::Compiled {
@@ -386,6 +654,7 @@ fn compile_distributed(
             diagnostics,
             run_millis,
             shared,
+            tree: _,
         }) => {
             timing.remote_run = run_millis;
             let _ = std::io::stderr().write_all(&diagnostics);
@@ -490,6 +759,169 @@ fn compile_distributed(
     timing.compile = millis;
     timing.log("here");
     Ok(0)
+}
+
+/// The files the command includes itself (`-include`, `-imacros`).
+fn command_includes(unit: &Compilation) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut args = unit.args.iter();
+    while let Some(arg) = args.next() {
+        for option in ["-include", "-imacros"] {
+            if arg == option {
+                out.extend(args.next().cloned());
+            } else if let Some(value) = arg.strip_prefix(option).filter(|value| !value.is_empty()) {
+                out.push(value.to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// What became of a unit offered as a tree.
+enum TreeOutcome {
+    /// Compiled on a Worker (or failed there with the compiler's
+    /// verdict): the exit code.
+    Done(i32),
+    /// The Master says this machine compiles it, with this turn.
+    Here(Box<dyn LocalTurn>, String),
+    /// Not sent, or its result not usable: preprocessed here as before.
+    NotSent,
+}
+
+/// Part 4g: sends the unit as the tree of the files its manifest lists
+/// (see [`crate::tree`]), if it can go as one, and files the result
+/// exactly as a unit preprocessed here: under the key of the code the
+/// Worker compiled, with a manifest of the files it came from in the
+/// state they were read in.
+#[allow(clippy::too_many_arguments)]
+fn send_tree(
+    name: &OsStr,
+    compiler: &Path,
+    unit: &Compilation,
+    placer: &dyn Placer,
+    cache: &Cache,
+    identity: &str,
+    direct_key: &str,
+    color: bool,
+    cwd: &Path,
+    timing: &mut Timing,
+) -> Result<TreeOutcome> {
+    let source = &unit.args[unit.source_index];
+    let started_at = std::time::SystemTime::now();
+    let not_sent = |why: String| {
+        debug(|| format!("{source}: not sent as a tree: {why}"));
+        Ok(TreeOutcome::NotSent)
+    };
+    let Some(files) = direct::files_of(cache.root(), direct_key) else {
+        return not_sent("no manifest from an earlier build".to_owned());
+    };
+    let args = remote::remote_args(unit);
+    if let Err(why) = remote::check_remote_args(&args) {
+        return not_sent(why);
+    }
+    let Some(dirs) = direct::search_dirs(cache.root(), compiler, identity, unit, cwd) else {
+        return not_sent("the compiler's include directories are unknown".to_owned());
+    };
+    let Some(settled) = direct::settled_before(started_at) else {
+        return not_sent("the clock is before 1970".to_owned());
+    };
+    let gathered = match crate::tree::gather(&files, &dirs, &command_includes(unit), cwd, settled) {
+        Ok(gathered) => gathered,
+        Err(why) => return not_sent(why),
+    };
+    let bundle = gathered.tree.encode();
+    timing.preprocessed();
+    let started = Instant::now();
+    let placed = placer.place(PlaceRequest {
+        compiler,
+        identity,
+        unit_key: unit_key(identity, unit)?,
+        args,
+        cxx: remote::is_cxx(unit),
+        source: &bundle,
+        name: source,
+        tree: Some(remote::tree_preprocess_args(unit)),
+    });
+    timing.placed();
+    let (node, exit_code, object, diagnostics, run_millis, reply) = match placed {
+        Ok(Placement::Here { turn, reason, .. }) => return Ok(TreeOutcome::Here(turn, reason)),
+        Err(error) => return not_sent(format!("{error:#}")),
+        // Answered without a tree's result: never trusted.
+        Ok(Placement::Compiled { tree: None, .. }) => {
+            return not_sent("answered without what its preprocessing found".to_owned());
+        }
+        Ok(Placement::Compiled {
+            node,
+            exit_code,
+            object,
+            diagnostics,
+            run_millis,
+            tree: Some(reply),
+            ..
+        }) => (node, exit_code, object, diagnostics, run_millis, reply),
+    };
+    if !reply.unusable.is_empty() {
+        log(&format!("tree-unusable\t{source}"));
+        return not_sent(reply.unusable);
+    }
+    // The Worker may only have used files sent from here (not, say, a
+    // header of the compiler package that one here would have hidden).
+    let sent = &gathered.states;
+    if let Some(other) = reply
+        .files
+        .iter()
+        .find(|file| !sent.contains_key(&history::normalize(&cwd.join(file))))
+    {
+        log(&format!("tree-unusable\t{source}"));
+        return not_sent(format!("the Worker used {other}, which was not sent"));
+    }
+    timing.remote_run = run_millis;
+    let _ = std::io::stderr().write_all(&diagnostics);
+    if exit_code != 0 {
+        let _ = fs::remove_file(&unit.output);
+        log(&format!("error\t{source}"));
+        return Ok(TreeOutcome::Done(exit_code));
+    }
+    if unit.dependencies.is_some() {
+        if let Some(path) = direct::depfile_path(unit) {
+            cache::write_atomically(&cwd.join(path), &reply.depfile, None)
+                .context("writing the dependency file")?;
+        }
+    }
+    cache::write_atomically(&unit.output, &object, None)
+        .with_context(|| format!("writing {}", unit.output.display()))?;
+    let key = distributed_key(name, identity, unit, color, &reply.code_sha256)?;
+    let entry = Entry {
+        stderr: diagnostics,
+        object,
+    };
+    if let Err(error) = cache.put(&key, &entry) {
+        debug(|| format!("could not store the result: {error:#}"));
+    }
+    let manifest = direct::from_states(
+        cache.root(),
+        &key,
+        reply.files.clone(),
+        sent,
+        started_at,
+        unit,
+        cwd,
+        compiler,
+        identity,
+    );
+    if let Some(manifest) = &manifest {
+        direct::store(cache.root(), direct_key, manifest);
+    }
+    log(&format!("tree\t{source}"));
+    log(&format!("remote\t{node}\t{source}"));
+    let deps = reply
+        .files
+        .iter()
+        .map(|file| history::normalize(&cwd.join(file)))
+        .collect();
+    record_deps(name, unit, cwd.to_path_buf(), deps, Some(started));
+    timing.log("remote");
+    Ok(TreeOutcome::Done(0))
 }
 
 /// Where the time of one unit went (E1), for `FUSION_TIMINGS=1 fusion
@@ -705,6 +1137,25 @@ fn key(
     preprocessed: &[u8],
 ) -> Result<String> {
     key_with(KEY_VERSION, name, identity, unit, color, preprocessed)
+}
+
+/// The key of a distributed unit whose directives-only code has SHA-256
+/// `code_sha256`.
+fn distributed_key(
+    name: &OsStr,
+    identity: &str,
+    unit: &Compilation,
+    color: bool,
+    code_sha256: &[u8],
+) -> Result<String> {
+    key_with(
+        KEY_VERSION_DISTRIBUTED,
+        name,
+        identity,
+        unit,
+        color,
+        code_sha256,
+    )
 }
 
 fn key_with(

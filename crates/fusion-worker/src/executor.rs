@@ -627,10 +627,23 @@ async fn run_job(
     // A compilation unit: its package and input, then the sandbox command.
     // Downloading the package the first time can be cancelled and is
     // bounded too, not only the compiler run.
-    let (program, args) = match &compile {
+    let (program, args, tree_millis) = match &compile {
         Some((context, unit)) => tokio::select! {
             staged = compile::stage(context, unit, work_dir) => match staged {
-                Ok(command) => command,
+                Ok(compile::Staged::Run(program, args, tree_millis)) => (program, args, tree_millis),
+                // Not a failure of this Worker: the client preprocesses it.
+                Ok(compile::Staged::Unusable(reason)) => {
+                    return Event::Complete(JobComplete {
+                        job_id: job_id.to_owned(),
+                        exit_code: 0,
+                        finished_unix_ms: now_unix_ms(),
+                        tree: Some(fusion_proto::v1::TreeResult {
+                            unusable: reason,
+                            ..Default::default()
+                        }),
+                        ..JobComplete::default()
+                    });
+                }
                 Err(message) => return failed(job_id, JobFailureKind::Error, message, None),
             },
             reason = &mut cancel => return failed(
@@ -649,7 +662,7 @@ async fn run_job(
                 None,
             ),
         },
-        None => (program, args),
+        None => (program, args, 0),
     };
     // With a cgroup, start through the Worker binary itself: the shim joins
     // the job cgroup and then execs the program, so not even the first
@@ -791,7 +804,9 @@ async fn run_job(
             abort.abort();
         }
     }
-    let run_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let run_millis = u64::try_from(started.elapsed().as_millis())
+        .unwrap_or(u64::MAX)
+        .saturating_add(tree_millis);
     let mut diagnostics = Vec::new();
     for reader in captured {
         if let Ok(Ok(text)) = tokio::time::timeout(Duration::from_secs(2), reader).await {
@@ -833,13 +848,14 @@ async fn run_job(
         ),
         Ending::Exited(Ok(status)) => match (status.code(), status.signal()) {
             (Some(0), _) if compile.is_some() => match compile::collect(work_dir).await {
-                Ok(object_zstd) => Event::Complete(JobComplete {
+                Ok((object_zstd, tree)) => Event::Complete(JobComplete {
                     job_id: job_id.to_owned(),
                     exit_code: 0,
                     finished_unix_ms: now_unix_ms(),
                     object_zstd,
                     diagnostics: std::mem::take(&mut diagnostics),
                     run_millis,
+                    tree,
                 }),
                 Err(message) => failed(job_id, JobFailureKind::Error, message, None),
             },

@@ -31,6 +31,10 @@ pub struct Summary {
     pub shared: u64,
     /// Hits found without preprocessing (their files were unchanged).
     pub direct: u64,
+    /// Part 4g: sent as file trees and preprocessed on a Worker; and
+    /// trees a Worker could not preprocess (preprocessed here instead).
+    pub trees: u64,
+    pub trees_unusable: u64,
 }
 
 impl Summary {
@@ -49,6 +53,8 @@ impl Summary {
                 "alone" => summary.alone += 1,
                 "shared" => summary.shared += 1,
                 "direct" => summary.direct += 1,
+                "tree" => summary.trees += 1,
+                "tree-unusable" => summary.trees_unusable += 1,
                 "passthrough" => summary.passthrough += 1,
                 "fallback" => {
                     summary.fallbacks += 1;
@@ -96,6 +102,18 @@ impl Summary {
                 "; {} found in the cache without preprocessing",
                 self.direct
             ));
+        }
+        if self.trees > 0 || self.trees_unusable > 0 {
+            text.push_str(&format!(
+                "; {} preprocessed on a Worker from their files",
+                self.trees
+            ));
+            if self.trees_unusable > 0 {
+                text.push_str(&format!(
+                    " ({} could not be there and were preprocessed here)",
+                    self.trees_unusable
+                ));
+            }
         }
         if self.passthrough > 0 {
             text.push_str(&format!(
@@ -207,8 +225,15 @@ pub fn max_cache_bytes() -> Result<u64> {
 pub const JOBS_ENV: &str = "FUSION_JOBS";
 
 /// Runs `command` with its compiler calls through Fusion; `jobs` (units
-/// that can compile at once, for `-j`) is given to it as [`JOBS_ENV`].
-pub async fn run(command: Vec<OsString>, master: Option<PathBuf>, jobs: usize) -> Result<i32> {
+/// that can compile at once, for `-j`) is given to it as [`JOBS_ENV`];
+/// `trees`, whether a Worker takes units as file trees, as
+/// [`crate::TREES_ENV`].
+pub async fn run(
+    command: Vec<OsString>,
+    master: Option<PathBuf>,
+    jobs: usize,
+    trees: bool,
+) -> Result<i32> {
     let Some(program) = command.first() else {
         bail!("nothing to run: fusion build -- <command> (for example: fusion build -- make -j8)");
     };
@@ -285,6 +310,11 @@ pub async fn run(command: Vec<OsString>, master: Option<PathBuf>, jobs: usize) -
         Some(socket) => child.env(MASTER_ENV, socket),
         None => child.env_remove(MASTER_ENV),
     };
+    if trees && master.is_some() {
+        child.env(crate::TREES_ENV, "1");
+    } else {
+        child.env_remove(crate::TREES_ENV);
+    }
     let mut child = child
         .spawn()
         .with_context(|| format!("running {}", program.to_string_lossy()))?;
@@ -394,6 +424,8 @@ mod tests {
                 alone: 0,
                 shared: 0,
                 direct: 1,
+                trees: 0,
+                trees_unusable: 0,
             }
         );
         let report = summary.report().expect("report");

@@ -177,6 +177,7 @@ impl UnitHub {
                 diagnostics: complete.diagnostics.clone(),
                 run_millis: complete.run_millis,
                 from_cache: false,
+                tree: complete.tree.clone(),
             }),
             // The compiler's own verdict: an error in the code.
             Event::Failed(failed) if failed.kind == JobFailureKind::NonzeroExit as i32 => {
@@ -188,6 +189,7 @@ impl UnitHub {
                     diagnostics: failed.diagnostics.clone(),
                     run_millis: 0,
                     from_cache: false,
+                    tree: None,
                 })
             }
             Event::Failed(failed) => Some(UnitResult {
@@ -267,9 +269,16 @@ fn pack(
     mut unit: fusion_proto::v1::CompileUnit,
 ) -> Result<(fusion_proto::v1::CompileUnit, Option<String>), String> {
     let source = fusion_build::delta::decompress(&unit.source_zstd, None, unit.source_size)?;
+    let grow = unit
+        .tree
+        .is_some()
+        .then_some(fusion_build::tree::grow as fusion_build::delta::Grow);
     let packed = bases
-        .pack(slot, &source, fusion_build::delta::LEVEL)
+        .pack_grown(slot, &source, fusion_build::delta::LEVEL, grow)
         .map_err(|error| format!("compressing the unit: {error}"))?;
+    if let Some(raw) = &packed.raw {
+        unit.source_size = raw.len() as u64;
+    }
     unit.source_zstd = packed.data;
     unit.source_base = packed.base;
     unit.keep_as_base = packed.keep.is_some();
@@ -389,7 +398,8 @@ impl BuildApi {
                 .await;
         }
         let bases = self.hub.sending(&node_id, &session);
-        let slot = format!("{}:{}", unit.toolchain_id, unit.cxx);
+        // Trees and preprocessed code do not resemble each other.
+        let slot = format!("{}:{}:{}", unit.toolchain_id, unit.cxx, unit.tree.is_some());
         let mut retried = false;
         loop {
             let (packed, keep): (fusion_proto::v1::CompileUnit, Option<String>) = {
@@ -541,11 +551,12 @@ impl BuildService for BuildServer {
         &self,
         _request: Request<CapacityRequest>,
     ) -> Result<Response<CapacityReply>, Status> {
-        let (slots, workers) = self.planner.helpers(None);
+        let (slots, workers, trees) = self.planner.helpers(None);
         let here = std::thread::available_parallelism().map_or(1, usize::from);
         Ok(Response::new(CapacityReply {
             slots: slots.saturating_add(u32::try_from(here).unwrap_or(u32::MAX)),
             workers,
+            trees,
         }))
     }
 
@@ -762,8 +773,12 @@ impl RemoteBuildService for RemoteBuildServer {
         request: Request<CapacityRequest>,
     ) -> Result<Response<CapacityReply>, Status> {
         let (id, _) = self.allowed(&request)?;
-        let (slots, workers) = self.planner.helpers(Some(&id));
-        Ok(Response::new(CapacityReply { slots, workers }))
+        let (slots, workers, trees) = self.planner.helpers(Some(&id));
+        Ok(Response::new(CapacityReply {
+            slots,
+            workers,
+            trees,
+        }))
     }
 
     type PlaceStream = tokio_stream::wrappers::ReceiverStream<Result<PlaceReply, Status>>;
@@ -916,7 +931,7 @@ async fn connect(
 /// How many units can compile at once for a build of this machine (its
 /// processors and the Workers that can take its units), and how many
 /// Workers, asked on the build socket; `None` if nobody answers.
-pub async fn capacity(socket: &Path) -> Option<(u32, u32)> {
+pub async fn capacity(socket: &Path) -> Option<fusion_proto::v1::CapacityReply> {
     let ask = async {
         let mut client = connect_socket(socket).await.ok()?;
         let reply = client
@@ -924,7 +939,7 @@ pub async fn capacity(socket: &Path) -> Option<(u32, u32)> {
             .await
             .ok()?
             .into_inner();
-        Some((reply.slots, reply.workers))
+        Some(reply)
     };
     tokio::time::timeout(Duration::from_secs(5), ask)
         .await
@@ -1006,6 +1021,7 @@ pub async fn calibrate_command(
         source_size: source.len() as u64,
         source_base: String::new(),
         keep_as_base: false,
+        tree: None,
     };
     eprintln!("Timing it on {node} (the first time it also downloads the compiler)…");
     let mut client = connect(data_dir).await?;
@@ -1104,6 +1120,7 @@ pub async fn compile_command(
             source_size: source.len() as u64,
             source_base: String::new(),
             keep_as_base: false,
+            tree: None,
         }),
         timeout_secs,
     };
@@ -1245,6 +1262,7 @@ mod tests {
             source_size: source.len() as u64,
             source_base: String::new(),
             keep_as_base: false,
+            tree: None,
         };
         assert!(is_calibration_unit(&unit));
         unit.args.push("-g".to_owned());

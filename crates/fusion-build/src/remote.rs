@@ -302,6 +302,98 @@ pub fn sandbox_command(
     Ok((bwrap.to_path_buf(), out))
 }
 
+/// Where a tree unit's dependency file is written on the Worker.
+pub const TREE_DEPFILE: &str = "/work/unit.d";
+
+/// Part 4g: the preprocessor command a Worker runs on the unit's tree, in
+/// the unit's directory: [`preprocess_args`], with the dependency file (if
+/// any) written to [`TREE_DEPFILE`] instead.
+pub fn tree_preprocess_args(unit: &Compilation) -> Vec<String> {
+    let mut args = preprocess_args(unit);
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "-MF" && index + 1 < args.len() {
+            args[index + 1] = TREE_DEPFILE.to_owned();
+            index += 2;
+            continue;
+        }
+        if args[index].starts_with("-MF") {
+            args[index] = format!("-MF{TREE_DEPFILE}");
+        }
+        index += 1;
+    }
+    args
+}
+
+/// Checks a tree unit's preprocessor command on the Worker: the bounds of
+/// [`check_remote_args`] and nothing that writes elsewhere or loads code.
+pub fn check_preprocess_args(args: &[String]) -> Result<(), String> {
+    if args.len() > MAX_ARGS || args.iter().any(|arg| arg.len() > MAX_ARG_BYTES) {
+        return Err("the preprocessor command is too long".to_owned());
+    }
+    let refused = args.iter().find(|arg| {
+        arg.starts_with('@')
+            || arg.starts_with("-B")
+            || arg.starts_with("-o")
+            || crate::invocation::UNSUPPORTED_PREFIXES
+                .iter()
+                .any(|prefix| arg.starts_with(prefix))
+    });
+    match refused {
+        Some(arg) => Err(format!("option {arg} is not allowed in a tree unit")),
+        None if !args.iter().any(|arg| arg == "-E") => {
+            Err("a tree unit's command must preprocess (-E)".to_owned())
+        }
+        None => Ok(()),
+    }
+}
+
+/// [`sandbox_command`] for preprocessing a tree: the package and the tree
+/// at `tree` as one file system (see [`crate::tree::merged_mounts`]),
+/// `work` at /work, run in `cwd`.
+pub fn tree_command(
+    bwrap: &Path,
+    root: &Path,
+    manifest: &crate::toolchain::Manifest,
+    tree: &Path,
+    cwd: &str,
+    args: &[String],
+    work: &Path,
+) -> Result<(PathBuf, Vec<OsString>), String> {
+    let mut out: Vec<OsString> = [
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+        "--setenv",
+        "PATH",
+        "/usr/bin:/bin",
+        "--setenv",
+        "LC_ALL",
+        "C",
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect();
+    if !manifest.library_dirs.is_empty() {
+        out.push("--setenv".into());
+        out.push("LD_LIBRARY_PATH".into());
+        out.push(manifest.library_dirs.join(":").into());
+    }
+    // First: what the tree has under /tmp goes inside this tmpfs.
+    out.extend(SANDBOX_MOUNTS.iter().map(OsString::from));
+    out.extend(crate::tree::merged_mounts(root, tree)?);
+    out.push("--bind".into());
+    out.push(work.as_os_str().to_owned());
+    out.push(SANDBOX_WORK.into());
+    out.push("--chdir".into());
+    out.push(cwd.into());
+    out.push("--".into());
+    out.push(manifest.driver.as_str().into());
+    out.extend(args.iter().map(OsString::from));
+    Ok((bwrap.to_path_buf(), out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

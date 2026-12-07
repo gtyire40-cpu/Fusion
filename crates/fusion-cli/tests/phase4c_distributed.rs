@@ -977,11 +977,16 @@ fn the_build_is_told_how_many_units_can_compile_at_once() {
         "e2e-builder",
         &["--allow-unlimited", "--no-systemd-scope", "--compile-units"],
     );
-    // With a Worker that compiles as many at once as it has processors.
+    // With a Worker that compiles as many at once as it has processors;
+    // it preprocesses trees (part 4g), so half as many again are in flight.
+    let slots = 2 * threads;
+    let in_flight = slots + slots / 2;
     let (report, both) = jobs(data_dir.path());
-    assert_eq!(both, 2 * threads, "{report}");
+    assert_eq!(both, in_flight, "{report}");
     assert!(
-        report.contains(&format!("make -j{} uses them all", 2 * threads)),
+        report.contains(&format!(
+            "{slots} units can compile at once ({threads} on this machine"
+        )) && report.contains(&format!("make -j{in_flight} uses them all")),
         "{report}"
     );
     // From another node: its own processors and the Worker's (not its own
@@ -997,5 +1002,154 @@ fn the_build_is_told_how_many_units_can_compile_at_once() {
     );
     common::fusion(data_dir.path(), &["nodes", "allow-build", "e2e-client"]);
     let (report, relayed) = jobs(client_dir.path());
-    assert_eq!(relayed, 2 * threads, "{report}");
+    assert_eq!(relayed, in_flight, "{report}");
+}
+
+/// Part 4g: once a header changes, units compiled before go to the Worker
+/// as the tree of their files and are preprocessed there, with the same
+/// objects as without Fusion; never when a file here (one that would hide
+/// another) was not sent; and a unit that now needs a file that was not
+/// sent is preprocessed here.
+#[test]
+fn units_with_a_changed_header_are_preprocessed_on_the_worker() {
+    if !gcc_available() {
+        eprintln!("skipped: needs gcc");
+        return;
+    }
+    if let Err(reason) = fusion_build::remote::probe_sandbox() {
+        assert!(
+            std::env::var_os("FUSION_REQUIRE_SANDBOX").is_none(),
+            "FUSION_REQUIRE_SANDBOX is set but: {reason}"
+        );
+        eprintln!("skipped: no sandbox here ({reason})");
+        return;
+    }
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let project_dir = tempfile::tempdir().expect("tempdir");
+    let dir = project_dir.path();
+    let ports = common::free_ports();
+    let (_master, _master_out, fingerprint) = start_master(data_dir.path(), ports);
+    let builder_dir = tempfile::tempdir().expect("tempdir");
+    let (_builder, _builder_lines, _, _) = start_named_worker(
+        data_dir.path(),
+        builder_dir.path(),
+        ports,
+        &fingerprint,
+        "e2e-builder",
+        &["--allow-unlimited", "--no-systemd-scope", "--compile-units"],
+    );
+    let client_dir = tempfile::tempdir().expect("tempdir");
+    let (_client, _client_lines, _, _) = start_named_worker(
+        data_dir.path(),
+        client_dir.path(),
+        ports,
+        &fingerprint,
+        "e2e-client",
+        &["--allow-unlimited", "--no-systemd-scope"],
+    );
+    common::fusion(data_dir.path(), &["nodes", "allow-build", "e2e-client"]);
+
+    // Units that include a header from the second of two include
+    // directories, and one next to them.
+    // More units than this machine has threads: some go to the Worker.
+    let threads = std::thread::available_parallelism().map_or(2, usize::from);
+    let names = project_with_header(dir, (2 * threads + 4).min(48));
+    for inc in ["inc1", "inc2"] {
+        fs::create_dir(dir.join(inc)).expect("include dir");
+    }
+    fs::write(dir.join("inc2/value.h"), "#define VALUE 1\n").expect("header");
+    let flags = "-O2 -MD -Iinc1 -Iinc2";
+    for name in &names {
+        let path = dir.join(format!("{name}.c"));
+        let text = fs::read_to_string(&path).expect("source");
+        fs::write(
+            &path,
+            format!("#include <value.h>\nunsigned long value_of_{name} = VALUE;\n{text}"),
+        )
+        .expect("source");
+    }
+    let script = fs::read_to_string(dir.join("build.sh"))
+        .expect("script")
+        .replace("cc -O2 ", &format!("cc {flags} "));
+    fs::write(dir.join("build.sh"), script).expect("script");
+
+    let cache = tempfile::tempdir().expect("tempdir");
+    let settle = || std::thread::sleep(std::time::Duration::from_millis(3200));
+    let check = |when: &str| {
+        let reference = dir.join("reference");
+        let _ = fs::remove_dir_all(&reference);
+        fs::create_dir(&reference).expect("reference dir");
+        for name in &names {
+            let mut args: Vec<String> = flags.split(' ').map(str::to_owned).collect();
+            args.extend(["-c".to_owned(), format!("{name}.c"), "-o".to_owned()]);
+            let status = Command::new("cc")
+                .current_dir(dir)
+                .args(&args)
+                .arg(reference.join(format!("{name}.o")))
+                .status()
+                .expect("cc");
+            assert!(status.success());
+            let object = format!("{name}.o");
+            assert!(
+                fs::read(dir.join(&object)).expect("object")
+                    == fs::read(reference.join(&object)).expect("reference object"),
+                "{object} differs from the build without Fusion ({when})"
+            );
+            // The same rule; where GCC breaks the line depends on the
+            // object's name (reference/… is longer).
+            let unwrapped = |text: String| text.replace(" \\\n", "");
+            let deps = format!("{name}.d");
+            let expected = fs::read_to_string(reference.join(&deps))
+                .expect("reference deps")
+                .replace(&format!("{}/", reference.display()), "");
+            assert_eq!(
+                unwrapped(fs::read_to_string(dir.join(&deps)).expect("deps")),
+                unwrapped(expected),
+                "{deps} differs from the build without Fusion ({when})"
+            );
+        }
+    };
+
+    // 1. Compiled once, with the files settled: every unit has a manifest.
+    settle();
+    let report = fusion_build(dir, client_dir.path(), cache.path());
+    assert!(!report.contains("preprocessed on a Worker"), "{report}");
+    check("first build");
+
+    // 2. The header changes: units go as trees.
+    fs::write(dir.join("inc2/value.h"), "#define VALUE 2\n").expect("header");
+    settle();
+    let report = fusion_build(dir, client_dir.path(), cache.path());
+    eprintln!("{report}");
+    assert!(
+        report.contains("preprocessed on a Worker from their files"),
+        "{report}"
+    );
+    assert!(!report.contains("could not be there"), "{report}");
+    check("trees");
+
+    // 3. A value.h appears in the first directory, here only: it would be
+    //    the one taken, so nothing goes as a tree.
+    fs::write(dir.join("inc1/value.h"), "#define VALUE 3\n").expect("header");
+    fs::write(dir.join("inc2/value.h"), "#define VALUE 4\n").expect("header");
+    settle();
+    let report = fusion_build(dir, client_dir.path(), cache.path());
+    assert!(!report.contains("preprocessed on a Worker"), "{report}");
+    check("a header that hides the old one");
+
+    // 4. The header now includes a file never sent: the Worker cannot
+    //    preprocess it, so it is preprocessed here. (inc2/value.h goes: a
+    //    file of that name not sent would rule the trees out.)
+    fs::remove_file(dir.join("inc2/value.h")).expect("remove");
+    fs::write(dir.join("inc1/extra.h"), "#define EXTRA 5\n").expect("header");
+    fs::write(
+        dir.join("inc1/value.h"),
+        "#include \"extra.h\"\n#define VALUE EXTRA\n",
+    )
+    .expect("header");
+    settle();
+    let report = fusion_build(dir, client_dir.path(), cache.path());
+    eprintln!("{report}");
+    assert!(report.contains("could not be there"), "{report}");
+    check("a file that was not sent");
 }

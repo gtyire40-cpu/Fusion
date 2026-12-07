@@ -16,6 +16,7 @@ pub mod invocation;
 pub mod remote;
 pub mod socket;
 pub mod toolchain;
+pub mod tree;
 pub mod watch;
 
 use std::{ffi::OsString, path::Path};
@@ -30,6 +31,9 @@ pub const MASTER_ENV: &str = "FUSION_MASTER_SOCKET";
 /// For a unit compiled ahead: whether the build's compiler messages will go
 /// to a terminal (`1` or `0`), which changes the cache key.
 pub const AHEAD_COLOR_ENV: &str = "FUSION_AHEAD_COLOR";
+/// Set (`1`) by `fusion build` when a Worker takes units as file trees
+/// (part 4g): the compiler calls may send them.
+pub const TREES_ENV: &str = "FUSION_TREES";
 
 /// If this process was started through one of the compiler names of the
 /// masquerade directory (`cc`, `gcc`…), the compiler call to run.

@@ -47,6 +47,11 @@ impl SharedCache {
         if unit.toolchain_id.is_empty() {
             return Err("no compiler package".to_owned());
         }
+        // A tree: its result carries what the client needs to file it
+        // (TreeResult), which this cache does not keep.
+        if unit.tree.is_some() {
+            return Err("a file tree".to_owned());
+        }
         let source = fusion_build::delta::decompress(&unit.source_zstd, None, unit.source_size)?;
         let mut hash = Sha256::new();
         let mut field = |bytes: &[u8]| {
@@ -76,6 +81,7 @@ impl SharedCache {
             diagnostics: entry.stderr,
             run_millis: 0,
             from_cache: true,
+            tree: None,
         })
     }
 
@@ -120,6 +126,7 @@ mod tests {
             source_size: source.len() as u64,
             source_base: String::new(),
             keep_as_base: false,
+            tree: None,
         }
     }
 
@@ -132,6 +139,7 @@ mod tests {
             diagnostics: b"warning: x".to_vec(),
             run_millis: 5,
             from_cache: false,
+            tree: None,
         }
     }
 

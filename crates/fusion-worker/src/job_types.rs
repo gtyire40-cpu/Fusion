@@ -135,7 +135,10 @@ impl JobRegistry {
         }
         if let Some(max) = spec.max_timeout_secs {
             if timeout_secs > max {
-                bail!("timeout {timeout_secs}s exceeds the {max}s allowed for {job_type:?}");
+                bail!(
+                    "timeout {timeout_secs}s exceeds the {max}s allowed for {job_type:?} \
+                     (submit it with --timeout {max} or less)"
+                );
             }
         }
         if !spec.program.is_file() {
@@ -199,7 +202,12 @@ mod tests {
         let resolved = registry.resolve("greet", &["world".into()], 10)?;
         assert_eq!(resolved.args, vec!["hello", "world"]);
         assert!(registry.resolve("fixed", &["x".into()], 1).is_err());
-        assert!(registry.resolve("fixed", &[], 6).is_err());
+        // Too long: the refusal says which timeout would do.
+        let refusal = registry.resolve("fixed", &[], 6).expect_err("too long");
+        assert!(
+            refusal.to_string().contains("--timeout 5 or less"),
+            "{refusal}"
+        );
         assert!(registry.resolve("fixed", &[], 5).is_ok());
         Ok(())
     }

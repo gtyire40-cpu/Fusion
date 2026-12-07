@@ -1,6 +1,6 @@
 # Fase 4: compilación distribuida — diseño y algoritmos
 
-Estado (07-12-2026): **partes 4a a 4e implementadas y probadas de forma automática** (también en seis distribuciones); 4f con el script, las mediciones en un equipo, una primera prueba real entre el ASUS y el X280 por Wi-Fi sin mejora (06-12), un laboratorio simulado con Docker y, el 07-12, Git desde el X280 en 24,2 s repartido frente a 97,5 s sin Fusion ([resultados](resultados-compilacion.md)); protocolo 5; 4g sin empezar. Nada de esto se da por cerrado hasta validarlo entre los equipos reales.
+Estado (07-12-2026): **partes 4a a 4e implementadas y probadas de forma automática** (también en seis distribuciones); 4f con el script, las mediciones en un equipo, una primera prueba real entre el ASUS y el X280 por Wi-Fi sin mejora (06-12), un laboratorio simulado con Docker y, el 07-12, Git desde el X280 en 24,2 s repartido frente a 97,5 s sin Fusion ([resultados](resultados-compilacion.md)); protocolo 5; 4g con el preprocesado remoto implementado. Nada de esto se da por cerrado hasta validarlo entre los equipos reales.
 
 Objetivo de la fase (ver [ROADMAP](../ROADMAP.md#fase-4-compilación-distribuida)): demostrar con un caso real que Fusion acelera una tarea, o documentar con datos por qué no y qué cambiar.
 
@@ -109,7 +109,13 @@ Es el "modo preprocesador" de ccache: el más seguro, porque no depende de adivi
     - si algún fichero cambió en los 3 s anteriores a preprocesar (pudo cambiar mientras se leía);
     - con opciones que el módulo no modela: `--sysroot`, `-isysroot`, `-iprefix`, `-nostdinc`, `-I-`, `-Wp,…`, `-Xpreprocessor`, o `DEPENDENCIES_OUTPUT`/`SUNPRO_DEPENDENCIES`.
   - **Límite (como el modo directo de ccache):** no detecta una cabecera que solo buscaba un `__has_include` y aparece después.
-  - **Los fallos de caché se siguen preprocesando.** GCC solo escribe un fichero de dependencias, así que compilar sin preprocesar obligaría a reescribir el `.d` del build. El resumen de `fusion build` dice cuántos aciertos fueron sin preprocesar.
+  - **Modo depend: unidades nuevas sin preprocesar (07-12-2026, solo en local).** Una unidad que nunca se compiló en el equipo se compila directamente, sin preprocesarla antes, y su lista de ficheros sale del `.d` de esa misma compilación (como el modo *depend* de ccache). Preprocesar aparte cada unidad costaba en el X280 la mitad de lo que tarda el propio build.
+    - Sin `.d` en el comando, Fusion añade uno propio (`-MD -MF` en un fichero temporal de la caché), que el build no ve. Con `-MD`, se usa el del build, que ya lista todo.
+    - **Con `-MMD` (como Git) no se aplica**: ese `.d` deja fuera las cabeceras del sistema y el del build tiene que quedar tal como lo escribe el compilador, así que esas unidades se siguen preprocesando. Tampoco con `-MG`.
+    - Solo para unidades sin manifiesto (ni actual ni antiguo). Si la unidad ya se compiló y algo cambió, se preprocesa como siempre: así se encuentran los resultados guardados por su huella, como los que `fusion watch` compila nada más editar una cabecera.
+    - Si algún fichero cambió en los 3 s anteriores (no hay manifiesto), la unidad se preprocesa después de compilarla y se guarda por su huella, pero solo si ningún fichero cambió desde que empezó la compilación; queda marcada para preprocesarse la próxima vez.
+    - El candado que evita compilar dos veces la misma unidad (con `fusion watch`) se toma sobre la huella directa.
+  - **Los fallos de caché de los builds repartidos se siguen preprocesando** (el código preprocesado es lo que viaja), salvo con la parte 4g (3.7). El resumen de `fusion build` dice cuántos aciertos fueron sin preprocesar.
   - **Lo que se gana (laboratorio, simulado):** con la caché del "X280" llena, Git tarda 5,1 s y 511 de 518 unidades salen sin preprocesar.
 
 ### 3.4 Medir la velocidad sin suponer nada del hardware
@@ -215,6 +221,28 @@ Para que pueda **preprocesar** él mismo, con resultados idénticos a los del eq
 
 - compilar en segundo plano, en otros equipos, las ramas y versiones nuevas del proyecto;
 - quitar el cuello de botella del preprocesado cuando el equipo que compila es el lento.
+
+**Implementado (07-12-2026): preprocesado remoto** (`fusion-build/src/tree.rs`). El trabajo en segundo plano en otros equipos sigue pendiente.
+
+- **Cuándo:** en un build repartido, una unidad que ya se compiló en el equipo (tiene manifiesto, 3.3) y que tiene algún fichero cambiado desde entonces, por ejemplo tras un `git pull`. Una unidad que nunca se compiló no se envía así: todavía no se sabe qué ficheros usa. Solo si el Master tiene algún Worker que acepte árboles (`CompileSupport.trees`, `CapacityReply.trees`).
+- **Qué viaja:** en vez del código preprocesado, los ficheros que lista su manifiesto, con su contenido actual, los directorios de búsqueda que existen en el equipo y el directorio de trabajo. Todo va empaquetado como si fuera el código de la unidad, así que se comprime contra una referencia (protocolo 5): las unidades de un proyecto comparten casi todas sus cabeceras. Los árboles tienen su propia referencia, separada de la del código preprocesado, que no se le parece. Cuando una unidad, comprimida contra ella, pasa de 32 KB (trae muchas cabeceras nuevas), lo enviado es el árbol seguido de los ficheros de la referencia anterior que no trae (`tree::grow`, hasta 8 MiB). Esa parte el Worker no la desempaqueta y solo sirve de referencia, así que cada cabecera viaja una vez. Se hace en los dos saltos. No hace falta un almacén por contenido ni una ida y vuelta para preguntar qué falta. Con Git desde el X280, cada unidad sube 3,6-5 KB.
+- **Más unidades en marcha:** como el equipo ya no preprocesa, `fusion build` propone `$FUSION_JOBS` = 1,5 veces las plazas cuando hay Workers que aceptan árboles. Medido en el X280 (4 hilos, Wi-Fi): 17,6 s con 1,4-1,6 veces frente a 21,7 s con 1 vez. Sin árboles, más unidades no ayudan.
+- **En el Worker:** desempaqueta el árbol y ejecuta el preprocesador del equipo que compila (el mismo paquete del compilador) en el sandbox, con el paquete y el árbol montados como un solo sistema de ficheros, en las mismas rutas y en el mismo directorio. Después compila el resultado como cualquier unidad. El tiempo de preprocesar cuenta en el tiempo de la unidad, que es lo que el Master aprende de cada Worker. Devuelve el `.o`, el SHA-256 del código compilado, los ficheros de sus marcas de línea y el `.d`.
+- **Por qué el resultado es el mismo que en el equipo, o ninguno:**
+  - El Worker solo ve los ficheros enviados y el paquete del compilador. Puede encontrar menos ficheros que el equipo, nunca otros. Si la unidad ahora necesita uno que no se envió, el preprocesado falla allí y se hace en el equipo.
+  - Encontrar menos no puede cambiar qué fichero toma un `#include` ni qué responde `__has_include`. Todo `#include` que se ejecuta está en el texto de un fichero enviado (quien lo incluye se usó, así que se envía), así que se conoce su nombre. Ese nombre se busca en los directorios del comando y del compilador y, si va entre comillas, también junto al fichero que lo incluye.
+    - Un `#include`: un fichero de ese nombre en el equipo que no se envió solo estorba si también se envió otro con ese nombre. Si no se envió ninguno, el Worker no encuentra nada y falla. Si estorba, la unidad no se envía así.
+    - Un `__has_include`: no puede existir en el equipo ningún fichero de ese nombre sin enviar, porque su sola existencia cambia la respuesta.
+    - Un `#include` con el nombre en una macro (Git tiene uno en `sha1dc/sha1.h`) cuenta como todos los nombres que tienen los ficheros enviados desde donde busca su fichero.
+    - Un `__has_include` con el nombre en una macro, `#embed` o las macros de tiempo descartan la unidad.
+    - Límite conocido: una macro que se expande a un nombre con `..` no se modela (como el modo directo no ve una cabecera que solo buscaba un `__has_include`).
+    - En Git, las primeras versiones de la comprobación descartaban todas las unidades. Contaban como directorio de búsqueda la carpeta de cada fichero para cualquier nombre (`bits/byteswap.h` frente a `/usr/include/byteswap.h`), los `#include` dentro de un `#if` inactivo y la inclusión por macro de `sha1dc/sha1.h`. Afinarla no ha relajado la seguridad: cada caso que deja pasar es uno en el que el Worker, o encuentra el mismo fichero, o falla.
+  - El Worker solo puede haber usado ficheros enviados. Si usó otro (por ejemplo una cabecera del paquete del compilador), el resultado se descarta.
+  - Cada fichero se lee entre dos `stat` iguales y con su última modificación al menos 3 s antes. El manifiesto que se guarda después exige esos mismos estados, así que el `.o` nunca queda guardado con un contenido del que no salió.
+- **Clave de caché:** la de los builds repartidos usa ahora el SHA-256 del código (versión `fusion-cc-key-2-directives-only-sha256`), para poder calcularla con lo que devuelve el Worker. Las entradas repartidas anteriores dejan de usarse una vez.
+- **Lo que no hace:** la caché compartida del Master no guarda estas unidades (su resultado lleva datos que no guarda), no se hacen copias de ellas y no van a Workers que no acepten árboles. Un Master, un relé o un Worker anteriores no dicen que aceptan árboles y nunca los reciben.
+- **Atajo:** en el Worker, el preprocesado se ejecuta antes de entrar en el cgroup del trabajo (en el sandbox y con el límite de tiempo de preparación, no con los límites del trabajo).
+- *Test de extremo a extremo `units_with_a_changed_header_are_preprocessed_on_the_worker`: tras cambiar una cabecera, las unidades se preprocesan en el Worker con los mismos `.o` y `.d` que sin Fusion. Con una cabecera nueva que tapa a la anterior no se envía nada, y con un `#include` de un fichero no enviado el Worker no puede y se preprocesa en el equipo. Sin la comprobación de las cabeceras que tapan a otras, el test falla.*
 
 ---
 

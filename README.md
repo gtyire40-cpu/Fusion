@@ -1,7 +1,7 @@
 # Fusion
 
 **Computación distribuida y administración de recursos para ordenadores Linux.**
-Open source · Rust · Linux · Apache 2.0 · Independiente del hardware
+Open source · Rust · Linux · GPL-3.0 · Independiente del hardware
 
 > Un sistema. Varias máquinas.
 
@@ -95,54 +95,21 @@ Definidos en [`fusion.proto`](crates/fusion-proto/proto/fusion.proto):
 
 ---
 
-## 3. Hoja de ruta por fases
+## 3. Fases y estado
 
-Cada fase deja algo funcionando y demostrable. No se pasa a la siguiente sin cumplir su criterio de finalización. Las tareas detalladas de cada fase están en [ROADMAP.md](ROADMAP.md).
+Cada fase deja algo funcionando y demostrable, y no se cierra sin cumplir su criterio de finalización en equipos reales. Tareas, criterios y pruebas: [ROADMAP.md](ROADMAP.md). Equipos de prueba: un ASUS TUF Gaming A16 con Pop!_OS (Master), un ThinkPad T410 con Manjaro y un ThinkPad X280 con Linux Mint (Workers).
 
-### Fase 1: Red y emparejamiento seguro
-- **Qué:** Master y Worker mínimos que se conectan y se identifican.
-- **Cómo:** Rust con Tokio y Tonic; gRPC con mTLS; emparejamiento manual aprobado por el usuario; IP fija (sin mDNS todavía).
-- **Listo cuando:** un Worker se registra en el Master e intercambian `NODE_REGISTER` y `NODE_STATUS`.
-
-### Fase 2: Hardware Discovery básico
-- **Qué:** cada Worker detecta y describe su CPU, RAM y red.
-- **Cómo:** lectura del sistema (`/proc`, `/sys`) hacia una estructura común; el Master la guarda en una base de datos local.
-- **Listo cuando:** un comando CLI muestra las capacidades de todos los nodos.
-
-### Fase 3: Ejecución remota con límites
-- **Qué:** el Master envía un trabajo, el Worker lo ejecuta y devuelve el resultado.
-- **Cómo:** cgroups v2 para límites de CPU y memoria; mensajes de progreso, cancelación y error; detección de desconexiones y reintentos.
-- **Listo cuando:** se lanza un trabajo remoto, se cancela, y se recupera correctamente tras cortar la red.
-
-### Fase 3.5: Descubrimiento y emparejamiento sin configuración
-- **Qué:** unir un equipo nuevo sin escribir huellas ni IPs, y que los Workers se reconecten solos.
-- **Cómo:** identidad estable del Master (`fusion-master`), código corto de un solo uso con SPAKE2, direcciones recordadas, revocación y mDNS (adelantado de la Fase 6). Diseño en [docs/descubrimiento-y-emparejamiento.md](docs/descubrimiento-y-emparejamiento.md).
-- **Listo cuando:** con un cable directo y sin DHCP, un Worker nuevo se empareja escribiendo solo el código y se reconecta solo tras reiniciar cualquiera de los dos equipos.
-
-### Fase 4: Compilación distribuida (primer caso de uso real)
-- **Qué:** que el usuario espere menos al compilar, usando todos sus equipos.
-- **Cómo:** una caché por contenido, el reparto de unidades entre nodos con un algoritmo que mide la velocidad real de cada equipo (sin suponer nada del hardware), la compilación anticipada mientras se edita y el compilador enviado a cada nodo para que todos usen exactamente el mismo. Diseño en [docs/compilacion-distribuida.md](docs/compilacion-distribuida.md).
-- **Listo cuando:** compilar un proyecto real con varios nodos es más rápido que hacerlo en uno solo. Aquí se mide el rendimiento antes de seguir.
-
-### Fase 5: Scheduler y Resource Manager
-- **Qué:** el Master decide automáticamente dónde ejecutar cada trabajo.
-- **Cómo:** puntuación de nodos según CPU libre, RAM, red y arquitectura; presupuestos configurables por Worker (hilos y memoria).
-- **Listo cuando:** los trabajos se reparten solos y respetan los límites configurados.
-
-### Fase 6: Experiencia de uso
-- **Qué:** que sea cómodo de instalar y usar.
-- **Cómo:** paquetes y servicio systemd, dashboard, historial de trabajos y perfiles de funcionamiento (por ejemplo, un "modo juego" que pausa el Worker). El descubrimiento mDNS se adelantó a la Fase 3.5.
-- **Listo cuando:** un usuario nuevo conecta un nodo sin editar archivos de configuración.
-
-### Fase 7: Nuevos tipos de trabajo
-- **Qué:** ampliar más allá de la compilación.
-- **Cómo:** renderizado por fotogramas (p. ej. Blender), procesamiento de datos y Storage Manager con directorios autorizados (transferencias propias; NFS o SSHFS como alternativa).
-- **Listo cuando:** un render se reparte entre dos nodos.
-
-### Fase 8: GPU, ARM64 y más distribuciones
-- **Qué:** soporte de GPU y de más plataformas.
-- **Cómo:** adaptadores para NVIDIA (NVML/CUDA), AMD (AMDGPU/ROCm) e Intel (oneAPI); pruebas en Fedora, Debian y ARM64.
-- **Listo cuando:** un trabajo con GPU corre en un nodo compatible y se rechaza en uno que no lo es.
+| Fase | Qué | Estado (07-12-2026) |
+| --- | --- | --- |
+| 1 | Red y emparejamiento seguro (CA propia, mTLS) | Hecha |
+| 2 | Hardware Discovery básico | Hecha |
+| 3 | Ejecución remota con límites (cgroups v2) | Criterio cumplido; faltan los requisitos en el T410 y el corte de un cable |
+| 3.5 | Descubrimiento y emparejamiento sin configuración (mDNS, código con SPAKE2). Diseño: [docs/descubrimiento-y-emparejamiento.md](docs/descubrimiento-y-emparejamiento.md) | Criterio cumplido; falta la conexión solo por `fe80::` |
+| 4 | Compilación distribuida. Diseño: [docs/compilacion-distribuida.md](docs/compilacion-distribuida.md) | En curso: todo implementado; con Git lanzado desde el X280, 24,2 s repartido frente a 97,5 s sin Fusion ([resultados](docs/resultados-compilacion.md)). Faltan las pruebas por cable y con el T410 |
+| 5 | Scheduler y Resource Manager: el Master elige dónde ejecutar y respeta presupuestos. Diseño: [docs/planificador.md](docs/planificador.md) | En curso: 5a (elegir Worker) y 5b (prioridades y reintentos) hechas; faltan 5c y 5d |
+| 6 | Experiencia de uso: paquetes, servicio systemd, dashboard, perfiles | Pendiente |
+| 7 | Nuevos tipos de trabajo: render por fotogramas, datos, almacenamiento | Pendiente |
+| 8 | GPU, ARM64 y más distribuciones | Pendiente |
 
 ---
 
@@ -166,11 +133,9 @@ Usuario ──► JOB_SUBMIT ──► Master
 
 Casos especiales:
 
-- **El Worker rechaza el trabajo** (tipo no permitido, requisitos no cumplidos o límites que no puede aplicar): hoy queda `rejected` con el motivo; con el Scheduler (Fase 5) se elegirá otro nodo.
+- **El Worker rechaza el trabajo** (tipo no permitido, requisitos no cumplidos o límites que no puede aplicar): queda `rejected` con el motivo, salvo que se pidiera `--retry-on rejected` (ver [Ejecutar trabajos remotos](#ejecutar-trabajos-remotos-fase-3)).
 - **Se corta la conexión** (un corte de Wi-Fi, un reinicio del Master): el Worker sigue con sus trabajos hasta 120 s mientras se reconecta y guarda el resultado de los que terminan durante el corte. Al volver le dice al Master qué trabajos conserva y le entrega esos resultados; el Master los retoma sin contarlo como un intento más. Si en 120 s no vuelve, el Worker los detiene, sin dejar procesos huérfanos, y el Master los marca como interrumpidos o los vuelve a encolar según `--retries`. Lo mismo si se reinicia el Master y el Worker no vuelve: pasados 150 s, el Master da por interrumpidos los trabajos que nadie recuperó. *(Protocolo 4; con un Worker o un Master anterior, el Worker detiene sus trabajos al perder la conexión, como antes.)*
 - **Timeout:** cada trabajo tiene un tiempo máximo; al superarlo se cancela.
-
-Hoy el nodo se indica con `--node`; los pasos del Scheduler llegan en la Fase 5.
 
 ---
 
@@ -241,9 +206,8 @@ La estructura puede cambiar a medida que avance el diseño.
 
 ## 8. Requisitos previstos
 
-- Linux con kernel que soporte cgroups v2 (la mayoría de distribuciones actuales).
+- Linux con cgroups v2 montado (la mayoría de distribuciones actuales; núcleo 5.10 o superior recomendado).
 - Rust 1.85 o superior para compilar.
-- Kernel de Linux 5.10 o superior recomendado; una distribución debe exponer cgroups v2 montado y utilizable.
 - Red local entre los equipos (Ethernet recomendada).
 - Para compilar con Fusion (Fase 4): `gcc` o `clang` en el equipo que compila (y `ldd`, incluido en cualquier distribución). Los Workers que compilan para otros necesitan **bubblewrap** (`bwrap`) y que el núcleo permita espacios de nombres de usuario; no necesitan compilador propio.
 - Probado automáticamente en Debian, Ubuntu, Fedora, Arch, openSUSE y Alpine (glibc y musl): ver `ci/distro-test.sh`.
@@ -251,14 +215,7 @@ La estructura puede cambiar a medida que avance el diseño.
 
 ---
 
-## 9. Estado del proyecto
-
-- **Fases 0, 1, 2 y 3 completadas** y validadas en dos equipos físicos: un ASUS TUF Gaming A16 con Pop!_OS como Master y un ThinkPad T410 con Manjaro como Worker, por Ethernet y por Wi-Fi.
-- **Fase 3:** ejecución remota, cancelación, timeout, recuperación tras cortes de red y reinicios del Master, y límites con cgroups v2 (memoria, CPU y procesos), probados en los dos equipos. El 07-12-2026 se repitieron con el X280 la prueba de límites y la salida en directo; quedan los requisitos en el T410 y el corte de un cable Ethernet.
-- **Fase 3.5** (descubrimiento y emparejamiento sin configuración): identidad estable del Master, emparejamiento con un código corto (SPAKE2), descubrimiento mDNS, reconexión sin IP, revocación y borrado de Workers, y negociación de la versión del protocolo. El criterio de finalización se cumplió en los dos equipos el 01-12-2026; la negociación de versión con un binario anterior se validó el 07-12-2026; falta la conexión solo por `fe80::`.
-- **En curso: Fase 4** (compilación distribuida). Implementado y probado de forma automática, en seis distribuciones: caché, paquete del compilador y sandbox, reparto en el Master con calibración, copias y lo aprendido guardado, builds desde otros equipos con permiso, unidades caras por adelantado, `fusion watch`, conservación de trabajos durante cortes, versiones en cada trabajo y copias de la base de datos. Después de la primera prueba real entre el ASUS y el X280 por Wi-Fi (06-12-2026, sin mejora), se añadieron la caché compartida en el Master, los aciertos sin preprocesar, las unidades comprimidas (protocolo 5) y la decisión de compilar en el equipo lo que tardaría más en llegar por la red; en un laboratorio simulado con Docker, el build con el Wi-Fi malo pasó de 860 s a unos 67 s. El 07-12-2026, por primera vez en los equipos reales, Git compilado desde el X280 con ayuda del ASUS tardó 24,2 s frente a 97,5 s sin Fusion. Con AWS-LC desde el X280, el preprocesado en el Worker acelera `fusion watch` pero hace el build tras un cambio un 10-15 % más lento, porque sus unidades son cortas y preprocesarlas en el Worker les añade unos 40 ms a cada una. Falta el resto de validaciones (cable y T410) antes de darlo por terminado. De la parte 4g están hechos el preprocesado en el Worker y el trabajo en segundo plano con `fusion watch`; falta validarlos por cable y con el T410.
-
-Consulta [ROADMAP.md](ROADMAP.md) para el detalle y las pruebas pendientes.
+## 9. Uso
 
 ### Primeros pasos
 
@@ -454,7 +411,7 @@ fusion build -- make -j8
 ```
 
 - **Cómo lo hace:** pone al principio del `PATH` unos enlaces llamados `cc`, `gcc`, `g++`, `c++`, `clang` y `clang++`, así que funciona con make, autotools, Meson y Ninja, aunque el Makefile fije `CC = gcc`. En CMake, que guarda la ruta del compilador al configurar, usa el lanzador: `cmake -DCMAKE_C_COMPILER_LAUNCHER="fusion;cc" -DCMAKE_CXX_COMPILER_LAUNCHER="fusion;cc" …`. También se puede llamar directamente: `fusion cc gcc -O2 -c foo.c -o foo.o`.
-- **Cuándo ayuda:** cuando `make` cree que hay que recompilar algo que ya se compiló igual: después de `make clean`, al cambiar de rama y volver, al deshacer un cambio o al volver a las opciones anteriores. Medido con 330 ficheros reales (AWS-LC): 16,6 s sin Fusion, 0,79 s con la caché llena, y los 330 `.o` idénticos byte a byte a los del compilador.
+- **Cuándo ayuda:** cuando `make` cree que hay que recompilar algo que ya se compiló igual: después de `make clean`, al cambiar de rama y volver, al deshacer un cambio o al volver a las opciones anteriores.
 - **Seguridad del resultado:** la huella de cada fichero incluye su código ya preprocesado (todas las cabeceras), el compilador exacto (su binario) y las opciones, así que un cambio en cualquier cabecera nunca reutiliza un resultado antiguo. Solo se guardan compilaciones sin errores; los avisos se vuelven a mostrar.
 - **Con ccache, sccache, distcc o icecc instalados:** si sus enlaces (`gcc`, `cc`…) están en el `PATH`, Fusion los salta y usa el compilador real, para que la huella cambie cuando se actualiza el compilador.
 - **Nunca rompe el build:** enlazar, `-E`, opciones que generan ficheros extra (`--coverage`, `-gsplit-dwarf`, `-save-temps`…) o cualquier problema de Fusion hacen que el compilador se ejecute tal cual.
@@ -485,12 +442,12 @@ Para saber cuánto tarda un Worker frente a este equipo con el mismo compilador 
 
 ```bash
 fusion unit calibrate --node <worker>
-# This machine: 0.52 s
-# <worker>: 5.10 s
-# <worker> takes 9.8× as long as this machine with the same compiler.
+# This machine: 0.44 s
+# <worker>: 1.24 s
+# <worker> takes 2.8× as long as this machine with the same compiler.
 ```
 
-Las dos máquinas compilan la misma unidad de referencia, generada por Fusion. El Master guarda el tiempo del Worker para el reparto. *(Salida de ejemplo; la medida real entre los dos equipos está pendiente.)*
+Las dos máquinas compilan la misma unidad de referencia, generada por Fusion. El Master guarda el tiempo del Worker para el reparto.
 
 ### Repartir un build entre equipos (Fase 4c)
 
@@ -535,13 +492,13 @@ Si ningún otro equipo puede ayudar a un build, el Master lo dice una vez en su 
 
 **Aciertos sin preprocesar.** Tras compilar una unidad, Fusion recuerda qué ficheros usó, tal como los ve `stat`. Si en el siguiente build ninguno ha cambiado, la saca de la caché sin preprocesarla, con el mismo `.o` y el mismo `.d`. Esto no se aplica a las unidades que usan `__DATE__`/`__TIME__` ni a las que tienen ficheros cambiados en los últimos segundos. El resumen dice cuántas salieron así.
 
-**Unidades nuevas sin preprocesar (modo depend).** Una unidad que nunca se compiló en el equipo se compila directamente y la lista de sus ficheros sale del `.d` de esa misma compilación, en vez de preprocesarla antes. Solo en local, y no con `-MMD` (el `.d` del build tiene que quedar tal como lo escribe el compilador). En el X280, Git sin `.d` pasó de 95 s a 82 s con la caché vacía.
+**Unidades nuevas sin preprocesar (modo depend).** Una unidad que nunca se compiló en el equipo se compila directamente y la lista de sus ficheros sale del `.d` de esa misma compilación, en vez de preprocesarla antes. Solo en local, y no con `-MMD` (el `.d` del build tiene que quedar tal como lo escribe el compilador).
 
 **Preprocesar en el Worker (parte 4g).** En un build repartido, una unidad que ya se compiló y tiene algún fichero cambiado (tras un `git pull`, por ejemplo) puede viajar como los ficheros de los que salió, y el Worker la preprocesa con el compilador del equipo. Así el equipo lento no tiene que preprocesarla. Solo se envía así si el Worker no puede tomar un fichero distinto del que tomaría el equipo; si le falta alguno, falla y la unidad se preprocesa en el equipo. Las cabeceras viajan una sola vez: lo que se envía se comprime contra los ficheros ya enviados. Como el equipo ya no preprocesa, `fusion build` le pone más unidades en marcha (`$FUSION_JOBS` 1,5 veces las plazas). El resumen dice cuántas se preprocesaron en un Worker.
 
 **Las unidades caras, primero.** `fusion build` recuerda lo que compiló cada build en ese directorio. En un build repartido, las unidades caras que hay que recompilar (al menos el doble de la mediana y un segundo) empiezan nada más arrancar, aunque `make` las pida al final; cuando `make` llega a ellas, las encuentra en la caché o espera a que terminen. Nunca se compila nada dos veces ni se usa un resultado de otro código: el resultado entra en la caché con la huella de lo que de verdad se compiló.
 
-Con `FUSION_TIMINGS=1`, `fusion build` dice además en qué se fue el tiempo de las unidades (preprocesar, buscar en la caché, esperar al Master, compilar aquí o en un Worker y, por diferencia, la red y la cola). `bench/bench.sh` mide un build de Git o AWS-LC sin Fusion, con la caché vacía y llena y repartido (los casos de un solo equipo con `-j` igual a sus hilos, `LOCAL_JOBS`, y el repartido con `JOBS`); los resultados medidos están en [docs/resultados-compilacion.md](docs/resultados-compilacion.md) (en un equipo, con Git: la caché llena hace el build 3,2 veces más rápido y la vacía cuesta un 16 % más). *(Probado de extremo a extremo con Master y Workers en el mismo equipo; la validación entre dos equipos está pendiente.)*
+Con `FUSION_TIMINGS=1`, `fusion build` dice además en qué se fue el tiempo de las unidades (preprocesar, buscar en la caché, esperar al Master, compilar aquí o en un Worker y, por diferencia, la red y la cola). `bench/bench.sh` mide un build de Git o AWS-LC sin Fusion, con la caché vacía y llena y repartido (los casos de un solo equipo con `-j` igual a sus hilos, `LOCAL_JOBS`, y el repartido con `JOBS`). Resultados medidos: [docs/resultados-compilacion.md](docs/resultados-compilacion.md).
 
 ### Compilar mientras editas (Fase 4d)
 
@@ -554,7 +511,7 @@ fusion watch                  # en otra terminal, en el mismo directorio
 
 `fusion watch` vigila los directorios del proyecto. Cuando dejas de guardar durante un segundo, compila en segundo plano las unidades que usan los ficheros cambiados, las más caras primero, con la prioridad más baja (`nice 19`) y, si hay un Master, también en sus Workers. El siguiente `make` las encuentra en la caché. Mientras corre un `fusion build` no empieza nada nuevo, y con batería se para (`--on-battery` para seguir). Si vuelves a editar un fichero mientras se compila, ese trabajo se descarta: el build nunca recibe un objeto de una versión anterior. Si una edición añade un `#include`, `fusion watch` vigila también esa cabecera desde que compila la unidad, aunque esté en un directorio nuevo. `--local` compila solo en este equipo. Si el sistema se queda sin vigilancias de inotify, lo dice y explica cómo subir el límite.
 
-**Con Workers que preprocesan (parte 4g), el trabajo lo hacen ellos.** Tras un `git pull`, `fusion watch` espera a que los ficheros lleven 3 s quietos y envía cada unidad como los ficheros de los que sale. Los Workers la preprocesan y la compilan, y el resultado se guarda tal como lo pedirá el build (con su `.d`), así que `make` lo encuentra sin preprocesar. Este equipo solo recoge los ficheros, y lleva tantas unidades a la vez como un build. Con Git en el X280, tras cambiar una cabecera que usan casi todas las unidades, `fusion watch` termina en 17,7 s en vez de 42-44 s, con un 22-29 % menos de CPU del X280, y el build siguiente tarda 6,6-6,9 s en vez de 15,5 s.
+**Con Workers que preprocesan (parte 4g), el trabajo lo hacen ellos.** Tras un `git pull`, `fusion watch` espera a que los ficheros lleven 3 s quietos y envía cada unidad como los ficheros de los que sale. Los Workers la preprocesan y la compilan, y el resultado se guarda tal como lo pedirá el build (con su `.d`), así que `make` lo encuentra sin preprocesar. Este equipo solo recoge los ficheros, y lleva tantas unidades a la vez como un build.
 
 ## 10. Contribuir
 
@@ -562,4 +519,4 @@ Contribuciones, ideas y críticas son bienvenidas. Antes de empezar, consulta [R
 
 ## 11. Licencia
 
-Apache License 2.0.
+GNU General Public License v3.0 o posterior (GPL-3.0-or-later). Texto completo en [LICENSE](LICENSE).

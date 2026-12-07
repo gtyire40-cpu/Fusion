@@ -1,6 +1,6 @@
 # Fase 4: compilación distribuida — diseño y algoritmos
 
-Estado (07-12-2026): **partes 4a a 4e implementadas y probadas de forma automática** (también en seis distribuciones); 4f con el script, las mediciones en un equipo, una primera prueba real entre el ASUS y el X280 por Wi-Fi sin mejora (06-12), un laboratorio simulado con Docker y, el 07-12, Git desde el X280 en 24,2 s repartido frente a 97,5 s sin Fusion ([resultados](resultados-compilacion.md)); protocolo 5; 4g con el preprocesado remoto implementado. Nada de esto se da por cerrado hasta validarlo entre los equipos reales.
+Estado (07-12-2026): **todas las partes (4a–4g) implementadas y probadas de forma automática**, también en seis distribuciones; protocolo 5. En los equipos, por Wi-Fi, Git lanzado desde el X280 tarda 24,2 s repartido frente a 97,5 s sin Fusion ([resultados](resultados-compilacion.md)). Nada se da por cerrado hasta probarlo por cable y con el T410.
 
 Objetivo de la fase (ver [ROADMAP](../ROADMAP.md#fase-4-compilación-distribuida)): demostrar con un caso real que Fusion acelera una tarea, o documentar con datos por qué no y qué cambiar.
 
@@ -189,7 +189,7 @@ Con 300 unidades de tamaños distintos más un fichero gigante que llega el últ
 
 Nada de esto puede romper el build. Un compilador que no es GCC, opciones que un Worker rechazaría, un Master que no responde en 5 s o un socket abandonado por un Master que se cerró mal hacen que la unidad se compile aquí. Los huecos de este equipo son sus hilos lógicos; los de un Worker, los que anunció al registrarse (`cpu.logical_threads`). `make -j` limita cuántas unidades piden sitio a la vez, así que conviene un `-j` del orden de la suma de los huecos.
 
-*Probado de extremo a extremo (`phase4c_distributed`) con Master y Worker en el ASUS y 36 unidades lanzadas a la vez: unas 16-20 se compilaron aquí y el resto en el Worker, los 36 objetos y sus `.d` son idénticos a los de un build sin Fusion, y el segundo build sale entero de la caché. Comprobado que el test falla si las llamadas al compilador no llegan al Master. Pendiente: la validación entre los dos equipos.*
+*Probado de extremo a extremo (`phase4c_distributed`) con Master y Worker en el ASUS y 36 unidades lanzadas a la vez: unas 16-20 se compilaron aquí y el resto en el Worker, los 36 objetos y sus `.d` son idénticos a los de un build sin Fusion, y el segundo build sale entero de la caché. Comprobado que el test falla si las llamadas al compilador no llegan al Master. Validado por Wi-Fi entre el ASUS y el X280; falta por cable.*
 
 **Implementado el 06-12-2026:**
 - **Por adelantado en el segundo build:** `fusion build` guarda por directorio del proyecto la lista de unidades con su coste y sus ficheros (`history/<sha256 del directorio>.json` en la caché, a partir de las líneas que escribe cada `fusion cc`). En un build repartido, las unidades caras que hay que recompilar (al menos el doble de la mediana y 1 s, con algún fichero más nuevo que su objeto) se lanzan nada más empezar como `fusion cc` con los mismos argumentos. Cada unidad en compilación tiene un cerrojo (`flock`) por clave de la caché: cuando `make` llega a ella, espera a que termine y usa el resultado. Nunca se compila dos veces.

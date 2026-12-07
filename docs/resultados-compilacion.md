@@ -20,11 +20,11 @@ Mediciones reales con `bench/bench.sh` (parte 4f). Se publican tal como salen, b
 - **Caché llena:** con la caché llena, el build tarda 3,2 veces menos y usa 4,6 veces menos CPU. Las 518 unidades salen de la caché; el tiempo que queda es preprocesar, enlazar y los pasos de `make` que no compilan.
 - **Rentabilidad:** la caché compensa a partir del segundo build del mismo código, por ejemplo al cambiar de rama y volver o después de `make clean`.
 
-**Lo que falta medir:** los casos repartidos están en las secciones siguientes; faltan el cable, el build lanzado desde el ASUS, el T410 y AWS-LC.
+**Lo que falta medir:** los casos repartidos están en las secciones siguientes; faltan el cable y el T410.
 
 ## Primera prueba repartida entre dos equipos, por Wi-Fi (06-12-2026)
 
-- **Equipos:** el ASUS (Master) y un ThinkPad X280 con Ubuntu 24.04 (Worker), por Wi-Fi: 200 ms de ping medio y un 6,7 % de pérdidas.
+- **Equipos:** el ASUS (Master) y un ThinkPad X280 con Linux Mint 22.3 (Worker), por Wi-Fi: 200 ms de ping medio y un 6,7 % de pérdidas.
 - **Versión:** commit `544c5c3`. **Build:** Git 2.47.1, 518 unidades.
 
 | Caso | Sin Fusion | Repartido |
@@ -36,7 +36,7 @@ Mediciones reales con `bench/bench.sh` (parte 4f). Se publican tal como salen, b
 
 - **Desde el ASUS:** el X280 solo recibió 4 unidades, y 2 de ellas las ganaron copias en el ASUS. Con esa red, el X280 no podía ayudar.
 - **Desde el X280:** el ASUS no tenía Worker, así que no compiló nada. Las 518 unidades se compilaron en el X280, pero antes cada una preguntó al Master por el Wi-Fi (840 ms de mediana). Por eso tardó el doble.
-- **No se demostró ninguna mejora.** Los cambios que vinieron después (no preguntar al Master si nadie puede ayudar, Worker en la máquina del Master, la red medida y las unidades comprimidas) se midieron en el laboratorio de la sección siguiente. Falta repetir esta prueba con un Worker en el ASUS y con una red estable.
+- **No se demostró ninguna mejora.** Los cambios que vinieron después (no preguntar al Master si nadie puede ayudar, Worker en la máquina del Master, la red medida y las unidades comprimidas) se midieron en el laboratorio de la sección siguiente. Se repitió el 07-12-2026 con un Worker en el ASUS y una red estable (sección siguiente).
 
 ## Git repartido desde el X280, por Wi-Fi (07-12-2026)
 

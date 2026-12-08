@@ -183,6 +183,19 @@ pub enum WorkerCommand {
         #[command(flatten)]
         limits: LimitOptions,
     },
+    /// Pause this machine's Worker because you need the computer: its jobs
+    /// are frozen without losing their work (their timeouts stop), its
+    /// compilation units go to other machines and the Master sends it nothing
+    /// new. It stays paused, also after a restart, until `fusion worker resume`.
+    Pause {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Resume a paused Worker: its jobs go on and it takes new work again.
+    Resume {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
     /// List the Fusion Masters announced on the local network (mDNS).
     Discover {
         /// Seconds to listen for announcements.
@@ -376,6 +389,8 @@ pub async fn run(command: WorkerCommand) -> Result<()> {
             })
             .await
         }
+        WorkerCommand::Pause { data_dir } => set_pause_mark(data_dir, true),
+        WorkerCommand::Resume { data_dir } => set_pause_mark(data_dir, false),
         WorkerCommand::Discover { seconds, data_dir } => {
             let data_dir = match data_dir {
                 Some(path) => path,
@@ -940,6 +955,62 @@ fn slots_within(threads: usize, cpu_millicores: Option<u32>) -> u32 {
 
 /// Held while a Worker runs with this data directory.
 const INSTANCE_LOCK: &str = "worker.lock";
+/// Present while the owner keeps the Worker paused (Phase 5c).
+const PAUSE_MARK: &str = "paused";
+/// How often the Worker looks at the pause mark.
+const PAUSE_CHECK: Duration = Duration::from_secs(1);
+
+/// `fusion worker pause` / `resume`: the running Worker follows the mark
+/// within [`PAUSE_CHECK`]; one started later starts paused.
+fn set_pause_mark(data_dir: Option<PathBuf>, paused: bool) -> Result<()> {
+    let data_dir = match data_dir {
+        Some(path) => path,
+        None => default_data_dir()?,
+    };
+    let mark = data_dir.join(PAUSE_MARK);
+    if paused {
+        fs::create_dir_all(&data_dir)
+            .with_context(|| format!("creating {}", data_dir.display()))?;
+        fs::write(&mark, b"").with_context(|| format!("writing {}", mark.display()))?;
+    } else {
+        match fs::remove_file(&mark) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                say!("The Worker was not paused.");
+                return Ok(());
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("removing {}", mark.display()));
+            }
+        }
+    }
+    // Taking the lock only to look: a running Worker holds it.
+    let running = hold_instance_lock(&data_dir).is_err();
+    match (paused, running) {
+        (true, true) => say!(
+            "The Worker pauses within a second: its jobs are frozen and the Master sends it \
+             nothing new. `fusion worker resume` to go on."
+        ),
+        (true, false) => say!("No Worker is running here; it will start paused."),
+        (false, true) => say!("The Worker resumes within a second."),
+        (false, false) => say!("No Worker is running here; it will start normally."),
+    }
+    Ok(())
+}
+
+/// Follows the pause mark for as long as the Worker runs.
+async fn follow_pause_mark(data_dir: PathBuf, executor: Arc<tokio::sync::Mutex<Executor>>) {
+    let mark = data_dir.join(PAUSE_MARK);
+    let mut tick = tokio::time::interval(PAUSE_CHECK);
+    loop {
+        tick.tick().await;
+        let paused = mark.exists();
+        let told = executor.lock().await.set_paused(paused).await;
+        if !told.is_empty() {
+            say!("{told}");
+        }
+    }
+}
 
 /// Takes the data directory for this Worker, or says another one has it.
 fn hold_instance_lock(data_dir: &Path) -> Result<nix::fcntl::Flock<fs::File>> {
@@ -1055,9 +1126,16 @@ async fn join(options: JoinOptions) -> Result<()> {
     let relay = build_relay::Relay::new(options.data_dir.clone());
     let _relay_server =
         build_relay::start(relay.clone()).map(|(task, guard)| (AbortOnDrop(task), guard));
+    let paused = executor.paused();
+    let executor = Arc::new(tokio::sync::Mutex::new(executor));
+    let _pause = AbortOnDrop(tokio::spawn(follow_pause_mark(
+        options.data_dir.clone(),
+        Arc::clone(&executor),
+    )));
     let mut session = Session {
         relay,
-        executor: Arc::new(tokio::sync::Mutex::new(executor)),
+        executor,
+        paused,
         events: Arc::new(tokio::sync::Mutex::new(event_rx)),
         generation: Arc::new(AtomicU64::new(0)),
         first_addresses,
@@ -1132,6 +1210,8 @@ struct Session {
     /// Runs the jobs; outlives each connection, so jobs can survive a
     /// short disconnection.
     executor: Arc<tokio::sync::Mutex<Executor>>,
+    /// Whether its owner paused it, told to the Master in each heartbeat.
+    paused: tokio::sync::watch::Receiver<bool>,
     /// Events of the jobs, forwarded to whichever job channel is open.
     events: Arc<tokio::sync::Mutex<mpsc::Receiver<WorkerJobEvent>>>,
     /// Counts job channels; a grace period ends only if no new one opened.
@@ -1488,8 +1568,11 @@ impl Session {
         telemetry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         telemetry.tick().await;
         let mut master_latency_ms = None;
+        let mut paused = self.paused.clone();
         loop {
             tokio::select! {
+                // Told to the Master at once, not at the next heartbeat.
+                Ok(()) = paused.changed() => heartbeat.reset_immediately(),
                 result = tokio::signal::ctrl_c() => {
                     result.context("waiting for shutdown signal")?;
                     say!("Stopping Worker.");
@@ -1507,6 +1590,7 @@ impl Session {
                         HEARTBEAT_TIMEOUT,
                         node_client.heartbeat(HeartbeatRequest {
                             node_id: self.node_id.clone(),
+                            paused: *paused.borrow(),
                         }),
                     )
                     .await

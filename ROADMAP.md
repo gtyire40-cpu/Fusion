@@ -246,7 +246,7 @@ Diseño, algoritmos, mediciones y plan por partes (4a–4g) en [docs/compilacion
 
 **Objetivo:** que el Master decida automáticamente y que los usuarios fijen presupuestos.
 
-**Estado (07-12-2026): en curso.** Diseño y plan por partes (5a–5d) en [docs/planificador.md](docs/planificador.md). 5a (elegir Worker) y 5b (prioridades y reintentos) implementadas, con pruebas automáticas y probadas en los equipos.
+**Estado (07-12-2026): en curso.** Diseño y plan por partes (5a–5d) en [docs/planificador.md](docs/planificador.md). 5a (elegir Worker) y 5b (prioridades y reintentos) implementadas, con pruebas automáticas y probadas en los equipos. 5c (drenar, pausar y ceder la CPU) implementada y probada en el ASUS; falta en el T410 y el X280.
 
 **Tareas**
 - [ ] **5a** Elegir Worker: `fusion job submit` sin `--node`. *07-12-2026: el Master descarta los Workers que no tienen el tipo, no cumplen los requisitos o no tienen sitio en su presupuesto, elige el de más CPU libre y dice por qué en `fusion job show`; el trabajo espera si no cabe. Probado en el ASUS y el X280 (detalle en [planificador](docs/planificador.md)), también con un Worker anterior (solo recibe trabajos con `--node`). Falta: el T410.*
@@ -254,10 +254,11 @@ Diseño, algoritmos, mediciones y plan por partes (4a–4g) en [docs/compilacion
 - [ ] Tareas de Fiabilidad y operación de esta fase: **R1** y **R2** (política de reintentos e idempotencia), **R6** (pruebas de caos), **D3** (modo drenar), **P1** y **P2** (prioridades y expropiación) y **E2** (métricas de eficiencia).
 - [ ] Filtrado de nodos por requisitos (arquitectura, RAM, tipo de trabajo, disponibilidad). *Hecho en 5a; falta validarlo con el T410.*
 - [ ] Puntuación de nodos: CPU libre, RAM, latencia y velocidad de red. *CPU libre y memoria en 5a; latencia y red, cuando los trabajos transfieran datos (Fase 7).*
-- [ ] Presupuesto de CPU por Worker (hilos) y de memoria (GB) configurables.
-- [ ] Afinidad y prioridad de procesos (nice).
+- [ ] Presupuesto de CPU por Worker (hilos) y de memoria (GB) configurables. *Al arrancar, con `--max-job-cpus` y `--max-job-memory` (Fase 3b); cambiarlo sin reiniciar el Worker, pendiente.*
+- [ ] Afinidad y prioridad de procesos (nice). *5c, 08-12-2026: el Worker corre con `CPUWeight=20` (`--cpu-weight`), comprobado con cgroups reales en el ASUS; la afinidad, pendiente.*
 - [ ] Reintentos y reasignación automáticos. *Hecho en 5a y 5b (ver R1 y R2); falta el T410.*
-- [ ] Política cuando el usuario del Worker necesita su equipo: pausar o reducir trabajos.
+- [ ] Política cuando el usuario del Worker necesita su equipo: pausar o reducir trabajos. *5c, 08-12-2026: `fusion worker pause`/`resume` congela los trabajos y para el reparto; probado en el ASUS; faltan el T410 y el X280.*
+- [ ] Presupuesto adaptativo: el Worker lee la presión del sistema (PSI de CPU y memoria) y la temperatura (ya la mide `fusion-discovery`; sin sensor cuenta como "no se sabe", no como "fría") y sube o baja los slots que anuncia, con histéresis; `CPUWeight` y los cgroups siguen siendo el control de base. Hace falta un campo nuevo en el latido, porque hoy los slots solo se anuncian al conectarse. Se decide con una prueba: el mismo build con otro programa ocupando la CPU, midiendo el tiempo de los dos, la temperatura y la frecuencia en tres casos: A solo `CPUWeight=20`, B con PSI, C con PSI y temperatura. Si B y C no mejoran a A, se queda solo la protección térmica o nada. *Idea del 08-12-2026 (ver [Fusion Pulso](docs/ideas-favc.md)); después del script de pruebas con cable.*
 - [ ] Registro de decisiones del Scheduler para poder explicar por qué se eligió un nodo. *Hecho en 5a (`Placement:` en `fusion job show`); falta validarlo con el T410.*
 - [ ] Pruebas con nodos simulados para validar el algoritmo sin hardware real. *Para 5a en `fusion-master/src/assign.rs`; seguirán con cada parte.*
 
@@ -357,7 +358,7 @@ Lo que necesita un entorno productivo además de las funcionalidades: qué pasa 
 ### Despliegue y versiones
 - [x] **D1 → Fase 3.5.** Versionado del protocolo negociado al conectar, con compatibilidad con la versión anterior y un mensaje claro si no son compatibles.
 - [x] **D2 → Fase 4.** Cada trabajo registra la versión de Fusion del Worker y la del tipo de trabajo que lo procesó, para saber qué datos se procesaron con versiones anteriores. *Campo opcional `version` en `job-types.json` y SHA-256 del programa ejecutado; los tres se guardan con el trabajo y se ven en `fusion job show`. Tests en `fusion-worker` y `phase3_jobs`.*
-- [ ] **D3 → Fase 5.** Modo drenar (`fusion nodes drain <nodo>`): el nodo deja de recibir trabajos y espera a que terminen los que tiene, para poder actualizarlo sin interrumpir nada.
+- [ ] **D3 → Fase 5.** Modo drenar (`fusion nodes drain <nodo>`): el nodo deja de recibir trabajos y espera a que terminen los que tiene, para poder actualizarlo sin interrumpir nada. *5c, 08-12-2026: `fusion nodes drain`/`undrain`, también para las unidades de compilación; probado en el ASUS; faltan el T410 y el X280.*
 - [ ] **D4 → Fase 6.** Distribución de nuevas versiones a los Workers desde el Master, firmadas y verificadas, por tandas (drenar, actualizar y comprobar). Vuelta atrás a la versión anterior, que se conserva.
 
 ### Prioridades

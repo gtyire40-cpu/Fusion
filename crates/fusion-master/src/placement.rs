@@ -490,6 +490,7 @@ impl Planner {
             .into_iter()
             // The client compiles its own share as LOCAL.
             .filter(|node| setup.client.as_ref() != Some(node))
+            .filter(|node| self.api.hub.held(node).is_none())
             .filter(|node| {
                 self.api.hub.features(node).is_some_and(|features| {
                     features.protocol >= fusion_network::protocol::COMPILE_UNITS
@@ -586,7 +587,7 @@ impl Planner {
         let mut workers = 0_u32;
         let mut trees = false;
         for node in self.api.workers.node_ids() {
-            if client == Some(node.as_str()) {
+            if client == Some(node.as_str()) || self.api.hub.held(&node).is_some() {
                 continue;
             }
             let Some(features) = self.api.hub.features(&node) else {
@@ -687,7 +688,15 @@ impl Planner {
     }
 
     fn order_copies_at(&self, now: f64) {
-        let connected: HashSet<String> = self.api.workers.node_ids().into_iter().collect();
+        // Drained or paused Workers (Phase 5c) count as gone too: their
+        // waiting units go elsewhere, the ones compiling finish.
+        let connected: HashSet<String> = self
+            .api
+            .workers
+            .node_ids()
+            .into_iter()
+            .filter(|node| self.api.hub.held(node).is_none())
+            .collect();
         let mut state = self.state.lock().expect("state lock");
         let state = &mut *state;
         // A Worker that disconnected takes no more units or copies (they
@@ -865,23 +874,24 @@ impl Planner {
         // Part 4g: a tree only goes to Workers that preprocess trees (any
         // other would compile it as code), and has no copies (the Master
         // cannot compile one here).
+        // Phase 5c: nor to a drained or paused one, also in the middle of
+        // a build.
         let tree = unit.tree.is_some();
-        let unable: Vec<String> = if tree {
-            self.api
-                .workers
-                .node_ids()
-                .into_iter()
-                .filter(|node| {
-                    !self
-                        .api
-                        .hub
-                        .features(node)
-                        .is_some_and(|features| features.compile.trees)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let unable: Vec<String> = self
+            .api
+            .workers
+            .node_ids()
+            .into_iter()
+            .filter(|node| {
+                self.api.hub.held(node).is_some()
+                    || (tree
+                        && !self
+                            .api
+                            .hub
+                            .features(node)
+                            .is_some_and(|features| features.compile.trees))
+            })
+            .collect();
         let mut last_failure = String::new();
         // Placed at most twice: a unit that fails on two nodes compiles
         // here.

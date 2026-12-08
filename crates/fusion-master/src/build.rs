@@ -99,6 +99,9 @@ pub struct UnitHub {
     /// How fast the units of each node that launches builds reach this
     /// Master: told to it, to decide whether compressing them pays.
     links: Mutex<HashMap<String, Arc<Mutex<fusion_build::delta::Throughput>>>>,
+    /// Nodes that take no new units now, and why (drained or paused, Phase
+    /// 5c), as the job dispatcher reads them every half second.
+    held: Mutex<HashMap<String, String>>,
 }
 
 impl UnitHub {
@@ -262,6 +265,15 @@ impl UnitHub {
             .expect("calibrations lock")
             .get(&(node_id.to_owned(), toolchain_id.to_owned()))
             .copied()
+    }
+
+    pub(crate) fn set_held(&self, held: HashMap<String, String>) {
+        *self.held.lock().expect("held lock") = held;
+    }
+
+    /// Why `node_id` takes no new units now, if it does not.
+    pub(crate) fn held(&self, node_id: &str) -> Option<String> {
+        self.held.lock().expect("held lock").get(node_id).cloned()
     }
 
     pub(crate) fn features(&self, node_id: &str) -> Option<NodeFeatures> {

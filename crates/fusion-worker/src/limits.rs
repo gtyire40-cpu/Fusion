@@ -37,6 +37,12 @@ pub struct LimitOptions {
     /// Do not restart the Worker inside its own systemd scope automatically.
     #[arg(long)]
     pub no_systemd_scope: bool,
+    /// CPU weight of the Worker's systemd scope against the rest of the
+    /// machine (1-10000; desktop programs have 100): with the CPU busy, the
+    /// owner's programs get 100 parts for every one of these of the Worker.
+    #[arg(long, value_name = "WEIGHT", default_value_t = 20,
+          value_parser = clap::value_parser!(u16).range(1..=10000))]
+    pub cpu_weight: u16,
 }
 
 /// Prepares cgroups for jobs. If the current cgroup cannot be used and the
@@ -57,7 +63,7 @@ pub fn prepare(options: &LimitOptions, data_dir: &Path) -> Result<ExecutionPolic
         Ok(manager) => manager,
         Err(error) => {
             if !options.no_systemd_scope && std::env::var_os(IN_SCOPE_ENV).is_none() {
-                reexec_in_systemd_scope();
+                reexec_in_systemd_scope(options.cpu_weight);
             }
             let reason = format!("{error:#}");
             if options.allow_unlimited {
@@ -126,32 +132,44 @@ fn budget(options: &LimitOptions) -> Result<Budget> {
 }
 
 /// Replaces this process with the same command inside a new delegated
-/// systemd user scope. Returns only if that is not possible.
-fn reexec_in_systemd_scope() {
+/// systemd user scope, with a low CPU weight so the owner's programs come
+/// first (Phase 5c). Returns only if that is not possible.
+fn reexec_in_systemd_scope(cpu_weight: u16) {
     let Some(systemd_run) = find_in_path("systemd-run") else {
         return;
     };
-    let scope_args = [
+    let base = [
         "--user",
         "--scope",
         "--quiet",
         "--collect",
         "-p",
         "Delegate=yes",
-        "--",
     ];
+    let weight = format!("CPUWeight={cpu_weight}");
     // Probe first: if the user manager is unreachable, exec would replace the
-    // Worker with a failing systemd-run.
-    let probe = Command::new(&systemd_run)
-        .args(scope_args)
-        .arg("/bin/true")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    if !probe.is_ok_and(|status| status.success()) {
+    // Worker with a failing systemd-run. A systemd that refuses the weight
+    // still gives the scope, without it.
+    let probe = |extra: &[&str]| {
+        Command::new(&systemd_run)
+            .args(base)
+            .args(extra)
+            .args(["--", "/bin/true"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    let mut scope_args: Vec<&str> = base.to_vec();
+    if probe(&["-p", &weight]) {
+        scope_args.extend(["-p", &weight]);
+    } else if probe(&[]) {
+        say_err!("WARNING: systemd refused {weight}; the Worker gets the usual CPU share.");
+    } else {
         return;
     }
+    scope_args.push("--");
     let Ok(current_exe) = std::env::current_exe() else {
         return;
     };

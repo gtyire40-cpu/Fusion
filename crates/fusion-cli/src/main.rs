@@ -253,6 +253,21 @@ enum NodesCommand {
         #[arg(long)]
         data_dir: Option<std::path::PathBuf>,
     },
+    /// Send a node no new jobs or compilation units; it finishes what it
+    /// has (for example, to update it). `fusion nodes list` says when it is done.
+    Drain {
+        /// Node ID or name.
+        node: String,
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
+    /// Let a drained node take jobs and compilation units again.
+    Undrain {
+        /// Node ID or name.
+        node: String,
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
     /// List paired workers and their current status.
     List {
         #[arg(long)]
@@ -431,6 +446,12 @@ async fn run() -> Result<()> {
             &node,
             false,
         ),
+        Command::Nodes {
+            command: NodesCommand::Drain { node, data_dir },
+        } => fusion_master::set_drained(&fusion_master::resolve_data_dir(data_dir)?, &node, true),
+        Command::Nodes {
+            command: NodesCommand::Undrain { node, data_dir },
+        } => fusion_master::set_drained(&fusion_master::resolve_data_dir(data_dir)?, &node, false),
         Command::Nodes {
             command: NodesCommand::List { data_dir },
         } => fusion_master::list_nodes(&fusion_master::resolve_data_dir(data_dir)?),

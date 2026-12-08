@@ -235,9 +235,15 @@ pub fn resolve_data_dir(data_dir: Option<PathBuf>) -> Result<PathBuf> {
 pub fn list_nodes(data_dir: &Path) -> Result<()> {
     let connection = open_database(data_dir)?;
     let mut statement = connection.prepare(
-        "SELECT node_id, node_name, last_seen_ms,
-                EXISTS (SELECT 1 FROM revoked_nodes WHERE revoked_nodes.node_id = nodes.node_id)
-         FROM nodes ORDER BY node_name, node_id",
+        &format!(
+            "SELECT node_id, node_name, last_seen_ms,
+                    EXISTS (SELECT 1 FROM revoked_nodes WHERE revoked_nodes.node_id = nodes.node_id),
+                    drained, paused,
+                    (SELECT COUNT(*) FROM jobs WHERE jobs.node_id = nodes.node_id
+                     AND jobs.state IN {})
+             FROM nodes ORDER BY node_name, node_id",
+            jobs::ACTIVE_STATES
+        ),
     )?;
     let now = now_unix_ms()?;
     let rows = statement.query_map([], |row| {
@@ -246,18 +252,31 @@ pub fn list_nodes(data_dir: &Path) -> Result<()> {
             row.get::<_, String>(1)?,
             row.get::<_, i64>(2)?,
             row.get::<_, bool>(3)?,
+            row.get::<_, bool>(4)?,
+            row.get::<_, bool>(5)?,
+            row.get::<_, i64>(6)?,
         ))
     })?;
     println!("{:<36}  {:<20}  STATUS", "NODE ID", "NAME");
     for row in rows {
-        let (node_id, node_name, last_seen_ms, revoked) = row?;
-        let status = if revoked {
-            "revoked"
-        } else if now.saturating_sub(last_seen_ms) <= OFFLINE_AFTER_MS {
-            "online"
+        let (node_id, node_name, last_seen_ms, revoked, drained, paused, running) = row?;
+        let online = now.saturating_sub(last_seen_ms) <= OFFLINE_AFTER_MS;
+        let mut status = if revoked {
+            "revoked".to_owned()
+        } else if online {
+            "online".to_owned()
         } else {
-            "offline"
+            "offline".to_owned()
         };
+        if !revoked && online && paused {
+            status.push_str(", paused by its owner");
+        }
+        if !revoked && drained {
+            status.push_str(&match running {
+                0 => ", drained (no jobs left)".to_owned(),
+                n => format!(", draining ({n} job(s) left)"),
+            });
+        }
         println!("{node_id:<36}  {node_name:<20}  {status}");
     }
     Ok(())
@@ -1200,8 +1219,8 @@ impl NodeService for NodeApi {
             .map_err(|error| Status::internal(format!("reading system clock: {error}")))?;
         connection
             .execute(
-                "UPDATE nodes SET last_seen_ms = ?2 WHERE node_id = ?1",
-                params![heartbeat.node_id, last_seen],
+                "UPDATE nodes SET last_seen_ms = ?2, paused = ?3 WHERE node_id = ?1",
+                params![heartbeat.node_id, last_seen, heartbeat.paused],
             )
             .map_err(|error| Status::internal(format!("updating heartbeat: {error}")))?;
         Ok(Response::new(node_status(
@@ -1426,7 +1445,9 @@ fn node_status(node_id: String, node_name: String, last_seen: i64) -> NodeStatus
 
 /// Bumped with every change to the database schema: before a database
 /// of an older version changes, a copy of it is made (S1).
-const SCHEMA_VERSION: i64 = 1;
+/// 2: the job columns of Phase 5 (placement, priority, retries) and the node
+/// columns `drained` and `paused`.
+const SCHEMA_VERSION: i64 = 2;
 
 /// Copies a database with data before its schema changes.
 fn backup_before_migration(connection: &Connection, data_dir: &Path) -> Result<()> {
@@ -1584,6 +1605,57 @@ fn ensure_node_capability_columns(connection: &Connection) -> Result<()> {
             "ALTER TABLE nodes ADD COLUMN capabilities_updated_ms INTEGER",
             [],
         )?;
+    }
+    // Phase 5c: drained by the Master (`fusion nodes drain`) and paused by
+    // its owner (`fusion worker pause`, told in each heartbeat).
+    for column in ["drained", "paused"] {
+        if !columns.iter().any(|existing| existing == column) {
+            connection.execute(
+                &format!("ALTER TABLE nodes ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"),
+                [],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Phase 5c: why a node takes no new jobs or units, if it does not.
+pub(crate) fn hold_reason(drained: bool, paused: bool) -> Option<&'static str> {
+    match (drained, paused) {
+        (true, _) => Some("drained (fusion nodes undrain to use it again)"),
+        (false, true) => Some("paused by its owner"),
+        (false, false) => None,
+    }
+}
+
+/// Phase 5c (D3): stops sending new jobs and units to a node, which
+/// finishes what it has; or lets it take them again.
+pub fn set_drained(data_dir: &Path, node: &str, drained: bool) -> Result<()> {
+    let connection = open_database(data_dir)?;
+    let (node_id, node_name) = jobs::resolve_node(&connection, node)?;
+    connection.execute(
+        "UPDATE nodes SET drained = ?2 WHERE node_id = ?1",
+        params![node_id, drained],
+    )?;
+    if drained {
+        let running: i64 = connection.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM jobs WHERE node_id = ?1 AND state IN {}",
+                jobs::ACTIVE_STATES
+            ),
+            [&node_id],
+            |row| row.get(0),
+        )?;
+        println!(
+            "{node_name} ({node_id}) is drained: within a second it takes no new jobs or \
+             compilation units, and it finishes the {running} job(s) it has."
+        );
+        println!(
+            "`fusion nodes list` says when it has none left. Undo with \
+             `fusion nodes undrain {node_name}`."
+        );
+    } else {
+        println!("{node_name} ({node_id}) takes jobs and compilation units again within a second.");
     }
     Ok(())
 }

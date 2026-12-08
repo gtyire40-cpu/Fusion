@@ -10,7 +10,7 @@ Este documento trata los **trabajos** (`fusion job`). Las unidades de compilaci�
 |---|---|---|
 | **5a** | Elegir Worker: `job submit` sin `--node`; filtrado por tipo, requisitos y presupuesto; puntuación; registro de la decisión; volver a elegir al reintentar | Implementada y probada en el ASUS y el X280 (07-12-2026) |
 | **5b** | Cola con prioridades (P1) y reintentos por tipo de fallo, con tipos repetibles o no (R1, R2) | Implementada y probada en el ASUS y el X280 (07-12-2026) |
-| **5c** | Presupuestos configurables, `nice`, pausar cuando el usuario necesita su equipo, modo drenar (D3) | Pendiente |
+| **5c** | Modo drenar (D3), pausar cuando el usuario necesita su equipo y prioridad baja de CPU para los trabajos | Implementada; probada en el ASUS (08-12-2026), faltan el T410 y el X280 |
 | **5d** | Expropiación (P2), métricas (E2) y pruebas de caos (R6) | Pendiente |
 
 ## 5a: elegir Worker
@@ -89,3 +89,34 @@ En el Master, en el despachador que cada 500 ms envía a los Workers conectados 
   - el mismo con `--retries 2` sin `--retry-on` no se reintentó ("--retry-on does not include exit");
   - un tipo no repetible del X280 no se reintentó y `fusion job retry` lo volvió a ejecutar;
   - con los dos Workers ocupados, se enviaron un trabajo de prioridad baja, uno normal y uno alta, en ese orden: arrancaron alta, normal y baja.
+
+## 5c: drenar, pausar y ceder la CPU
+
+### Drenar (D3)
+
+- `fusion nodes drain <nodo>`, en el Master: en menos de un segundo el nodo deja de recibir trabajos y unidades de compilación; los que tiene terminan. `fusion nodes list` dice "draining (N job(s) left)" y luego "drained (no jobs left)": entonces se puede actualizar o apagar sin interrumpir nada. `fusion nodes undrain <nodo>` lo devuelve al reparto.
+- Se guarda en la base de datos del Master (columna `nodes.drained`), así que sobrevive a reinicios del Master y del Worker. Un trabajo enviado con `--node` a un nodo drenado espera; uno sin `--node` va a otro Worker, y `fusion job show` dice por qué no a ese ("drained").
+
+### Pausar
+
+- `fusion worker pause`, en el equipo del Worker (lo usa su dueño, sin pasar por el Master): en menos de un segundo congela sus trabajos (`cgroup.freeze`, no los mata), para las unidades de compilación que tenga y avisa al Master, que no le envía nada nuevo. `fusion worker resume` los descongela.
+- El tiempo en pausa no cuenta para el `--timeout` de un trabajo.
+- La pausa es un fichero `paused` en el directorio del Worker, así que sigue tras reiniciarlo. Funciona aunque el Worker no esté arrancado. El Master la ve en el latido (campo nuevo `HeartbeatRequest.paused`; un Worker anterior no lo envía y nunca cuenta como pausado) y `fusion nodes list` dice "paused by its owner".
+- Sin cgroups (`--allow-unlimited`), la pausa no puede congelar los trabajos que ya corren, y lo dice.
+
+### Ceder la CPU
+
+- El Worker se relanza en su scope de systemd con `CPUWeight=20` (por defecto es 100): con la CPU llena, el dueño del equipo tiene preferencia sobre los trabajos, que se reparten lo que sobra. Se cambia con `--cpu-weight <1-10000>`. Si systemd no acepta el peso, el Worker arranca sin él y lo avisa.
+
+### Lo que no hace todavía
+
+- Pausar sola con batería o "modo juego": eso son los perfiles de la Fase 6.
+- Fijar los trabajos a unos núcleos concretos (afinidad).
+- Cambiar el presupuesto (`--max-job-*`) sin reiniciar el Worker.
+
+### Pruebas
+
+- Tests con la base de datos: un nodo drenado no recibe trabajos y se dice por qué; uno pausado tampoco. Se comprobó que fallan si se quita el filtro.
+- Extremo a extremo (`phase5_assign`): un trabajo espera mientras su Worker está drenado o pausado y termina al volver.
+- Con cgroups reales (`phase3b_limits`, ignorado por defecto): el scope tiene `cpu.weight` 20; al pausar, el trabajo queda congelado 6 s sin avanzar y con `--timeout 5` no caduca; al reanudar, termina.
+- En el ASUS (08-12-2026), con un Master de prueba y un Worker que cuenta como otro equipo, un build de 48 unidades: normal, 29 al Worker; drenado, 0; de vuelta, 33; pausado, 0, sin que el Worker rechace ninguna; reanudado, 47.

@@ -106,7 +106,7 @@ Cada fase deja algo funcionando y demostrable, y no se cierra sin cumplir su cri
 | 3 | Ejecución remota con límites (cgroups v2) | Criterio cumplido; faltan los requisitos en el T410 y el corte de un cable |
 | 3.5 | Descubrimiento y emparejamiento sin configuración (mDNS, código con SPAKE2). Diseño: [docs/descubrimiento-y-emparejamiento.md](docs/descubrimiento-y-emparejamiento.md) | Criterio cumplido; falta la conexión solo por `fe80::` |
 | 4 | Compilación distribuida. Diseño: [docs/compilacion-distribuida.md](docs/compilacion-distribuida.md) | En curso: todo implementado; con Git lanzado desde el X280, 24,2 s repartido frente a 97,5 s sin Fusion ([resultados](docs/resultados-compilacion.md)). Faltan las pruebas por cable y con el T410 |
-| 5 | Scheduler y Resource Manager: el Master elige dónde ejecutar y respeta presupuestos. Diseño: [docs/planificador.md](docs/planificador.md) | En curso: 5a (elegir Worker) y 5b (prioridades y reintentos) hechas; faltan 5c y 5d |
+| 5 | Scheduler y Resource Manager: el Master elige dónde ejecutar y respeta presupuestos. Diseño: [docs/planificador.md](docs/planificador.md) | En curso: 5a (elegir Worker), 5b (prioridades y reintentos) y 5c (drenar y pausar) hechas; falta 5d |
 | 6 | Experiencia de uso: paquetes, servicio systemd, dashboard, perfiles | Pendiente |
 | 7 | Nuevos tipos de trabajo: render por fotogramas, datos, almacenamiento | Pendiente |
 | 8 | GPU, ARM64 y más distribuciones | Pendiente |
@@ -394,6 +394,8 @@ sudo mkdir -p /etc/systemd/system/user@.service.d
 printf '[Service]\nDelegate=cpu cpuset io memory pids\n' | sudo tee /etc/systemd/system/user@.service.d/delegate.conf
 sudo systemctl daemon-reload   # y cierra y vuelve a abrir la sesión
 ```
+
+**Drenar y pausar (Fase 5c).** En el Master, `fusion nodes drain <nodo>` deja de enviarle trabajos y unidades de compilación y espera a que termine los que tiene (para actualizarlo o apagarlo); `fusion nodes undrain <nodo>` lo devuelve. En el equipo del Worker, su dueño puede usar `fusion worker pause`: congela los trabajos (sin matarlos, y el tiempo en pausa no cuenta para el timeout) y el Master no le envía nada nuevo hasta `fusion worker resume`. Además, el Worker corre con menos peso de CPU que el resto del equipo (`CPUWeight=20`, cambiable con `--cpu-weight`), así que el dueño tiene preferencia cuando la CPU está llena.
 
 La prueba con cgroups reales no puede ejecutarse dentro de sandboxes (por ejemplo, VS Code en Flatpak). Desde una terminal normal:
 

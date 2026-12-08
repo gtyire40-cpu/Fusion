@@ -28,7 +28,7 @@ use nix::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
 };
 
@@ -87,6 +87,8 @@ pub struct Executor {
     compile: Option<Arc<CompileContext>>,
     /// Final events of recent jobs (not units), by job ID.
     finished: Arc<Mutex<HashMap<String, (Instant, WorkerJobEvent)>>>,
+    /// Paused by its owner (Phase 5c): jobs frozen, their timeouts stopped.
+    paused: watch::Sender<bool>,
 }
 
 struct RunningJob {
@@ -109,6 +111,8 @@ struct PreparedJob {
     controllers: Controllers,
     /// The job type's declared version (D2).
     version: Option<String>,
+    /// Whether the Worker is paused: the timeout only counts while not.
+    paused: watch::Receiver<bool>,
 }
 
 impl Executor {
@@ -126,6 +130,45 @@ impl Executor {
             running: HashMap::new(),
             compile: None,
             finished: Arc::default(),
+            paused: watch::channel(false).0,
+        }
+    }
+
+    /// Whether its owner paused it, now and as it changes.
+    pub fn paused(&self) -> watch::Receiver<bool> {
+        self.paused.subscribe()
+    }
+
+    /// Phase 5c: pauses or resumes the Worker. Paused, its running units
+    /// stop (the Master places them elsewhere), its jobs are frozen without
+    /// losing their state and their timeouts stop counting. Returns what
+    /// happened, to tell the owner.
+    pub async fn set_paused(&mut self, paused: bool) -> String {
+        if *self.paused.borrow() == paused {
+            return String::new();
+        }
+        if paused {
+            self.stop_units("the Worker was paused by its owner").await;
+        }
+        self.paused.send_replace(paused);
+        let jobs = self.running_jobs();
+        let frozen = match &self.policy.cgroups {
+            Some(cgroups) => cgroups
+                .set_frozen(paused)
+                .map_err(|error| format!("{error:#}")),
+            None => Err("this Worker runs jobs without cgroups".to_owned()),
+        };
+        match (paused, frozen) {
+            (true, Ok(())) => format!(
+                "Paused by its owner: {jobs} job(s) frozen; the Master sends nothing new. \
+                 `fusion worker resume` to go on."
+            ),
+            (true, Err(why)) => format!(
+                "Paused by its owner: the Master sends nothing new, but the {jobs} running \
+                 job(s) cannot be frozen ({why}) and go on."
+            ),
+            (false, Ok(())) => format!("Resumed: {jobs} job(s) go on."),
+            (false, Err(_)) => "Resumed.".to_owned(),
         }
     }
 
@@ -258,6 +301,11 @@ impl Executor {
         if self.running.contains_key(&submit.job_id) {
             return Err("job is already running on this Worker".to_owned());
         }
+        // Units are only useful now: a paused Worker sends them back to be
+        // placed elsewhere (a job waits, frozen, until it resumes).
+        if submit.compile.is_some() && *self.paused.borrow() {
+            return Err("the Worker is paused by its owner".to_owned());
+        }
         if self.running.len() >= MAX_CONCURRENT_JOBS {
             return Err(format!(
                 "Worker is already running {MAX_CONCURRENT_JOBS} jobs"
@@ -355,6 +403,7 @@ impl Executor {
             cgroup,
             controllers,
             version: resolved.version,
+            paused: self.paused.subscribe(),
         })
     }
 
@@ -615,6 +664,7 @@ async fn run_job(
         cgroup,
         controllers,
         version,
+        paused,
     } = prepared;
     let enforced = cgroup.is_some();
     let reported = enforced_limits(&limits, controllers);
@@ -777,7 +827,7 @@ async fn run_job(
     }
     let ending = tokio::select! {
         status = child.wait() => Ending::Exited(status),
-        () = tokio::time::sleep(timeout) => Ending::TimedOut,
+        () = active_sleep(timeout, paused) => Ending::TimedOut,
         reason = &mut cancel => Ending::Cancelled(
             reason.unwrap_or_else(|_| "Worker is shutting down".to_owned())
         ),
@@ -897,6 +947,31 @@ async fn run_job(
             Event::Failed(failure)
         }
         other => other,
+    }
+}
+
+/// Sleeps for `total`, not counting the time spent paused.
+async fn active_sleep(total: Duration, mut paused: watch::Receiver<bool>) {
+    let mut left = total;
+    loop {
+        if *paused.borrow_and_update() {
+            if paused.changed().await.is_err() {
+                // The Executor is gone: nobody resumes it.
+                std::future::pending::<()>().await;
+            }
+            continue;
+        }
+        let started = Instant::now();
+        tokio::select! {
+            () = tokio::time::sleep(left) => return,
+            changed = paused.changed() => {
+                left = left.saturating_sub(started.elapsed());
+                if changed.is_err() {
+                    tokio::time::sleep(left).await;
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -1032,6 +1107,23 @@ mod tests {
     /// R3: an attempt never sees the files of an earlier one, and what a
     /// Worker that stopped abruptly left behind is deleted at start. The
     /// start also says what processed the job (D2).
+    #[tokio::test]
+    async fn the_timeout_does_not_count_while_paused() {
+        let (paused, receiver) = watch::channel(false);
+        let started = Instant::now();
+        let sleeping = tokio::spawn(active_sleep(Duration::from_millis(400), receiver));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        paused.send_replace(true);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(!sleeping.is_finished(), "the timeout ran out while paused");
+        paused.send_replace(false);
+        sleeping.await.expect("sleep");
+        let elapsed = started.elapsed();
+        // 100 ms before the pause, 600 paused, 300 after it.
+        assert!(elapsed >= Duration::from_millis(1000), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(1600), "{elapsed:?}");
+    }
+
     #[tokio::test]
     async fn every_attempt_starts_in_an_empty_directory() {
         let Ok(ls) = fusion_build::compiler::resolve(std::ffi::OsStr::new("ls")) else {

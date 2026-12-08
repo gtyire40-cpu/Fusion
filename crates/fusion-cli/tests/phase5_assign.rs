@@ -2,6 +2,7 @@
 //! Master chooses (one that runs the type, with room in its budget), wait
 //! while none can take them, and say why. Phase 5b: failures are retried
 //! only for the causes asked, and never a type that is not idempotent.
+//! Phase 5c: a drained or paused Worker gets nothing new until it is back.
 
 mod common;
 
@@ -146,4 +147,43 @@ fn the_master_chooses_a_worker_that_runs_the_job_and_has_room() {
     assert!(retried.contains("queued again"), "{retried}");
     let show = wait_for_state(data_dir.path(), &once, "failed");
     assert!(show.contains("Attempts: 2/2"), "{show}");
+
+    // 5c: drained, e2e-b (the only one that runs `sleep`) takes nothing
+    // new, and says so; undrained, it runs the job.
+    fusion(data_dir.path(), &["nodes", "drain", "e2e-b"]);
+    let list = fusion(data_dir.path(), &["nodes", "list"]);
+    assert!(list.contains("drained (no jobs left)"), "{list}");
+    let drained = submit_anywhere(data_dir.path(), &["sleep", "1"]);
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let show = fusion(data_dir.path(), &["job", "show", &drained]);
+    assert!(show.contains("State: queued"), "{show}");
+    assert!(show.contains("e2e-b: drained"), "{show}");
+    fusion(data_dir.path(), &["nodes", "undrain", "e2e-b"]);
+    wait_for_state(data_dir.path(), &drained, "completed");
+
+    // Paused by its owner, on its own machine: the Master knows within a
+    // heartbeat and sends it nothing new until it resumes.
+    let paused = fusion(dir_a.path(), &["worker", "pause"]);
+    assert!(paused.contains("pauses within a second"), "{paused}");
+    wait_until(|| {
+        fusion(data_dir.path(), &["nodes", "list"])
+            .lines()
+            .any(|line| line.contains("e2e-a") && line.contains("paused by its owner"))
+    });
+    let waiting = submit_anywhere(data_dir.path(), &["only-a"]);
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let show = fusion(data_dir.path(), &["job", "show", &waiting]);
+    assert!(show.contains("State: queued"), "{show}");
+    assert!(show.contains("e2e-a: paused by its owner"), "{show}");
+    fusion(dir_a.path(), &["worker", "resume"]);
+    wait_for_state(data_dir.path(), &waiting, "completed");
+}
+
+/// Polls `done` for up to 20 s.
+fn wait_until(mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "timed out");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
 }

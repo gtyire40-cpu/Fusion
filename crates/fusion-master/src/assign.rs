@@ -34,6 +34,8 @@ pub(crate) struct Candidate {
     /// budget (see [`taken`]).
     pub used_millicores: u64,
     pub used_memory_bytes: u64,
+    /// Why it takes no new work now (drained or paused, Phase 5c).
+    pub held: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -103,6 +105,9 @@ pub(crate) fn choose(job: &Wanted, workers: &[Candidate]) -> Choice {
 /// `Err`: it can never take the job as things are. `Ok(None)`: not now,
 /// its budget is taken. `Ok(Some(free))`: its free share of CPU.
 fn check(job: &Wanted, worker: &Candidate) -> Result<Option<f64>, String> {
+    if let Some(why) = &worker.held {
+        return Err(why.clone());
+    }
     let support = worker
         .jobs
         .as_ref()
@@ -253,6 +258,7 @@ mod tests {
             }),
             used_millicores: used.0 * 1000,
             used_memory_bytes: used.1 * GIB,
+            held: None,
         }
     }
 
@@ -306,6 +312,19 @@ mod tests {
         assert!(
             matches!(choose(&big, &workers), Choice::Wait(why) if why.contains("budget is 2 CPUs"))
         );
+    }
+
+    #[test]
+    fn a_drained_or_paused_worker_is_never_chosen_and_says_why() {
+        let mut held = worker("held", &[("echo", 0)], 8, 8, (0, 0));
+        held.held = Some("paused by its owner".to_owned());
+        let busy = worker("busy", &[("echo", 0)], 2, 2, (2, 2));
+        let Choice::Wait(why) = choose(&job("echo"), &[held.clone(), busy.clone()]) else {
+            panic!("a held Worker was chosen")
+        };
+        assert!(why.contains("held: paused by its owner"), "{why}");
+        let free = worker("free", &[("echo", 0)], 1, 1, (0, 0));
+        assert_eq!(chosen(&choose(&job("echo"), &[held, free])), "id-free");
     }
 
     #[test]

@@ -231,6 +231,16 @@ impl CgroupManager {
         )
     }
 
+    /// Freezes (or thaws) every job at once, without losing their state
+    /// (`cgroup.freeze` on the parent of all job cgroups): a job created
+    /// while frozen starts frozen.
+    pub fn set_frozen(&self, frozen: bool) -> Result<()> {
+        write(
+            &self.jobs_dir.join("cgroup.freeze"),
+            if frozen { "1" } else { "0" },
+        )
+    }
+
     pub fn create_job(&self, job_id: &str, limits: &Limits) -> Result<JobCgroup> {
         if job_id.is_empty() || job_id.contains('/') || job_id.starts_with('.') {
             bail!("invalid job cgroup name");

@@ -314,6 +314,9 @@ message PlaceReply {
 
 message HeartbeatRequest {
   string node_id = 1;
+  // Phase 5c: its owner paused it (`fusion worker pause`): the Master sends
+  // it no new jobs or units. False from Workers from before.
+  bool paused = 2;
 }
 
 message NodeStatus {

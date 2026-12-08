@@ -909,6 +909,10 @@ pub async fn run_dispatcher(
             .into_iter()
             .map(|(node_id, _, _)| node_id)
             .collect();
+        match held_nodes(&connection) {
+            Ok(held) => hub.set_held(held),
+            Err(error) => eprintln!("Reading drained and paused nodes failed: {error:#}"),
+        }
         if let Err(error) = assign_waiting(&connection, &connected, |node_id| {
             hub.features(node_id).and_then(|features| features.jobs)
         }) {
@@ -1014,11 +1018,13 @@ fn assign_waiting(
         if is_revoked(connection, node_id)? {
             continue;
         }
-        let (name, hardware): (String, Option<String>) = connection.query_row(
-            "SELECT node_name, capabilities_json FROM nodes WHERE node_id = ?1",
-            [node_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
+        let (name, hardware, drained, paused): (String, Option<String>, bool, bool) = connection
+            .query_row(
+                "SELECT node_name, capabilities_json, drained, paused FROM nodes
+                 WHERE node_id = ?1",
+                [node_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?;
         let jobs = support(node_id);
         // What its jobs in flight (or already given to it) take.
         let (mut used_millicores, mut used_memory_bytes) = (0, 0);
@@ -1046,6 +1052,7 @@ fn assign_waiting(
             hardware: hardware.and_then(|json| serde_json::from_str(&json).ok()),
             used_millicores,
             used_memory_bytes,
+            held: crate::hold_reason(drained, paused).map(str::to_owned),
         });
     }
     for (job_id, wanted, placement) in waiting {
@@ -1079,6 +1086,28 @@ fn assign_waiting(
         }
     }
     Ok(())
+}
+
+/// Phase 5c: the nodes that take no new work, and why.
+fn held_nodes(connection: &Connection) -> Result<HashMap<String, String>> {
+    Ok(connection
+        .prepare_cached(
+            "SELECT node_id, drained, paused FROM nodes WHERE drained = 1 OR paused = 1",
+        )?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, bool>(1)?,
+                row.get::<_, bool>(2)?,
+            ))
+        })?
+        .filter_map(|row| match row {
+            Ok((node_id, drained, paused)) => {
+                crate::hold_reason(drained, paused).map(|why| Ok((node_id, why.to_owned())))
+            }
+            Err(error) => Some(Err(error)),
+        })
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 /// R2: remembers which jobs just sent run a type that their Worker says is
@@ -1116,6 +1145,7 @@ fn collect_commands(
                 COALESCE(timeout_default, 0)
          FROM jobs WHERE node_id = ?1 AND state = 'queued' AND cancel_requested = 0
               AND COALESCE(not_before_ms, 0) <= ?2
+              AND NOT EXISTS (SELECT 1 FROM nodes WHERE nodes.node_id = ?1 AND drained = 1)
          ORDER BY COALESCE(priority, 0) DESC, created_ms LIMIT 16",
     )?;
     let jobs = queued
@@ -2417,6 +2447,26 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_drained_node_gets_no_new_jobs_and_held_nodes_say_why() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let job_id = submit(dir.path(), 0)?;
+        crate::set_drained(dir.path(), "worker-a", true)?;
+        connection.execute("UPDATE nodes SET paused = 1 WHERE node_id = 'node-b'", [])?;
+        assert!(dispatched(&collect_commands(&connection, "node-a", "s1")?).is_empty());
+        assert_eq!(state(&connection, &job_id), "queued");
+        let held = held_nodes(&connection)?;
+        assert!(held["node-a"].starts_with("drained"), "{held:?}");
+        assert_eq!(held["node-b"], "paused by its owner");
+        crate::set_drained(dir.path(), "worker-a", false)?;
+        assert_eq!(
+            dispatched(&collect_commands(&connection, "node-a", "s1")?).len(),
+            1
+        );
+        assert!(!held_nodes(&connection)?.contains_key("node-a"));
         Ok(())
     }
 

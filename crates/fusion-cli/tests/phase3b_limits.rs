@@ -192,6 +192,69 @@ fn jobs_are_contained_by_cgroups() {
     assert!(show.contains("at most 100"), "{show}");
 }
 
+/// Phase 5c: paused by its owner, the Worker freezes its jobs (they make no
+/// progress and their timeout waits) and goes on when resumed; its scope
+/// has a low CPU weight against the owner's programs.
+#[test]
+#[ignore = "needs real cgroups v2 delegation (run from a normal terminal)"]
+fn a_paused_worker_freezes_its_jobs() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let worker_dir = tempfile::tempdir().expect("tempdir");
+    // About 3 s of work, one line every 0.1 s.
+    std::fs::write(
+        worker_dir.path().join("job-types.json"),
+        r#"{ "ticker": { "program": "/bin/sh", "fixed_args": ["-c",
+            "echo \"cgroup=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)\"; i=0; while [ $i -lt 30 ]; do echo tick; i=$((i+1)); sleep 0.1; done"] } }"#,
+    )
+    .expect("job types");
+    let ports = common::free_ports();
+    let (_master, _master_out, fingerprint) = start_master(data_dir.path(), ports);
+    let (_worker, _worker_lines, _, startup) =
+        start_worker(data_dir.path(), worker_dir.path(), ports, &fingerprint, &[]);
+    assert!(
+        startup.contains("Resource limits: cgroups v2 at"),
+        "{startup}"
+    );
+
+    let job = submit(data_dir.path(), &["--timeout", "5", "ticker"]);
+    let cgroup = wait_for(Duration::from_secs(20), || {
+        logs(data_dir.path(), &job)
+            .lines()
+            .find_map(|line| line.strip_prefix("cgroup="))
+            .map(|path| std::path::PathBuf::from(path.trim()))
+    })
+    .expect("the job reports its cgroup");
+    // The scope the Worker restarted in: its CPU weight.
+    let scope = cgroup
+        .ancestors()
+        .find(|dir| dir.extension().is_some_and(|ext| ext == "scope"))
+        .expect("the Worker runs in its own scope");
+    let weight = std::fs::read_to_string(scope.join("cpu.weight")).unwrap_or_default();
+    println!("scope {} cpu.weight={}", scope.display(), weight.trim());
+    assert_eq!(weight.trim(), "20");
+
+    fusion(worker_dir.path(), &["worker", "pause"]);
+    wait_for(Duration::from_secs(5), || {
+        std::fs::read_to_string(cgroup.join("cgroup.events"))
+            .ok()
+            .filter(|events| events.contains("frozen 1"))
+    })
+    .expect("the job cgroup was not frozen");
+    let ticks = |data_dir: &Path| logs(data_dir, &job).matches("tick").count();
+    let before = ticks(data_dir.path());
+    // Longer than its 5 s timeout: frozen, it neither runs nor times out.
+    std::thread::sleep(Duration::from_secs(6));
+    let show = fusion(data_dir.path(), &["job", "show", &job]);
+    assert!(show.contains("State: running"), "{show}");
+    assert_eq!(ticks(data_dir.path()), before, "the job ran while paused");
+    println!("frozen at {before} of 30 ticks for 6 s");
+
+    fusion(worker_dir.path(), &["worker", "resume"]);
+    let show = wait_for_state(data_dir.path(), &job, "completed");
+    println!("{show}");
+    assert_eq!(ticks(data_dir.path()), 30);
+}
+
 /// Polls `check` until it returns `Some` or `timeout` passes.
 fn wait_for<T>(timeout: Duration, mut check: impl FnMut() -> Option<T>) -> Option<T> {
     let deadline = std::time::Instant::now() + timeout;

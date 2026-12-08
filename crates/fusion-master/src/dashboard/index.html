@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fusion dashboard</title>
+<meta name="description" content="The state of the Fusion cluster: machines, resources, jobs and builds.">
+<link rel="stylesheet" href="app.css">
+<script src="app.js" defer></script>
+</head>
+<body data-estado="cargando">
+<svg class="sprite" aria-hidden="true" focusable="false">
+  <symbol id="i-logo" viewBox="0 0 48 48"><path d="M24 3 43 14v20L24 45 5 34V14Z M24 3v0M5 14l19 11 19-11M24 25v20" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linejoin="round"/><path d="M24 12 35 18.5v11L24 36 13 29.5v-11Z M13 18.5 24 25l11-6.5M24 25v11" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linejoin="round"/></symbol>
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="M12 2 1 12h3v10h6v-6h4v6h6V12h3Z" fill="currentColor"/></symbol>
+  <symbol id="i-laptop" viewBox="0 0 24 24"><path d="M4 4h16v11H4Z" fill="none" stroke="currentColor" stroke-width="2"/><path d="M6 6h12v7H6Z" fill="currentColor" opacity=".35"/><path d="M1 17h22v2.5a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1Z" fill="currentColor"/></symbol>
+  <symbol id="i-bars" viewBox="0 0 24 24"><path d="M3 12h5v10H3ZM9.5 3h5v19h-5ZM16 8h5v14h-5Z" fill="currentColor"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M4 2 22 12 4 22Z" fill="currentColor"/></symbol>
+  <symbol id="i-cube" viewBox="0 0 24 24"><path d="M12 1 22 6.5 12 12 2 6.5Z" fill="currentColor"/><path d="M2 7.5 11.3 12.7V23L2 17.8Z" fill="currentColor" opacity=".7"/><path d="M22 7.5 12.7 12.7V23L22 17.8Z" fill="currentColor" opacity=".45"/></symbol>
+  <symbol id="i-doc" viewBox="0 0 24 24"><path d="M4 1h11l5 5v17H4Z" fill="currentColor"/><path d="M7 8h10v2H7Zm0 4h10v2H7Zm0 4h10v2H7Z" fill="var(--icon-ink, #0b1220)"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><path d="M10 1h4l.6 3.2 2.3 1 2.7-1.9 2.9 2.9-1.9 2.7 1 2.3L23 10v4l-3.2.6-1 2.3 1.9 2.7-2.9 2.9-2.7-1.9-2.3 1L14 23h-4l-.6-3.2-2.3-1-2.7 1.9-2.9-2.9 1.9-2.7-1-2.3L1 14v-4l3.2-.6 1-2.3-1.9-2.7 2.9-2.9 2.7 1.9 2.3-1Zm2 7a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z" fill="currentColor" fill-rule="evenodd"/></symbol>
+  <symbol id="i-chip" viewBox="0 0 24 24"><path d="M6 6h12v12H6Z" fill="none" stroke="currentColor" stroke-width="2"/><path d="M9 9h6v6H9Z" fill="currentColor"/><path d="M8 1h2v4H8Zm6 0h2v4h-2ZM8 19h2v4H8Zm6 0h2v4h-2ZM1 8h4v2H1Zm0 6h4v2H1Zm18-6h4v2h-4Zm0 6h4v2h-4Z" fill="currentColor"/></symbol>
+  <symbol id="i-ram" viewBox="0 0 24 24"><path d="M1 7h22v10H1Z" fill="currentColor"/><path d="M3 9h4v5H3Zm5 0h4v5H8Zm5 0h4v5h-4Zm5 0h3v5h-3Z" fill="var(--icon-ink, #0b1220)" opacity=".55"/><path d="M3 18h2v3H3Zm4 0h2v3H7Zm4 0h2v3h-2Zm4 0h2v3h-2Zm4 0h2v3h-2Z" fill="currentColor"/></symbol>
+  <symbol id="i-list" viewBox="0 0 24 24"><path d="M1 3h4v4H1Zm0 7h4v4H1Zm0 7h4v4H1ZM7 4h16v2H7Zm0 7h16v2H7Zm0 7h16v2H7Z" fill="currentColor"/></symbol>
+  <symbol id="i-topo" viewBox="0 0 24 24"><path d="M12 6 5 18M12 6l7 12" stroke="currentColor" stroke-width="2.5"/><circle cx="12" cy="5" r="4" fill="currentColor"/><circle cx="4.5" cy="19" r="4" fill="currentColor"/><circle cx="19.5" cy="19" r="4" fill="currentColor"/></symbol>
+  <symbol id="i-chart" viewBox="0 0 24 24"><path d="M2 2v20h20" fill="none" stroke="currentColor" stroke-width="2"/><path d="M5 17l5-6 4 3 7-9" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linejoin="round"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.7" fill="none" stroke="currentColor" stroke-width="3"/><path d="M21 2v7h-7Z" fill="currentColor"/></symbol>
+  <symbol id="i-fold" viewBox="0 0 16 16"><path d="M3 7h10v2H3Z" fill="currentColor"/></symbol>
+  <symbol id="i-unfold" viewBox="0 0 16 16"><path d="M3 7h10v2H3Zm4-4h2v10H7Z" fill="currentColor"/></symbol>
+  <symbol id="i-server" viewBox="0 0 24 24"><path d="M3 2h18v6H3Zm0 7h18v6H3Zm0 7h18v6H3Z" fill="currentColor"/><path d="M6 4h8v2H6Zm0 7h8v2H6Zm0 7h8v2H6Z" fill="var(--icon-ink, #0b1220)" opacity=".6"/><path d="M17 4h2v2h-2Zm0 7h2v2h-2Zm0 7h2v2h-2Z" fill="var(--icon-ink, #0b1220)"/></symbol>
+  <symbol id="i-penguin" viewBox="0 0 16 18" shape-rendering="crispEdges"><path d="M5 0h6v1h1v2h1v3h1v4h1v4h-1v1H2v-1H1v-4h1V6h1V3h1V1h1Z" fill="#1b1b1f"/><path d="M5 6h6v1h1v3h1v3h-1v1H4v-1H3v-3h1V7h1Z" fill="#f4f4f0"/><path d="M5 2h2v2H5Zm4 0h2v2H9Z" fill="#f4f4f0"/><path d="M6 3h1v1H6Zm3 0h1v1H9Z" fill="#1b1b1f"/><path d="M6 5h4v1H9v1H7V6H6Z" fill="#f5b800"/><path d="M1 15h5v2H0v-1h1Zm9 0h5v1h1v1h-6Z" fill="#f5b800"/></symbol>
+</svg>
+
+<a class="skip" href="#contenido" data-i18n="skip">Skip to content</a>
+<div class="app">
+  <header class="app-title">
+    <svg class="icon" aria-hidden="true"><use href="#i-logo"/></svg>
+    <span>Fusion: Distributed Computing Manager</span>
+  </header>
+  <div class="shell">
+    <aside class="side" aria-label="Fusion">
+      <a class="brand" href="#/" aria-label="Fusion">
+        <svg class="brand-logo" aria-hidden="true"><use href="#i-logo"/></svg>
+        <span class="brand-name">Fusion</span>
+        <span class="brand-sub">Distributed Computing</span>
+      </a>
+      <div class="side-master">
+        <p><span data-i18n="master">Master</span>: <span id="master-name">…</span></p>
+        <p id="master-state" class="state"></p>
+        <p id="master-clock" class="num"></p>
+      </div>
+      <nav aria-label="Sections">
+        <ul>
+          <li><a href="#/" data-route=""><svg class="icon" aria-hidden="true"><use href="#i-home"/></svg><span data-i18n="nav_overview">Overview</span></a></li>
+          <li><a href="#/nodes" data-route="nodes"><svg class="icon" aria-hidden="true"><use href="#i-laptop"/></svg><span data-i18n="nav_nodes">Nodes</span></a></li>
+          <li><a href="#/resources" data-route="resources"><svg class="icon" aria-hidden="true"><use href="#i-bars"/></svg><span data-i18n="nav_resources">Resources</span></a></li>
+          <li><a href="#/jobs" data-route="jobs"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="nav_jobs">Jobs</span></a></li>
+          <li><a href="#/builds" data-route="builds"><svg class="icon" aria-hidden="true"><use href="#i-cube"/></svg><span data-i18n="nav_builds">Builds &amp; cache</span></a></li>
+          <li><a href="#/logs" data-route="logs"><svg class="icon" aria-hidden="true"><use href="#i-doc"/></svg><span data-i18n="nav_logs">Logs</span></a></li>
+          <li><a href="#/settings" data-route="settings"><svg class="icon" aria-hidden="true"><use href="#i-gear"/></svg><span data-i18n="nav_settings">Settings</span></a></li>
+        </ul>
+      </nav>
+      <div class="side-foot">
+        <svg class="penguin" aria-hidden="true"><use href="#i-penguin"/></svg>
+        <p>Fusion v<span id="version"></span><br>GPL-3.0</p>
+      </div>
+    </aside>
+
+    <main id="contenido" class="main">
+      <noscript><p class="notice">The dashboard needs JavaScript to read the Master’s data. The same data is in the CLI: <code>fusion nodes list</code>, <code>fusion job list</code>.</p></noscript>
+      <header class="page-bar">
+        <svg class="icon" aria-hidden="true"><use href="#i-cube"/></svg>
+        <h1 id="title" data-i18n="title_overview">Cluster overview</h1>
+        <p class="page-updated" id="updated"></p>
+        <button type="button" class="tool" id="refresh" aria-label="Refresh" data-i18n-label="refresh"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button>
+      </header>
+
+      <div class="view view-loading" aria-busy="true">
+        <div class="skel skel-tiles"></div><div class="skel skel-map"></div><div class="skel skel-side"></div>
+        <p class="muted" data-i18n="loading">Reading the Master’s state…</p>
+      </div>
+
+      <section class="view view-error win" aria-labelledby="t-error" role="alert">
+        <header class="win-title"><h2 id="t-error" data-i18n="error_title">Cannot read the Master</h2></header>
+        <div class="win-body prose">
+          <p id="error-text"></p>
+          <p data-i18n="error_help">Check on the Master’s machine that fusion master start --dashboard is still running.</p>
+        </div>
+      </section>
+
+      <section class="view view-empty win" aria-labelledby="t-empty">
+        <header class="win-title"><h2 id="t-empty" data-i18n="empty_title">No Worker yet</h2></header>
+        <div class="win-body prose">
+          <p data-i18n="empty_text">The Master is running, but no machine has paired with it.</p>
+          <p data-i18n="empty_master">On the Master, show a pairing code:</p>
+          <pre><code>fusion master pair</code></pre>
+          <p data-i18n="empty_worker">and on the other machine, join with that code:</p>
+          <pre><code>fusion worker join</code></pre>
+        </div>
+      </section>
+
+      <section class="view view-soon win" aria-labelledby="t-soon">
+        <header class="win-title"><h2 id="t-soon" data-i18n="soon_title">Coming in the next version</h2></header>
+        <div class="win-body prose">
+          <p data-i18n="soon_text">This section is designed (docs/dashboard.md) but not built yet. The Overview already shows real data.</p>
+        </div>
+      </section>
+
+      <div class="view view-full grid">
+        <section class="tile" aria-labelledby="k1">
+          <h2 class="tile-title" id="k1"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-laptop"/></svg><span data-i18n="tile_machines">Machines</span></h2>
+          <div class="tile-body"><div><p class="figure num" id="machines-figure"></p><p class="tile-note" id="machines-note"></p></div><div class="tile-chart" id="machines-chart"></div></div>
+        </section>
+        <section class="tile" aria-labelledby="k2">
+          <h2 class="tile-title" id="k2"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-chip"/></svg><span data-i18n="tile_cpu">CPU (cores)</span></h2>
+          <div class="tile-body tile-stack"><p class="figure num" id="cpu-figure"></p><div id="cpu-bar"></div><p class="tile-note" data-i18n="cores_note">in use / Fusion budget</p></div>
+        </section>
+        <section class="tile" aria-labelledby="k3">
+          <h2 class="tile-title" id="k3"><svg class="icon c-mem" aria-hidden="true"><use href="#i-ram"/></svg><span data-i18n="tile_memory">Memory</span></h2>
+          <div class="tile-body tile-stack"><p class="figure num" id="memory-figure"></p><div id="memory-bar"></div><p class="tile-note" data-i18n="memory_note">in use / Fusion budget</p></div>
+        </section>
+        <section class="tile" aria-labelledby="k4">
+          <h2 class="tile-title" id="k4"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="tile_running">Running jobs</span></h2>
+          <div class="tile-body"><div><p class="figure num" id="running-figure"></p><p class="tile-note" id="running-note"></p></div><div class="tile-chart c-cpu" id="running-spark"></div></div>
+        </section>
+        <section class="tile" aria-labelledby="k5">
+          <h2 class="tile-title" id="k5"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-list"/></svg><span data-i18n="tile_queued">Queued</span></h2>
+          <div class="tile-body"><div><p class="figure num" id="queued-figure"></p><p class="tile-note" id="queued-note"></p></div><div class="tile-chart c-queue" id="queued-spark"></div></div>
+        </section>
+        <section class="tile" aria-labelledby="k6">
+          <h2 class="tile-title" id="k6"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-cube"/></svg><span data-i18n="tile_units">Units in flight</span></h2>
+          <div class="tile-body"><div><p class="figure num" id="units-figure"></p><p class="tile-note" id="units-note"></p></div><div class="tile-chart c-use" id="units-spark"></div></div>
+        </section>
+
+        <section class="win map" aria-labelledby="t-map">
+          <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-topo"/></svg><h2 id="t-map" data-i18n="map_title">Cluster topology</h2><button type="button" class="fold" aria-controls="b-map" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-map">
+            <div class="topo-scroll" id="topology"></div>
+            <p class="legend muted" data-i18n="map_legend">Thick glowing line: units or jobs going through. Thin: connected, idle. Dashed: no connection.</p>
+          </div>
+        </section>
+
+        <section class="win activity" aria-labelledby="t-act">
+          <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-doc"/></svg><h2 id="t-act" data-i18n="activity_title">Recent jobs</h2><button type="button" class="fold" aria-controls="b-act" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-act"><ol class="events" id="events"></ol></div>
+        </section>
+
+        <section class="win share" aria-labelledby="t-share">
+          <header class="win-title"><svg class="icon c-ink" aria-hidden="true"><use href="#i-bars"/></svg><h2 id="t-share" data-i18n="share_title">Resource distribution</h2><button type="button" class="fold" aria-controls="b-share" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-share">
+            <table>
+              <thead><tr><th scope="col" data-i18n="col_machine">Machine</th><th scope="col" data-i18n="col_cpu">CPU (in use / budget)</th><th scope="col" data-i18n="col_memory">Memory (in use / budget)</th></tr></thead>
+              <tbody id="share-rows"></tbody>
+            </table>
+            <p class="legend muted" data-i18n="share_legend">Bar: the whole machine. Filled: machine use, the owner’s programs included. White mark: Fusion budget.</p>
+          </div>
+        </section>
+
+        <section class="win perf" aria-labelledby="t-perf">
+          <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-chart"/></svg><h2 id="t-perf" data-i18n="perf_title">Cluster performance</h2><button type="button" class="fold" aria-controls="b-perf" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-perf"><div id="chart"></div></div>
+        </section>
+
+        <section class="win builds" aria-labelledby="t-builds">
+          <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-cube"/></svg><h2 id="t-builds" data-i18n="builds_title">Builds &amp; cache</h2><button type="button" class="fold" aria-controls="b-builds" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body builds-body" id="b-builds">
+            <p class="since muted" id="builds-since"></p>
+            <div>
+              <p class="figure num" id="builds-figure"></p>
+              <div id="builds-stack"></div>
+              <p class="legend" id="builds-legend"></p>
+              <p class="muted" id="cache-note"></p>
+            </div>
+            <table>
+              <thead><tr><th scope="col">Worker</th><th scope="col" class="r" data-i18n="col_compiled">Compiled</th><th scope="col" class="r" data-i18n="col_code_errors">Code errors</th><th scope="col" class="r" data-i18n="col_failed">Failed</th><th scope="col" class="r" data-i18n="col_mean">Mean time</th><th scope="col" class="r" data-i18n="col_flight">In flight</th></tr></thead>
+              <tbody id="builds-rows"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+</div>
+</body>
+</html>

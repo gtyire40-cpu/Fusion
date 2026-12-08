@@ -63,6 +63,9 @@ fn es(en: &str) -> Option<&'static str> {
         "Address of the code pairing service (`fusion master pair`)" => {
             "Dirección del servicio de emparejamiento con código (`fusion master pair`)"
         }
+        "Serve the dashboard, a read-only web page with the state of the cluster, at this address of this machine (default 127.0.0.1:50055)" => {
+            "Servir la dashboard, una página web de solo lectura con el estado del clúster, en esta dirección de este equipo (por defecto 127.0.0.1:50055)"
+        }
         "Allow running as root (not recommended: jobs would run as root)" => {
             "Permitir ejecutarlo como root (no recomendado: los trabajos correrían como root)"
         }

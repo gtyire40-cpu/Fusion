@@ -743,6 +743,11 @@ impl Planner {
     /// that would finish sooner there, and late units get a copy (design
     /// 3.5). Only units compiling on a Worker are copied: their handler
     /// here takes whichever result comes first.
+    /// The Master's shared cache (the dashboard reads its numbers).
+    pub(crate) fn shared_cache(&self) -> Arc<crate::shared_cache::SharedCache> {
+        Arc::clone(&self.shared)
+    }
+
     fn order_copies(&self) {
         self.order_copies_at(self.now());
     }

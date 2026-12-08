@@ -102,6 +102,22 @@ pub struct UnitHub {
     /// Nodes that take no new units now, and why (drained or paused, Phase
     /// 5c), as the job dispatcher reads them every half second.
     held: Mutex<HashMap<String, String>>,
+    /// Phase 6 dashboard: units each Worker answered since the Master
+    /// started (kept in memory only).
+    units: Mutex<HashMap<String, UnitCounts>>,
+}
+
+/// How the units sent to one Worker ended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
+pub struct UnitCounts {
+    /// Compiled.
+    pub ok: u64,
+    /// The compiler rejected the code (the Worker did its job).
+    pub code_errors: u64,
+    /// The Worker could not compile it (refused, failed, gone, too slow).
+    pub failed: u64,
+    /// Compiling time of the compiled ones.
+    pub run_millis: u64,
 }
 
 impl UnitHub {
@@ -301,6 +317,33 @@ impl UnitHub {
     /// Why `node_id` takes no new units now, if it does not.
     pub(crate) fn held(&self, node_id: &str) -> Option<String> {
         self.held.lock().expect("held lock").get(node_id).cloned()
+    }
+
+    /// Counts how a unit sent to `node_id` ended.
+    pub(crate) fn record_unit(&self, node_id: &str, outcome: &Result<UnitResult, String>) {
+        let mut units = self.units.lock().expect("units lock");
+        let counts = units.entry(node_id.to_owned()).or_default();
+        match outcome {
+            Ok(result) if result.error.is_empty() && result.exit_code == 0 => {
+                counts.ok += 1;
+                counts.run_millis += result.run_millis;
+            }
+            Ok(result) if result.error.is_empty() => counts.code_errors += 1,
+            _ => counts.failed += 1,
+        }
+    }
+
+    pub(crate) fn unit_counts(&self) -> HashMap<String, UnitCounts> {
+        self.units.lock().expect("units lock").clone()
+    }
+
+    /// Units waiting for their result, per node.
+    pub(crate) fn units_in_flight(&self) -> HashMap<String, u64> {
+        let mut flight = HashMap::new();
+        for unit in self.pending.lock().expect("pending lock").values() {
+            *flight.entry(unit.node_id.clone()).or_default() += 1;
+        }
+        flight
     }
 
     pub(crate) fn features(&self, node_id: &str) -> Option<NodeFeatures> {
@@ -528,7 +571,7 @@ impl BuildApi {
             return Err(format!("{node_name} disconnected"));
         }
         let wait = Duration::from_secs(timeout_secs) + DOWNLOAD_ALLOWANCE;
-        match tokio::time::timeout(wait, result).await {
+        let outcome = match tokio::time::timeout(wait, result).await {
             Ok(Ok(result)) => {
                 if calibrating && result.error.is_empty() && result.exit_code == 0 {
                     self.hub.record_calibration(
@@ -542,7 +585,9 @@ impl BuildApi {
             Ok(Err(_)) => Err(format!("{node_name} did not answer")),
             // The guard cancels it on the Worker.
             Err(_) => Err(format!("{node_name} took longer than {} s", wait.as_secs())),
-        }
+        };
+        self.hub.record_unit(&node_id, &outcome);
+        outcome
     }
 }
 

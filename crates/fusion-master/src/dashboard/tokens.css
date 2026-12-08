@@ -1,0 +1,21 @@
+:root {
+  --space-3xs: 2px; --space-2xs: 4px; --space-xs: 8px; --space-sm: 12px; --space-md: 16px; --space-lg: 24px; --space-xl: 40px; --space-2xl: 64px; --space-3xl: 96px; --space-4xl: 144px;
+  --text-xs: 0.75rem; --text-sm: 0.875rem; --text-md: 1rem; --text-lg: 1.2rem; --text-xl: 1.44rem; --text-2xl: 1.728rem; --text-3xl: 2.074rem;
+  --text-display-s: 1.44rem; --text-display: 1.728rem; --text-section: 1.2rem; --text-title: 1rem; --text-lead: 1rem;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1); --ease-in: cubic-bezier(0.7, 0, 0.84, 0); --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --dur-micro: 120ms; --dur-short: 220ms; --dur-long: 420ms;
+  --color-error: oklch(52% 0.19 27); --color-success: oklch(50% 0.12 150);
+  --container: 1440px; --gutter: 64px; --gap-columns: 32px; --section-gap-s: 120px; --section-gap: 144px; --section-gap-l: 176px;
+  --z-base: 1; --z-raised: 10; --z-dropdown: 100; --z-sticky: 200; --z-sticky-nav: 300; --z-modal: 400; --z-toast: 500; --z-tooltip: 600;
+  --color-paper: oklch(18.3% 0.031 263); --color-paper-2: oklch(23.8% 0.041 259); --color-paper-3: oklch(28% 0.047 259);
+  --color-ink: oklch(92.9% 0.013 256); --color-ink-2: oklch(84% 0.02 257); --color-muted: oklch(71.1% 0.035 257);
+  --color-rule: oklch(31.5% 0.048 258); --color-edge-light: oklch(36.5% 0.057 258); --color-edge-dark: oklch(14.4% 0.019 261);
+  --color-accent: oklch(54.6% 0.215 263); --color-accent-ink: oklch(99% 0.005 263); --color-focus: oklch(71.4% 0.143 255);
+  --color-budget: oklch(54.6% 0.215 263); --color-use: oklch(79.7% 0.134 212); --color-track: oklch(28% 0.047 259); --color-use-2: oklch(60% 0.1 212);
+  --color-ok: oklch(77.3% 0.153 163); --color-mem: oklch(72.3% 0.192 149); --color-cpu: oklch(62.3% 0.188 260); --color-queue: oklch(60.6% 0.219 293); --color-title: oklch(37.9% 0.146 265); --color-title-2: oklch(28.2% 0.091 268); --color-frame: oklch(58% 0.03 257); --color-frame-dark: oklch(10% 0.015 261); --color-warn: oklch(83.7% 0.164 84); --color-bad: oklch(71.1% 0.166 22);
+  --color-error: oklch(71.1% 0.166 22); --color-success: oklch(77.3% 0.153 163);
+  --font-display: "VT323", ui-monospace, "DejaVu Sans Mono", "Liberation Mono", "Cascadia Mono", Menlo, monospace; --font-body: var(--font-display); --font-outlier: var(--font-body);
+  --radius-card: 0px; --radius-pill: 999px; --rule-hair: 1px; --shadow-card: none; --bevel: 2px;
+  --sidebar: 15rem;
+  --tracking-display: 0;
+}

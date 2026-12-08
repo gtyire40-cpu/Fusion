@@ -31,6 +31,8 @@ pub const FROM_CACHE: &str = "the Master's cache";
 pub struct SharedCache {
     cache: Cache,
     stores: AtomicU64,
+    /// Units served from here since the Master started (dashboard).
+    hits: AtomicU64,
 }
 
 impl SharedCache {
@@ -38,6 +40,7 @@ impl SharedCache {
         Self {
             cache: Cache::open(data_dir.join("shared-cache")),
             stores: AtomicU64::new(0),
+            hits: AtomicU64::new(0),
         }
     }
 
@@ -69,10 +72,23 @@ impl SharedCache {
         Ok(fusion_build::compiler::hex(&hash.finalize()))
     }
 
+    pub fn hits(&self) -> u64 {
+        self.hits.load(Ordering::Relaxed)
+    }
+
+    /// Entries and bytes stored (lists the whole cache: not for every request).
+    pub fn stats(&self) -> Option<(u64, u64)> {
+        self.cache
+            .usage()
+            .ok()
+            .map(|usage| (usage.entries, usage.bytes))
+    }
+
     /// The result of a unit compiled before, ready to send.
     pub fn lookup(&self, key: &str) -> Option<UnitResult> {
         let entry = self.cache.get(key).ok().flatten()?;
         let object_zstd = zstd::encode_all(&entry.object[..], 1).ok()?;
+        self.hits.fetch_add(1, Ordering::Relaxed);
         Some(UnitResult {
             node_id: FROM_CACHE.to_owned(),
             error: String::new(),

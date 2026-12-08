@@ -50,6 +50,9 @@ getrandom = "0.2"
 mdns-sd = "0.22"
 # Custom TCP connector for tonic (IPv6 link-local addresses need a scope).
 hyper-util = { version = "0.1", features = ["tokio"] }
+# Phase 6 dashboard: a small HTTP/1 server (both already come with tonic).
+hyper = { version = "1", features = ["server", "http1"] }
+http-body-util = "0.1"
 tower = { version = "0.4", features = ["util"] }
 # Dual-stack (IPv4 + IPv6) listening sockets for the Master.
 socket2 = "0.5"

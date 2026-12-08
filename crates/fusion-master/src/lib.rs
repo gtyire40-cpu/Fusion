@@ -2,6 +2,7 @@ mod assign;
 pub mod backup;
 pub mod build;
 pub mod code_pairing;
+pub mod dashboard;
 pub mod jobs;
 pub mod placement;
 pub mod shared_cache;
@@ -69,6 +70,10 @@ pub enum MasterCommand {
         /// Address of the code pairing service (`fusion master pair`).
         #[arg(long, default_value = "[::]:50054")]
         pairing_code_bind: SocketAddr,
+        /// Serve the dashboard, a read-only web page with the state of the
+        /// cluster, at this address of this machine (default 127.0.0.1:50055).
+        #[arg(long, value_name = "ADDRESS", num_args = 0..=1, default_missing_value = dashboard::DEFAULT_BIND)]
+        dashboard: Option<SocketAddr>,
         /// Do not announce this Master on the local network (mDNS).
         #[arg(long)]
         no_mdns: bool,
@@ -164,6 +169,7 @@ pub async fn run(command: MasterCommand) -> Result<()> {
             node_bind,
             ca_bind,
             pairing_code_bind,
+            dashboard,
             no_mdns,
             mdns_interfaces,
             data_dir,
@@ -175,6 +181,7 @@ pub async fn run(command: MasterCommand) -> Result<()> {
                     node: node_bind,
                     ca: ca_bind,
                     pairing_code: pairing_code_bind,
+                    dashboard,
                     mdns: (!no_mdns).then_some(mdns_interfaces),
                 },
                 resolve_data_dir(data_dir)?,
@@ -824,6 +831,7 @@ struct Binds {
     node: SocketAddr,
     ca: SocketAddr,
     pairing_code: SocketAddr,
+    dashboard: Option<SocketAddr>,
     /// Interfaces to announce on (empty: all), or `None` without mDNS.
     mdns: Option<Vec<String>>,
 }
@@ -834,6 +842,7 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
         node: node_bind,
         ca: ca_bind,
         pairing_code: pairing_code_bind,
+        dashboard: dashboard_bind,
         mdns,
     } = binds;
     let local_ips = fusion_discovery::local_ip_addresses().unwrap_or_else(|error| {
@@ -860,6 +869,7 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
         bind_listener(ca_bind).with_context(|| format!("binding CA endpoint at {ca_bind}"))?;
     let pairing_code_listener = bind_listener(pairing_code_bind)
         .with_context(|| format!("binding code pairing service at {pairing_code_bind}"))?;
+    let dashboard_listener = dashboard_bind.map(dashboard::bind).transpose()?;
 
     let fingerprint = ca_fingerprint(&identity.ca_pem)?;
     println!(
@@ -980,6 +990,16 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
             "Aprueba solicitudes con: fusion master pending / fusion master approve <id-del-nodo>"
         )
     );
+    if let Some(listener) = &dashboard_listener {
+        let address = listener.local_addr()?;
+        println!(
+            "{}",
+            t!(
+                "Dashboard: http://{address}/",
+                "Dashboard: http://{address}/"
+            )
+        );
+    }
     let shown = data_dir.display();
     println!(
         "{}",
@@ -1019,6 +1039,19 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
     // One planner for the builds of this machine and of other nodes: it
     // owns the Workers' slots.
     let planner = placement::Planner::new(build_api.clone());
+    let dashboard_server = {
+        let shared = planner.shared_cache();
+        let (data_dir, hub) = (data_dir.clone(), Arc::clone(&hub));
+        async move {
+            match dashboard_listener {
+                Some(listener) => {
+                    let page = dashboard::Dashboard::new(data_dir, hub, shared)?;
+                    dashboard::serve(listener, Arc::new(page)).await
+                }
+                None => std::future::pending().await,
+            }
+        }
+    };
     let remote_builds = build::remote_service(data_dir.clone(), Arc::clone(&planner));
     let build_server = build::serve(build_api, planner);
     let daily_backups = tokio::spawn(backup::run_daily(data_dir.clone()));
@@ -1058,7 +1091,8 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
         code_server,
         ca_server,
         dispatcher,
-        build_server
+        build_server,
+        dashboard_server
     );
 
     let result = tokio::select! {
@@ -1068,6 +1102,7 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
         result = &mut ca_server => result.context("CA download service stopped"),
         result = &mut dispatcher => result.context("job dispatcher stopped"),
         result = &mut build_server => result.context("compilation request service stopped"),
+        result = &mut dashboard_server => result.context("dashboard stopped"),
         result = tokio::signal::ctrl_c() => {
             result.context("waiting for shutdown signal")?;
             println!("{}", t!("Stopping Fusion Master.", "Parando el Master de Fusion."));

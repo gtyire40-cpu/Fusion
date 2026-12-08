@@ -549,6 +549,8 @@ dependencies = [
  "fusion-proto",
  "fusion-resources",
  "fusion-scheduler",
+ "http-body-util",
+ "hyper",
  "hyper-util",
  "nix",
  "rcgen",

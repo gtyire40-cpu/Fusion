@@ -1,0 +1,285 @@
+# Dashboard de Fusion: diseño
+
+*Borrador del 08-12-2026, para revisar antes de escribir código. Versión en inglés: [docs/en/dashboard.md](en/dashboard.md).*
+
+## 1. Qué es y qué no es
+
+La dashboard es la ventana visual de Fusion: al abrirla se entiende cómo está el clúster, qué aporta cada equipo, cómo se reparten los trabajos y los builds y qué rendimiento saca el conjunto.
+
+- **Es** una página web local que sirve el propio Master, con los mismos datos que ya usa la CLI.
+- **No es** un proyecto aparte: no tiene base de datos propia, no repite la lógica del Master y no decide nada.
+- **Primera versión: solo lectura.** Pausar, drenar o cancelar siguen en la CLI; vendrán después usando las mismas funciones.
+- **Solo datos reales.** Lo que Fusion no mide se muestra como "sin datos", nunca como cero ni con valores inventados.
+
+Referencias de estilo (inspiración, no copia): la organización de **Nomad** y **Proxmox** (nodos, trabajos, asignaciones, todo desde un panel), las gráficas en directo de **Netdata** y el acabado de **Linear** (jerarquía y orden), vestidas con un estilo retro propio (sección 3).
+
+## 2. Arquitectura
+
+```
+Navegador ──HTTP──▶ Master (fusion master start --dashboard)
+                     ├─ GET /            página (HTML, CSS y JS dentro del binario)
+                     └─ GET /api/v1/...  JSON leído de:
+                          ├─ la base de datos del Master (nodos, trabajos, registros)
+                          ├─ el estado en memoria (latidos, unidades en vuelo, velocidades)
+                          └─ un histórico corto en memoria (nuevo, ver 2.3)
+```
+
+### 2.1 Servidor: `hyper`, sin `axum`
+
+Comprobado el 08-12-2026: `hyper` 1.x ya se compila dentro de Fusion (lo trae `tonic`) con las funciones `server`, `http1` y `http2`, y `hyper-util` con `server-auto` y `tokio`. Para servir la página y la API solo hay que declarar como dependencias directas de `fusion-master` dos crates que **ya están en `Cargo.lock`**: `hyper` y `http-body-util`. No entra ningún crate nuevo. `axum` no hace falta: son unas 12 rutas GET fijas, que caben en un `match` sobre la ruta.
+
+El código va en `crates/fusion-master/src/dashboard.rs` y los ficheros de la página en `crates/fusion-master/src/dashboard/` (`index.html`, `app.css`, `app.js`), metidos en el binario con `include_str!`. Sin framework, sin npm y sin paso de compilación: el `.deb` sigue siendo un solo binario.
+
+### 2.2 Actualización
+
+La página pregunta cada 2 s por lo que se ve en pantalla (`/api/v1/overview` en Resumen, `/api/v1/jobs` en Trabajos…). Los registros se piden de forma incremental (`?after=<seq>`), como `fusion job logs --follow`. Si la pestaña está oculta deja de preguntar. *Server-Sent Events* queda para más adelante, si el sondeo resulta caro (no lo será con pocos equipos).
+
+### 2.3 Lo que falta en el Master (y es poco)
+
+| Dato | Hoy | Qué hace falta |
+|---|---|---|
+| CPU, memoria, temperatura y carga de cada equipo | El Worker lo manda cada 30 s; el Master guarda **solo el último** | Un histórico **en memoria**: las últimas 2 h por equipo (240 puntos). Se pierde al reiniciar el Master, y la página lo dice |
+| Unidades de compilación por equipo | El Master las reparte pero no las cuenta | Contadores en memoria por equipo desde que arrancó el Master: enviadas, bien, fallidas, devueltas, tiempo total |
+| Unidades en vuelo y velocidad aprendida | En el planificador (`placement.rs`) | Solo leerlas |
+| Caché compartida del Master | En `shared-cache/` | Leer entradas y tamaño (como `fusion cache stats`) |
+| Trabajos, cola, historial, registros, métricas E2 | En la base de datos | Solo leerlos (las mismas consultas que `fusion job list/show/logs/stats`) |
+
+Nada de esto cambia el protocolo ni la base de datos, así que los Workers ya emparejados siguen igual.
+
+### 2.4 Lo que Fusion no mide hoy
+
+GPU, disco, batería e inactividad del dueño (IdleHint) **no se miden**. Las secciones que los necesitan aparecen con un aviso claro ("Fusion aún no mide la GPU de los equipos") y entran en lo de más adelante (sección 9). Tampoco hay registros del Master ni de los Workers guardados: hoy van a la terminal o al journal. En la primera versión, Registros muestra los de los trabajos.
+
+## 3. Identidad visual: estilo retro
+
+**Un solo estilo, retro** (decidido el 08-12-2026 sobre tres borradores hechos con ChatGPT). Recuerda a las consolas de estación de trabajo de los 90: paneles como ventanas con borde marcado, texto monoespaciado y colores vivos sobre fondo oscuro. Es «retro limpio»: tiene el aire de una terminal clásica, pero la información se ordena con la jerarquía y el espacio de una interfaz moderna.
+
+**Lo que se toma del retro:**
+- Cada bloque es una **ventana**: borde de 2 px con un filo claro arriba y a la izquierda y uno oscuro abajo y a la derecha, para dar relieve, y una **barra de título** con icono y nombre. **Sin botones falsos** de minimizar, maximizar o cerrar: dentro del navegador no harían nada.
+- Esquinas rectas (radio 0–2 px), sin sombras difuminadas.
+- **Tipografía pixelada VT323** (licencia OFL, incluida como `vt323-OFL.txt`), un recorte latino de 16 KB metido en el binario; no se descarga nada de fuera. Si no carga, se usa la monoespaciada del sistema.
+- **Ventanas plegables:** cada ventana tiene un botón para plegarla; el navegador recuerda cuáles están plegadas.
+- **Barras de reparto:** la barra entera es el equipo; el relleno es lo que usa el equipo (programas del dueño incluidos); la marca blanca es el presupuesto de Fusion.
+- Las cifras grandes van en el color de su dato (verde si todo va bien, azul o cian para recursos).
+- Las barras son macizas, con un fondo gris de pista; las minigráficas de las tarjetas, columnas en escalón en lugar de curvas.
+- Una rejilla tenue de fondo en la topología y en las gráficas.
+
+**Lo que no se toma:** efectos de pantalla CRT (líneas de barrido, parpadeo, curvatura) que cansan la vista y empeoran el contraste.
+
+| Papel | Color | Uso |
+|---|---|---|
+| Fondo | `#0B1220` | Página y fondo de las ventanas |
+| Superficie | `#131F32` | Barra lateral, barras de título |
+| Filo claro | `#2B3F5C` | Borde superior e izquierdo de las ventanas |
+| Filo oscuro | `#060A12` | Borde inferior y derecho |
+| Principal | `#2563EB` | Azul eléctrico: navegación activa, **presupuesto de Fusion** |
+| Acento | `#22D3EE` | Cian: conexiones, actividad, **uso real** |
+| Bien | `#34D399` | Conectado, terminado, enlaces con tráfico en la topología |
+| Aviso | `#FBBF24` | En pausa, drenado, reintentando |
+| Error | `#F87171` | Desconectado, fallido |
+| Apagado | `#94A3B8` | Texto secundario, **sin datos** (rayado) |
+| Texto | `#E2E8F0` | Texto principal |
+
+- **Animaciones sutiles y solo con datos reales:** un enlace de la topología se ilumina cuando por él van unidades o trabajos de verdad; las barras pasan de un valor a otro en 300 ms. Se respeta `prefers-reduced-motion`.
+- **Las tres capas de recursos, siempre igual en toda la página:**
+  - **capacidad física:** la pista gris (lo que tiene el equipo);
+  - **presupuesto de Fusion:** azul (lo que Fusion puede usar);
+  - **uso real del equipo:** cian;
+  - **sin datos:** rayado gris diagonal con el texto «sin datos».
+- **«Uso real» es el del equipo entero**, con los programas del dueño incluidos, porque es lo que mide la telemetría. Por eso puede superar el presupuesto de Fusion. La página lo llama «uso del equipo», nunca «uso de Fusion». Lo que usan los trabajos de Fusion (métricas E2) se muestra aparte, en Trabajos.
+- **Coherencia:** el punto de estado, el color del nodo y el texto de un equipo dicen siempre lo mismo. Un equipo en pausa es ámbar en todas partes.
+- **Idioma:** los textos de la página en inglés y español, según el idioma guardado del Master (`fusion language`), con un selector en Ajustes.
+
+## 4. Navegación
+
+Barra lateral fija en escritorio, con el nombre del Master arriba y su estado (puntito verde y "hace 2 s"). Las dos propuestas se juntan en **siete secciones**: las de recursos y las de builds se agrupan porque comparten datos, y cada una tiene pestañas internas.
+
+1. **Resumen** (Overview), la pantalla inicial
+2. **Equipos** (Nodes)
+3. **Recursos** (pestañas CPU · Memoria · GPU · Disco)
+4. **Trabajos** (pestañas En marcha · Cola · Historial · Planificador)
+5. **Builds y caché** (pestañas Builds · Caché)
+6. **Registros** (Logs)
+7. **Ajustes** (Settings)
+
+Cada vista tiene su dirección (`#/nodes/<id>`, `#/jobs/<id>`), así que se puede guardar o compartir un enlace y el botón Atrás funciona.
+
+## 5. Pantallas
+
+En cada pantalla: **qué se ve**, **de dónde sale** y si está en la **v1**.
+
+### 5.1 Resumen
+
+Se entiende el clúster de un vistazo. Distribución del borrador retro elegido, de arriba abajo:
+
+1. **Fila de seis cifras**, cada una en su ventana pequeña:
+   - equipos conectados / emparejados;
+   - CPU (núcleos en uso / núcleos con presupuesto), con una barra;
+   - memoria (en uso / con presupuesto), con una barra;
+   - trabajos en marcha;
+   - en cola;
+   - unidades de compilación en vuelo.
+
+   Las cifras sin barra llevan una minigráfica en escalón de las últimas 2 h, si hay histórico. Una tendencia («+1», «−12 %») solo se muestra si sale de ese histórico.
+2. **Topología del clúster** (izquierda, la ventana más grande):
+   - el Master arriba en el centro y los Workers alrededor, sobre una rejilla tenue;
+   - cada equipo, un icono enmarcado con su nombre, su punto de estado y «CPU 62 %»;
+   - los enlaces al Master muestran la actividad real: verdes y gruesos con tráfico, con un resplandor suave (como en el primer borrador); grises y finos si están parados; discontinuos si el equipo está desconectado; ámbar si está en pausa;
+   - al pulsar un equipo se abre su ficha.
+3. **Actividad reciente** (derecha): los últimos sucesos reales con hora, punto de color y texto (trabajo terminado, Worker conectado o en pausa, unidad fallida), con barra de desplazamiento.
+4. **Reparto de recursos** (abajo a la izquierda): una tabla con una fila por equipo y dos columnas, CPU y memoria, cada una con «presupuesto / uso del equipo» y su barra de tres capas.
+5. **Rendimiento del clúster** (abajo a la derecha): CPU y memoria de todo el clúster en los últimos 15 min (del histórico en memoria).
+6. **Builds y caché** (debajo, ancho completo; tomada del segundo borrador): aciertos de la caché compartida en un anillo, unidades totales, desde la caché y compiladas, y unidades por Worker en columnas. Todo desde que arrancó el Master, y la ventana lo dice.
+
+Fuente: `/api/v1/overview`, `/api/v1/history` y `/api/v1/builds`. **v1: sí.** Los sucesos salen de los trabajos y de los cambios de estado de los nodos que ve el Master.
+
+### 5.2 Equipos
+
+- **Lista:** una tarjeta por equipo con:
+  - nombre, estado (conectado, desconectado, en pausa, drenado, revocado) y último latido;
+  - arquitectura, CPU (modelo, núcleos e hilos) y RAM;
+  - presupuesto y uso real;
+  - temperatura;
+  - si acepta unidades de compilación y su velocidad aprendida.
+- **Ficha de un equipo:**
+  - el hardware completo (lo que da `fusion nodes show`);
+  - las interfaces de red (Ethernet o Wi-Fi, velocidad) y la latencia al Master;
+  - la versión del protocolo;
+  - sus trabajos y unidades ahora mismo;
+  - sus gráficas de las últimas 2 h.
+
+Fuente: tabla `nodes` (capacidades de la última telemetría), latidos, planificador. **v1: sí.**
+
+### 5.3 Recursos
+
+Para estudiar el comportamiento del clúster en el tiempo:
+
+- **CPU:**
+  - uso real de cada equipo en líneas superpuestas (una por equipo), con su presupuesto como línea discontinua;
+  - la temperatura y la carga media en una gráfica aparte.
+- **Memoria:** lo mismo, en bytes.
+- **GPU** y **Disco:** "Fusion aún no mide esto" con una línea de por qué. **v1: solo el aviso.**
+
+Resolución de 30 s (la de la telemetría); ventana de 15 min, 1 h o 2 h. Fuente: el histórico en memoria (2.3). **v1: CPU y Memoria.**
+
+### 5.4 Trabajos
+
+- **En marcha:** una fila por trabajo con:
+  - tipo, equipo, prioridad;
+  - tiempo en marcha frente al máximo;
+  - CPU y memoria pedidas;
+  - estado (también "congelado" si lo expropió uno más prioritario).
+- **Cola:** en orden real de salida (prioridad y antigüedad), con por qué espera (el `placement` que ya guarda el Master: "ningún Worker tiene sitio", "falta el tipo"…).
+- **Historial:**
+  - los últimos trabajos, con filtro por estado, tipo y equipo;
+  - el detalle de uno es lo que da `fusion job show`: intentos, motivo de cada reintento, uso real frente a pedido y sus registros.
+- **Planificador** (visualización de reparto):
+  - por cada equipo, una calle horizontal con sus trabajos como bloques en el tiempo (estilo Gantt, últimos 30 min);
+  - debajo, las métricas E2: trabajos por minuto, tiempo en cola y CPU usada frente a reservada.
+
+Fuente: las consultas de `fusion job list/show/logs/stats`. **v1: sí.**
+
+### 5.5 Builds y caché
+
+- **Builds** (visualización de flujo):
+  - a la izquierda, los equipos que lanzan builds;
+  - en el centro, el Master;
+  - a la derecha, los Workers que compilan;
+  - las bandas entre ellos tienen el grosor de las unidades que pasaron (desde que arrancó el Master), y al lado de cada Worker, cuántas fueron bien, fallaron o se devolvieron, y su tiempo medio;
+  - debajo, las unidades en vuelo ahora y la velocidad aprendida de cada equipo (con su calibración).
+- **Caché:**
+  - la caché compartida del Master: entradas, tamaño y aciertos desde el arranque;
+  - la caché local de cada equipo no la ve el Master: se dice así.
+
+Fuente: contadores en memoria (2.3), planificador, caché compartida. **v1: sí, desde que arrancó el Master.** El historial de builds pasados no existe (el informe de cada build lo escribe el equipo que lo lanza) y queda para más adelante.
+
+### 5.6 Registros
+
+- La salida de los trabajos (stdout y stderr) con filtro por equipo, trabajo y flujo, y modo "seguir" que se actualiza solo.
+- **v1: registros de trabajos.**
+- Los del Master y los Workers necesitan que se guarden antes. Quedan para más adelante; probablemente se leerán del journal de systemd, que llega con el `.deb`.
+
+### 5.7 Ajustes
+
+- **Master:**
+  - nombre, versión, protocolo y tiempo en marcha;
+  - carpeta de datos, puertos y huella de la CA;
+  - tamaño de la base de datos y última copia.
+- **Acceso:** dónde escucha la dashboard y desde dónde se puede abrir.
+- **Página:** idioma y frecuencia de actualización (guardados en el navegador).
+
+**v1: solo mirar.**
+
+## 6. API
+
+Todas son `GET` y devuelven JSON. Un dato que no existe va como `null` (la página dice "sin datos"), nunca como `0`.
+
+| Ruta | Contenido |
+|---|---|
+| `/api/v1/overview` | Cifras del conjunto, equipos con estado y las tres capas de recursos, actividad en vuelo, últimos sucesos |
+| `/api/v1/nodes` | Lista de equipos |
+| `/api/v1/nodes/{id}` | Ficha completa |
+| `/api/v1/history?minutes=60&node=` | Serie temporal de CPU, memoria, temperatura y carga |
+| `/api/v1/jobs?state=&type=&node=&limit=` | Trabajos (en marcha, cola, historial) |
+| `/api/v1/jobs/{id}` | Detalle e intentos |
+| `/api/v1/jobs/{id}/logs?after=` | Registros incrementales |
+| `/api/v1/stats?minutes=60` | Métricas E2 (lo de `fusion job stats`) |
+| `/api/v1/builds` | Contadores por equipo, unidades en vuelo, velocidades y calibraciones |
+| `/api/v1/cache` | Caché compartida |
+| `/api/v1/master` | Datos de Ajustes |
+
+El número de versión (`v1`) deja cambiar la API sin romper una página abierta de una versión anterior.
+
+## 7. Seguridad y acceso
+
+- **Apagada por defecto.** `fusion master start --dashboard` la enciende en `127.0.0.1:50055` (junto a los puertos del Master, 50051–50054).
+- **Solo local por defecto.** Para verla desde otro equipo:
+  - `--dashboard-listen <ip:puerto>` en una dirección de la red local o de la VPN (B1);
+  - escuchar fuera de `127.0.0.1` exige un **token**: el Master lo crea, lo guarda en su carpeta de datos (permisos 600) y `fusion master dashboard` enseña la dirección con el token;
+  - la primera visita lo cambia por una cookie `HttpOnly; SameSite=Strict`.
+  - Nunca a internet; la guía de B1 explica WireGuard o Tailscale.
+- **Contra el *DNS rebinding*** (una web maliciosa que hace que el navegador pregunte a `127.0.0.1`): se rechaza toda petición cuyo `Host` no sea la dirección donde escucha la dashboard. Esto aplica también en local.
+- **Cabeceras:**
+  - `Content-Security-Policy: default-src 'self'` (nada externo, nada en línea);
+  - `X-Frame-Options: DENY`;
+  - `Referrer-Policy: no-referrer`;
+  - `Cache-Control: no-store` en la API.
+- **Solo `GET`** en la v1: no hay nada que cambiar, así que no hay CSRF que proteger. Cuando lleguen las acciones, irán con `POST` y un token aparte.
+- **Sin secretos en la API:** ni claves, ni certificados, ni peticiones de emparejamiento con su CSR.
+
+## 8. Móvil
+
+- Menos de 60rem (960 px) de ancho: la barra lateral pasa a una **barra arriba** con todas las secciones, que se desliza de lado.
+- Las tarjetas pasan a una columna y las tablas a filas apiladas (etiqueta y valor).
+- La topología se mantiene pero sin nombres largos (se ven al tocar); el flujo de builds pasa a una lista por Worker con barras.
+- Todo se puede tocar con el dedo (mínimo 44 px) y usar con teclado (foco visible y contraste AA).
+
+## 9. Alcance
+
+**Primera versión (solo lectura, datos reales):**
+- servidor `hyper` en el Master, apagado por defecto, local, cabeceras y comprobación de `Host`;
+- las siete secciones, con GPU, Disco y registros del sistema como "sin datos";
+- histórico de 2 h en memoria y contadores de unidades en memoria;
+- inglés y español;
+- móvil;
+- tests:
+  - la API devuelve `null` y no `0` cuando no hay datos;
+  - una petición con otro `Host` se rechaza;
+  - no hay ninguna ruta que cambie nada.
+
+**Más adelante, por orden probable:**
+1. Acceso remoto con token y guía VPN (B1).
+2. Acciones: pausar, drenar, cancelar, reintentar (las mismas funciones que la CLI).
+3. Registros del Master y los Workers (journal de systemd, tras el `.deb`).
+4. GPU, disco, batería e IdleHint en la telemetría (Fusion Pulso parte 3, Fase 8 para GPU).
+5. Historial de builds guardado (cada build manda su informe al Master).
+6. Histórico más largo guardado en disco, si hace falta.
+7. Tema claro y Server-Sent Events.
+
+## 10. Plan de trabajo
+
+1. Revisar este documento.
+2. Servidor y API con tests.
+3. Resumen y Equipos.
+4. Trabajos, Recursos, Builds y caché, Registros, Ajustes.
+5. Probarla con el ASUS y el X280 conectados de verdad, en escritorio y en el móvil.

@@ -546,6 +546,15 @@ fusion watch                  # en otra terminal, en el mismo directorio
 
 **Con Workers que preprocesan (parte 4g), el trabajo lo hacen ellos.** Tras un `git pull`, `fusion watch` espera a que los ficheros lleven 3 s quietos y envía cada unidad como los ficheros de los que sale. Los Workers la preprocesan y la compilan, y el resultado se guarda tal como lo pedirá el build (con su `.d`), así que `make` lo encuentra sin preprocesar. Este equipo solo recoge los ficheros, y lleva tantas unidades a la vez como un build.
 
+### Ver el clúster en el navegador (Fase 6)
+
+```bash
+fusion master start --dashboard          # o --dashboard 127.0.0.1:50055
+# Dashboard: http://127.0.0.1:50055/
+```
+
+Abre esa dirección en el navegador del equipo del Master. La pantalla Resumen muestra los equipos y su estado, la CPU y la memoria (lo que tiene cada equipo, el presupuesto de Fusion y el uso real del equipo), los trabajos en marcha y en cola, la topología del clúster con la actividad de cada enlace y las unidades de compilación que ha hecho cada Worker. Se actualiza cada 2 s. Es solo de lectura y, por ahora, solo escucha en este equipo (`127.0.0.1` o `[::1]`); verla desde otro equipo llegará con la VPN (B1). Lo que Fusion no mide sale como «sin datos», nunca como cero. Las gráficas y los contadores se guardan en memoria desde que arranca el Master (hasta 2 h). Las demás secciones están diseñadas en [docs/dashboard.md](docs/dashboard.md) y llegarán después.
+
 ## 10. Contribuir
 
 Contribuciones, ideas y críticas son bienvenidas. Antes de empezar, consulta [ROADMAP.md](ROADMAP.md) para ver en qué fase está el proyecto y `CONTRIBUTING.md` para las normas.

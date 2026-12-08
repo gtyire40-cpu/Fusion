@@ -2065,12 +2065,21 @@ impl Session {
         let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         heartbeat.tick().await;
-        let mut telemetry = tokio::time::interval(Duration::from_secs(30));
+        let mut telemetry = tokio::time::interval(Duration::from_secs(10));
         telemetry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         telemetry.tick().await;
         let mut master_latency_ms = None;
         let mut paused = self.paused.clone();
         let mut budget = self.budget.clone();
+        // Phase 6: what all of Fusion uses here, told with every heartbeat.
+        let own_cgroup = executor
+            .lock()
+            .await
+            .policy
+            .cgroups
+            .as_ref()
+            .map(|cgroups| cgroups.own_dir().to_owned());
+        let mut cpu_before: Option<(Instant, u64)> = None;
         loop {
             tokio::select! {
                 // Told to the Master at once, not at the next heartbeat.
@@ -2089,6 +2098,21 @@ impl Session {
                 }
                 _ = heartbeat.tick() => {
                     let started = Instant::now();
+                    let (fusion_memory_bytes, fusion_cpu_millicores) = match &own_cgroup {
+                        Some(dir) => {
+                            let (memory, cpu_usec) = fusion_resources::usage(dir);
+                            let millicores = cpu_usec.and_then(|usec| {
+                                let before = cpu_before.replace((started, usec));
+                                let (at, then) = before?;
+                                let elapsed = started.duration_since(at).as_micros() as f64;
+                                (elapsed > 0.0).then(|| {
+                                    (usec.saturating_sub(then) as f64 * 1000.0 / elapsed) as u32
+                                })
+                            });
+                            (memory, millicores)
+                        }
+                        None => (None, None),
+                    };
                     let answer = tokio::time::timeout(
                         HEARTBEAT_TIMEOUT,
                         node_client.heartbeat(HeartbeatRequest {
@@ -2104,6 +2128,8 @@ impl Session {
                             // Phase 5: a new budget changes it without
                             // reconnecting.
                             unit_slots: self.unit_slots(&budget),
+                            fusion_memory_bytes,
+                            fusion_cpu_millicores,
                         }),
                     )
                     .await

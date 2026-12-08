@@ -328,6 +328,13 @@ message HeartbeatRequest {
   // fewer while its owner needs the machine with --adaptive). 0 from
   // Workers from before: the slots it registered with.
   uint32 unit_slots = 4;
+  // Phase 6: what Fusion itself uses on this machine now (the Worker, its
+  // jobs and its compilation units: its cgroup), so the dashboard can tell
+  // it apart from the owner's programs. Absent from Workers from before and
+  // from Workers without cgroups.
+  optional uint64 fusion_memory_bytes = 5;
+  // Average over the time since the previous heartbeat.
+  optional uint32 fusion_cpu_millicores = 6;
 }
 
 message JobBudget {

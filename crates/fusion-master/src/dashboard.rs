@@ -28,13 +28,16 @@ use crate::{build::UnitHub, shared_cache::SharedCache};
 
 /// Where `--dashboard` listens without an address.
 pub const DEFAULT_BIND: &str = "127.0.0.1:50055";
-/// The Workers send their telemetry every 30 s: sampling faster adds
-/// nothing.
+/// The charts keep one point every 30 s (Workers send telemetry every
+/// 10 s, older ones every 30 s).
 const SAMPLE_EVERY: Duration = Duration::from_secs(30);
 /// Two hours of samples, in memory only.
 const HISTORY_SAMPLES: usize = 240;
-/// Telemetry older than this (three missed updates) says nothing about now.
+/// Telemetry older than this (three missed updates from an older Worker)
+/// says nothing about now.
 const STALE_TELEMETRY_MS: i64 = 95_000;
+/// Heartbeats come every 5 s: an older word on Fusion's use is not now.
+const STALE_USAGE_MS: i64 = 20_000;
 /// Listing the shared cache reads every entry: once a minute.
 const CACHE_USAGE_EVERY: u64 = 2;
 
@@ -70,6 +73,66 @@ pub struct Setup {
     pub announcing: bool,
 }
 
+/// Finished jobs listed on the Jobs screen.
+const JOB_HISTORY: u32 = 100;
+/// The Jobs screen's lanes and figures cover this long.
+const JOB_WINDOW_MS: i64 = 30 * 60_000;
+/// A job's output shown on its page: the end of it.
+const LOG_TAIL_BYTES: usize = 64 * 1024;
+
+/// The columns of a job row, as [`job_row`] reads them.
+const JOB_COLUMNS: &str = "jobs.job_id, jobs.job_type, jobs.node_id, nodes.node_name, jobs.state,
+    COALESCE(jobs.priority, 0), jobs.attempts, jobs.max_attempts, jobs.created_ms,
+    jobs.started_ms, jobs.finished_ms, jobs.timeout_secs, jobs.cpu_millicores,
+    jobs.memory_max_bytes, jobs.eff_cpu_millicores, jobs.eff_memory_max_bytes, jobs.placement,
+    COALESCE(jobs.freeze_wanted, 0), jobs.cancel_requested, jobs.exit_code, jobs.not_before_ms";
+
+fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let state: String = row.get(4)?;
+    Ok(json!({
+        "id": row.get::<_, String>(0)?,
+        "type": row.get::<_, String>(1)?,
+        // "" while the Master has not chosen a Worker.
+        "node_id": row.get::<_, String>(2)?,
+        "node_name": row.get::<_, Option<String>>(3)?,
+        "frozen": row.get::<_, bool>(17)? && state == "running",
+        "state": state,
+        "priority": row.get::<_, i64>(5)?,
+        "attempts": row.get::<_, i64>(6)?,
+        "max_attempts": row.get::<_, i64>(7)?,
+        "created_ms": row.get::<_, i64>(8)?,
+        "started_ms": row.get::<_, Option<i64>>(9)?,
+        "finished_ms": row.get::<_, Option<i64>>(10)?,
+        "timeout_secs": row.get::<_, i64>(11)?,
+        "cpu_millicores": row.get::<_, Option<i64>>(12)?,
+        "memory_bytes": row.get::<_, Option<i64>>(13)?,
+        "eff_cpu_millicores": row.get::<_, Option<i64>>(14)?,
+        "eff_memory_bytes": row.get::<_, Option<i64>>(15)?,
+        "placement": row.get::<_, Option<String>>(16)?,
+        "cancel_requested": row.get::<_, bool>(18)?,
+        "exit_code": row.get::<_, Option<i64>>(19)?,
+        "not_before_ms": row.get::<_, Option<i64>>(20)?,
+    }))
+}
+
+fn jobs_where(
+    connection: &Connection,
+    tail: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<Value>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {JOB_COLUMNS} FROM jobs LEFT JOIN nodes ON nodes.node_id = jobs.node_id {tail}"
+    ))?;
+    let rows = statement.query_map(params, job_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The `p`-th percentile of sorted `values` (nearest rank), as `fusion job stats`.
+fn percentile(values: &[i64], p: usize) -> Option<i64> {
+    let rank = (values.len() * p).div_ceil(100).max(1);
+    values.get(rank.min(values.len()).checked_sub(1)?).copied()
+}
+
 /// Copies listed on the Settings screen, newest first.
 const BACKUPS_SHOWN: usize = 10;
 
@@ -90,11 +153,20 @@ struct Sample {
     per_node: Vec<NodePoint>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct NodePoint {
     id: String,
     cpu_percent: Option<f64>,
     memory_percent: Option<f64>,
+    /// The rest is for the Resources screen (`/api/v1/history`).
+    cpu_cores: Option<f64>,
+    memory_bytes: Option<f64>,
+    fusion_cpu_cores: Option<f64>,
+    fusion_memory_bytes: Option<f64>,
+    budget_cpu_cores: Option<f64>,
+    budget_memory_bytes: Option<f64>,
+    temperature_celsius: Option<f64>,
+    load_1: Option<f64>,
 }
 
 /// One machine, as the page shows it. `None` is "no data", never zero.
@@ -120,6 +192,9 @@ struct NodeView {
     jobs_running: u64,
     units_in_flight: u64,
     units: crate::build::UnitCounts,
+    /// What all of Fusion uses there now (Worker, jobs, units), while it
+    /// is connected and its Worker tells it; `None` otherwise.
+    fusion: Option<crate::build::FusionUsage>,
 }
 
 #[derive(Debug, Serialize)]
@@ -229,6 +304,10 @@ impl Dashboard {
                 jobs_running: u64::try_from(running).unwrap_or(0),
                 units_in_flight: flight.get(&id).copied().unwrap_or(0),
                 units: counts.get(&id).copied().unwrap_or_default(),
+                fusion: online
+                    .then(|| self.hub.fusion_usage(&id))
+                    .flatten()
+                    .filter(|usage| now.saturating_sub(usage.ms) <= STALE_USAGE_MS),
                 id,
                 name,
             });
@@ -251,7 +330,7 @@ impl Dashboard {
     /// The latest job events: what the activity list shows.
     fn events(connection: &Connection) -> Result<Vec<Value>> {
         let mut statement = connection.prepare(
-            "SELECT jobs.job_id, jobs.job_type, jobs.state, nodes.node_name,
+            "SELECT jobs.job_id, jobs.job_type, jobs.state, nodes.node_name, jobs.node_id,
                     COALESCE(jobs.finished_ms, jobs.started_ms, jobs.created_ms) AS at_ms
              FROM jobs LEFT JOIN nodes ON nodes.node_id = jobs.node_id
              ORDER BY at_ms DESC LIMIT 8",
@@ -262,7 +341,8 @@ impl Dashboard {
                 "job_type": row.get::<_, String>(1)?,
                 "state": row.get::<_, String>(2)?,
                 "node_name": row.get::<_, Option<String>>(3)?,
-                "ms": row.get::<_, i64>(4)?,
+                "node_id": row.get::<_, String>(4)?,
+                "ms": row.get::<_, i64>(5)?,
             }))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -303,6 +383,185 @@ impl Dashboard {
         }))
     }
 
+    /// Everything the Jobs screen shows: what runs, the queue in the order
+    /// it leaves, the last finished jobs, and the last half hour.
+    fn jobs(&self) -> Result<Value> {
+        let connection = crate::open_database(&self.data_dir)?;
+        let now = crate::now_unix_ms()?;
+        let since = now - JOB_WINDOW_MS;
+        let active = crate::jobs::ACTIVE_STATES;
+        let running = jobs_where(
+            &connection,
+            &format!("WHERE jobs.state IN {active} ORDER BY jobs.started_ms, jobs.created_ms"),
+            [],
+        )?;
+        // The order the Master takes them in (priority, then age).
+        let queued = jobs_where(
+            &connection,
+            "WHERE jobs.state = 'queued' ORDER BY COALESCE(jobs.priority, 0) DESC, jobs.created_ms",
+            [],
+        )?;
+        let history = jobs_where(
+            &connection,
+            &format!(
+                "WHERE jobs.state NOT IN {active} AND jobs.state != 'queued'
+                 ORDER BY COALESCE(jobs.finished_ms, jobs.created_ms) DESC LIMIT ?1"
+            ),
+            [JOB_HISTORY],
+        )?;
+        let lanes = jobs_where(
+            &connection,
+            &format!(
+                "WHERE jobs.started_ms IS NOT NULL
+                   AND (jobs.finished_ms IS NULL AND jobs.state IN {active} OR jobs.finished_ms >= ?1)
+                 ORDER BY jobs.started_ms"
+            ),
+            [since],
+        )?;
+        let ended: Vec<(String, i64)> = connection
+            .prepare("SELECT state, COUNT(*) FROM jobs WHERE finished_ms >= ?1 GROUP BY state ORDER BY 2 DESC")?
+            .query_map([since], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut waits: Vec<i64> = connection
+            .prepare("SELECT started_ms - created_ms FROM jobs WHERE started_ms >= ?1")?
+            .query_map([since], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        waits.sort_unstable();
+        // What the Workers really used against what was reserved (E2).
+        let workers: Vec<Value> = connection
+            .prepare(
+                "SELECT COALESCE(nodes.node_name, jobs.node_id), COUNT(*),
+                        SUM(finished_ms - started_ms),
+                        SUM(CASE WHEN used_cpu_usec IS NOT NULL THEN finished_ms - started_ms END),
+                        SUM(used_cpu_usec),
+                        SUM(CASE WHEN used_cpu_usec IS NOT NULL
+                                 THEN eff_cpu_millicores * (finished_ms - started_ms) END),
+                        MAX(used_memory_peak_bytes)
+                 FROM jobs LEFT JOIN nodes ON nodes.node_id = jobs.node_id
+                 WHERE finished_ms >= ?1 AND started_ms IS NOT NULL AND finished_ms > started_ms
+                 GROUP BY jobs.node_id ORDER BY 1",
+            )?
+            .query_map([since], |row| {
+                let measured: Option<i64> = row.get(3)?;
+                let cpu_usec: Option<i64> = row.get(4)?;
+                let reserved: Option<i64> = row.get(5)?;
+                let (used, reserved) = match (measured, cpu_usec, reserved) {
+                    (Some(ms), Some(usec), Some(reserved)) if ms > 0 && reserved > 0 => (
+                        Some(usec as f64 / 1000.0 / ms as f64),
+                        Some(reserved as f64 / 1000.0 / ms as f64),
+                    ),
+                    _ => (None, None),
+                };
+                Ok(json!({
+                    "name": row.get::<_, String>(0)?,
+                    "jobs": row.get::<_, i64>(1)?,
+                    "run_ms": row.get::<_, i64>(2)?,
+                    "cpus_used": used,
+                    "cpus_reserved": reserved,
+                    "memory_peak": row.get::<_, Option<i64>>(6)?,
+                }))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(json!({
+            "now_ms": now,
+            "window_ms": JOB_WINDOW_MS,
+            "running": running,
+            "queued": queued,
+            "history": history,
+            "lanes": lanes,
+            "stats": {
+                "ended": ended.iter().map(|(state, count)| json!({ "state": state, "count": count })).collect::<Vec<_>>(),
+                "started": waits.len(),
+                "wait_median_ms": percentile(&waits, 50),
+                "wait_p95_ms": percentile(&waits, 95),
+                "wait_max_ms": waits.last(),
+                "workers": workers,
+            },
+        }))
+    }
+
+    /// One job, as `fusion job show` tells it, and the end of its output.
+    /// `None` when there is no such job.
+    fn job(&self, id: &str) -> Result<Option<Value>> {
+        let connection = crate::open_database(&self.data_dir)?;
+        let Some(mut job) = jobs_where(&connection, "WHERE jobs.job_id = ?1", [id])?.pop() else {
+            return Ok(None);
+        };
+        let (
+            args,
+            message,
+            cpu_usec,
+            peak,
+            log_bytes,
+            retry_on,
+            not_idempotent,
+            cpus,
+            memory,
+            architectures,
+        ) = connection.query_row(
+            "SELECT args_json, message, used_cpu_usec, used_memory_peak_bytes, log_bytes,
+                        COALESCE(retry_on, 'disconnect'), COALESCE(not_idempotent, 0),
+                        req_min_cpus, req_min_memory_bytes, req_architectures
+                 FROM jobs WHERE job_id = ?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, bool>(6)?,
+                    row.get::<_, Option<i64>>(7)?,
+                    row.get::<_, Option<i64>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
+                ))
+            },
+        )?;
+        // The newest chunks up to the size shown, then oldest first.
+        let mut logs = Vec::new();
+        let mut shown = 0;
+        let mut statement = connection.prepare(
+            "SELECT stream, attempt, data FROM job_logs WHERE job_id = ?1 ORDER BY seq DESC",
+        )?;
+        let mut rows = statement.query([id])?;
+        while let Some(row) = rows.next()? {
+            let data: Vec<u8> = row.get(2)?;
+            // The chunk that does not fit whole gives its end.
+            let room = LOG_TAIL_BYTES - shown;
+            let data = &data[data.len().saturating_sub(room)..];
+            shown += data.len();
+            logs.push(json!({
+                "stream": row.get::<_, String>(0)?,
+                "attempt": row.get::<_, Option<i64>>(1)?,
+                "text": String::from_utf8_lossy(data),
+            }));
+            if shown == LOG_TAIL_BYTES {
+                break;
+            }
+        }
+        logs.reverse();
+        let extra = json!({
+            "args": serde_json::from_str::<Value>(&args).unwrap_or(Value::Null),
+            "message": message,
+            "used_cpu_usec": cpu_usec,
+            "used_memory_peak": peak,
+            "log_bytes": log_bytes,
+            "log_shown": shown,
+            "retry_on": retry_on,
+            "not_idempotent": not_idempotent,
+            "req_min_cpus": cpus,
+            "req_min_memory_bytes": memory,
+            "req_architectures": architectures,
+            "logs": logs,
+        });
+        if let (Value::Object(job), Value::Object(extra)) = (&mut job, extra) {
+            job.extend(extra);
+        }
+        Ok(Some(job))
+    }
+
     /// One machine's chart: its use at every sample of the last two hours,
     /// `null` where it sent nothing fresh.
     fn node_history(&self, id: &str) -> Value {
@@ -319,6 +578,46 @@ impl Dashboard {
             })
             .collect();
         json!({ "id": id, "history": points })
+    }
+
+    /// The Resources screen: every machine of the last 2 h, one value per
+    /// sample (null where it sent nothing), aligned with `ms`.
+    fn history_series(&self) -> Value {
+        let history = self.history.lock().expect("history lock");
+        let mut ids: Vec<&str> = Vec::new();
+        for point in history.iter().flat_map(|sample| &sample.per_node) {
+            if !ids.contains(&point.id.as_str()) {
+                ids.push(&point.id);
+            }
+        }
+        let nodes: Vec<Value> = ids
+            .iter()
+            .map(|id| {
+                let points: Vec<Option<&NodePoint>> = history
+                    .iter()
+                    .map(|sample| sample.per_node.iter().find(|point| point.id == *id))
+                    .collect();
+                let series = |value: fn(&NodePoint) -> Option<f64>| -> Vec<Option<f64>> {
+                    points.iter().map(|point| point.and_then(value)).collect()
+                };
+                json!({
+                    "id": id,
+                    "cpu_cores": series(|point| point.cpu_cores),
+                    "memory_bytes": series(|point| point.memory_bytes),
+                    "fusion_cpu_cores": series(|point| point.fusion_cpu_cores),
+                    "fusion_memory_bytes": series(|point| point.fusion_memory_bytes),
+                    "budget_cpu_cores": series(|point| point.budget_cpu_cores),
+                    "budget_memory_bytes": series(|point| point.budget_memory_bytes),
+                    "temperature_celsius": series(|point| point.temperature_celsius),
+                    "load_1": series(|point| point.load_1),
+                })
+            })
+            .collect();
+        json!({
+            "every_ms": u64::try_from(SAMPLE_EVERY.as_millis()).unwrap_or(u64::MAX),
+            "ms": history.iter().map(|sample| sample.ms).collect::<Vec<_>>(),
+            "nodes": nodes,
+        })
     }
 
     /// Everything the Settings screen shows. Read-only, like the rest.
@@ -412,8 +711,24 @@ impl Dashboard {
             };
             let mut point = NodePoint {
                 id: node.id.clone(),
-                cpu_percent: None,
-                memory_percent: None,
+                fusion_cpu_cores: node
+                    .fusion
+                    .and_then(|usage| usage.cpu_millicores)
+                    .map(|millicores| f64::from(millicores) / 1000.0),
+                #[allow(clippy::cast_precision_loss)] // bytes to draw, not to count
+                fusion_memory_bytes: node
+                    .fusion
+                    .and_then(|usage| usage.memory_bytes)
+                    .map(|bytes| bytes as f64),
+                budget_cpu_cores: node
+                    .budget
+                    .as_ref()
+                    .map(|budget| f64::from(budget.cpu_millicores) / 1000.0),
+                #[allow(clippy::cast_precision_loss)]
+                budget_memory_bytes: node.budget.as_ref().map(|budget| budget.memory_bytes as f64),
+                temperature_celsius: hardware["cpu"]["temperature_celsius"].as_f64(),
+                load_1: hardware["cpu"]["load_average_1"].as_f64(),
+                ..NodePoint::default()
             };
             if let (Some(percent), Some(count)) = (
                 hardware["cpu"]["utilization_percent"].as_f64(),
@@ -422,6 +737,7 @@ impl Dashboard {
                 busy += percent * count;
                 threads += count;
                 point.cpu_percent = Some(percent);
+                point.cpu_cores = Some(percent * count / 100.0);
             }
             if let (Some(node_used), Some(node_total)) = (
                 hardware["memory"]["used_bytes"].as_f64(),
@@ -430,6 +746,7 @@ impl Dashboard {
                 used += node_used;
                 total += node_total;
                 point.memory_percent = (node_total > 0.0).then(|| node_used / node_total * 100.0);
+                point.memory_bytes = Some(node_used);
             }
             per_node.push(point);
         }
@@ -503,13 +820,43 @@ impl Dashboard {
             "/base.css" => reply(StatusCode::OK, "text/css; charset=utf-8", BASE_CSS),
             "/vt323.woff2" => reply(StatusCode::OK, "font/woff2", FONT),
             "/vt323-OFL.txt" => reply(StatusCode::OK, "text/plain; charset=utf-8", FONT_LICENSE),
+            path if path.starts_with("/api/v1/jobs/") => {
+                let id = &path["/api/v1/jobs/".len()..];
+                if !is_id(id) {
+                    return reply(
+                        StatusCode::NOT_FOUND,
+                        "text/plain; charset=utf-8",
+                        "not found\n",
+                    );
+                }
+                let (dashboard, id) = (Arc::clone(&self), id.to_owned());
+                match tokio::task::spawn_blocking(move || dashboard.job(&id)).await {
+                    Ok(Ok(Some(job))) => reply(StatusCode::OK, "application/json", job.to_string()),
+                    Ok(Ok(None)) => reply(
+                        StatusCode::NOT_FOUND,
+                        "application/json",
+                        json!({ "error": "no such job" }).to_string(),
+                    ),
+                    Ok(Err(error)) => reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "application/json",
+                        json!({ "error": format!("{error:#}") }).to_string(),
+                    ),
+                    Err(_) => reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "application/json",
+                        json!({ "error": "the request stopped" }).to_string(),
+                    ),
+                }
+            }
+            "/api/v1/history" => reply(
+                StatusCode::OK,
+                "application/json",
+                self.history_series().to_string(),
+            ),
             path if path.starts_with("/api/v1/nodes/") => {
                 let id = &path["/api/v1/nodes/".len()..];
-                // Node IDs are UUIDs: anything else is not one.
-                if id.is_empty()
-                    || id.len() > 64
-                    || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                {
+                if !is_id(id) {
                     return reply(
                         StatusCode::NOT_FOUND,
                         "text/plain; charset=utf-8",
@@ -522,15 +869,13 @@ impl Dashboard {
                     self.node_history(id).to_string(),
                 )
             }
-            path @ ("/api/v1/overview" | "/api/v1/settings") => {
+            path @ ("/api/v1/overview" | "/api/v1/settings" | "/api/v1/jobs") => {
                 let dashboard = Arc::clone(&self);
-                let settings = path.ends_with("settings");
-                match tokio::task::spawn_blocking(move || {
-                    if settings {
-                        dashboard.settings(address)
-                    } else {
-                        dashboard.overview()
-                    }
+                let path = path.to_owned();
+                match tokio::task::spawn_blocking(move || match path.as_str() {
+                    "/api/v1/settings" => dashboard.settings(address),
+                    "/api/v1/jobs" => dashboard.jobs(),
+                    _ => dashboard.overview(),
                 })
                 .await
                 {
@@ -582,6 +927,11 @@ fn reply(
         HeaderValue::from_static("nosniff"),
     );
     response
+}
+
+/// Node and job IDs are UUIDs: anything else is not one.
+fn is_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// The `Host` values a browser sends for `address`.
@@ -689,9 +1039,30 @@ mod tests {
                 [],
             )
             .expect("node");
+        // One online now, whose Fusion share is told; one gone, whose stale share is not.
+        let now = crate::now_unix_ms().expect("now");
+        crate::open_database(dir.path())
+            .expect("open")
+            .execute(
+                "INSERT INTO nodes (node_id, node_name, protocol_version, last_seen_ms)
+                 VALUES ('w2', 'busy', '6', ?1)",
+                [now],
+            )
+            .expect("node");
+        let hub = Arc::new(UnitHub::default());
+        for id in ["w1", "w2"] {
+            hub.set_fusion_usage(
+                id,
+                crate::build::FusionUsage {
+                    memory_bytes: Some(100 << 20),
+                    cpu_millicores: Some(250),
+                    ms: now,
+                },
+            );
+        }
         let page = Dashboard::new(
             dir.path().to_owned(),
-            Arc::new(UnitHub::default()),
+            hub,
             Arc::new(SharedCache::open(dir.path())),
             Setup {
                 fingerprint: "AB:CD".into(),
@@ -717,7 +1088,20 @@ mod tests {
         );
         let body: Value =
             serde_json::from_str(answer.split("\r\n\r\n").nth(1).expect("body")).expect("json");
-        let node = &body["nodes"][0];
+        let named = |name: &str| {
+            body["nodes"]
+                .as_array()
+                .expect("nodes")
+                .iter()
+                .find(|node| node["name"] == name)
+                .expect("node")
+                .clone()
+        };
+        let busy = named("busy");
+        assert_eq!(busy["fusion"]["memory_bytes"], 100 << 20, "{busy}");
+        assert_eq!(busy["fusion"]["cpu_millicores"], 250, "{busy}");
+        let node = &named("quiet");
+        assert!(node["fusion"].is_null(), "{node}");
         assert_eq!(node["name"], "quiet");
         assert_eq!(node["state"], "offline");
         // No data is null, never zero.
@@ -726,7 +1110,19 @@ mod tests {
             "{node}"
         );
         assert_eq!(node["fresh"], false);
-        assert!(body["cache"]["entries"].is_null(), "{body}");
+        // Not measured yet (null), or measured empty by the first sample,
+        // which may run before this request.
+        assert!(
+            body["cache"]["entries"].is_null() || body["cache"]["entries"] == 0,
+            "{body}"
+        );
+
+        let answer = request(address, &format!("GET /api/v1/history HTTP/1.1\r\n{host}")).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        let series: Value =
+            serde_json::from_str(answer.split("\r\n\r\n").nth(1).expect("body")).expect("json");
+        assert_eq!(series["every_ms"], 30_000);
+        assert!(series["nodes"].is_array(), "{series}");
 
         let answer = request(address, &format!("GET /api/v1/settings HTTP/1.1\r\n{host}")).await;
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
@@ -736,8 +1132,39 @@ mod tests {
         assert_eq!(settings["master"]["mdns"]["enabled"], false);
         assert_eq!(settings["access"]["dashboard"], address.to_string());
         assert_eq!(settings["access"]["remote"], false);
-        assert_eq!(settings["nodes"]["paired"], 1);
+        assert_eq!(settings["nodes"]["paired"], 2);
         assert_eq!(settings["database"]["backup_count"], 0);
+
+        crate::open_database(dir.path())
+            .expect("open")
+            .execute_batch(
+                "INSERT INTO jobs (job_id, node_id, job_type, args_json, timeout_secs, state, created_ms)
+                 VALUES ('j1', '', 'echo', '[\"hi\"]', 60, 'queued', 5),
+                        ('j2', 'w1', 'sleep', '[]', 60, 'completed', 1);
+                 UPDATE jobs SET started_ms = 2, finished_ms = 3 WHERE job_id = 'j2';
+                 INSERT INTO job_logs (job_id, stream, data, received_ms, attempt)
+                 VALUES ('j2', 'stdout', CAST('done' AS BLOB), 3, 1);",
+            )
+            .expect("jobs");
+        let answer = request(address, &format!("GET /api/v1/jobs HTTP/1.1\r\n{host}")).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        let jobs: Value =
+            serde_json::from_str(answer.split("\r\n\r\n").nth(1).expect("body")).expect("json");
+        assert_eq!(jobs["queued"][0]["id"], "j1");
+        assert_eq!(jobs["queued"][0]["node_id"], "");
+        assert_eq!(jobs["history"][0]["node_name"], "quiet");
+        assert!(jobs["running"].as_array().expect("running").is_empty());
+        let answer = request(address, &format!("GET /api/v1/jobs/j2 HTTP/1.1\r\n{host}")).await;
+        let job: Value =
+            serde_json::from_str(answer.split("\r\n\r\n").nth(1).expect("body")).expect("json");
+        assert_eq!(job["logs"][0]["text"], "done");
+        assert_eq!(job["args"], json!([]));
+        let missing = request(
+            address,
+            &format!("GET /api/v1/jobs/nope HTTP/1.1\r\n{host}"),
+        )
+        .await;
+        assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
 
         let answer = request(address, &format!("GET /api/v1/nodes/w1 HTTP/1.1\r\n{host}")).await;
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
@@ -802,6 +1229,8 @@ mod tests {
                     id: "a".into(),
                     cpu_percent: Some(40.0),
                     memory_percent: Some(50.0),
+                    cpu_cores: Some(3.2),
+                    ..NodePoint::default()
                 }],
             ),
             sample(2, Vec::new()),
@@ -810,6 +1239,54 @@ mod tests {
         assert_eq!(chart["history"][0]["cpu_percent"], 40.0);
         assert!(chart["history"][1]["cpu_percent"].is_null(), "{chart}");
         assert!(page.node_history("b")["history"][0]["memory_percent"].is_null());
+        // The Resources screen: one series per machine seen, null where it was silent.
+        let series = page.history_series();
+        assert_eq!(series["ms"], json!([1, 2]));
+        assert_eq!(series["nodes"][0]["id"], "a");
+        assert_eq!(series["nodes"][0]["cpu_cores"], json!([3.2, null]));
+        assert_eq!(series["nodes"][0]["load_1"], json!([null, null]));
+        assert_eq!(series["nodes"].as_array().expect("nodes").len(), 1);
+    }
+
+    #[test]
+    fn a_long_output_shows_its_end() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        crate::initialize_database(dir.path()).expect("database");
+        let connection = crate::open_database(dir.path()).expect("open");
+        connection
+            .execute(
+                "INSERT INTO jobs (job_id, node_id, job_type, args_json, timeout_secs, state, created_ms)
+                 VALUES ('j', '', 'echo', '[]', 60, 'completed', 1)",
+                [],
+            )
+            .expect("job");
+        let mut big = vec![b'a'; LOG_TAIL_BYTES];
+        big.extend_from_slice(b"END");
+        for chunk in [b"first".to_vec(), big] {
+            connection
+                .execute(
+                    "INSERT INTO job_logs (job_id, stream, data, received_ms) VALUES ('j', 'stdout', ?1, 1)",
+                    [chunk],
+                )
+                .expect("log");
+        }
+        let page = Dashboard::new(
+            dir.path().to_owned(),
+            Arc::new(UnitHub::default()),
+            Arc::new(SharedCache::open(dir.path())),
+            Setup {
+                fingerprint: String::new(),
+                ports: Vec::new(),
+                mdns: None,
+                announcing: false,
+            },
+        )
+        .expect("dashboard");
+        let job = page.job("j").expect("read").expect("job");
+        assert_eq!(job["log_shown"], LOG_TAIL_BYTES);
+        let logs = job["logs"].as_array().expect("logs");
+        assert_eq!(logs.len(), 1, "the older chunk does not fit");
+        assert!(logs[0]["text"].as_str().expect("text").ends_with("END"));
     }
 
     #[test]

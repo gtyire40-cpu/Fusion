@@ -20,7 +20,7 @@ Este documento trata los **trabajos** (`fusion job`). Las unidades de compilaci�
 ### Qué sabe el Master de cada Worker
 
 - **Al registrarse** (campo nuevo `NodeRegister.jobs`, sin cambiar la versión del protocolo): los tipos de trabajo que acepta, con el tiempo máximo de cada uno, y su presupuesto para trabajos (CPU y memoria). Un Worker anterior no lo envía: no se elige automáticamente, pero `--node` sigue funcionando con él.
-- **Por la telemetría** (cada 30 s): arquitectura, hilos lógicos y memoria disponible.
+- **Por la telemetría** (cada 10 s): arquitectura, hilos lógicos y memoria disponible.
 - **Por la base de datos:** los trabajos que tiene en marcha y lo que pidió cada uno.
 
 ### Cuándo se elige

@@ -247,6 +247,12 @@ impl CgroupManager {
         )
     }
 
+    /// The Worker's own cgroup: the Worker, its jobs and everything they
+    /// start, i.e. all of Fusion on this machine.
+    pub fn own_dir(&self) -> &Path {
+        self.jobs_dir.parent().unwrap_or(&self.jobs_dir)
+    }
+
     /// Memory all jobs use now (`memory.current` of their parent).
     pub fn memory_current(&self) -> Option<u64> {
         fs::read_to_string(self.jobs_dir.join("memory.current"))
@@ -302,6 +308,31 @@ impl CgroupManager {
 }
 
 /// The cgroup of one running job.
+/// What a cgroup uses now: memory without the file cache the kernel can
+/// drop at once (`memory.current` less `inactive_file`, as `docker stats`),
+/// and the CPU time used so far (`usage_usec`). `None` where unreadable.
+pub fn usage(dir: &Path) -> (Option<u64>, Option<u64>) {
+    let current: Option<u64> = fs::read_to_string(dir.join("memory.current"))
+        .ok()
+        .and_then(|value| value.trim().parse().ok());
+    let inactive: u64 = fs::read_to_string(dir.join("memory.stat"))
+        .ok()
+        .and_then(|stat| {
+            stat.lines()
+                .find_map(|line| line.strip_prefix("inactive_file "))
+                .and_then(|value| value.trim().parse().ok())
+        })
+        .unwrap_or(0);
+    let cpu = fs::read_to_string(dir.join("cpu.stat"))
+        .ok()
+        .and_then(|stat| {
+            stat.lines()
+                .find_map(|line| line.strip_prefix("usage_usec "))
+                .and_then(|value| value.trim().parse().ok())
+        });
+    (current.map(|bytes| bytes.saturating_sub(inactive)), cpu)
+}
+
 #[derive(Debug)]
 pub struct JobCgroup {
     path: PathBuf,
@@ -749,5 +780,23 @@ mod tests {
             Some(16314828 * 1024)
         );
         Ok(())
+    }
+    #[test]
+    fn usage_leaves_out_the_cache_the_kernel_can_drop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("memory.current"), "1000\n").expect("current");
+        fs::write(
+            dir.path().join("memory.stat"),
+            "anon 600\ninactive_file 300\nactive_file 100\n",
+        )
+        .expect("stat");
+        fs::write(
+            dir.path().join("cpu.stat"),
+            "usage_usec 5000\nuser_usec 4000\n",
+        )
+        .expect("cpu");
+        assert_eq!(usage(dir.path()), (Some(700), Some(5000)));
+        let empty = tempfile::tempdir().expect("tempdir");
+        assert_eq!(usage(empty.path()), (None, None));
     }
 }

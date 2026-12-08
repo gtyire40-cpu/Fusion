@@ -38,7 +38,7 @@ The page asks every 2 s for what is on screen (`/api/v1/overview` on Overview, `
 
 | Data | Today | What is needed |
 |---|---|---|
-| CPU, memory, temperature and load of each machine | The Worker sends it every 30 s; the Master keeps **only the latest** | An **in-memory** history: the last 2 h per machine (240 points). Lost when the Master restarts, and the page says so |
+| CPU, memory, temperature and load of each machine | The Worker sends it every 10 s (older ones every 30 s); the Master keeps **only the latest** | An **in-memory** history: the last 2 h per machine (240 points). Lost when the Master restarts, and the page says so |
 | Compilation units per machine | The Master places them but does not count them | In-memory counters per machine since the Master started: sent, ok, failed, handed back, total time |
 | Units in flight and learned speed | In the planner (`placement.rs`) | Just read them |
 | The Master's shared cache | In `shared-cache/` | Read entries and size (like `fusion cache stats`) |
@@ -58,8 +58,9 @@ GPU, disk, battery and owner idleness (IdleHint) are **not measured**. Sections 
 - Every block is a **window**: a 2 px border with a light edge on top and left and a dark edge on bottom and right for relief, and a **title bar** with an icon and a name. **No fake** minimise, maximise or close buttons: inside a browser they would do nothing.
 - Square corners (0–2 px radius), no blurred shadows.
 - **VT323 pixel font** (OFL licence, shipped as `vt323-OFL.txt`), a 16 KB Latin subset embedded in the binary; nothing is downloaded. If it fails to load, the system monospace is used.
+- **Sounds:** square-wave beeps made in the browser (Web Audio, no files): a click on press, another on fold, a chord when a job ends well, a low buzz when one fails, two notes when a machine connects or leaves, and a falling or rising run when the Master stops answering or comes back. In Settings: all, alerts only, or off. The browser plays nothing until the page is touched.
 - **Folding windows:** each window has a button to fold it; the browser remembers which are folded.
-- **Share bars:** the whole bar is the machine; the fill is what the machine uses (the owner's programs included); the white mark is Fusion's budget.
+- **Share bars:** the whole bar is the machine; the fill is what the machine uses: bright is what Fusion uses (Worker, jobs and units, measured in its cgroup and sent with every heartbeat), dim is the owner's other programs; the white mark is Fusion's budget. Below it reads "Of that, Fusion X, your programs Y". An older Worker, or one without cgroups, does not send it: the bar stays one colour and says "no data".
 - Large figures are drawn in their data's colour (green when all is well, blue or cyan for resources).
 - Bars are solid over a grey track; card sparklines are stepped columns instead of curves.
 - A faint background grid in the topology and the charts.
@@ -114,8 +115,8 @@ The cluster at a glance. Layout of the chosen retro draft, top to bottom:
 
 1. **A row of six figures**, each in its own small window:
    - machines connected / paired;
-   - CPU (cores in use / budgeted cores), with a bar;
-   - memory (in use / budgeted), with a bar;
+   - CPU (cores in use / cores of the whole machines), with a bar and Fusion’s budget as a white mark, stated apart;
+   - memory (in use / total), the same way;
    - running jobs;
    - queued jobs;
    - compilation units in flight.
@@ -150,32 +151,28 @@ Source: the `nodes` table (last telemetry), heartbeats, the Master's unit counte
 
 ### 5.3 Resources
 
-For studying the cluster's behaviour over time:
+Done.
 
-- **CPU:**
-  - real use of each machine as overlaid lines (one per machine), with its budget as a dashed line;
-  - temperature and load average in a separate chart.
-- **Memory:** the same, in bytes.
-- **GPU** and **Disk:** "Fusion does not measure this yet" with one line on why. **v1: the notice only.**
+- **Window:** 15 min, 1 h or 2 h (the page remembers it). One point every 30 s, kept 2 h in the Master's memory; lost when it restarts, and the page says so.
+- **CPU (cores in use)** and **Memory (GiB in use):** one line per machine, each in its own colour. Solid: what the whole machine uses. Dotted: what Fusion uses (when the Worker reports it). Dashed: Fusion's budget. The axis reaches the biggest machine, and the legend gives each one's latest value.
+- **Temperature (°C)** and **Load average (1 min):** one line per machine. When no machine sends it, the chart says so.
+- **GPU** and **Disk:** "Fusion does not measure this yet", with one line on why.
+- A machine that sent nothing leaves a gap in its line, never a zero.
 
-30 s resolution (the telemetry's); 15 min, 1 h or 2 h window. Source: the in-memory history (2.3). **v1: CPU and Memory.**
+Source: `/api/v1/history` (the in-memory history, 2.3) and `/api/v1/overview` for names, threads and total memory.
 
 ### 5.4 Jobs
 
-- **Running:** one row per job with:
-  - type, machine, priority;
-  - time running against its maximum;
-  - CPU and memory requested;
-  - state (also "frozen" when preempted by a higher-priority job).
-- **Queue:** in the real order jobs leave it (priority, then age), with why each one waits (the `placement` the Master already stores: "no Worker has room", "type missing"…).
-- **History:**
-  - recent jobs, filtered by state, type and machine;
-  - one job's detail is what `fusion job show` prints: attempts, the reason for each retry, real use against requested and its logs.
-- **Scheduler** (a placement visual):
-  - one horizontal lane per machine with its jobs as blocks over time (Gantt style, last 30 min);
-  - below it, the E2 metrics: jobs per minute, queue time and CPU used against reserved.
+Done (`/api/v1/jobs` and `/api/v1/jobs/{id}`).
 
-Source: the queries behind `fusion job list/show/logs/stats`. **v1: yes.**
+- **Running:** one row per job with type, machine, priority, time running against the limit (with a bar), applied CPU and memory, and state ("frozen" when a higher-priority job took its place, "cancel requested").
+- **Queue:** in the real order it leaves (priority, then age), with how long each has waited and why: the Master's own text, the machine paused or drained, or when the next attempt is.
+- **Who ran what:** one lane per machine with its jobs as blocks over time (last 30 min). Blue running, green fine, red failed, violet frozen.
+- **Last 30 minutes:** the E2 figures of `fusion job stats`: ended and how, per minute, time in the queue (median, 95 %, longest) and per Worker the CPU used against the CPU reserved.
+- **History:** the last 100 finished jobs, filtered by state, type and machine.
+- **A job's sheet** (`#/jobs/<id>`): what `fusion job show` gives (arguments, attempts, retry on, times, exit code, message, why that machine, resources asked, applied and used, requirements) and the last 64 KB of its output, stderr in yellow and system messages in cyan. When the output is longer, it gives the command to see all of it.
+
+*Still to do:* the Master stores the "why it waits" text in English; the page shows it as is.
 
 ### 5.5 Builds & Cache
 
@@ -204,7 +201,7 @@ Done. Four windows:
 - **Master:** name, version, protocol, uptime, data directory, mDNS, the ports it really listens on and the CA fingerprint.
 - **Database and backups:** size, schema version, the last 10 copies and the `fusion master backup` command. It warns when the last copy is more than a day old.
 - **Security and access:** where the dashboard listens, the host names it accepts, paired and revoked machines, pending requests (with the command to approve them) and machines allowed to launch builds.
-- **This page:** language (the Master's, Spanish or English), refresh rate (2, 5 or 10 s, or paused), 24 or 12 hour clock and a button to unfold every window. Stored in the browser (`localStorage`).
+- **This page:** language (the Master's, Spanish or English), refresh rate (2, 5 or 10 s, or paused), 24 or 12 hour clock, sounds (all, alerts only or off) and a button to unfold every window. Stored in the browser (`localStorage`).
 
 **View only:** nothing on this screen changes the cluster. Changes (pairing, approving, budgets) come with remote access (B1), with CSRF protection and confirmation.
 
@@ -217,7 +214,7 @@ All `GET`, all JSON. Missing data is `null` (the page says "no data"), never `0`
 | `/api/v1/overview` | Cluster figures, machines with state and the three resource layers, activity in flight, latest events |
 | `/api/v1/nodes` | Machine list |
 | `/api/v1/nodes/{id}` | One machine’s 2 h chart (the rest of its sheet comes from `/api/v1/overview`) |
-| `/api/v1/history?minutes=60&node=` | Time series of CPU, memory, temperature and load |
+| `/api/v1/history` | The last 2 h of each machine, one value per sample (`null` where it sent nothing): cores, memory, Fusion's use, budget, temperature and load |
 | `/api/v1/jobs?state=&type=&node=&limit=` | Jobs (running, queued, history) |
 | `/api/v1/jobs/{id}` | Detail and attempts |
 | `/api/v1/jobs/{id}/logs?after=` | Incremental logs |

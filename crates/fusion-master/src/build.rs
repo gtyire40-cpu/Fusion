@@ -105,6 +105,18 @@ pub struct UnitHub {
     /// Phase 6 dashboard: units each Worker answered since the Master
     /// started (kept in memory only).
     units: Mutex<HashMap<String, UnitCounts>>,
+    /// Phase 6 dashboard: what all of Fusion uses on each Worker, from its
+    /// last heartbeat that said it.
+    usage: Mutex<HashMap<String, FusionUsage>>,
+}
+
+/// What Fusion itself (the Worker, its jobs and units) uses on a machine.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct FusionUsage {
+    pub memory_bytes: Option<u64>,
+    pub cpu_millicores: Option<u32>,
+    /// When the Master heard it.
+    pub ms: i64,
 }
 
 /// How the units sent to one Worker ended.
@@ -331,6 +343,18 @@ impl UnitHub {
             Ok(result) if result.error.is_empty() => counts.code_errors += 1,
             _ => counts.failed += 1,
         }
+    }
+
+    /// Phase 6: what Fusion uses on a Worker, from its heartbeat.
+    pub fn set_fusion_usage(&self, node_id: &str, usage: FusionUsage) {
+        self.usage
+            .lock()
+            .expect("usage lock")
+            .insert(node_id.to_owned(), usage);
+    }
+
+    pub(crate) fn fusion_usage(&self, node_id: &str) -> Option<FusionUsage> {
+        self.usage.lock().expect("usage lock").get(node_id).copied()
     }
 
     pub(crate) fn unit_counts(&self) -> HashMap<String, UnitCounts> {

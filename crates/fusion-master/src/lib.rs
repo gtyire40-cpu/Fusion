@@ -1492,6 +1492,17 @@ impl NodeService for NodeApi {
         if heartbeat.unit_slots > 0 {
             self.hub.set_unit_slots(&cert_node_id, heartbeat.unit_slots);
         }
+        // Phase 6: Workers from before (or without cgroups) say nothing.
+        if heartbeat.fusion_memory_bytes.is_some() || heartbeat.fusion_cpu_millicores.is_some() {
+            self.hub.set_fusion_usage(
+                &cert_node_id,
+                build::FusionUsage {
+                    memory_bytes: heartbeat.fusion_memory_bytes,
+                    cpu_millicores: heartbeat.fusion_cpu_millicores,
+                    ms: last_seen,
+                },
+            );
+        }
         Ok(Response::new(node_status(
             heartbeat.node_id,
             node_name,

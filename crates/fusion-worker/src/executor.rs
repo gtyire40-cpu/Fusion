@@ -99,7 +99,7 @@ pub struct Executor {
     registry: Arc<JobRegistry>,
     events: mpsc::Sender<WorkerJobEvent>,
     work_root: PathBuf,
-    policy: Arc<ExecutionPolicy>,
+    pub(crate) policy: Arc<ExecutionPolicy>,
     running: HashMap<String, RunningJob>,
     /// Set when this Worker accepts compilation units.
     compile: Option<Arc<CompileContext>>,

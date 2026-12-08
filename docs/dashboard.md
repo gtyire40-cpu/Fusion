@@ -38,7 +38,7 @@ La página pregunta cada 2 s por lo que se ve en pantalla (`/api/v1/overview` en
 
 | Dato | Hoy | Qué hace falta |
 |---|---|---|
-| CPU, memoria, temperatura y carga de cada equipo | El Worker lo manda cada 30 s; el Master guarda **solo el último** | Un histórico **en memoria**: las últimas 2 h por equipo (240 puntos). Se pierde al reiniciar el Master, y la página lo dice |
+| CPU, memoria, temperatura y carga de cada equipo | El Worker lo manda cada 10 s (los antiguos, cada 30 s); el Master guarda **solo el último** | Un histórico **en memoria**: las últimas 2 h por equipo (240 puntos). Se pierde al reiniciar el Master, y la página lo dice |
 | Unidades de compilación por equipo | El Master las reparte pero no las cuenta | Contadores en memoria por equipo desde que arrancó el Master: enviadas, bien, fallidas, devueltas, tiempo total |
 | Unidades en vuelo y velocidad aprendida | En el planificador (`placement.rs`) | Solo leerlas |
 | Caché compartida del Master | En `shared-cache/` | Leer entradas y tamaño (como `fusion cache stats`) |
@@ -58,8 +58,9 @@ GPU, disco, batería e inactividad del dueño (IdleHint) **no se miden**. Las se
 - Cada bloque es una **ventana**: borde de 2 px con un filo claro arriba y a la izquierda y uno oscuro abajo y a la derecha, para dar relieve, y una **barra de título** con icono y nombre. **Sin botones falsos** de minimizar, maximizar o cerrar: dentro del navegador no harían nada.
 - Esquinas rectas (radio 0–2 px), sin sombras difuminadas.
 - **Tipografía pixelada VT323** (licencia OFL, incluida como `vt323-OFL.txt`), un recorte latino de 16 KB metido en el binario; no se descarga nada de fuera. Si no carga, se usa la monoespaciada del sistema.
+- **Sonidos:** pitidos de onda cuadrada hechos en el navegador (Web Audio, sin archivos): un clic al pulsar, otro al plegar, un acorde cuando acaba bien un trabajo, un zumbido grave si falla, dos notas cuando un equipo se conecta o se va, y una bajada o subida si el Master deja de responder o vuelve. En Ajustes: todos, solo avisos o apagados. El navegador no suena hasta que se toca la página.
 - **Ventanas plegables:** cada ventana tiene un botón para plegarla; el navegador recuerda cuáles están plegadas.
-- **Barras de reparto:** la barra entera es el equipo; el relleno es lo que usa el equipo (programas del dueño incluidos); la marca blanca es el presupuesto de Fusion.
+- **Barras de reparto:** la barra entera es el equipo; el relleno es lo que usa el equipo: brillante lo que usa Fusion (Worker, trabajos y unidades, medido en su cgroup y enviado en cada latido), apagado los otros programas del dueño; la marca blanca es el presupuesto de Fusion. Debajo se dice "De ello, Fusion X, tus programas Y". Un Worker antiguo o sin cgroups no manda ese dato: la barra queda de un solo color y pone "sin dato".
 - Las cifras grandes van en el color de su dato (verde si todo va bien, azul o cian para recursos).
 - Las barras son macizas, con un fondo gris de pista; las minigráficas de las tarjetas, columnas en escalón en lugar de curvas.
 - Una rejilla tenue de fondo en la topología y en las gráficas.
@@ -114,8 +115,8 @@ Se entiende el clúster de un vistazo. Distribución del borrador retro elegido,
 
 1. **Fila de seis cifras**, cada una en su ventana pequeña:
    - equipos conectados / emparejados;
-   - CPU (núcleos en uso / núcleos con presupuesto), con una barra;
-   - memoria (en uso / con presupuesto), con una barra;
+   - CPU (núcleos en uso / núcleos de los equipos enteros), con una barra y el presupuesto de Fusion como marca blanca, dicho aparte;
+   - memoria (en uso / total), igual;
    - trabajos en marcha;
    - en cola;
    - unidades de compilación en vuelo.
@@ -150,32 +151,28 @@ Fuente: tabla `nodes` (última telemetría), latidos, contadores de unidades del
 
 ### 5.3 Recursos
 
-Para estudiar el comportamiento del clúster en el tiempo:
+Hecho.
 
-- **CPU:**
-  - uso real de cada equipo en líneas superpuestas (una por equipo), con su presupuesto como línea discontinua;
-  - la temperatura y la carga media en una gráfica aparte.
-- **Memoria:** lo mismo, en bytes.
-- **GPU** y **Disco:** "Fusion aún no mide esto" con una línea de por qué. **v1: solo el aviso.**
+- **Ventana:** 15 min, 1 h o 2 h (la página la recuerda). Un punto cada 30 s, guardado 2 h en la memoria del Master; se pierde al reiniciarlo, y la página lo dice.
+- **CPU (núcleos en uso)** y **Memoria (GiB en uso):** una línea por equipo, cada uno con su color. Continua: lo que usa el equipo entero. Punteada: lo que usa Fusion (si el Worker lo manda). Discontinua: el presupuesto de Fusion. El eje llega al equipo más grande, y la leyenda dice el último valor de cada uno.
+- **Temperatura (°C)** y **Carga media (1 min):** una línea por equipo. Si ningún equipo manda el dato, lo dice.
+- **GPU** y **Disco:** "Fusion aún no mide esto", con una línea de por qué.
+- Un equipo que no mandó nada deja un hueco en su línea, nunca un cero.
 
-Resolución de 30 s (la de la telemetría); ventana de 15 min, 1 h o 2 h. Fuente: el histórico en memoria (2.3). **v1: CPU y Memoria.**
+Fuente: `/api/v1/history` (el histórico en memoria, 2.3) y `/api/v1/overview` para nombres, hilos y memoria total.
 
 ### 5.4 Trabajos
 
-- **En marcha:** una fila por trabajo con:
-  - tipo, equipo, prioridad;
-  - tiempo en marcha frente al máximo;
-  - CPU y memoria pedidas;
-  - estado (también "congelado" si lo expropió uno más prioritario).
-- **Cola:** en orden real de salida (prioridad y antigüedad), con por qué espera (el `placement` que ya guarda el Master: "ningún Worker tiene sitio", "falta el tipo"…).
-- **Historial:**
-  - los últimos trabajos, con filtro por estado, tipo y equipo;
-  - el detalle de uno es lo que da `fusion job show`: intentos, motivo de cada reintento, uso real frente a pedido y sus registros.
-- **Planificador** (visualización de reparto):
-  - por cada equipo, una calle horizontal con sus trabajos como bloques en el tiempo (estilo Gantt, últimos 30 min);
-  - debajo, las métricas E2: trabajos por minuto, tiempo en cola y CPU usada frente a reservada.
+Hecho (`/api/v1/jobs` y `/api/v1/jobs/{id}`).
 
-Fuente: las consultas de `fusion job list/show/logs/stats`. **v1: sí.**
+- **En marcha:** una fila por trabajo con tipo, equipo, prioridad, tiempo en marcha frente al máximo (con barra), CPU y memoria aplicadas y estado ("congelado" si lo expropió uno más prioritario, "cancelación pedida").
+- **Cola:** en el orden real de salida (prioridad y antigüedad), con cuánto lleva esperando y por qué: el texto que guarda el Master, el equipo en pausa o drenado, o cuándo es el siguiente intento.
+- **Quién corrió qué:** una calle por equipo con sus trabajos como bloques en el tiempo (últimos 30 min). Azul en marcha, verde bien, rojo mal, violeta congelado.
+- **Últimos 30 minutos:** las métricas E2 de `fusion job stats`: terminados y cómo, por minuto, tiempo en cola (mediana, 95 %, máximo) y por Worker la CPU usada frente a la reservada.
+- **Historial:** los últimos 100 trabajos terminados, con filtro por estado, tipo y equipo.
+- **Ficha de un trabajo** (`#/jobs/<id>`): lo que da `fusion job show` (argumentos, intentos, reintentar si, tiempos, código de salida, mensaje, por qué ese equipo, recursos pedidos, aplicados y usados, requisitos) y los últimos 64 KB de su salida, con stderr en amarillo y los mensajes del sistema en cian. Si la salida es más larga, da el comando para verla entera.
+
+*Pendiente:* el texto de "por qué espera" lo guarda el Master en inglés; la página lo muestra tal cual.
 
 ### 5.5 Builds y caché
 
@@ -204,7 +201,7 @@ Hecho. Cuatro ventanas:
 - **Master:** nombre, versión, protocolo, tiempo en marcha, carpeta de datos, mDNS, los puertos que escucha de verdad y la huella de la CA.
 - **Base de datos y copias:** tamaño, versión del esquema, las últimas 10 copias y el comando `fusion master backup`. Avisa si la última copia tiene más de un día.
 - **Seguridad y acceso:** dónde escucha la dashboard, los nombres que acepta, equipos emparejados y revocados, peticiones pendientes (con el comando para aprobarlas) y equipos que pueden lanzar builds.
-- **Esta página:** idioma (el del Master, español o inglés), cada cuánto se actualiza (2, 5 o 10 s, o en pausa), reloj de 24 o 12 horas y un botón para desplegar todas las ventanas. Se guarda en el navegador (`localStorage`).
+- **Esta página:** idioma (el del Master, español o inglés), cada cuánto se actualiza (2, 5 o 10 s, o en pausa), reloj de 24 o 12 horas, sonidos (todos, solo avisos o apagados) y un botón para desplegar todas las ventanas. Se guarda en el navegador (`localStorage`).
 
 **Solo mirar:** nada de esta pantalla cambia el clúster. Los cambios (emparejar, aprobar, presupuestos) llegarán con el acceso remoto (B1), con protección CSRF y confirmación.
 
@@ -217,7 +214,7 @@ Todas son `GET` y devuelven JSON. Un dato que no existe va como `null` (la pági
 | `/api/v1/overview` | Cifras del conjunto, equipos con estado y las tres capas de recursos, actividad en vuelo, últimos sucesos |
 | `/api/v1/nodes` | Lista de equipos |
 | `/api/v1/nodes/{id}` | Gráfica de 2 h de un equipo (lo demás de la ficha sale de `/api/v1/overview`) |
-| `/api/v1/history?minutes=60&node=` | Serie temporal de CPU, memoria, temperatura y carga |
+| `/api/v1/history` | Las últimas 2 h de cada equipo, un valor por muestra (`null` si no mandó nada): núcleos, memoria, lo que usa Fusion, presupuesto, temperatura y carga |
 | `/api/v1/jobs?state=&type=&node=&limit=` | Trabajos (en marcha, cola, historial) |
 | `/api/v1/jobs/{id}` | Detalle e intentos |
 | `/api/v1/jobs/{id}/logs?after=` | Registros incrementales |

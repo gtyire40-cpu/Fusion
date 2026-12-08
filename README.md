@@ -336,7 +336,7 @@ fusion master restore backups/manual-2026-12-06T10-20-30Z.sqlite3   # con el Mas
 
 ### Consultar hardware de un nodo
 
-Después de emparejar el Worker, sus capacidades se envían al registrarse y se actualizan cada 30 segundos:
+Después de emparejar el Worker, sus capacidades se envían al registrarse y se actualizan cada 10 segundos:
 
 ```bash
 cargo run -p fusion-cli -- nodes show <NODE_ID>

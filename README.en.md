@@ -337,7 +337,7 @@ fusion master restore backups/manual-2026-12-06T10-20-30Z.sqlite3   # with the M
 
 ### Viewing a node's hardware
 
-After the Worker is paired, its capabilities are sent when it registers and updated every 30 seconds:
+After the Worker is paired, its capabilities are sent when it registers and updated every 10 seconds:
 
 ```bash
 cargo run -p fusion-cli -- nodes show <NODE_ID>

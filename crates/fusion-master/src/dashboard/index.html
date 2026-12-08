@@ -106,6 +106,76 @@
         </div>
       </section>
 
+      <div class="view view-jobs grid">
+        <section class="win j-run" aria-labelledby="t-j-run">
+          <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-play"/></svg><h2 id="t-j-run" data-i18n="j_running_title">Running</h2><button type="button" class="fold" aria-controls="b-j-run" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-j-run">
+            <div class="scroll-x"><table>
+              <thead><tr><th scope="col" data-i18n="col_job">Job</th><th scope="col" data-i18n="col_machine">Machine</th><th scope="col" data-i18n="col_priority">Priority</th><th scope="col" data-i18n="col_time">Time / limit</th><th scope="col" data-i18n="col_asked">CPU and memory</th><th scope="col" data-i18n="col_state">State</th></tr></thead>
+              <tbody id="j-running"></tbody>
+            </table></div>
+          </div>
+        </section>
+        <section class="win j-q" aria-labelledby="t-j-q">
+          <header class="win-title"><svg class="icon c-queue" aria-hidden="true"><use href="#i-list"/></svg><h2 id="t-j-q" data-i18n="j_queue_title">Queue</h2><button type="button" class="fold" aria-controls="b-j-q" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-j-q">
+            <ol class="events queue" id="j-queue"></ol>
+          </div>
+        </section>
+        <section class="win j-lane" aria-labelledby="t-j-lane">
+          <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-chart"/></svg><h2 id="t-j-lane" data-i18n="j_lanes_title">Who ran what (last 30 min)</h2><button type="button" class="fold" aria-controls="b-j-lane" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-j-lane">
+            <div class="topo-scroll" id="j-lanes"></div>
+            <p class="legend muted" id="j-lanes-legend"></p>
+          </div>
+        </section>
+        <section class="win j-stat" aria-labelledby="t-j-stat">
+          <header class="win-title"><svg class="icon c-ink" aria-hidden="true"><use href="#i-bars"/></svg><h2 id="t-j-stat" data-i18n="j_stats_title">Last 30 minutes</h2><button type="button" class="fold" aria-controls="b-j-stat" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-j-stat">
+            <dl class="facts" id="j-stats"></dl>
+            <div id="j-workers"></div>
+          </div>
+        </section>
+        <section class="win j-hist" aria-labelledby="t-j-hist">
+          <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-doc"/></svg><h2 id="t-j-hist" data-i18n="j_history_title">History</h2><button type="button" class="fold" aria-controls="b-j-hist" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-j-hist">
+            <div class="filters">
+              <div class="field"><label for="f-state" data-i18n="col_state">State</label><select id="f-state"></select></div>
+              <div class="field"><label for="f-type" data-i18n="col_type">Type</label><select id="f-type"></select></div>
+              <div class="field"><label for="f-node" data-i18n="col_machine">Machine</label><select id="f-node"></select></div>
+            </div>
+            <div class="scroll-x"><table>
+              <thead><tr><th scope="col" data-i18n="col_ended">Ended</th><th scope="col" data-i18n="col_job">Job</th><th scope="col" data-i18n="col_machine">Machine</th><th scope="col" data-i18n="col_state">State</th><th scope="col" class="r" data-i18n="col_duration">Duration</th><th scope="col" class="r" data-i18n="col_attempts">Attempts</th><th scope="col" class="r" data-i18n="col_exit">Exit</th></tr></thead>
+              <tbody id="j-history"></tbody>
+            </table></div>
+            <p class="legend muted" id="j-history-note"></p>
+          </div>
+        </section>
+      </div>
+
+      <div class="view view-job grid">
+        <p class="node-back"><a class="btn" href="#/jobs" data-i18n="back_jobs">All jobs</a></p>
+        <section class="win jd-sum" aria-labelledby="t-jd-sum">
+          <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-play"/></svg><h2 id="t-jd-sum" data-i18n="jd_summary_title">Summary</h2><button type="button" class="fold" aria-controls="b-jd-sum" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-jd-sum">
+            <dl class="facts" id="jd-summary"></dl>
+          </div>
+        </section>
+        <section class="win jd-res" aria-labelledby="t-jd-res">
+          <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-chip"/></svg><h2 id="t-jd-res" data-i18n="jd_resources_title">Resources</h2><button type="button" class="fold" aria-controls="b-jd-res" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-jd-res">
+            <dl class="facts" id="jd-resources"></dl>
+          </div>
+        </section>
+        <section class="win jd-log" aria-labelledby="t-jd-log">
+          <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-doc"/></svg><h2 id="t-jd-log" data-i18n="jd_logs_title">Output</h2><button type="button" class="fold" aria-controls="b-jd-log" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-jd-log">
+            <p class="legend muted" id="jd-log-note"></p>
+            <pre class="log" id="jd-logs"></pre>
+          </div>
+        </section>
+      </div>
+
       <div class="view view-nodes grid" id="node-cards"></div>
 
       <div class="view view-node grid">
@@ -137,6 +207,52 @@
           <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-chart"/></svg><h2 id="t-n-chart" data-i18n="n_chart_title">Last 2 hours</h2><button type="button" class="fold" aria-controls="b-n-chart" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
           <div class="win-body" id="b-n-chart">
             <div id="n-chart-box"></div>
+          </div>
+        </section>
+      </div>
+
+      <div class="view view-resources grid">
+        <div class="r-tools">
+          <div class="field"><label for="r-window" data-i18n="r_window">Show the last</label><select id="r-window"><option value="15">15 min</option><option value="60">1 h</option><option value="120">2 h</option></select></div>
+          <p class="muted" data-i18n="r_note">One point every 30 s, kept in the Master’s memory for 2 h; lost when it restarts.</p>
+        </div>
+        <section class="win r-cpu" aria-labelledby="t-r-cpu">
+          <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-chip"/></svg><h2 id="t-r-cpu" data-i18n="r_cpu_title">CPU (cores in use)</h2><button type="button" class="fold" aria-controls="b-r-cpu" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-r-cpu">
+            <div id="r-cpu-chart"></div>
+            <p class="legend muted" data-i18n="r_legend">Solid: the whole machine’s use. Dotted: what Fusion uses. Dashed: Fusion’s budget.</p>
+          </div>
+        </section>
+        <section class="win r-mem" aria-labelledby="t-r-mem">
+          <header class="win-title"><svg class="icon c-mem" aria-hidden="true"><use href="#i-ram"/></svg><h2 id="t-r-mem" data-i18n="r_mem_title">Memory (GiB in use)</h2><button type="button" class="fold" aria-controls="b-r-mem" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-r-mem">
+            <div id="r-mem-chart"></div>
+            <p class="legend muted" data-i18n="r_legend">Solid: the whole machine’s use. Dotted: what Fusion uses. Dashed: Fusion’s budget.</p>
+          </div>
+        </section>
+        <section class="win r-temp" aria-labelledby="t-r-temp">
+          <header class="win-title"><svg class="icon c-ink" aria-hidden="true"><use href="#i-chip"/></svg><h2 id="t-r-temp" data-i18n="r_temp_title">Temperature (°C)</h2><button type="button" class="fold" aria-controls="b-r-temp" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-r-temp">
+            <div id="r-temp-chart"></div>
+          </div>
+        </section>
+        <section class="win r-load" aria-labelledby="t-r-load">
+          <header class="win-title"><svg class="icon c-ink" aria-hidden="true"><use href="#i-chart"/></svg><h2 id="t-r-load" data-i18n="r_load_title">Load average (1 min)</h2><button type="button" class="fold" aria-controls="b-r-load" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-r-load">
+            <div id="r-load-chart"></div>
+            <p class="legend muted" data-i18n="r_load_note">Processes running or waiting for a CPU. Above the machine’s threads, it is overloaded.</p>
+          </div>
+        </section>
+        <section class="win r-gpu" aria-labelledby="t-r-gpu">
+          <header class="win-title"><svg class="icon c-muted" aria-hidden="true"><use href="#i-cube"/></svg><h2 id="t-r-gpu" data-i18n="r_gpu_title">GPU</h2><button type="button" class="fold" aria-controls="b-r-gpu" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-r-gpu">
+            <p class="muted" data-i18n="r_gpu_text">Fusion does not measure the machines’ GPUs yet: the Workers do not report them. It comes with GPU jobs.</p>
+          </div>
+        </section>
+        <section class="win r-disk" aria-labelledby="t-r-disk">
+          <header class="win-title"><svg class="icon c-muted" aria-hidden="true"><use href="#i-server"/></svg><h2 id="t-r-disk" data-i18n="r_disk_title">Disk</h2><button type="button" class="fold" aria-controls="b-r-disk" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-r-disk">
+            <p class="muted" data-i18n="r_disk_text">Fusion does not measure the machines’ disks yet: the Workers do not report them.</p>
           </div>
         </section>
       </div>
@@ -206,6 +322,14 @@
               </select>
             </div>
             <div class="field">
+              <label for="pref-sound" data-i18n="pref_sound">Sounds</label>
+              <select id="pref-sound">
+                <option value="all" data-i18n="sound_all">All (clicks and alerts)</option>
+                <option value="alerts" data-i18n="sound_alerts">Alerts only</option>
+                <option value="off" data-i18n="sound_off">Off</option>
+              </select>
+            </div>
+            <div class="field">
               <span class="facts-label" data-i18n="pref_windows">Windows</span>
               <button type="button" class="btn" id="unfold-all" data-i18n="unfold_all">Unfold every window</button>
             </div>
@@ -221,11 +345,11 @@
         </section>
         <section class="tile" aria-labelledby="k2">
           <h2 class="tile-title" id="k2"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-chip"/></svg><span data-i18n="tile_cpu">CPU (cores)</span></h2>
-          <div class="tile-body tile-stack"><p class="figure num" id="cpu-figure"></p><div id="cpu-bar"></div><p class="tile-note" data-i18n="cores_note">in use / Fusion budget</p></div>
+          <div class="tile-body tile-stack"><p class="figure num" id="cpu-figure"></p><div id="cpu-bar"></div><p class="tile-note" data-i18n="cores_note">in use / total</p><p class="tile-note" id="cpu-budget"></p><p class="tile-note" id="cpu-split"></p></div>
         </section>
         <section class="tile" aria-labelledby="k3">
           <h2 class="tile-title" id="k3"><svg class="icon c-mem" aria-hidden="true"><use href="#i-ram"/></svg><span data-i18n="tile_memory">Memory</span></h2>
-          <div class="tile-body tile-stack"><p class="figure num" id="memory-figure"></p><div id="memory-bar"></div><p class="tile-note" data-i18n="memory_note">in use / Fusion budget</p></div>
+          <div class="tile-body tile-stack"><p class="figure num" id="memory-figure"></p><div id="memory-bar"></div><p class="tile-note" data-i18n="memory_note">GiB in use / total</p><p class="tile-note" id="memory-budget"></p><p class="tile-note" id="memory-split"></p></div>
         </section>
         <section class="tile" aria-labelledby="k4">
           <h2 class="tile-title" id="k4"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="tile_running">Running jobs</span></h2>
@@ -257,10 +381,10 @@
           <header class="win-title"><svg class="icon c-ink" aria-hidden="true"><use href="#i-bars"/></svg><h2 id="t-share" data-i18n="share_title">Resource distribution</h2><button type="button" class="fold" aria-controls="b-share" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
           <div class="win-body" id="b-share">
             <table>
-              <thead><tr><th scope="col" data-i18n="col_machine">Machine</th><th scope="col" data-i18n="col_cpu">CPU (in use / budget)</th><th scope="col" data-i18n="col_memory">Memory (in use / budget)</th></tr></thead>
+              <thead><tr><th scope="col" data-i18n="col_machine">Machine</th><th scope="col" data-i18n="col_cpu">CPU (in use / total)</th><th scope="col" data-i18n="col_memory">Memory (in use / total)</th></tr></thead>
               <tbody id="share-rows"></tbody>
             </table>
-            <p class="legend muted" data-i18n="share_legend">Bar: the whole machine. Filled: machine use, the owner’s programs included. White mark: Fusion budget.</p>
+            <p class="legend muted" data-i18n="share_legend">Bar: the whole machine. Bright: what Fusion uses. Dim: the owner’s other programs. White mark: Fusion budget.</p>
           </div>
         </section>
 

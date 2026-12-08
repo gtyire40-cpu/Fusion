@@ -324,6 +324,10 @@ message HeartbeatRequest {
   // without a restart). Absent from Workers from before: the one it
   // registered with.
   JobBudget budget = 3;
+  // Phase 5: how many units it compiles at once now (its CPU budget, and
+  // fewer while its owner needs the machine with --adaptive). 0 from
+  // Workers from before: the slots it registered with.
+  uint32 unit_slots = 4;
 }
 
 message JobBudget {

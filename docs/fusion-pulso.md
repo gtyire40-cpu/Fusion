@@ -101,6 +101,8 @@ Con eso, el Worker bajaría sus huecos o se pausaría solo, y volvería poco a p
 
 **Cómo se prueba (A/B/C):** el mismo build con otro programa ocupando la CPU, midiendo el tiempo de los dos, la temperatura y la frecuencia: **A** solo `CPUWeight=20` (lo actual), **B** con PSI, **C** con PSI y temperatura. Si B y C no mejoran a A, se queda solo la parte de batería y dueño, o nada. Necesita un portátil que se caliente (X280 o T410).
 
+**Resultado (08-12-2026, en el ASUS):** B no cambió nada, porque con `CPUWeight=20` el dueño nunca esperó más de un 8 % por la CPU. C frenó el build un 40 % sin mejora clara para el dueño: el ASUS llega a 95 °C con el dueño solo, así que la temperatura no distingue la carga de Fusion de la del dueño. No se queda ninguno de los dos. Sí se quedan los **huecos en marcha**: van en el latido y cambian con `fusion worker budget`. Detalle en el [ROADMAP](../ROADMAP.md).
+
 ## 4. Decidir
 
 **Problema.** Si un Worker se frena a mitad de un build (por ejemplo, su dueño empieza a usarlo), las unidades que ya esperaban en él siguen esperando.

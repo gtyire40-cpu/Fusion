@@ -1432,6 +1432,10 @@ async fn join(options: JoinOptions) -> Result<()> {
         build_relay::start(relay.clone()).map(|(task, guard)| (AbortOnDrop(task), guard));
     let paused = executor.paused();
     let budget = executor.budget();
+    let cpu_limited = policy
+        .cgroups
+        .as_ref()
+        .is_some_and(|cgroups| cgroups.controllers().cpu);
     let executor = Arc::new(tokio::sync::Mutex::new(executor));
     let _owner = AbortOnDrop(tokio::spawn(follow_owner(
         options.data_dir.clone(),
@@ -1443,6 +1447,7 @@ async fn join(options: JoinOptions) -> Result<()> {
         executor,
         paused,
         budget,
+        cpu_limited,
         events: Arc::new(tokio::sync::Mutex::new(event_rx)),
         generation: Arc::new(AtomicU64::new(0)),
         first_addresses,
@@ -1544,6 +1549,9 @@ struct Session {
     paused: tokio::sync::watch::Receiver<bool>,
     /// Its budget for jobs now, told to the Master in each heartbeat.
     budget: tokio::sync::watch::Receiver<fusion_resources::Budget>,
+    /// Whether its CPU budget is enforced (then it compiles at most that
+    /// many units at once).
+    cpu_limited: bool,
     /// Events of the jobs, forwarded to whichever job channel is open.
     events: Arc<tokio::sync::Mutex<mpsc::Receiver<WorkerJobEvent>>>,
     /// Counts job channels; a grace period ends only if no new one opened.
@@ -1572,6 +1580,14 @@ struct Session {
 }
 
 impl Session {
+    /// Units it compiles at once within its budget now.
+    fn unit_slots(&self, budget: &tokio::sync::watch::Receiver<fusion_resources::Budget>) -> u32 {
+        slots_within(
+            std::thread::available_parallelism().map_or(1, usize::from),
+            self.cpu_limited.then_some(budget.borrow().cpu_millicores),
+        )
+    }
+
     /// Runs one connection to the Master. Returns `Ok` only on Ctrl+C; any
     /// connection error stops every running job before returning.
     async fn run(&mut self, connected_once: &mut bool) -> Result<()> {
@@ -1591,7 +1607,10 @@ impl Session {
             .protocol
             .register_message(&self.node_id, &self.node_name);
         if matches!(self.protocol, WorkerProtocol::Range(_)) {
-            register.compile = Some(self.compile.clone());
+            register.compile = Some(CompileSupport {
+                slots: self.unit_slots(&self.budget),
+                ..self.compile.clone()
+            });
             register.jobs = Some(self.jobs.clone());
         }
         let status = node_client
@@ -2003,6 +2022,9 @@ impl Session {
                                     memory_max_bytes: budget.memory_max_bytes,
                                 }
                             }),
+                            // Phase 5: a new budget changes it without
+                            // reconnecting.
+                            unit_slots: self.unit_slots(&budget),
                         }),
                     )
                     .await

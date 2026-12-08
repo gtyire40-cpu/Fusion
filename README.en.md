@@ -397,7 +397,7 @@ The Worker's owner sets a **budget** for all jobs together; by default, half of 
 fusion worker join --max-job-memory 4G --max-job-cpus 2 --max-job-pids 512
 ```
 
-It can be changed **without restarting the Worker** (in another terminal on the same computer); it applies to the next jobs and the Master knows within a second:
+It can be changed **without restarting the Worker** (in another terminal on the same computer); it applies to the next jobs and to how many compilation units it takes at once, and the Master knows within a second:
 
 ```bash
 fusion worker budget --cpus 1 --memory 2G   # changes only what you give

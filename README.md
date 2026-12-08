@@ -396,7 +396,7 @@ El propietario del Worker fija un **presupuesto** para todos los trabajos juntos
 fusion worker join --max-job-memory 4G --max-job-cpus 2 --max-job-pids 512
 ```
 
-Se cambia **sin reiniciar el Worker** (en otra terminal del mismo equipo); vale para los trabajos siguientes y el Master lo sabe en un segundo:
+Se cambia **sin reiniciar el Worker** (en otra terminal del mismo equipo); vale para los trabajos siguientes y para cuántas unidades de compilación acepta a la vez, y el Master lo sabe en un segundo:
 
 ```bash
 fusion worker budget --cpus 1 --memory 2G   # cambia solo lo que dices

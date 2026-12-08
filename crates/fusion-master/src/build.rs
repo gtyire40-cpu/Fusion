@@ -176,6 +176,18 @@ impl UnitHub {
         }
     }
 
+    /// Phase 5: the units it compiles at once now (from its heartbeat).
+    pub fn set_unit_slots(&self, node_id: &str, slots: u32) {
+        if let Some(features) = self
+            .features
+            .lock()
+            .expect("features lock")
+            .get_mut(node_id)
+        {
+            features.compile.slots = slots;
+        }
+    }
+
     /// Handles a job event if it belongs to a unit. Returns whether it did.
     pub fn take_event(&self, node_id: &str, event: &Event) -> bool {
         let job_id = match event {

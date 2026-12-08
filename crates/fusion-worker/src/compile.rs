@@ -118,7 +118,14 @@ impl CompileContext {
         if let Some(manifest) = toolchain::installed(&target)? {
             return Ok((manifest, target));
         }
-        say!("Downloading compiler package {}…", &id[..12]);
+        say!(
+            "{}",
+            fusion_i18n::t!(
+                "Downloading compiler package {}…",
+                "Descargando el paquete de compilador {}…",
+                &id[..12]
+            )
+        );
         let compressed = (self.fetch)(id.to_owned())
             .await
             .context("downloading the compiler package from the Master")?;

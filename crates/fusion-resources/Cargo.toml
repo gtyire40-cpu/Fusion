@@ -8,6 +8,7 @@ license = "GPL-3.0-or-later"
 workspace = true
 
 [dependencies]
+fusion-i18n = { path = "../fusion-i18n" }
 anyhow.workspace = true
 nix.workspace = true
 

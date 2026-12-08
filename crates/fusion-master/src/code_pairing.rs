@@ -270,8 +270,17 @@ pub async fn pair_command(data_dir: &Path, ttl: Duration, require_approval: bool
                 "the code was invalidated after {MAX_ATTEMPTS} attempts with a wrong code; \
                  run `fusion master pair` again"
             ),
-            CodeState::Replaced => bail!("a newer code replaced this one"),
-            CodeState::Cancelled => bail!("the code was cancelled"),
+            CodeState::Replaced => bail!(
+                "{}",
+                fusion_i18n::t!(
+                    "a newer code replaced this one",
+                    "un código más nuevo ha sustituido a este"
+                )
+            ),
+            CodeState::Cancelled => bail!(
+                "{}",
+                fusion_i18n::t!("the code was cancelled", "el código se canceló")
+            ),
         }
     }
 }

@@ -163,7 +163,13 @@ impl CgroupManager {
             .trim_start_matches('/');
         let own = cgroup_root.join(relative);
         if relative.is_empty() {
-            bail!("the Worker runs in the root cgroup; start it inside a delegated scope");
+            bail!(
+                "{}",
+                fusion_i18n::t!(
+                    "the Worker runs in the root cgroup; start it inside a delegated scope",
+                    "el Worker corre en el cgroup raíz; arráncalo dentro de un scope delegado"
+                )
+            );
         }
 
         let others: Vec<u32> = read_pids(&own.join("cgroup.procs"))?
@@ -493,11 +499,23 @@ pub fn parse_size(input: &str) -> Result<u64> {
         "M" | "MB" | "MIB" => 1024.0 * 1024.0,
         "G" | "GB" | "GIB" => 1024.0 * 1024.0 * 1024.0,
         "T" | "TB" | "TIB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
-        other => bail!("unknown size unit {other:?} in {input:?} (use K, M, G or T)"),
+        other => bail!(
+            "{}",
+            fusion_i18n::t!(
+                "unknown size unit {other:?} in {input:?} (use K, M, G or T)",
+                "unidad de tamaño desconocida {other:?} en {input:?} (usa K, M, G o T)"
+            )
+        ),
     };
     let bytes = number * multiplier;
     if !bytes.is_finite() || bytes < 1.0 || bytes > u64::MAX as f64 {
-        bail!("size {input:?} is out of range");
+        bail!(
+            "{}",
+            fusion_i18n::t!(
+                "size {input:?} is out of range",
+                "el tamaño {input:?} está fuera de rango"
+            )
+        );
     }
     Ok(bytes as u64)
 }
@@ -509,7 +527,13 @@ pub fn parse_cpus(input: &str) -> Result<u32> {
         .parse()
         .with_context(|| format!("invalid CPU amount {input:?}"))?;
     if !cpus.is_finite() || !(0.01..=4096.0).contains(&cpus) {
-        bail!("CPU amount must be between 0.01 and 4096");
+        bail!(
+            "{}",
+            fusion_i18n::t!(
+                "CPU amount must be between 0.01 and 4096",
+                "la cantidad de CPU debe estar entre 0.01 y 4096"
+            )
+        );
     }
     Ok((cpus * 1000.0).round() as u32)
 }

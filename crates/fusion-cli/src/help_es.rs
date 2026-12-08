@@ -1,0 +1,354 @@
+//! `--help` in Spanish: the help is written in English (doc comments) and,
+//! when the language is Spanish, every text of the command tree is swapped
+//! for its translation here. A test checks that none is missing.
+
+use clap::Command;
+
+/// The command tree with its help in Spanish.
+pub fn translate(mut cmd: Command) -> Command {
+    // Built first, so the help and version flags and the `help` subcommand
+    // clap adds are there to translate too.
+    cmd.build();
+    walk(cmd)
+}
+
+fn walk(cmd: Command) -> Command {
+    let about = cmd.get_about().map(ToString::to_string);
+    let long_about = cmd.get_long_about().map(ToString::to_string);
+    // A heading sorts its arguments by name: keep the order they were
+    // defined in, as the English help shows them.
+    let mut order = 0;
+    let mut cmd = cmd
+        .help_template("{about-with-newline}\nUso: {usage}\n\n{all-args}{after-help}")
+        .subcommand_help_heading("Comandos")
+        .subcommand_value_name("COMANDO")
+        .mut_args(|arg| {
+            let help = arg.get_help().map(ToString::to_string);
+            let long_help = arg.get_long_help().map(ToString::to_string);
+            let heading = if arg.is_positional() {
+                "Argumentos"
+            } else {
+                "Opciones"
+            };
+            order += 1;
+            let mut arg = arg.help_heading(heading).display_order(order);
+            if let Some(help) = help {
+                arg = arg.help(tr(&help));
+            }
+            if let Some(long_help) = long_help {
+                arg = arg.long_help(tr(&long_help));
+            }
+            arg
+        })
+        .mut_subcommands(walk);
+    if let Some(about) = about {
+        cmd = cmd.about(tr(&about));
+    }
+    if let Some(long_about) = long_about {
+        cmd = cmd.long_about(tr(&long_about));
+    }
+    cmd
+}
+
+fn tr(en: &str) -> String {
+    es(en).map_or_else(|| en.to_owned(), str::to_owned)
+}
+
+/// The Spanish of an English help text.
+fn es(en: &str) -> Option<&'static str> {
+    Some(match en {
+        "Accept compilation units from the Master (Phase 4): they run with the Master's compiler, in a bubblewrap sandbox without network, inside the job limits" => {
+            "Aceptar unidades de compilación del Master (Fase 4): se compilan con el compilador del Master, en un sandbox de bubblewrap sin red y dentro de los límites de los trabajos"
+        }
+        "Address of the code pairing service (`fusion master pair`)" => {
+            "Dirección del servicio de emparejamiento con código (`fusion master pair`)"
+        }
+        "Allow running as root (not recommended: jobs would run as root)" => {
+            "Permitir ejecutarlo como root (no recomendado: los trabajos correrían como root)"
+        }
+        "Also compile locally and compare both objects byte by byte" => {
+            "Compilar también aquí y comparar los dos objetos byte a byte"
+        }
+        "Also the output of earlier attempts (by default, the last one)" => {
+            "También la salida de los intentos anteriores (por defecto, solo la del último)"
+        }
+        "Announce only on this interface (repeatable), e.g. to skip docker0" => {
+            "Anunciar solo en esta interfaz (se puede repetir), por ejemplo para saltarse docker0"
+        }
+        "Approve a worker's pairing request" => {
+            "Aprobar la petición de emparejamiento de un Worker"
+        }
+        "Arguments for the job type" => "Argumentos para el tipo de trabajo",
+        "CPU limit for the job in cores (e.g. 1.5). Default: the Worker budget" => {
+            "Límite de CPU del trabajo, en núcleos (por ejemplo 1.5). Por defecto: el presupuesto del Worker"
+        }
+        "CPU weight of the Worker's systemd scope against the rest of the machine (1-10000; desktop programs have 100): with the CPU busy, the owner's programs get 100 parts for every one of these of the Worker" => {
+            "Peso de CPU del scope de systemd del Worker frente al resto del equipo (1-10000; los programas del escritorio tienen 100): con la CPU ocupada, los programas del dueño reciben 100 partes por cada una de estas del Worker"
+        }
+        "Cancel a queued or running job" => "Cancelar un trabajo en cola o en marcha",
+        "Change this machine's budget for jobs without restarting the Worker (over its --max-job-* options; it stays after a restart). Running jobs go on. Without options, shows what was set" => {
+            "Cambiar el presupuesto de trabajos de este equipo sin reiniciar el Worker (por encima de sus opciones --max-job-*; se mantiene al reiniciar). Los trabajos en marcha siguen. Sin opciones, muestra lo que hay puesto"
+        }
+        "Compile ahead while editing: watches the files of the last build in this directory and compiles the units an edit touches, in the background, so the next build finds them in the cache" => {
+            "Compilar por adelantado mientras editas: vigila los ficheros del último build de esta carpeta y compila en segundo plano las unidades que toca cada cambio, para que el siguiente build las encuentre en la caché"
+        }
+        "Compile on a Worker: fusion unit compile --node N -- gcc -O2 -c foo.c -o foo.o" => {
+            "Compilar en un Worker: fusion unit compile --node N -- gcc -O2 -c foo.c -o foo.o"
+        }
+        "Compile one unit on a given Worker (run on the Master)" => {
+            "Compilar una unidad en un Worker concreto (en el Master)"
+        }
+        "Compile only on this machine, even if a Master is running here" => {
+            "Compilar solo en este equipo, aunque haya un Master en marcha aquí"
+        }
+        "Compile through Fusion: fusion cc <compiler> <arguments> (what `fusion build` uses; also a CMake compiler launcher: \"fusion;cc\")" => {
+            "Compilar a través de Fusion: fusion cc <compilador> <argumentos> (lo que usa `fusion build`; también sirve como lanzador de compilador en CMake: \"fusion;cc\")"
+        }
+        "Compiler name or path" => "Nombre o ruta del compilador",
+        "Compiler packages sent to Workers (run on the Master)" => {
+            "Paquetes de compilador que se envían a los Workers (en el Master)"
+        }
+        "Data directory of the Master (or Worker) that distributes builds" => {
+            "Carpeta de datos del Master (o del Worker) que reparte los builds"
+        }
+        "Data directory of the Master that distributes the build" => {
+            "Carpeta de datos del Master que reparte el build"
+        }
+        "Delete a revoked Worker's records (node, pairing request, jobs and logs). Its identity stays blocked. Revoke it first" => {
+            "Borrar los registros de un Worker revocado (nodo, petición de emparejamiento, trabajos y registros). Su identidad sigue bloqueada. Hay que revocarlo antes"
+        }
+        "Delete every cached compilation" => "Borrar todas las compilaciones de la caché",
+        "Distributed computing for Linux" => "Computación distribuida para Linux",
+        "Do not announce this Master on the local network (mDNS)" => {
+            "No anunciar este Master en la red local (mDNS)"
+        }
+        "Do not look for the Master on the local network (mDNS)" => {
+            "No buscar el Master en la red local (mDNS)"
+        }
+        "Do not restart the Worker inside its own systemd scope automatically" => {
+            "No relanzar el Worker automáticamente dentro de su propio scope de systemd"
+        }
+        "Extra address or hostname for the TLS certificate. Optional: the certificate is always valid for the name \"fusion-master\" and for every local IP address" => {
+            "Dirección o nombre extra para el certificado TLS. Opcional: el certificado siempre vale para el nombre \"fusion-master\" y para todas las IP locales"
+        }
+        "Failure causes that use --retries: disconnect (the Worker went away), error (it could not start), exit (non-zero exit or killed), timeout, oom (memory limit), rejected (the Worker refused it). Default: disconnect. A job type marked not idempotent on the Worker is never retried by itself (see `fusion job retry`)" => {
+            "Causas de fallo que usan --retries: disconnect (el Worker se fue), error (no pudo arrancar), exit (salió con error o lo mataron), timeout, oom (límite de memoria), rejected (el Worker lo rechazó). Por defecto: disconnect. Un tipo de trabajo marcado como no repetible en el Worker nunca se reintenta solo (ver `fusion job retry`)"
+        }
+        "Go back to the Worker's options" => "Volver a las opciones del Worker",
+        "How jobs did lately: how many ended and how, jobs per minute, time in the queue, and per Worker the CPU they really used against what was reserved" => {
+            "Cómo han ido los trabajos últimamente: cuántos terminaron y cómo, trabajos por minuto, tiempo en cola y, por Worker, la CPU que usaron de verdad frente a la reservada"
+        }
+        "How long the code stays valid (e.g. 10m, 90s, 1h)" => {
+            "Cuánto tiempo vale el código (por ejemplo 10m, 90s, 1h)"
+        }
+        "Inspect cluster nodes" => "Ver los nodos del clúster",
+        "Inspect or empty the compilation cache" => "Ver o vaciar la caché de compilación",
+        "Job ID or a unique prefix" => "ID del trabajo o un prefijo único",
+        "Job type registered on the Worker (for example: echo, sleep)" => {
+            "Tipo de trabajo registrado en el Worker (por ejemplo: echo, sleep)"
+        }
+        "Keep compiling on battery (it pauses by default)" => {
+            "Seguir compilando con batería (por defecto se para)"
+        }
+        "Keep printing output until the job ends" => {
+            "Seguir mostrando la salida hasta que termine el trabajo"
+        }
+        "Let a drained node take jobs and compilation units again" => {
+            "Dejar que un nodo drenado vuelva a recibir trabajos y unidades de compilación"
+        }
+        "Let a paired node launch builds that the Master distributes (`fusion build` on that machine, with its Worker running)" => {
+            "Dejar que un nodo emparejado lance builds que reparte el Master (`fusion build` en ese equipo, con su Worker en marcha)"
+        }
+        "List paired workers and their current status" => {
+            "Listar los Workers emparejados y su estado"
+        }
+        "List recent jobs" => "Listar los trabajos recientes",
+        "List the Fusion Masters announced on the local network (mDNS)" => {
+            "Listar los Masters de Fusion anunciados en la red local (mDNS)"
+        }
+        "List the compiler packages of this Master" => {
+            "Listar los paquetes de compilador de este Master"
+        }
+        "Make a consistent copy of the Master's database (also while the Master runs). Without --output it goes to <data dir>/backups" => {
+            "Hacer una copia coherente de la base de datos del Master (también con el Master en marcha). Sin --output va a <carpeta de datos>/backups"
+        }
+        "Master IP address. Optional: without it a new Worker finds the Master with mDNS, and a paired one tries the addresses where it last reached its Master, then mDNS. An IPv6 link-local address needs its interface: fe80::1%eth0" => {
+            "IP del Master. Opcional: sin ella, un Worker nuevo busca el Master con mDNS, y uno emparejado prueba las direcciones donde lo encontró la última vez y después mDNS. Una dirección IPv6 de enlace local necesita su interfaz: fe80::1%eth0"
+        }
+        "Master to pair with when several are found on the network (instance name as `fusion worker discover` shows it). Only for a new Worker paired through mDNS" => {
+            "Master con el que emparejarse si hay varios en la red (nombre de instancia como lo muestra `fusion worker discover`). Solo para un Worker nuevo emparejado por mDNS"
+        }
+        "Maximum compile time in seconds" => "Tiempo máximo de compilación, en segundos",
+        "Maximum number of processes across all jobs" => {
+            "Número máximo de procesos entre todos los trabajos"
+        }
+        "Maximum number of processes for the job. Default: the Worker budget" => {
+            "Número máximo de procesos del trabajo. Por defecto: el presupuesto del Worker"
+        }
+        "Maximum run time in seconds. Default: 3600, or the job type's maximum on the Worker if lower" => {
+            "Tiempo máximo de ejecución, en segundos. Por defecto: 3600, o el máximo del tipo de trabajo en el Worker si es menor"
+        }
+        "Memory limit for the job (e.g. 512M, 2G). Default: the Worker budget" => {
+            "Límite de memoria del trabajo (por ejemplo 512M, 2G). Por defecto: el presupuesto del Worker"
+        }
+        "Node ID or name" => "ID o nombre del nodo",
+        "Package a compiler (GCC) so Workers can compile with exactly it" => {
+            "Empaquetar un compilador (GCC) para que los Workers compilen exactamente con él"
+        }
+        "Pair on first run, then reuse the saved identity and send heartbeats" => {
+            "Emparejarse la primera vez; después, usar la identidad guardada y enviar latidos"
+        }
+        "Pairing code shown by `fusion master pair` (asked for if missing)" => {
+            "Código de emparejamiento que muestra `fusion master pair` (se pide si falta)"
+        }
+        "Pause this machine's Worker because you need the computer: its jobs are frozen without losing their work (their timeouts stop), its compilation units go to other machines and the Master sends it nothing new. It stays paused, also after a restart, until `fusion worker resume`" => {
+            "Pausar el Worker de este equipo porque necesitas el ordenador: sus trabajos se congelan sin perder lo hecho (sus tiempos máximos se paran), sus unidades de compilación van a otros equipos y el Master no le manda nada nuevo. Sigue en pausa, también tras reiniciar, hasta `fusion worker resume`"
+        }
+        "Print a job's output" => "Mostrar la salida de un trabajo",
+        "Print help" => "Mostrar la ayuda",
+        "Print this message or the help of the given subcommand(s)" => {
+            "Mostrar este mensaje o la ayuda del subcomando o subcomandos dados"
+        }
+        "Print version" => "Mostrar la versión",
+        "Put a copy made by `fusion master backup` back as the database. The Master must be stopped; the database it replaces is kept next to it" => {
+            "Volver a poner como base de datos una copia hecha con `fusion master backup`. El Master tiene que estar parado; la base de datos que se sustituye se guarda al lado"
+        }
+        "Queue a job of a registered type on a Worker" => {
+            "Poner en cola un trabajo de un tipo registrado en un Worker"
+        }
+        "Queue again a job that failed, timed out, was interrupted, rejected or cancelled (one more attempt)" => {
+            "Volver a poner en cola un trabajo que falló, se pasó de tiempo, se interrumpió, se rechazó o se canceló (un intento más)"
+        }
+        "Queue priority: higher goes first, then older" => {
+            "Prioridad en la cola: primero la más alta y, a igualdad, el más antiguo"
+        }
+        "Reject a worker's pairing request" => {
+            "Rechazar la petición de emparejamiento de un Worker"
+        }
+        "Requirement: accepted CPU architectures, comma-separated (e.g. x86_64,aarch64)" => {
+            "Requisito: arquitecturas de CPU aceptadas, separadas por comas (por ejemplo x86_64,aarch64)"
+        }
+        "Requirement: the Worker must have at least this many logical CPUs" => {
+            "Requisito: el Worker debe tener al menos estas CPU lógicas"
+        }
+        "Requirement: the Worker must have this much memory available (e.g. 4G)" => {
+            "Requisito: el Worker debe tener esta memoria disponible (por ejemplo 4G)"
+        }
+        "Resume a paused Worker: its jobs go on and it takes new work again" => {
+            "Reanudar un Worker en pausa: sus trabajos siguen y vuelve a aceptar trabajo nuevo"
+        }
+        "Revoke a paired Worker: it is refused on every connection from now on, its open job channel is closed and its unfinished jobs are cancelled" => {
+            "Revocar un Worker emparejado: desde ahora se rechaza en cada conexión, se cierra su canal de trabajos abierto y se cancelan sus trabajos sin terminar"
+        }
+        "Run Master operations" => "Operaciones del Master",
+        "Run Worker operations" => "Operaciones del Worker",
+        "Run a build with every compiler call going through Fusion's cache (for example: fusion build -- make -j8)" => {
+            "Hacer un build con cada llamada al compilador pasando por la caché de Fusion (por ejemplo: fusion build -- make -j8)"
+        }
+        "Run jobs without limits if cgroups v2 cannot be used (not recommended)" => {
+            "Ejecutar los trabajos sin límites si no se pueden usar los cgroups v2 (no recomendado)"
+        }
+        "SHA-256 fingerprint of the Master CA (pairing with manual approval, the original flow). Without it, a new Worker pairs with a code from `fusion master pair` and a paired one uses its saved CA" => {
+            "Huella SHA-256 de la CA del Master (emparejamiento con aprobación manual, el método original). Sin ella, un Worker nuevo se empareja con un código de `fusion master pair` y uno emparejado usa la CA guardada"
+        }
+        "Seconds to listen for announcements" => "Segundos escuchando anuncios",
+        "Select a legacy Worker identity when multiple saved identities exist" => {
+            "Elegir una identidad antigua del Worker cuando hay varias guardadas"
+        }
+        "Send a node no new jobs or compilation units; it finishes what it has (for example, to update it). `fusion nodes list` says when it is done" => {
+            "No mandar a un nodo más trabajos ni unidades de compilación; termina lo que tiene (por ejemplo, para actualizarlo). `fusion nodes list` dice cuándo ha acabado"
+        }
+        "Show a one-time code that pairs a new Worker, and wait for it" => {
+            "Mostrar un código de un solo uso para emparejar un Worker nuevo, y esperarlo"
+        }
+        "Show detailed capabilities for a paired worker" => {
+            "Mostrar las capacidades detalladas de un Worker emparejado"
+        }
+        "Show details of a job" => "Mostrar los detalles de un trabajo",
+        "Show hardware capabilities for a paired worker" => {
+            "Mostrar el hardware de un Worker emparejado"
+        }
+        "Show or change the language of Fusion's messages (en, es)" => {
+            "Ver o cambiar el idioma de los mensajes de Fusion (en, es)"
+        }
+        "Show where the cache is and how big it is" => "Mostrar dónde está la caché y cuánto ocupa",
+        "Show workers waiting for approval" => "Mostrar los Workers que esperan aprobación",
+        "Start the Fusion Master services" => "Arrancar los servicios del Master de Fusion",
+        "Still require `fusion master approve` after the code is used" => {
+            "Pedir también `fusion master approve` después de usar el código"
+        }
+        "Stop a node from launching builds through the Master" => {
+            "Impedir que un nodo lance builds a través del Master"
+        }
+        "Submit and manage remote jobs (run on the Master)" => {
+            "Enviar y gestionar trabajos remotos (en el Master)"
+        }
+        "Testing only: announce other protocol versions (\"MIN-MAX\") or register like a Worker from before the version negotiation (\"legacy\")" => {
+            "Solo para pruebas: anunciar otras versiones del protocolo (\"MIN-MAX\") o registrarse como un Worker de antes de la negociación de versiones (\"legacy\")"
+        }
+        "The build command and its arguments" => "El comando del build y sus argumentos",
+        "The compiler call" => "La llamada al compilador",
+        "The last this many minutes" => "Cuántos minutos hacia atrás mirar",
+        "Time the calibration unit on a Worker and on this machine, with the same compiler, and compare them" => {
+            "Medir la unidad de calibración en un Worker y en este equipo, con el mismo compilador, y compararlas"
+        }
+        "Times to retry the job (on another Worker if the Master chose it) when it fails for a cause in --retry-on" => {
+            "Veces que se reintenta el trabajo (en otro Worker si lo eligió el Master) cuando falla por una causa de --retry-on"
+        }
+        "Total CPUs all jobs may use together (e.g. 2.5)" => {
+            "CPU que pueden usar entre todos los trabajos (por ejemplo 2.5)"
+        }
+        "Total CPUs all jobs may use together (e.g. 2.5). Default: all but one" => {
+            "CPU que pueden usar entre todos los trabajos (por ejemplo 2.5). Por defecto: todas menos una"
+        }
+        "Total memory all jobs may use together (e.g. 4G)" => {
+            "Memoria que pueden usar entre todos los trabajos (por ejemplo 4G)"
+        }
+        "Total memory all jobs may use together (e.g. 4G). Default: half the RAM" => {
+            "Memoria que pueden usar entre todos los trabajos (por ejemplo 4G). Por defecto: la mitad de la RAM"
+        }
+        "Worker node ID or name" => "ID o nombre del Worker",
+        "Worker node ID or name. Without it, the Master chooses one that runs the job type and meets the requirements, with room in its budget (see `fusion job show`)" => {
+            "ID o nombre del Worker. Sin él, el Master elige uno que tenga el tipo de trabajo, cumpla los requisitos y tenga sitio en su presupuesto (ver `fusion job show`)"
+        }
+        "en (English) or es (Español). Without it, shows the current one" => {
+            "en (English) o es (Español). Sin él, muestra el actual"
+        }
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    fn texts(cmd: &Command, out: &mut Vec<String>) {
+        out.extend(cmd.get_about().map(ToString::to_string));
+        out.extend(cmd.get_long_about().map(ToString::to_string));
+        for arg in cmd.get_arguments() {
+            out.extend(arg.get_help().map(ToString::to_string));
+            out.extend(arg.get_long_help().map(ToString::to_string));
+        }
+        for sub in cmd.get_subcommands() {
+            texts(sub, out);
+        }
+    }
+
+    #[test]
+    fn every_help_text_has_its_spanish() {
+        let mut cmd = crate::Cli::command();
+        cmd.build();
+        let mut all = Vec::new();
+        texts(&cmd, &mut all);
+        all.sort();
+        all.dedup();
+        let missing: Vec<String> = all
+            .into_iter()
+            .filter(|text| es(text).is_none())
+            .map(|text| format!("        {text:?} => \"\","))
+            .collect();
+        assert!(missing.is_empty(), "missing:\n{}", missing.join("\n"));
+    }
+}

@@ -191,22 +191,58 @@ pub struct SubmitOptions {
 
 pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
     if options.job_type.is_empty() || options.job_type.len() > 64 {
-        bail!("job type must contain 1 to 64 characters");
+        bail!(
+            "{}",
+            fusion_i18n::t!(
+                "job type must contain 1 to 64 characters",
+                "el tipo de trabajo debe tener de 1 a 64 caracteres"
+            )
+        );
     }
     if options.timeout_secs == Some(0) {
-        bail!("--timeout must be greater than zero");
+        bail!(
+            "{}",
+            fusion_i18n::t!(
+                "--timeout must be greater than zero",
+                "--timeout debe ser mayor que cero"
+            )
+        );
     }
     if options.retries > 10 {
-        bail!("--retries must be 10 or less");
+        bail!(
+            "{}",
+            fusion_i18n::t!(
+                "--retries must be 10 or less",
+                "--retries debe ser 10 o menos"
+            )
+        );
     }
     if options.pids_max == Some(0) {
-        bail!("--pids must be greater than zero");
+        bail!(
+            "{}",
+            fusion_i18n::t!(
+                "--pids must be greater than zero",
+                "--pids debe ser mayor que cero"
+            )
+        );
     }
     if options.min_cpus == Some(0) {
-        bail!("--min-cpus must be greater than zero");
+        bail!(
+            "{}",
+            fusion_i18n::t!(
+                "--min-cpus must be greater than zero",
+                "--min-cpus debe ser mayor que cero"
+            )
+        );
     }
     if options.min_memory_bytes == Some(0) {
-        bail!("--min-memory must be greater than zero");
+        bail!(
+            "{}",
+            fusion_i18n::t!(
+                "--min-memory must be greater than zero",
+                "--min-memory debe ser mayor que cero"
+            )
+        );
     }
     let mut retry_on: Vec<&str> = Vec::new();
     for cause in &options.retry_on {
@@ -224,7 +260,13 @@ pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
         retry_on.push("disconnect");
     }
     if !(-1..=1).contains(&options.priority) {
-        bail!("priority must be -1, 0 or 1");
+        bail!(
+            "{}",
+            fusion_i18n::t!(
+                "priority must be -1, 0 or 1",
+                "la prioridad debe ser -1, 0 o 1"
+            )
+        );
     }
     let mut architectures = Vec::new();
     for name in &options.architectures {
@@ -240,7 +282,13 @@ pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
         None => (UNCHOSEN.to_owned(), String::new()),
     };
     if options.node.is_some() && is_revoked(&connection, &node_id)? {
-        bail!("{node_name} ({node_id}) has been revoked; it cannot receive jobs");
+        bail!(
+            "{}",
+            fusion_i18n::t!(
+                "{node_name} ({node_id}) has been revoked; it cannot receive jobs",
+                "{node_name} ({node_id}) está revocado; no puede recibir trabajos"
+            )
+        );
     }
     let job_id = uuid::Uuid::new_v4().to_string();
     connection.execute(
@@ -1102,9 +1150,21 @@ pub(crate) fn resolve_node(connection: &Connection, node: &str) -> Result<(Strin
         .query_map([node], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
     match matches.len() {
-        0 => bail!("unknown node {node:?}; see `fusion nodes list`"),
+        0 => bail!(
+            "{}",
+            fusion_i18n::t!(
+                "unknown node {node:?}; see `fusion nodes list`",
+                "nodo desconocido {node:?}; mira `fusion nodes list`"
+            )
+        ),
         1 => Ok(matches.into_iter().next().expect("one match")),
-        _ => bail!("several nodes are named {node:?}; use the node ID"),
+        _ => bail!(
+            "{}",
+            fusion_i18n::t!(
+                "several nodes are named {node:?}; use the node ID",
+                "varios nodos se llaman {node:?}; usa el ID del nodo"
+            )
+        ),
     }
 }
 
@@ -1115,7 +1175,13 @@ fn resolve_job_id(connection: &Connection, job: &str) -> Result<String> {
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
     {
-        bail!("give the job ID or a prefix of at least 4 characters");
+        bail!(
+            "{}",
+            fusion_i18n::t!(
+                "give the job ID or a prefix of at least 4 characters",
+                "da el ID del trabajo o un prefijo de al menos 4 caracteres"
+            )
+        );
     }
     let mut statement =
         connection.prepare("SELECT job_id FROM jobs WHERE job_id LIKE ?1 || '%' LIMIT 2")?;
@@ -1123,9 +1189,18 @@ fn resolve_job_id(connection: &Connection, job: &str) -> Result<String> {
         .query_map([job.to_ascii_lowercase()], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     match matches.len() {
-        0 => bail!("unknown job {job}"),
+        0 => bail!(
+            "{}",
+            fusion_i18n::t!("unknown job {job}", "trabajo desconocido {job}")
+        ),
         1 => Ok(matches.into_iter().next().expect("one match")),
-        _ => bail!("job prefix {job} is ambiguous"),
+        _ => bail!(
+            "{}",
+            fusion_i18n::t!(
+                "job prefix {job} is ambiguous",
+                "el prefijo {job} coincide con varios trabajos"
+            )
+        ),
     }
 }
 
@@ -1316,7 +1391,13 @@ impl JobService for JobApi {
                                 break;
                             }
                             Err(error) => {
-                                eprintln!("Could not take back the jobs of {node_name}: {error:#}");
+                                eprintln!(
+                                    "{}",
+                                    fusion_i18n::t!(
+                                        "Could not take back the jobs of {node_name}: {error:#}",
+                                        "No se pudieron recuperar los trabajos de {node_name}: {error:#}"
+                                    )
+                                );
                             }
                         }
                     }
@@ -1345,12 +1426,25 @@ impl JobService for JobApi {
                                     .await;
                                 break;
                             }
-                            eprintln!("Ignoring job event from {node_name}: {error:#}");
+                            eprintln!(
+                                "{}",
+                                fusion_i18n::t!(
+                                    "Ignoring job event from {node_name}: {error:#}",
+                                    "Se ignora un evento de trabajo de {node_name}: {error:#}"
+                                )
+                            );
                         }
                     }
                     Ok(None) => break,
                     Err(status) => {
-                        eprintln!("Job channel error for {node_name}: {}", status.message());
+                        eprintln!(
+                            "{}",
+                            fusion_i18n::t!(
+                                "Job channel error for {node_name}: {}",
+                                "Error en el canal de trabajos de {node_name}: {}",
+                                status.message()
+                            )
+                        );
                         break;
                     }
                 }
@@ -1370,21 +1464,39 @@ impl JobService for JobApi {
             let revoked = is_revoked(&connection, &node_id).unwrap_or(true);
             if !resumable || revoked {
                 if let Err(error) = interrupt_session(&connection, &session, false) {
-                    eprintln!("Failed to recover jobs of {node_name}: {error:#}");
+                    eprintln!(
+                        "{}",
+                        fusion_i18n::t!(
+                            "Failed to recover jobs of {node_name}: {error:#}",
+                            "Falló la recuperación de los trabajos de {node_name}: {error:#}"
+                        )
+                    );
                 }
                 return;
             }
             // Cancelled jobs end now; the others wait for the Worker to come
             // back and take them over in its new channel.
             if let Err(error) = interrupt_session(&connection, &session, true) {
-                eprintln!("Failed to recover jobs of {node_name}: {error:#}");
+                eprintln!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "Failed to recover jobs of {node_name}: {error:#}",
+                        "Falló la recuperación de los trabajos de {node_name}: {error:#}"
+                    )
+                );
             }
             drop(connection);
             tokio::time::sleep(RESUME_GRACE).await;
             let result = open_database(&data_dir)
                 .and_then(|connection| interrupt_session(&connection, &session, false));
             if let Err(error) = result {
-                eprintln!("Failed to recover jobs of {node_name}: {error:#}");
+                eprintln!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "Failed to recover jobs of {node_name}: {error:#}",
+                        "Falló la recuperación de los trabajos de {node_name}: {error:#}"
+                    )
+                );
             }
         });
         Ok(Response::new(ReceiverStream::new(receiver)))
@@ -1410,14 +1522,32 @@ pub async fn run_dispatcher(
             .collect();
         match held_nodes(&connection) {
             Ok(held) => hub.set_held(held),
-            Err(error) => eprintln!("Reading drained and paused nodes failed: {error:#}"),
+            Err(error) => eprintln!(
+                "{}",
+                fusion_i18n::t!(
+                    "Reading drained and paused nodes failed: {error:#}",
+                    "Falló la lectura de los nodos drenados y en pausa: {error:#}"
+                )
+            ),
         }
         let support = |node_id: &str| hub.features(node_id).and_then(|features| features.jobs);
         if let Err(error) = thaw_frozen(&connection, &connected, support) {
-            eprintln!("Thawing frozen jobs failed: {error:#}");
+            eprintln!(
+                "{}",
+                fusion_i18n::t!(
+                    "Thawing frozen jobs failed: {error:#}",
+                    "Falló el descongelado de los trabajos: {error:#}"
+                )
+            );
         }
         if let Err(error) = assign_waiting(&connection, &connected, support) {
-            eprintln!("Choosing Workers for jobs failed: {error:#}");
+            eprintln!(
+                "{}",
+                fusion_i18n::t!(
+                    "Choosing Workers for jobs failed: {error:#}",
+                    "Falló la elección de Workers para los trabajos: {error:#}"
+                )
+            );
         }
         for (node_id, session, sender) in workers.snapshot() {
             if is_revoked(&connection, &node_id).unwrap_or(false) {
@@ -1440,7 +1570,13 @@ pub async fn run_dispatcher(
             let commands = match collect_commands(&connection, &node_id, &session) {
                 Ok(commands) => commands,
                 Err(error) => {
-                    eprintln!("Job dispatch failed for {node_id}: {error:#}");
+                    eprintln!(
+                        "{}",
+                        fusion_i18n::t!(
+                            "Job dispatch failed for {node_id}: {error:#}",
+                            "Falló el envío de trabajos a {node_id}: {error:#}"
+                        )
+                    );
                     continue;
                 }
             };
@@ -1450,7 +1586,13 @@ pub async fn run_dispatcher(
                 .map(|jobs| jobs.types)
                 .unwrap_or_default();
             if let Err(error) = mark_not_idempotent(&connection, &commands, &types) {
-                eprintln!("Job dispatch failed for {node_id}: {error:#}");
+                eprintln!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "Job dispatch failed for {node_id}: {error:#}",
+                        "Falló el envío de trabajos a {node_id}: {error:#}"
+                    )
+                );
             }
             for command in commands {
                 // On failure the session is closing; its end handler will
@@ -2182,7 +2324,13 @@ pub async fn expire_after_restart(data_dir: PathBuf, earlier: Vec<(String, Optio
                 "{count} trabajo(s) de antes del reinicio terminaron interrumpidos: su Worker no volvió."
             )
         ),
-        Err(error) => eprintln!("Failed to recover jobs from before the restart: {error:#}"),
+        Err(error) => eprintln!(
+            "{}",
+            fusion_i18n::t!(
+                "Failed to recover jobs from before the restart: {error:#}",
+                "Falló la recuperación de los trabajos de antes del reinicio: {error:#}"
+            )
+        ),
     }
 }
 

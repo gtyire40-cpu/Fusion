@@ -237,7 +237,7 @@ fusion language es        # o en; sin nada, muestra el actual
 FUSION_LANG=en fusion job list   # solo para una orden
 ```
 
-Sin terminal (un servicio, un script) no pregunta y usa el idioma guardado, o inglés si no hay. Por ahora se traducen los mensajes de `master start`, emparejar, `nodes`, `job` y `worker`; la ayuda (`--help`), los builds y los textos que llegan de otro equipo (por ejemplo, por qué el Master eligió un Worker) siguen en inglés. Las pruebas y `cargo run` usan siempre inglés (`.cargo/config.toml`).
+Sin terminal (un servicio, un script) no pregunta y usa el idioma guardado, o inglés si no hay. Se traducen la ayuda (`--help`), los mensajes de `master start`, emparejar, `nodes`, `job`, `worker`, `build`, `watch` y `cache`, y los errores que se producen en el propio equipo. Siguen en inglés los textos que llegan de otro equipo o se guardan (por ejemplo, por qué el Master eligió un Worker o por qué un Worker rechazó un trabajo), los errores técnicos que acompañan a uno del sistema y los errores de las opciones que da clap. Las pruebas y `cargo run` usan siempre inglés (`.cargo/config.toml`).
 
 #### Emparejar con un código (recomendado)
 
@@ -528,6 +528,8 @@ Si ningún otro equipo puede ayudar a un build, el Master lo dice una vez en su 
 **Preprocesar en el Worker (parte 4g).** En un build repartido, una unidad que ya se compiló y tiene algún fichero cambiado (tras un `git pull`, por ejemplo) puede viajar como los ficheros de los que salió, y el Worker la preprocesa con el compilador del equipo. Así el equipo lento no tiene que preprocesarla. Solo se envía así si el Worker no puede tomar un fichero distinto del que tomaría el equipo; si le falta alguno, falla y la unidad se preprocesa en el equipo. Las cabeceras viajan una sola vez: lo que se envía se comprime contra los ficheros ya enviados. Como el equipo ya no preprocesa, `fusion build` le pone más unidades en marcha (`$FUSION_JOBS` 1,5 veces las plazas). El resumen dice cuántas se preprocesaron en un Worker.
 
 **Las unidades caras, primero.** `fusion build` recuerda lo que compiló cada build en ese directorio. En un build repartido, las unidades caras que hay que recompilar (al menos el doble de la mediana y un segundo) empiezan nada más arrancar, aunque `make` las pida al final; cuando `make` llega a ellas, las encuentra en la caché o espera a que terminen. Nunca se compila nada dos veces ni se usa un resultado de otro código: el resultado entra en la caché con la huella de lo que de verdad se compiló.
+
+El equipo que compila vuelve a compilar 1 de cada 32 unidades que llegan de otro equipo y compara los objetos byte a byte. Si alguno difiere, lo dice y usa el suyo. `FUSION_VERIFY=0` lo apaga y `FUSION_VERIFY=1` lo hace con todas.
 
 Con `FUSION_TIMINGS=1`, `fusion build` dice además en qué se fue el tiempo de las unidades (preprocesar, buscar en la caché, esperar al Master, compilar aquí o en un Worker y, por diferencia, la red y la cola). `bench/bench.sh` mide un build de Git o AWS-LC sin Fusion, con la caché vacía y llena y repartido (los casos de un solo equipo con `-j` igual a sus hilos, `LOCAL_JOBS`, y el repartido con `JOBS`). Resultados medidos: [docs/resultados-compilacion.md](docs/resultados-compilacion.md).
 

@@ -104,7 +104,9 @@ cargo clippy --workspace --all-targets -- -D warnings
   `fusion_i18n::t!("English", "Español")`. Los textos que se guardan en la base
   de datos o viajan a otro equipo van en inglés (un equipo no sabe el idioma
   del otro). Los tests leen los mensajes en inglés (`.cargo/config.toml` fija
-  `FUSION_LANG=en`).
+  `FUSION_LANG=en`). La ayuda de una opción u orden nueva se traduce en
+  `crates/fusion-cli/src/help_es.rs` (un test falla si falta). No compares un
+  error por su texto: en español es otro.
 
 ## Pruebas con hardware
 

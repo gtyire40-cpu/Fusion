@@ -380,7 +380,16 @@ fn print_node_detail(detail: &NodeDetail<'_>) {
             "Datos del equipo actualizados: {updated} ms (Unix)"
         )
     );
-    println!("CPU: {} {} ({})", cpu.vendor, cpu.model, cpu.architecture);
+    println!(
+        "{}",
+        fusion_i18n::t!(
+            "CPU: {} {} ({})",
+            "CPU: {} {} ({})",
+            cpu.vendor,
+            cpu.model,
+            cpu.architecture
+        )
+    );
     let physical = cpu
         .physical_cores
         .map_or_else(|| t!("unknown", "desconocidos"), |value| value.to_string());
@@ -534,7 +543,13 @@ fn approve(data_dir: &Path, node_id: &str) -> Result<()> {
         .optional()?;
     let csr = csr.with_context(|| format!("no pending pairing request for {node_id}"))?;
     if is_revoked(&connection, node_id)? {
-        bail!("{node_id} has been revoked and cannot be approved again");
+        bail!(
+            "{}",
+            fusion_i18n::t!(
+                "{node_id} has been revoked and cannot be approved again",
+                "{node_id} está revocado y no se puede volver a aprobar"
+            )
+        );
     }
     let cert_pem = sign_worker_csr(data_dir, node_id, &csr)?;
     let changed = connection.execute(
@@ -542,7 +557,13 @@ fn approve(data_dir: &Path, node_id: &str) -> Result<()> {
         params![node_id, cert_pem],
     )?;
     if changed != 1 {
-        bail!("pairing request for {node_id} changed while it was being approved");
+        bail!(
+            "{}",
+            fusion_i18n::t!(
+                "pairing request for {node_id} changed while it was being approved",
+                "la petición de emparejamiento de {node_id} cambió mientras se aprobaba"
+            )
+        );
     }
     println!(
         "{}",
@@ -611,7 +632,10 @@ fn resolve_known_node(connection: &Connection, node: &str) -> Result<(String, St
         Ok(found) => return Ok(found),
         Err(error) => error,
     };
-    if not_registered.to_string().contains("several nodes") {
+    if not_registered
+        .to_string()
+        .contains(&fusion_i18n::t!("several nodes", "varios nodos"))
+    {
         return Err(not_registered);
     }
     connection
@@ -780,7 +804,13 @@ fn reject(data_dir: &Path, node_id: &str) -> Result<()> {
         [node_id],
     )?;
     if changed != 1 {
-        bail!("no pending pairing request for {node_id}");
+        bail!(
+            "{}",
+            fusion_i18n::t!(
+                "no pending pairing request for {node_id}",
+                "no hay ninguna petición de emparejamiento pendiente de {node_id}"
+            )
+        );
     }
     println!(
         "{}",
@@ -1110,7 +1140,13 @@ async fn serve_ca(listener: TcpListener, ca_pem: Arc<String>) -> Result<()> {
         let ca_pem = Arc::clone(&ca_pem);
         tokio::spawn(async move {
             if let Err(error) = handle_ca_request(stream, &ca_pem).await {
-                eprintln!("CA endpoint request failed: {error}");
+                eprintln!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "CA endpoint request failed: {error}",
+                        "Falló una petición al servicio de la CA: {error}"
+                    )
+                );
             }
         });
     }

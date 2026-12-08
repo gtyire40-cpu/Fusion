@@ -551,7 +551,13 @@ impl Executor {
         let mut prepared = match self.prepare(&submit) {
             Ok(prepared) => prepared,
             Err(reason) => {
-                say!("Rejected job {job_id}: {reason}");
+                say!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "Rejected job {job_id}: {reason}",
+                        "Trabajo {job_id} rechazado: {reason}"
+                    )
+                );
                 let rejected = Event::Accept(JobAccept {
                     job_id: job_id.clone(),
                     accepted: false,
@@ -612,9 +618,22 @@ impl Executor {
             let event = run_job(&task_job_id, prepared, &work_dir, cancel_rx, &events).await;
             let _ = tokio::fs::remove_dir_all(&work_dir).await;
             match &event {
-                Event::Complete(_) => say!("Job {task_job_id} completed."),
+                Event::Complete(_) => say!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "Job {task_job_id} completed.",
+                        "Trabajo {task_job_id} terminado."
+                    )
+                ),
                 Event::Failed(failed) => {
-                    say!("Job {task_job_id} ended: {}", failed.message);
+                    say!(
+                        "{}",
+                        fusion_i18n::t!(
+                            "Job {task_job_id} ended: {}",
+                            "Trabajo {task_job_id} terminado: {}",
+                            failed.message
+                        )
+                    );
                 }
                 _ => {}
             }
@@ -658,12 +677,27 @@ impl Executor {
                 job.frozen = frozen;
                 job.held.send_replace(*self.paused.borrow() || frozen);
                 if frozen {
-                    say!("Froze job {job_id} for a higher-priority job.");
+                    say!(
+                        "{}",
+                        fusion_i18n::t!(
+                            "Froze job {job_id} for a higher-priority job.",
+                            "Trabajo {job_id} congelado para dejar sitio a uno más prioritario."
+                        )
+                    );
                 } else {
-                    say!("Thawed job {job_id}.");
+                    say!(
+                        "{}",
+                        fusion_i18n::t!("Thawed job {job_id}.", "Trabajo {job_id} descongelado.")
+                    );
                 }
             }
-            Err(why) => say_err!("Could not freeze or thaw job {job_id}: {why}"),
+            Err(why) => say_err!(
+                "{}",
+                fusion_i18n::t!(
+                    "Could not freeze or thaw job {job_id}: {why}",
+                    "No se pudo congelar o descongelar el trabajo {job_id}: {why}"
+                )
+            ),
         }
     }
 
@@ -678,7 +712,14 @@ impl Executor {
         }
         if let Some(job) = self.running.get_mut(&cancel.job_id) {
             if let Some(sender) = job.cancel.take() {
-                say!("Cancelling job {}.", cancel.job_id);
+                say!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "Cancelling job {}.",
+                        "Cancelando el trabajo {}.",
+                        cancel.job_id
+                    )
+                );
                 let reason = if cancel.reason.is_empty() {
                     "cancelled by the Master".to_owned()
                 } else {
@@ -740,7 +781,13 @@ impl Drop for CgroupGuard {
         if let Some(cgroup) = self.0.take() {
             cgroup.kill_all();
             if let Err(error) = cgroup.remove(Duration::from_secs(2)) {
-                say_err!("Could not remove job cgroup: {error:#}");
+                say_err!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "Could not remove job cgroup: {error:#}",
+                        "No se pudo borrar el cgroup del trabajo: {error:#}"
+                    )
+                );
             }
         }
     }
@@ -1063,7 +1110,14 @@ async fn run_job(
     let peak = cgroup.0.as_ref().and_then(JobCgroup::memory_peak);
     let cpu_usec = cgroup.0.as_ref().and_then(JobCgroup::cpu_usec);
     if let Some(peak) = peak {
-        say!("Job {job_id} memory peak: {}", format_bytes(peak));
+        say!(
+            "{}",
+            fusion_i18n::t!(
+                "Job {job_id} memory peak: {}",
+                "Trabajo {job_id}: pico de memoria {}",
+                format_bytes(peak)
+            )
+        );
     }
     // Remove the empty cgroup off the async threads.
     let _ = tokio::task::spawn_blocking(move || drop(cgroup)).await;

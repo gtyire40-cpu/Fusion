@@ -176,7 +176,13 @@ pub fn set_budget(mut base: Budget, file: &str) -> Result<Budget> {
                 base.pids_max = value.trim().parse().context("budget pids")?;
                 anyhow::ensure!(base.pids_max > 0, "budget pids must be greater than zero");
             }
-            other => anyhow::bail!("budget file: unknown key {other:?}"),
+            other => anyhow::bail!(
+                "{}",
+                fusion_i18n::t!(
+                    "budget file: unknown key {other:?}",
+                    "archivo de presupuesto: clave desconocida {other:?}"
+                )
+            ),
         }
     }
     Ok(base)
@@ -259,7 +265,13 @@ fn reexec_in_systemd_scope(cpu_weight: u16) {
         .args(std::env::args_os().skip(1))
         .env(IN_SCOPE_ENV, "1")
         .exec();
-    say_err!("Could not restart the Worker inside a systemd scope: {error}");
+    say_err!(
+        "{}",
+        fusion_i18n::t!(
+            "Could not restart the Worker inside a systemd scope: {error}",
+            "No se pudo relanzar el Worker dentro de un scope de systemd: {error}"
+        )
+    );
 }
 
 fn find_in_path(program: &str) -> Option<PathBuf> {
@@ -294,7 +306,13 @@ fn cleanup_previous_run(data_dir: &Path, current_jobs_dir: &Path) {
     }
     let _ = fs::create_dir_all(data_dir);
     if let Err(error) = fs::write(&state, current_jobs_dir.as_os_str().as_encoded_bytes()) {
-        say_err!("Could not record the jobs cgroup: {error}");
+        say_err!(
+            "{}",
+            fusion_i18n::t!(
+                "Could not record the jobs cgroup: {error}",
+                "No se pudo guardar el cgroup de los trabajos: {error}"
+            )
+        );
     }
 }
 

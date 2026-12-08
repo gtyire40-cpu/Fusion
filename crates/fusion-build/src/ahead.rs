@@ -189,7 +189,7 @@ fn on_battery_in(dir: &Path) -> bool {
 pub fn describe(units: &[Unit]) -> String {
     let mut names: Vec<String> = units.iter().take(3).map(Unit::name).collect();
     if units.len() > 3 {
-        names.push(format!("and {} more", units.len() - 3));
+        names.push(fusion_i18n::t!("and {} more", "y {} más", units.len() - 3));
     }
     names.join(", ")
 }

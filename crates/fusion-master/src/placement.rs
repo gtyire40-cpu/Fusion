@@ -102,6 +102,8 @@ struct State {
     copies: HashMap<(String, Ticket), mpsc::Sender<CopyOrder>>,
     /// Node speeds learned before a restart, per package.
     remembered: HashMap<String, HashMap<String, f64>>,
+    /// Node calibrations from before a restart, per package (anchors).
+    anchors: HashMap<String, HashMap<String, f64>>,
     /// Packages whose scheduler learned something not yet saved.
     dirty: HashSet<String>,
     /// Schedulers whose [`LOCAL`] is another machine: no copies there (the
@@ -269,7 +271,14 @@ impl Planner {
             let id = match toolchain::find_by_identity(&store, &identity)? {
                 Some(id) => id,
                 None => {
-                    println!("Packing {} for distributed builds…", real.display());
+                    println!(
+                        "{}",
+                        fusion_i18n::t!(
+                            "Packing {} for distributed builds…",
+                            "Empaquetando {} para los builds repartidos…",
+                            real.display()
+                        )
+                    );
                     let package = toolchain::pack(&real)?;
                     toolchain::store(&package, &store)?;
                     package.id
@@ -347,7 +356,13 @@ impl Planner {
             scheduler.add_node(LOCAL, slots, true);
             // What real units taught beats a calibration taken in a moment.
             scheduler.set_speed(LOCAL, speeds.get(LOCAL).copied().unwrap_or(local_seconds));
+            scheduler.set_anchor(LOCAL, local_seconds);
             state.remembered.insert(setup.key.clone(), speeds);
+            let anchors = learned
+                .as_ref()
+                .map(|learned| learned.anchors.iter().cloned().collect())
+                .unwrap_or_default();
+            state.anchors.insert(setup.key.clone(), anchors);
             if setup.client.is_some() {
                 state.remote.insert(setup.key.clone());
             }
@@ -410,18 +425,37 @@ impl Planner {
                     } else {
                         result.error
                     };
-                    eprintln!("Could not calibrate {name}: {}", error.trim());
+                    eprintln!(
+                        "{}",
+                        fusion_i18n::t!(
+                            "Could not calibrate {name}: {}",
+                            "No se pudo calibrar {name}: {}",
+                            error.trim()
+                        )
+                    );
                     break;
                 }
                 Err(error) => {
-                    eprintln!("Could not calibrate {name}: {error}");
+                    eprintln!(
+                        "{}",
+                        fusion_i18n::t!(
+                            "Could not calibrate {name}: {error}",
+                            "No se pudo calibrar {name}: {error}"
+                        )
+                    );
                     break;
                 }
             }
         }
         let calibrated = self.api.hub.calibration(node_id, &setup.toolchain_id);
         if let Some(seconds) = calibrated {
-            println!("Calibrated {name}: {seconds:.2} s for the calibration unit.");
+            println!(
+                "{}",
+                fusion_i18n::t!(
+                    "Calibrated {name}: {seconds:.2} s for the calibration unit.",
+                    "Calibrado {name}: {seconds:.2} s para la unidad de calibración."
+                )
+            );
         }
         let key = (node_id.to_owned(), setup.toolchain_id.clone());
         let mut state = self.state.lock().expect("state lock");
@@ -528,7 +562,8 @@ impl Planner {
             state.workers.insert(node, (threads, name));
         }
         let mut to_calibrate = Vec::new();
-        let mut known: Vec<(String, usize, Option<f64>)> = Vec::new();
+        // (node, slots, speed to start from, calibration)
+        let mut known: Vec<(String, usize, Option<f64>, Option<f64>)> = Vec::new();
         for node in &eligible {
             // What it says it compiles at once now (within its CPU budget:
             // one that came back with another budget is not held to the
@@ -549,8 +584,30 @@ impl Planner {
                 .get(&setup.key)
                 .and_then(|speeds| speeds.get(node))
                 .copied();
-            match remembered.or_else(|| self.api.hub.calibration(node, &setup.toolchain_id)) {
-                Some(seconds) => known.push((node.clone(), slots, Some(seconds))),
+            let calibration = self
+                .api
+                .hub
+                .calibration(node, &setup.toolchain_id)
+                .or_else(|| {
+                    state
+                        .anchors
+                        .get(&setup.key)
+                        .and_then(|anchors| anchors.get(node))
+                        .copied()
+                });
+            match remembered.or(calibration) {
+                Some(seconds) => {
+                    known.push((node.clone(), slots, Some(seconds), calibration));
+                    // Remembered from before calibrations were kept: one
+                    // now, in the background, to anchor what it learns.
+                    if calibration.is_none()
+                        && state
+                            .calibrating
+                            .insert((node.clone(), setup.toolchain_id.clone()))
+                    {
+                        to_calibrate.push(node.clone());
+                    }
+                }
                 None => {
                     if state
                         .calibrating
@@ -565,13 +622,16 @@ impl Planner {
         let Some(scheduler) = state.schedulers.get_mut(&setup.key) else {
             return to_calibrate;
         };
-        for (node, slots, seconds) in known {
+        for (node, slots, seconds, calibration) in known {
             let new = scheduler.speed(&node).is_none();
             scheduler.add_node(&node, slots, false);
             if new {
                 if let Some(seconds) = seconds {
                     scheduler.set_speed(&node, seconds);
                 }
+            }
+            if let Some(calibration) = calibration {
+                scheduler.set_anchor(&node, calibration);
             }
         }
         forget_nodes(state, &setup.key, |node| eligible.iter().any(|e| e == node));
@@ -1036,7 +1096,7 @@ impl Planner {
                                 } else {
                                     self.name_of(&on)
                                 };
-                                eprintln!("{}: {name} failed: {error}", request_name(&request));
+                                eprintln!("{}", fusion_i18n::t!("{}: {name} failed: {error}", "{}: falló {name}: {error}", request_name(&request)));
                                 if on != LOCAL && self.strike(&on, &setup) {
                                     eprintln!(
                                         "{name} failed {STRIKES} units in a row: left out for {} s.",
@@ -1255,7 +1315,13 @@ impl Planner {
         };
         for (toolchain, learned) in learned {
             if let Err(error) = save_learned(&self.api.data_dir, &toolchain, &learned) {
-                eprintln!("Could not save what the build scheduler learned: {error:#}");
+                eprintln!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "Could not save what the build scheduler learned: {error:#}",
+                        "No se pudo guardar lo que aprendió el planificador de builds: {error:#}"
+                    )
+                );
             }
         }
     }
@@ -1270,6 +1336,9 @@ struct LearnedFile {
     costs: Vec<(String, f64)>,
     cost_per_byte: f64,
     speeds: Vec<(String, f64)>,
+    /// Calibrations, absent from files saved before.
+    #[serde(default)]
+    anchors: Vec<(String, f64)>,
 }
 
 fn learned_path(data_dir: &Path, toolchain_id: &str) -> PathBuf {
@@ -1284,6 +1353,7 @@ fn save_learned(data_dir: &Path, toolchain_id: &str, learned: &Learned) -> Resul
         costs: learned.costs.clone(),
         cost_per_byte: learned.cost_per_byte,
         speeds: learned.speeds.clone(),
+        anchors: learned.anchors.clone(),
     };
     let path = learned_path(data_dir, toolchain_id);
     if let Some(dir) = path.parent() {
@@ -1304,6 +1374,7 @@ fn load_learned(data_dir: &Path, toolchain_id: &str) -> Option<Learned> {
             .into_iter()
             .filter(|(_, speed)| speed.is_finite() && *speed > 0.0)
             .collect(),
+        anchors: file.anchors,
     })
 }
 

@@ -685,7 +685,13 @@ pub fn set_build_permission(data_dir: &Path, node: &str, allowed: bool) -> Resul
     let (node_id, node_name) = crate::jobs::resolve_node(&connection, node)?;
     if allowed {
         if crate::is_revoked(&connection, &node_id)? {
-            anyhow::bail!("{node_name} ({node_id}) has been revoked");
+            anyhow::bail!(
+                "{}",
+                fusion_i18n::t!(
+                    "{node_name} ({node_id}) has been revoked",
+                    "{node_name} ({node_id}) está revocado"
+                )
+            );
         }
         connection.execute(
             "INSERT OR IGNORE INTO build_permissions (node_id, granted_ms) VALUES (?1, ?2)",
@@ -704,7 +710,13 @@ pub fn set_build_permission(data_dir: &Path, node: &str, allowed: bool) -> Resul
             [&node_id],
         )?;
         if removed == 0 {
-            println!("{node_name} ({node_id}) was not allowed to launch builds.");
+            println!(
+                "{}",
+                fusion_i18n::t!(
+                    "{node_name} ({node_id}) was not allowed to launch builds.",
+                    "{node_name} ({node_id}) no tenía permiso para lanzar builds."
+                )
+            );
         } else {
             println!(
                 "{node_name} ({node_id}) may no longer launch builds (its units in flight finish)."
@@ -942,7 +954,10 @@ pub async fn serve(api: BuildApi, planner: Arc<Planner>) -> Result<()> {
 pub fn pack_command(data_dir: &Path, compiler: &std::ffi::OsStr) -> Result<()> {
     use fusion_build::toolchain;
     let path = fusion_build::compiler::resolve(compiler)?;
-    println!("Packing {}…", path.display());
+    println!(
+        "{}",
+        fusion_i18n::t!("Packing {}…", "Empaquetando {}…", path.display())
+    );
     let package = toolchain::pack(&path)?;
     toolchain::store(&package, &toolchain_dir(data_dir))?;
     println!(
@@ -961,7 +976,13 @@ pub fn pack_command(data_dir: &Path, compiler: &std::ffi::OsStr) -> Result<()> {
 pub fn list_command(data_dir: &Path) -> Result<()> {
     let stored = fusion_build::toolchain::list_stored(&toolchain_dir(data_dir))?;
     if stored.is_empty() {
-        println!("No compiler packages. Create one with: fusion toolchain pack gcc");
+        println!(
+            "{}",
+            fusion_i18n::t!(
+                "No compiler packages. Create one with: fusion toolchain pack gcc",
+                "No hay paquetes de compilador. Crea uno con: fusion toolchain pack gcc"
+            )
+        );
     }
     for (id, manifest) in stored {
         println!(
@@ -1054,7 +1075,13 @@ pub async fn calibrate_command(
 
     let compiler_path = cc::resolve(compiler)?;
     let (toolchain_id, identity) = toolchain_for(data_dir, &compiler_path)?;
-    eprintln!("Timing the calibration unit here…");
+    eprintln!(
+        "{}",
+        fusion_i18n::t!(
+            "Timing the calibration unit here…",
+            "Midiendo aquí la unidad de calibración…"
+        )
+    );
     let here = calibration::local(
         &Cache::open(Cache::default_root()?),
         &compiler_path,
@@ -1074,7 +1101,13 @@ pub async fn calibrate_command(
         keep_as_base: false,
         tree: None,
     };
-    eprintln!("Timing it on {node} (the first time it also downloads the compiler)…");
+    eprintln!(
+        "{}",
+        fusion_i18n::t!(
+            "Timing it on {node} (the first time it also downloads the compiler)…",
+            "Midiéndola en {node} (la primera vez también descarga el compilador)…"
+        )
+    );
     let mut client = connect(data_dir).await?;
     let budget = std::time::Instant::now();
     let mut times = Vec::new();
@@ -1108,11 +1141,20 @@ pub async fn calibrate_command(
         }
     }
     let there = times.iter().min().expect("one run").as_secs_f64();
-    println!("This machine: {here:.2} s");
+    println!(
+        "{}",
+        fusion_i18n::t!("This machine: {here:.2} s", "Este equipo: {here:.2} s")
+    );
     println!("{node}: {there:.2} s");
     let ratio = there / here;
     if ratio >= 1.0 {
-        println!("{node} takes {ratio:.1}× as long as this machine with the same compiler.");
+        println!(
+            "{}",
+            fusion_i18n::t!(
+                "{node} takes {ratio:.1}× as long as this machine with the same compiler.",
+                "{node} tarda {ratio:.1} veces lo que este equipo con el mismo compilador."
+            )
+        );
     } else {
         println!(
             "{node} is {:.1}× as fast as this machine with the same compiler.",
@@ -1143,10 +1185,22 @@ pub async fn compile_command(
         .context("missing compiler: fusion unit compile --node N -- gcc -c foo.c -o foo.o")?;
     let compiler_path = compiler::resolve(name)?;
     let unit = fusion_build::invocation::classify(rest).map_err(|reason| {
-        anyhow::anyhow!("not a single compilation to an object file ({reason:?})")
+        anyhow::anyhow!(
+            "{}",
+            fusion_i18n::t!(
+                "not a single compilation to an object file ({reason:?})",
+                "no es una sola compilación a un fichero objeto ({reason:?})"
+            )
+        )
     })?;
     if let Some(reason) = remote::local_only_reason(&unit) {
-        anyhow::bail!("this unit must be compiled locally: {reason}");
+        anyhow::bail!(
+            "{}",
+            fusion_i18n::t!(
+                "this unit must be compiled locally: {reason}",
+                "esta unidad se tiene que compilar en local: {reason}"
+            )
+        );
     }
     let (toolchain_id, _) = toolchain_for(data_dir, &compiler_path)?;
     let preprocessed = std::process::Command::new(&compiler_path)
@@ -1184,7 +1238,14 @@ pub async fn compile_command(
         .into_inner();
     let _ = std::io::stderr().write_all(&result.diagnostics);
     if !result.error.is_empty() {
-        anyhow::bail!("could not compile on {node}: {}", result.error);
+        anyhow::bail!(
+            "{}",
+            fusion_i18n::t!(
+                "could not compile on {node}: {}",
+                "no se pudo compilar en {node}: {}",
+                result.error
+            )
+        );
     }
     if result.exit_code != 0 {
         // As GCC does: no old object file left behind to look current.
@@ -1221,7 +1282,13 @@ pub async fn compile_command(
                 object.len()
             );
         } else {
-            eprintln!("DIFFERENT from a local compilation of the same unit.");
+            eprintln!(
+                "{}",
+                fusion_i18n::t!(
+                    "DIFFERENT from a local compilation of the same unit.",
+                    "DISTINTO de una compilación local de la misma unidad."
+                )
+            );
             return Ok(1);
         }
     }

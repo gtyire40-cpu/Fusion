@@ -269,8 +269,13 @@ pub async fn run(options: Options) -> Result<()> {
         };
         if reason != paused {
             match reason {
-                Some(reason) => println!("Paused: {reason}."),
-                None if paused.is_some() => println!("Resumed."),
+                Some(reason) => println!(
+                    "{}",
+                    fusion_i18n::t!("Paused: {reason}.", "En pausa: {reason}.")
+                ),
+                None if paused.is_some() => {
+                    println!("{}", fusion_i18n::t!("Resumed.", "Reanudado."))
+                }
                 None => {}
             }
             paused = reason;
@@ -359,7 +364,7 @@ pub async fn run(options: Options) -> Result<()> {
                     }
                 }
                 if running.is_empty() && queue.is_empty() && (!ready.is_empty() || failed > 0) {
-                    let mut line = format!("{} unit(s) ready in the cache", ready.len());
+                    let mut line = fusion_i18n::t!("{} unit(s) ready in the cache", "{} unidad(es) lista(s) en la caché", ready.len());
                     if !ready.is_empty() {
                         line.push_str(&format!(": {}", ahead::describe(&ready)));
                     }
@@ -376,7 +381,7 @@ pub async fn run(options: Options) -> Result<()> {
             () = recheck => {}
             result = tokio::signal::ctrl_c() => {
                 result.context("waiting for Ctrl+C")?;
-                println!("Stopping.");
+                println!("{}", fusion_i18n::t!("Stopping.", "Parando."));
                 return Ok(());
             }
         }

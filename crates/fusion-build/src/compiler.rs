@@ -80,7 +80,14 @@ pub fn resolve(name: &OsStr) -> Result<PathBuf> {
     let as_path = Path::new(name);
     if as_path.components().count() > 1 || name.to_string_lossy().contains('/') {
         if is_this_executable(as_path) {
-            bail!("{} is Fusion itself, not a compiler", as_path.display());
+            bail!(
+                "{}",
+                fusion_i18n::t!(
+                    "{} is Fusion itself, not a compiler",
+                    "{} es el propio Fusion, no un compilador",
+                    as_path.display()
+                )
+            );
         }
         return Ok(as_path.to_path_buf());
     }

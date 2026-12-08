@@ -49,7 +49,7 @@ Además, un objeto que devuelve un Worker no se comprueba: se confía en él por
 
 **Ganancia:** corrección; 0 % de velocidad.
 
-**Hecho el 08-12-2026 (punto 1):** `-march=native` y `-mcpu=native` se compilan solo en local (test `code_for_this_cpu_stays_local`). Reproducido antes en los equipos, porque el Ryzen del ASUS tiene AVX-512 y el i3 del X280 no: un build en el X280 recibió 24 objetos con AVX-512 compilados en el ASUS (en un segundo intento, desde la caché del Master) y el programa se cayó con `Illegal instruction`. Con el arreglo, las 25 unidades se compilan en el X280, ningún objeto lleva AVX-512 y el programa funciona. El punto 2 (verificar una muestra de objetos) sigue pendiente.
+**Hecho el 08-12-2026 (punto 1):** `-march=native` y `-mcpu=native` se compilan solo en local (test `code_for_this_cpu_stays_local`). Reproducido antes en los equipos, porque el Ryzen del ASUS tiene AVX-512 y el i3 del X280 no: un build en el X280 recibió 24 objetos con AVX-512 compilados en el ASUS (en un segundo intento, desde la caché del Master) y el programa se cayó con `Illegal instruction`. Con el arreglo, las 25 unidades se compilan en el X280, ningún objeto lleva AVX-512 y el programa funciona. **Hecho el 08-12-2026 (punto 2):** el equipo que compila vuelve a compilar aquí 1 de cada 32 unidades que llegan de otro nodo (o de la caché del Master) y compara los objetos byte a byte. Si difieren, lo dice y usa el suyo. `FUSION_VERIFY=0` lo apaga y `FUSION_VERIFY=1` lo hace con todas (test `a_build_is_shared_between_this_machine_and_a_worker`). En los equipos, 12 builds de Git desde el X280 comprobaron entre 7 y 22 unidades cada uno, sin ninguna diferencia. Falta avisar al Master cuando haya una diferencia, para que saque ese objeto de su caché y aparte el nodo; no se ha visto ninguna todavía.
 
 ## 2. Mover
 
@@ -119,6 +119,10 @@ Con eso, el Worker bajaría sus huecos o se pausaría solo, y volvería poco a p
 
 **Cómo se prueba:** ocupar el X280 a mitad de un build y comparar con y sin el cambio.
 
+**Resultado (08-12-2026):** se probó recolocar las unidades en espera de un Worker que se frena (`FUSION_MOVE`). Build de Git desde el X280 con todas las CPUs del ASUS ocupadas del segundo 5 al 20, tres rondas alternadas con un build tranquilo antes de cada una: **28,8 s de mediana sin recolocar y 28,6 s recolocando**. Solo en una ronda se movió algo (9 unidades). La cola del Master está casi siempre vacía: `make -j` pide pocas unidades a la vez y cada una sale hacia el Worker en cuanto se pide; las que se frenan ya están compilando, y de esas se encargan las copias de rezagadas. Se quitó.
+
+**Hallazgo al probarlo: las velocidades aprendidas derivaban.** El Master aprende a la vez la velocidad de cada nodo y el coste de cada unidad, pero solo ve su producto (el tiempo real). Sin un ancla, la escala derivaba con cada build: un nodo que dejaba de recibir unidades (su velocidad ya no se corregía) acababa pareciendo cientos de veces más lento y no recibía ninguna más. En el X280, la velocidad guardada del propio equipo llegó a ser 500 veces menor que su calibración, y todos sus builds se compilaban solo allí (90–110 s en vez de 22 s). Arreglo: la velocidad aprendida de cada nodo se queda a menos de 4 veces de su calibración, que se guarda con lo aprendido (y un Worker sin calibración guardada se calibra una vez). Test `learned_speeds_stay_near_the_calibration`. Tras el arreglo, el mismo build volvió a 22 s con unas 490 unidades en el ASUS, y ocupar el ASUS a mitad ya solo costó 4–7 s (antes, un 32 %).
+
 ## Medidas
 
 ### Referencia por Wi-Fi (08-12-2026)
@@ -151,6 +155,8 @@ Con eso, el Worker bajaría sus huecos o se pausaría solo, y volvería poco a p
 ## Orden
 
 1. ~~Test y arreglo de `-march=native`~~. Hecho el 08-12-2026.
+   - ~~Verificar una muestra de objetos (parte 1, punto 2)~~. Hecho el 08-12-2026.
+   - ~~Presupuesto adaptativo (parte 3, PSI y temperatura)~~ y ~~recolocar unidades (parte 4)~~: probados el 08-12-2026 y quitados, porque no ganaron (ver cada parte). Queda de la parte 3 la batería y el aviso del dueño (`IdleHint`).
 2. Medir la latencia por unidad por cable y por Wi-Fi (batería de pruebas con cable).
 3. Medir qué pasa al ocupar el X280 a mitad de un build (misma batería).
 4. Con esos datos, decidir si se hacen las partes 2, 3 y 4.

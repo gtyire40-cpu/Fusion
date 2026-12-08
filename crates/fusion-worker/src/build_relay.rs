@@ -341,7 +341,13 @@ impl Relay {
             !std::mem::replace(&mut link.refusal_shown, true)
         };
         if first {
-            say!("A build on this machine compiles only here: {reason}");
+            say!(
+                "{}",
+                fusion_i18n::t!(
+                    "A build on this machine compiles only here: {reason}",
+                    "Un build en este equipo compila solo aquí: {reason}"
+                )
+            );
         }
     }
 
@@ -364,7 +370,14 @@ impl Relay {
             let toolchain_id = match toolchain::find_by_identity(&store, &wanted)? {
                 Some(id) => id,
                 None => {
-                    say!("Packing {} for builds through the Master…", real.display());
+                    say!(
+                        "{}",
+                        fusion_i18n::t!(
+                            "Packing {} for builds through the Master…",
+                            "Empaquetando {} para los builds a través del Master…",
+                            real.display()
+                        )
+                    );
                     let package = toolchain::pack(&real)?;
                     toolchain::store(&package, &store)?;
                     package.id
@@ -844,7 +857,13 @@ pub(crate) fn start(relay: Relay) -> Option<(tokio::task::JoinHandle<()>, Socket
             .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(listener))
             .await;
         if let Err(error) = result {
-            say_err!("Builds from this machine stopped using the Master: {error}");
+            say_err!(
+                "{}",
+                fusion_i18n::t!(
+                    "Builds from this machine stopped using the Master: {error}",
+                    "Los builds de este equipo dejaron de usar el Master: {error}"
+                )
+            );
         }
     });
     Some((task, guard))

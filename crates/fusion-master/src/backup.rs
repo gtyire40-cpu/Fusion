@@ -65,10 +65,20 @@ fn timestamp(moment: SystemTime) -> String {
 pub fn copy_to(data_dir: &Path, target: &Path) -> Result<()> {
     let source = database_path(data_dir);
     if !source.is_file() {
-        bail!("no database at {}", source.display());
+        bail!(
+            "{}",
+            fusion_i18n::t!(
+                "no database at {}",
+                "no hay base de datos en {}",
+                source.display()
+            )
+        );
     }
     if target.exists() {
-        bail!("{} already exists", target.display());
+        bail!(
+            "{}",
+            fusion_i18n::t!("{} already exists", "{} ya existe", target.display())
+        );
     }
     if let Some(dir) = target.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         fs::DirBuilder::new()
@@ -105,7 +115,13 @@ pub fn copy_to(data_dir: &Path, target: &Path) -> Result<()> {
 fn check(connection: &Connection) -> Result<()> {
     let verdict: String = connection.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
     if verdict != "ok" {
-        bail!("the copy is damaged: {verdict}");
+        bail!(
+            "{}",
+            fusion_i18n::t!(
+                "the copy is damaged: {verdict}",
+                "la copia está dañada: {verdict}"
+            )
+        );
     }
     Ok(())
 }
@@ -186,10 +202,29 @@ pub async fn run_daily(data_dir: PathBuf) {
         tick.tick().await;
         let dir = data_dir.clone();
         match tokio::task::spawn_blocking(move || daily_if_due(&dir)).await {
-            Ok(Ok(Some(path))) => println!("Database backed up to {}.", path.display()),
+            Ok(Ok(Some(path))) => println!(
+                "{}",
+                fusion_i18n::t!(
+                    "Database backed up to {}.",
+                    "Copia de la base de datos guardada en {}.",
+                    path.display()
+                )
+            ),
             Ok(Ok(None)) => {}
-            Ok(Err(error)) => eprintln!("WARNING: the daily database backup failed: {error:#}"),
-            Err(error) => eprintln!("WARNING: the daily database backup failed: {error}"),
+            Ok(Err(error)) => eprintln!(
+                "{}",
+                fusion_i18n::t!(
+                    "WARNING: the daily database backup failed: {error:#}",
+                    "AVISO: falló la copia diaria de la base de datos: {error:#}"
+                )
+            ),
+            Err(error) => eprintln!(
+                "{}",
+                fusion_i18n::t!(
+                    "WARNING: the daily database backup failed: {error}",
+                    "AVISO: falló la copia diaria de la base de datos: {error}"
+                )
+            ),
         }
     }
 }
@@ -201,7 +236,13 @@ pub fn restore(data_dir: &Path, copy: &Path) -> Result<PathBuf> {
     if crate::master_running(data_dir)
         || std::os::unix::net::UnixStream::connect(crate::build::socket_path(data_dir)).is_ok()
     {
-        bail!("the Master is running with this data directory: stop it first");
+        bail!(
+            "{}",
+            fusion_i18n::t!(
+                "the Master is running with this data directory: stop it first",
+                "el Master está en marcha con esta carpeta de datos: páralo antes"
+            )
+        );
     }
     {
         let connection = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -213,7 +254,14 @@ pub fn restore(data_dir: &Path, copy: &Path) -> Result<PathBuf> {
             |row| row.get(0),
         )?;
         if !has_nodes {
-            bail!("{} is not a Fusion Master database", copy.display());
+            bail!(
+                "{}",
+                fusion_i18n::t!(
+                    "{} is not a Fusion Master database",
+                    "{} no es una base de datos de un Master de Fusion",
+                    copy.display()
+                )
+            );
         }
     }
     let database = database_path(data_dir);

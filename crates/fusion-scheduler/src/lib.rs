@@ -96,6 +96,13 @@ pub const DUPLICATE_MARGIN: f64 = 1.2;
 /// A unit is late after `STRAGGLER_FACTOR × estimate + STRAGGLER_GRACE` s.
 pub const STRAGGLER_FACTOR: f64 = 3.0;
 pub const STRAGGLER_GRACE: f64 = 10.0;
+/// A learned speed factor stays within this many times the node's
+/// calibration. Speeds and unit costs are learned together and only their
+/// product is seen: without an anchor their scale drifts with every build,
+/// and a node that stopped getting units (its speed no longer learned)
+/// ends up looking hundreds of times slower and never gets one again
+/// (seen on the X280: 500 times in a few days).
+pub const ANCHOR_SPAN: f64 = 4.0;
 
 /// Identifies one placed unit (or one copy of it).
 pub type Ticket = u64;
@@ -281,6 +288,8 @@ struct Node {
     local: bool,
     /// Seconds per reference unit; `None` until calibrated.
     speed: Option<f64>,
+    /// Its calibration, which `speed` stays near ([`ANCHOR_SPAN`]).
+    anchor: Option<f64>,
     /// Units measured on it since its calibration.
     samples: u32,
     link: Link,
@@ -313,6 +322,12 @@ impl Node {
     }
 }
 
+fn anchored(speed: f64, anchor: Option<f64>) -> f64 {
+    anchor.map_or(speed, |anchor| {
+        speed.clamp(anchor / ANCHOR_SPAN, anchor * ANCHOR_SPAN)
+    })
+}
+
 /// Takes the slot that frees first for `duration`; returns when it starts.
 fn take(free: &mut [f64], duration: f64) -> f64 {
     let (slot, at) = free
@@ -333,6 +348,8 @@ pub struct Learned {
     pub costs: Vec<(String, f64)>,
     pub cost_per_byte: f64,
     pub speeds: Vec<(String, f64)>,
+    /// The calibration of each node ([`Scheduler::set_anchor`]).
+    pub anchors: Vec<(String, f64)>,
 }
 
 /// Most unit costs kept by [`Scheduler::remember`].
@@ -377,6 +394,7 @@ impl Scheduler {
         let node = self.nodes.entry(id.to_owned()).or_insert_with(|| Node {
             local,
             speed: None,
+            anchor: None,
             samples: 0,
             link: Link::default(),
             slots,
@@ -397,6 +415,22 @@ impl Scheduler {
             if seconds.is_finite() && seconds > 0.0 {
                 node.speed = Some(seconds);
                 node.samples = 0;
+            }
+        }
+    }
+
+    /// The calibration of a node, measured with the reference unit: its
+    /// speed factor, learned or remembered, stays within [`ANCHOR_SPAN`]
+    /// times of it.
+    pub fn set_anchor(&mut self, id: &str, seconds: f64) {
+        if let Some(node) = self.nodes.get_mut(id) {
+            if seconds.is_finite() && seconds > 0.0 {
+                node.anchor = Some(seconds);
+                let speed = node.speed.map(|speed| anchored(speed, Some(seconds)));
+                if speed != node.speed {
+                    node.speed = speed;
+                    node.changed();
+                }
             }
         }
     }
@@ -431,6 +465,11 @@ impl Scheduler {
                 .nodes
                 .iter()
                 .filter_map(|(id, node)| Some((id.clone(), node.speed?)))
+                .collect(),
+            anchors: self
+                .nodes
+                .iter()
+                .filter_map(|(id, node)| Some((id.clone(), node.anchor?)))
                 .collect(),
         }
     }
@@ -862,7 +901,7 @@ impl Scheduler {
             UNKNOWN_COST_WEIGHT
         };
         let ratio = (run / (job.cost * speed)).clamp(0.5, 2.0);
-        node.speed = Some(speed * ratio.powf(weight));
+        node.speed = Some(anchored(speed * ratio.powf(weight), node.anchor));
         node.samples = node.samples.saturating_add(1);
         if !node.local {
             // Time not spent compiling nor waiting for the slot.
@@ -1032,6 +1071,27 @@ mod tests {
         s.set_speed("fast", 1.0);
         s.set_speed("slow", 10.0);
         s
+    }
+
+    #[test]
+    fn learned_speeds_stay_near_the_calibration() {
+        let mut s = two_nodes();
+        s.set_speed("fast", 0.002);
+        s.set_anchor("fast", 1.0);
+        assert_eq!(
+            s.speed("fast"),
+            Some(1.0 / ANCHOR_SPAN),
+            "a remembered drift is undone"
+        );
+        // Units that keep running far faster than expected.
+        for i in 0..200 {
+            let a = s
+                .assign(&unit(&format!("u{i}"), 1000), 0.0, &["slow"])
+                .expect("unit");
+            s.ready(0.0);
+            s.finished(a.ticket, 0.01, seen(0.001));
+        }
+        assert!(s.speed("fast").expect("speed") >= 1.0 / ANCHOR_SPAN);
     }
 
     #[test]
@@ -1737,6 +1797,7 @@ mod tests {
             costs: vec![("x".to_owned(), f64::NAN), ("y".to_owned(), -1.0)],
             cost_per_byte: 0.0,
             speeds: Vec::new(),
+            anchors: Vec::new(),
         });
         assert!(third.learned().costs.is_empty());
         assert_eq!(third.learned().cost_per_byte, 1.0 / 1000.0);

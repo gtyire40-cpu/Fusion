@@ -56,9 +56,22 @@ const MIB: f64 = 1024.0 * 1024.0;
 pub fn cache_stats() -> anyhow::Result<()> {
     let root = cache::Cache::default_root()?;
     let usage = cache::Cache::open(root.clone()).usage()?;
-    println!("Cache: {}", root.display());
-    println!("Entries: {}", usage.entries);
-    println!("Size: {:.1} MiB", usage.bytes as f64 / MIB);
+    println!(
+        "{}",
+        fusion_i18n::t!("Cache: {}", "Caché: {}", root.display())
+    );
+    println!(
+        "{}",
+        fusion_i18n::t!("Entries: {}", "Entradas: {}", usage.entries)
+    );
+    println!(
+        "{}",
+        fusion_i18n::t!(
+            "Size: {:.1} MiB",
+            "Tamaño: {:.1} MiB",
+            usage.bytes as f64 / MIB
+        )
+    );
     println!(
         "Maximum: {:.1} GiB (FUSION_CACHE_SIZE)",
         build::max_cache_bytes()? as f64 / (MIB * 1024.0)
@@ -70,6 +83,13 @@ pub fn cache_stats() -> anyhow::Result<()> {
 pub fn cache_clear() -> anyhow::Result<()> {
     let root = cache::Cache::default_root()?;
     cache::Cache::open(root.clone()).clear()?;
-    println!("Cleared the cache in {}", root.display());
+    println!(
+        "{}",
+        fusion_i18n::t!(
+            "Cleared the cache in {}",
+            "Caché vaciada en {}",
+            root.display()
+        )
+    );
     Ok(())
 }

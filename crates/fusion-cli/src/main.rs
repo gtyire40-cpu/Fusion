@@ -1,5 +1,7 @@
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+
+mod help_es;
 use fusion_master::MasterCommand;
 use fusion_worker::WorkerCommand;
 
@@ -323,7 +325,15 @@ fn compile(args: Vec<std::ffi::OsString>) -> i32 {
         .filter(|socket| !socket.is_empty())
         .and_then(|socket| {
             fusion_master::placement::SocketPlacer::new(socket.into())
-                .map_err(|error| eprintln!("fusion: compiling locally: {error:#}"))
+                .map_err(|error| {
+                    eprintln!(
+                        "{}",
+                        fusion_i18n::t!(
+                            "fusion: compiling locally: {error:#}",
+                            "fusion: compilando en local: {error:#}"
+                        )
+                    )
+                })
                 .ok()
         });
     match &placer {
@@ -436,7 +446,12 @@ fn quiet_broken_pipe() {
 
 #[tokio::main]
 async fn run() -> Result<()> {
-    let cli = Cli::parse();
+    let cli = if fusion_i18n::is_es() {
+        Cli::from_arg_matches(&help_es::translate(Cli::command()).get_matches())
+            .unwrap_or_else(|error| error.exit())
+    } else {
+        Cli::parse()
+    };
     if matches!(
         cli.command,
         Command::Nodes { .. }

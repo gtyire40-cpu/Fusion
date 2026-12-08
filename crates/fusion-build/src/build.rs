@@ -35,6 +35,10 @@ pub struct Summary {
     /// trees a Worker could not preprocess (preprocessed here instead).
     pub trees: u64,
     pub trees_unusable: u64,
+    /// Pulso part 1: units from other nodes compiled here too and compared;
+    /// and those whose objects differed, per node.
+    pub verified: u64,
+    pub mismatches: std::collections::BTreeMap<String, u64>,
 }
 
 impl Summary {
@@ -55,6 +59,12 @@ impl Summary {
                 "direct" => summary.direct += 1,
                 "tree" => summary.trees += 1,
                 "tree-unusable" => summary.trees_unusable += 1,
+                "verified" => summary.verified += 1,
+                "mismatch" => {
+                    summary.verified += 1;
+                    let node = detail.split('\t').next().unwrap_or_default();
+                    *summary.mismatches.entry(node.to_owned()).or_default() += 1;
+                }
                 "passthrough" => summary.passthrough += 1,
                 "fallback" => {
                     summary.fallbacks += 1;
@@ -74,59 +84,111 @@ impl Summary {
         if units == 0 {
             return None;
         }
-        let mut text = format!("fusion: {units} compilations: {} from the cache", self.hits);
+        let mut text = fusion_i18n::t!(
+            "fusion: {units} compilations: {} from the cache",
+            "fusion: compilaciones: {units}; de la caché: {}",
+            self.hits
+        );
         if self.shared > 0 {
-            text.push_str(&format!(", {} from the Master's cache", self.shared));
+            text.push_str(&fusion_i18n::t!(
+                ", {} from the Master's cache",
+                ", de la caché del Master: {}",
+                self.shared
+            ));
         }
-        text.push_str(&format!(", {} compiled", self.misses + remote));
+        text.push_str(&fusion_i18n::t!(
+            ", {} compiled",
+            ", compiladas: {}",
+            self.misses + remote
+        ));
         if remote > 0 {
             let nodes: Vec<String> = self
                 .remote
                 .iter()
-                .map(|(node, count)| format!("{count} on {node}"))
+                .map(|(node, count)| fusion_i18n::t!("{count} on {node}", "{count} en {node}"))
                 .collect();
-            text.push_str(&format!(" ({} here, {})", self.misses, nodes.join(", ")));
+            text.push_str(&fusion_i18n::t!(
+                " ({} here, {})",
+                " ({} aquí, {})",
+                self.misses,
+                nodes.join(", ")
+            ));
         }
         if self.errors > 0 {
-            text.push_str(&format!(", {} with errors", self.errors));
+            text.push_str(&fusion_i18n::t!(
+                ", {} with errors",
+                ", con errores: {}",
+                self.errors
+            ));
         }
         if self.fallbacks > 0 {
-            text.push_str(&format!(
+            text.push_str(&fusion_i18n::t!(
                 ", {} without the cache (first reason: {})",
+                ", sin la caché: {} (primer motivo: {})",
                 self.fallbacks,
-                self.first_fallback.as_deref().unwrap_or("unknown")
+                self.first_fallback
+                    .clone()
+                    .unwrap_or_else(|| fusion_i18n::t!("unknown", "desconocido"))
             ));
         }
         if self.direct > 0 {
-            text.push_str(&format!(
+            text.push_str(&fusion_i18n::t!(
                 "; {} found in the cache without preprocessing",
+                "; encontradas en la caché sin preprocesar: {}",
                 self.direct
             ));
         }
         if self.trees > 0 || self.trees_unusable > 0 {
-            text.push_str(&format!(
+            text.push_str(&fusion_i18n::t!(
                 "; {} preprocessed on a Worker from their files",
+                "; preprocesadas en un Worker a partir de sus ficheros: {}",
                 self.trees
             ));
             if self.trees_unusable > 0 {
-                text.push_str(&format!(
+                text.push_str(&fusion_i18n::t!(
                     " ({} could not be there and were preprocessed here)",
+                    " (no se pudo allí y se preprocesaron aquí: {})",
                     self.trees_unusable
                 ));
             }
         }
+        if self.verified > 0 {
+            text.push_str(&fusion_i18n::t!(
+                "; {} checked by compiling them here too",
+                "; comprobadas compilándolas también aquí: {}",
+                self.verified
+            ));
+            if !self.mismatches.is_empty() {
+                let nodes: Vec<String> = self
+                    .mismatches
+                    .iter()
+                    .map(|(node, count)| {
+                        fusion_i18n::t!("{count} from {node}", "{count} de {node}")
+                    })
+                    .collect();
+                text.push_str(&fusion_i18n::t!(
+                    ", DIFFERENT objects: {} (replaced by this machine's)",
+                    ", objetos DISTINTOS: {} (sustituidos por los de este equipo)",
+                    nodes.join(", ")
+                ));
+            }
+        }
         if self.passthrough > 0 {
-            text.push_str(&format!(
+            text.push_str(&fusion_i18n::t!(
                 "; {} other compiler calls (linking, checks) ran as usual",
+                "; otras llamadas al compilador hechas como siempre (enlazado, comprobaciones): {}",
                 self.passthrough
             ));
         }
         if self.alone > 0 && remote == 0 {
-            text.push_str(
+            text.push_str(&fusion_i18n::t!(
                 "\nfusion: no other machine could take units of this build, so it compiled here \
                  (the Master's output says why). Start `fusion worker join --compile-units` on \
                  other machines to share it.",
-            );
+                "\nfusion: ningún otro equipo podía tomar unidades de este build, así que se compiló aquí \
+                 (la salida del Master dice por qué). Arranca `fusion worker join --compile-units` en \
+                 otros equipos para repartirlo."
+            ));
         }
         Some(text)
     }
@@ -172,8 +234,9 @@ impl Timings {
             }
             values.sort_unstable();
             let total: u64 = values.iter().sum();
-            Some(format!(
+            Some(fusion_i18n::t!(
                 "  {label}: median {} ms, total {:.1} s ({} units)",
+                "  {label}: mediana {} ms, total {:.1} s ({} unidades)",
                 values[values.len() / 2],
                 total as f64 / 1000.0,
                 values.len()
@@ -181,28 +244,49 @@ impl Timings {
         };
         let remote = |unit: &UnitTiming| unit.0 == "remote";
         let lines: Vec<String> = [
-            phase("whole unit", &|unit| Some(unit.1[0])),
-            phase("preprocessing and fingerprint", &|unit| Some(unit.1[1])),
-            phase("cache lookup", &|unit| Some(unit.1[2])),
-            phase("compiling here", &|unit| {
-                matches!(unit.0.as_str(), "here" | "local").then_some(unit.1[4])
-            }),
-            phase("waiting for the Master's answer", &|unit| {
-                (unit.0 != "hit" && unit.0 != "local").then_some(unit.1[3])
-            }),
-            phase("compiling on a Worker", &|unit| {
-                remote(unit).then_some(unit.1[5])
+            phase(&fusion_i18n::t!("whole unit", "unidad completa"), &|unit| {
+                Some(unit.1[0])
             }),
             phase(
-                "transfer and queue (answer minus compiling there)",
+                &fusion_i18n::t!(
+                    "preprocessing and fingerprint",
+                    "preprocesar y calcular la huella"
+                ),
+                &|unit| Some(unit.1[1]),
+            ),
+            phase(
+                &fusion_i18n::t!("cache lookup", "buscar en la caché"),
+                &|unit| Some(unit.1[2]),
+            ),
+            phase(
+                &fusion_i18n::t!("compiling here", "compilar aquí"),
+                &|unit| matches!(unit.0.as_str(), "here" | "local").then_some(unit.1[4]),
+            ),
+            phase(
+                &fusion_i18n::t!(
+                    "waiting for the Master's answer",
+                    "esperar la respuesta del Master"
+                ),
+                &|unit| (unit.0 != "hit" && unit.0 != "local").then_some(unit.1[3]),
+            ),
+            phase(
+                &fusion_i18n::t!("compiling on a Worker", "compilar en un Worker"),
+                &|unit| remote(unit).then_some(unit.1[5]),
+            ),
+            phase(
+                &fusion_i18n::t!(
+                    "transfer and queue (answer minus compiling there)",
+                    "transferencia y cola (respuesta menos compilar allí)"
+                ),
                 &|unit| remote(unit).then(|| unit.1[3].saturating_sub(unit.1[5])),
             ),
         ]
         .into_iter()
         .flatten()
         .collect();
-        Some(format!(
+        Some(fusion_i18n::t!(
             "fusion: where the time went (E1):\n{}",
+            "fusion: en qué se fue el tiempo (E1):\n{}",
             lines.join("\n")
         ))
     }
@@ -235,7 +319,13 @@ pub async fn run(
     trees: bool,
 ) -> Result<i32> {
     let Some(program) = command.first() else {
-        bail!("nothing to run: fusion build -- <command> (for example: fusion build -- make -j8)");
+        bail!(
+            "{}",
+            fusion_i18n::t!(
+                "nothing to run: fusion build -- <command> (for example: fusion build -- make -j8)",
+                "nada que ejecutar: fusion build -- <comando> (por ejemplo: fusion build -- make -j8)"
+            )
+        );
     };
     let exe = std::env::current_exe().context("finding the Fusion executable")?;
     let masquerade = tempfile::Builder::new()
@@ -357,7 +447,13 @@ pub async fn run(
         let mut history = History::load(history_path);
         history.merge(units);
         if let Err(error) = history.save(history_path) {
-            eprintln!("fusion: could not save the build history: {error:#}");
+            eprintln!(
+                "{}",
+                fusion_i18n::t!(
+                    "fusion: could not save the build history: {error:#}",
+                    "fusion: no se pudo guardar el historial del build: {error:#}"
+                )
+            );
         }
     }
     // The build's own result is what counts: problems trimming the cache
@@ -365,11 +461,23 @@ pub async fn run(
     match (cache_root, max_cache_bytes()) {
         (Ok(root), Ok(max)) => {
             if let Err(error) = Cache::open(root).trim(max) {
-                eprintln!("fusion: could not trim the cache: {error:#}");
+                eprintln!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "fusion: could not trim the cache: {error:#}",
+                        "fusion: no se pudo recortar la caché: {error:#}"
+                    )
+                );
             }
         }
         (_, Err(error)) | (Err(error), _) => {
-            eprintln!("fusion: the cache was not trimmed: {error:#}");
+            eprintln!(
+                "{}",
+                fusion_i18n::t!(
+                    "fusion: the cache was not trimmed: {error:#}",
+                    "fusion: la caché no se recortó: {error:#}"
+                )
+            );
         }
     }
     Ok(exit_code(status))
@@ -439,6 +547,8 @@ mod tests {
                 direct: 1,
                 trees: 0,
                 trees_unusable: 0,
+                verified: 0,
+                mismatches: Default::default(),
             }
         );
         let report = summary.report().expect("report");
@@ -481,6 +591,15 @@ mod tests {
             .report()
             .expect("report");
         assert!(!report.contains("no other machine"), "{report}");
+        let report = Summary::parse(
+            "remote\tt410\ta.c\nverified\tt410\ta.c\nremote\tx\tb.c\nmismatch\tx\tb.c\n",
+        )
+        .report()
+        .expect("report");
+        assert!(
+            report.contains("; 2 checked by compiling them here too, DIFFERENT objects: 1 from x"),
+            "{report}"
+        );
         let report = Summary::parse("miss\t5\ta.c\nremote\tt410\tb.c\nremote\tt410\tc.c\n")
             .report()
             .expect("report");

@@ -40,7 +40,17 @@ fn source(index: usize) -> String {
 
 /// Runs the build script through `fusion build`; returns its error output.
 fn fusion_build(project: &Path, data_dir: &Path, cache: &Path) -> String {
+    fusion_build_with(project, data_dir, cache, &[])
+}
+
+fn fusion_build_with(
+    project: &Path,
+    data_dir: &Path,
+    cache: &Path,
+    env: &[(&str, &str)],
+) -> String {
     let output = Command::new(BINARY)
+        .envs(env.iter().copied())
         .current_dir(project)
         .env("FUSION_CACHE_DIR", cache)
         .env("LC_ALL", "C")
@@ -128,8 +138,16 @@ fn a_build_is_shared_between_this_machine_and_a_worker() {
         }
     };
 
-    let report = fusion_build(project.path(), data_dir.path(), cache.path());
+    // Every unit from the Worker is compiled here too and compared (Pulso
+    // part 1): the same objects, so nothing is replaced.
+    let report = fusion_build_with(
+        project.path(),
+        data_dir.path(),
+        cache.path(),
+        &[("FUSION_VERIFY", "1")],
+    );
     eprintln!("{report}");
+    assert!(!report.contains("DIFFERENT"), "{report}");
     assert!(
         report.contains("the Master on this machine distributes"),
         "{report}"
@@ -142,7 +160,13 @@ fn a_build_is_shared_between_this_machine_and_a_worker() {
     );
     same_as_reference("first build");
     match fusion_build::remote::probe_sandbox() {
-        Ok(_) => assert!(report.contains("on e2e-worker"), "{report}"),
+        Ok(_) => {
+            assert!(report.contains("on e2e-worker"), "{report}");
+            assert!(
+                report.contains("checked by compiling them here too"),
+                "{report}"
+            );
+        }
         Err(reason) => {
             assert!(
                 std::env::var_os("FUSION_REQUIRE_SANDBOX").is_none(),

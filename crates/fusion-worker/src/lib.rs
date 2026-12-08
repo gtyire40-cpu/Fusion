@@ -87,7 +87,13 @@ pub fn maybe_run_job_exec_shim() {
         return;
     }
     let (Some(procs_file), Some(program)) = (args.next(), args.next()) else {
-        say_err!("fusion: invalid job launcher invocation");
+        say_err!(
+            "{}",
+            fusion_i18n::t!(
+                "fusion: invalid job launcher invocation",
+                "fusion: llamada no válida al lanzador de trabajos"
+            )
+        );
         std::process::exit(126);
     };
     if let Err(error) = fs::write(&procs_file, "0") {
@@ -633,7 +639,13 @@ async fn legacy_identity(
     };
     let (node_id, node_name, certificate_pem, private_key_pem) = if let Some(identity) = identity {
         if identity.ca_fingerprint != current_ca_fingerprint {
-            bail!("saved Worker identity belongs to a different Master CA");
+            bail!(
+                "{}",
+                fusion_i18n::t!(
+                    "saved Worker identity belongs to a different Master CA",
+                    "la identidad guardada del Worker es de otra CA de Master"
+                )
+            );
         }
         if options
             .node_name
@@ -927,7 +939,13 @@ async fn code_pairing_identity(options: &JoinOptions) -> Result<Resolved> {
     );
     let certificate_pem = if approved {
         if result.certificate_pem.is_empty() {
-            bail!("the Master accepted the code but returned no certificate");
+            bail!(
+                "{}",
+                fusion_i18n::t!(
+                    "the Master accepted the code but returned no certificate",
+                    "el Master aceptó el código pero no devolvió ningún certificado"
+                )
+            );
         }
         result.certificate_pem
     } else if result.state == PairingState::Pending as i32 {
@@ -944,7 +962,13 @@ async fn code_pairing_identity(options: &JoinOptions) -> Result<Resolved> {
         let mut pairing_client = PairingServiceClient::new(channel);
         wait_for_approval(&mut pairing_client, &node_id, options.approval_timeout_secs).await?
     } else {
-        bail!("the Master returned an unexpected pairing state");
+        bail!(
+            "{}",
+            fusion_i18n::t!(
+                "the Master returned an unexpected pairing state",
+                "el Master devolvió un estado de emparejamiento inesperado"
+            )
+        );
     };
     store_new_identity(
         &options.data_dir,
@@ -1006,7 +1030,13 @@ async fn wait_for_approval(
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     loop {
         if Instant::now() >= deadline {
-            bail!("timed out waiting for Master approval");
+            bail!(
+                "{}",
+                fusion_i18n::t!(
+                    "timed out waiting for Master approval",
+                    "se acabó el tiempo esperando la aprobación del Master"
+                )
+            );
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
         let response = pairing_client
@@ -1020,14 +1050,32 @@ async fn wait_for_approval(
             value if value == PairingState::Pending as i32 => {}
             value if value == PairingState::Approved as i32 => {
                 if response.certificate_pem.is_empty() {
-                    bail!("Master approved the request but returned no certificate");
+                    bail!(
+                        "{}",
+                        fusion_i18n::t!(
+                            "Master approved the request but returned no certificate",
+                            "el Master aprobó la petición pero no devolvió ningún certificado"
+                        )
+                    );
                 }
                 return Ok(response.certificate_pem);
             }
             value if value == PairingState::Rejected as i32 => {
-                bail!("Master rejected the pairing request");
+                bail!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "Master rejected the pairing request",
+                        "el Master rechazó la petición de emparejamiento"
+                    )
+                );
             }
-            _ => bail!("Master returned an unknown pairing state"),
+            _ => bail!(
+                "{}",
+                fusion_i18n::t!(
+                    "Master returned an unknown pairing state",
+                    "el Master devolvió un estado de emparejamiento desconocido"
+                )
+            ),
         }
     }
 }
@@ -1316,7 +1364,13 @@ async fn join(options: JoinOptions) -> Result<()> {
         .as_ref()
         .is_some_and(|name| name.trim().is_empty() || name.len() > 128)
     {
-        bail!("Worker name must contain 1 to 128 characters");
+        bail!(
+            "{}",
+            fusion_i18n::t!(
+                "Worker name must contain 1 to 128 characters",
+                "el nombre del Worker debe tener de 1 a 128 caracteres"
+            )
+        );
     }
     let recover_node_id = options
         .recover_node_id
@@ -1346,7 +1400,13 @@ async fn join(options: JoinOptions) -> Result<()> {
         Some(fingerprint) => legacy_identity(&options, recover_node_id, fingerprint).await?,
         None => {
             if recover_node_id.is_some() {
-                bail!("--recover-node-id needs --fingerprint");
+                bail!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "--recover-node-id needs --fingerprint",
+                        "--recover-node-id necesita --fingerprint"
+                    )
+                );
             }
             saved_or_code_identity(&options).await?
         }
@@ -1633,7 +1693,13 @@ impl Session {
                 master.ip,
                 master_addr.port(),
             ) {
-                say_err!("Could not remember the Master address: {error:#}");
+                say_err!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "Could not remember the Master address: {error:#}",
+                        "No se pudo guardar la dirección del Master: {error:#}"
+                    )
+                );
             }
         }
         *connected_once = true;
@@ -1704,7 +1770,13 @@ impl Session {
         {
             Ok(channel) => channel,
             Err(error) => {
-                say_err!("Builds share the main connection: {error:#}");
+                say_err!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "Builds share the main connection: {error:#}",
+                        "Los builds comparten la conexión principal: {error:#}"
+                    )
+                );
                 node_channel.clone()
             }
         };
@@ -1972,7 +2044,14 @@ impl Session {
                 Err(error) => failures.push(format!("mDNS: {error:#}")),
             }
         }
-        bail!("could not reach the Master:\n  {}", failures.join("\n  "))
+        bail!(
+            "{}",
+            fusion_i18n::t!(
+                "could not reach the Master:\n  {}",
+                "no se pudo llegar al Master:\n  {}",
+                failures.join("\n  ")
+            )
+        )
     }
 
     async fn serve(
@@ -2005,7 +2084,7 @@ impl Session {
                 command = commands.message() => {
                     match command.context("receiving commands from the Master")? {
                         Some(command) => executor.lock().await.handle(command).await,
-                        None => bail!("the Master closed the job channel"),
+                        None => bail!("{}", fusion_i18n::t!("the Master closed the job channel", "el Master cerró el canal de trabajos")),
                     }
                 }
                 _ = heartbeat.tick() => {
@@ -2072,7 +2151,7 @@ impl Session {
                         if is_permanent_error(&error) {
                             return Err(error);
                         }
-                        say_err!("Could not update the hardware capabilities: {error:#}");
+                        say_err!("{}", fusion_i18n::t!("Could not update the hardware capabilities: {error:#}", "No se pudo actualizar el hardware anunciado: {error:#}"));
                     }
                 }
             }
@@ -2444,7 +2523,13 @@ async fn download_ca(address: SocketAddr) -> Result<String> {
     .await
     .context("timed out downloading Master CA certificate")??;
     if response.len() > 16_384 {
-        bail!("Master CA response exceeds the maximum permitted size");
+        bail!(
+            "{}",
+            fusion_i18n::t!(
+                "Master CA response exceeds the maximum permitted size",
+                "la respuesta de la CA del Master supera el tamaño máximo permitido"
+            )
+        );
     }
     let response = String::from_utf8(response).context("CA endpoint returned non-UTF-8 data")?;
     let (headers, body) = response
@@ -2457,7 +2542,13 @@ async fn download_ca(address: SocketAddr) -> Result<String> {
         );
     }
     if body.len() > 16_384 || !body.contains("-----BEGIN CERTIFICATE-----") {
-        bail!("Master returned an invalid CA certificate");
+        bail!(
+            "{}",
+            fusion_i18n::t!(
+                "Master returned an invalid CA certificate",
+                "el Master devolvió un certificado de CA no válido"
+            )
+        );
     }
     Ok(body.to_owned())
 }

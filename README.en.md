@@ -238,7 +238,7 @@ fusion language en        # or es; without it, shows the current one
 FUSION_LANG=es fusion job list   # for one command only
 ```
 
-Without a terminal (a service, a script) it does not ask: it uses the saved language, or English if there is none. For now the messages of `master start`, pairing, `nodes`, `job` and `worker` are translated; the help (`--help`), builds and texts that come from another computer (for example, why the Master chose a Worker) stay in English. Tests and `cargo run` always use English (`.cargo/config.toml`).
+Without a terminal (a service, a script) it does not ask: it uses the saved language, or English if there is none. The help (`--help`), the messages of `master start`, pairing, `nodes`, `job`, `worker`, `build`, `watch` and `cache`, and the errors made on the computer itself are translated. Texts that come from another computer or are stored stay in English (for example, why the Master chose a Worker or why a Worker refused a job), as do technical errors that come with a system one and clap's errors about options. Tests and `cargo run` always use English (`.cargo/config.toml`).
 
 #### Pairing with a code (recommended)
 
@@ -529,6 +529,8 @@ If no other computer can help a build, the Master says so once in its output and
 **Preprocessing on the Worker (part 4g).** In a distributed build, a unit that was already compiled and has a changed file (after a `git pull`, for example) can travel as the files it comes from, and the Worker preprocesses it with the computer's compiler. So the slow computer does not have to preprocess it. It is only sent this way if the Worker cannot pick a different file from the one the computer would; if it lacks one, it fails and the unit is preprocessed on the computer. Headers travel only once: what is sent is compressed against the files already sent. Since the computer no longer preprocesses, `fusion build` gives it more units at once (`$FUSION_JOBS` 1.5 times the slots). The summary says how many were preprocessed on a Worker.
 
 **Expensive units first.** `fusion build` remembers what each build compiled in that directory. In a distributed build, the expensive units that must be recompiled (at least twice the median and one second) start right away, even if `make` asks for them at the end; when `make` gets to them, it finds them in the cache or waits for them to finish. Nothing is ever compiled twice, and no result from other code is used: the result enters the cache with the fingerprint of what was really compiled.
+
+The machine that builds compiles again 1 in 32 of the units that come from another machine and compares the objects byte by byte. If one differs, it says so and uses its own. `FUSION_VERIFY=0` turns it off and `FUSION_VERIFY=1` checks every unit.
 
 With `FUSION_TIMINGS=1`, `fusion build` also says where the units' time went (preprocessing, looking up the cache, waiting for the Master, compiling here or on a Worker and, by difference, the network and the queue). `bench/bench.sh` measures a Git or AWS-LC build without Fusion, with an empty and a full cache, and distributed (single-computer cases with `-j` equal to their threads, `LOCAL_JOBS`, and the distributed one with `JOBS`). Measured results: [docs/en/compilation-results.md](docs/en/compilation-results.md).
 

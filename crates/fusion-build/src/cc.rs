@@ -145,7 +145,13 @@ pub fn run_with(mut args: Vec<OsString>, placer: Option<&dyn Placer>) -> i32 {
         args.drain(..2);
     }
     let Some(name) = args.first().cloned() else {
-        eprintln!("usage: fusion cc <compiler> [arguments...]");
+        eprintln!(
+            "{}",
+            fusion_i18n::t!(
+                "usage: fusion cc <compiler> [arguments...]",
+                "uso: fusion cc <compilador> [argumentos...]"
+            )
+        );
         return 2;
     };
     let compiler = match compiler::resolve(&name) {
@@ -205,7 +211,14 @@ fn describe(reason: &Passthrough) -> String {
 /// Replaces this process with the compiler; returns only if that fails.
 fn exec(compiler: &Path, args: &[OsString]) -> i32 {
     let error = Command::new(compiler).args(args).exec();
-    eprintln!("fusion: could not run {}: {error}", compiler.display());
+    eprintln!(
+        "{}",
+        fusion_i18n::t!(
+            "fusion: could not run {}: {error}",
+            "fusion: no se pudo ejecutar {}: {error}",
+            compiler.display()
+        )
+    );
     127
 }
 
@@ -691,6 +704,16 @@ fn compile_distributed(
                 log(&format!("error\t{source}"));
                 return Ok(exit_code);
             }
+            let object = if (shared || !node.is_empty()) && sampled(&key) {
+                let from = if node.is_empty() {
+                    "the Master's cache"
+                } else {
+                    &node
+                };
+                verify(compiler, &args, cxx, &code, object, from, &source)
+            } else {
+                object
+            };
             cache::write_atomically(&unit.output, &object, None)
                 .with_context(|| format!("writing {}", unit.output.display()))?;
             let entry = Entry {
@@ -788,6 +811,82 @@ fn compile_distributed(
     Ok(0)
 }
 
+/// Pulso part 1: one in this many units compiled on another node (or taken
+/// from the Master's cache) is compiled here too and the objects compared;
+/// `FUSION_VERIFY` changes it (0: never, 1: every unit).
+const VERIFY_ENV: &str = "FUSION_VERIFY";
+const VERIFY_EVERY: u64 = 32;
+
+/// Whether to check the unit of `key`: a different sample on each run.
+fn sampled(key: &str) -> bool {
+    let every = std::env::var(VERIFY_ENV)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(VERIFY_EVERY);
+    if every == 0 {
+        return false;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(key);
+    hasher.update(std::process::id().to_le_bytes());
+    let digest = hasher.finalize();
+    let mut first = [0_u8; 8];
+    first.copy_from_slice(&digest[..8]);
+    u64::from_le_bytes(first) % every == 0
+}
+
+/// Compiles `code` (preprocessed) here and compares the object with the
+/// one `from` sent. Returns the object to use: this machine's if they
+/// differ, said on the error output (objects are identical byte by byte
+/// between nodes, so a difference means a broken or dishonest node).
+/// shortcut: the Master is not told, so its cache keeps the other object;
+/// tell it (and bench the node) if a difference is ever seen for real.
+fn verify(
+    compiler: &Path,
+    args: &[String],
+    cxx: bool,
+    code: &[u8],
+    object: Vec<u8>,
+    from: &str,
+    source: &str,
+) -> Vec<u8> {
+    let here = (|| -> Result<Vec<u8>> {
+        let work = tempfile::tempdir()?;
+        let text = work
+            .path()
+            .to_str()
+            .context("temporary path is not UTF-8")?;
+        fs::write(work.path().join(remote::input_name(cxx)), code)?;
+        let status = Command::new(compiler)
+            .args(remote::compile_args(args, cxx, text))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        if !status.success() {
+            bail!("it does not compile here");
+        }
+        Ok(fs::read(work.path().join(remote::OUTPUT_NAME))?)
+    })();
+    match here {
+        Ok(here) if here == object => {
+            log(&format!("verified\t{from}\t{source}"));
+            object
+        }
+        Ok(here) => {
+            eprintln!(
+                "fusion: {source}: the object from {from} differs from the one compiled here; using this one."
+            );
+            log(&format!("mismatch\t{from}\t{source}"));
+            here
+        }
+        Err(error) => {
+            debug(|| format!("{source}: not checked: {error:#}"));
+            object
+        }
+    }
+}
+
 /// The files the command includes itself (`-include`, `-imacros`).
 fn command_includes(unit: &Compilation) -> Vec<String> {
     let mut out = Vec::new();
@@ -864,7 +963,7 @@ fn send_tree(
         compiler,
         identity,
         unit_key: unit_key(identity, unit)?,
-        args,
+        args: args.clone(),
         cxx: remote::is_cxx(unit),
         source: &bundle,
         name: source,
@@ -912,6 +1011,28 @@ fn send_tree(
         log(&format!("error\t{source}"));
         return Ok(TreeOutcome::Done(exit_code));
     }
+    let object = if sampled(direct_key) {
+        // Preprocessed here only for the check, as a unit not sent as a tree.
+        match Command::new(compiler)
+            .args(remote::preprocess_args(unit))
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            Ok(code) if code.status.success() => verify(
+                compiler,
+                &args,
+                remote::is_cxx(unit),
+                &code.stdout,
+                object,
+                &node,
+                source,
+            ),
+            _ => object,
+        }
+    } else {
+        object
+    };
     if outputs && unit.dependencies.is_some() {
         if let Some(path) = direct::depfile_path(unit) {
             cache::write_atomically(&cwd.join(path), &reply.depfile, None)

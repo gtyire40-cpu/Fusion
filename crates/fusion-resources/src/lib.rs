@@ -241,6 +241,13 @@ impl CgroupManager {
         )
     }
 
+    /// Memory all jobs use now (`memory.current` of their parent).
+    pub fn memory_current(&self) -> Option<u64> {
+        fs::read_to_string(self.jobs_dir.join("memory.current"))
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+    }
+
     /// Freezes (or thaws) one job (Phase 5d). A job frozen here stays
     /// frozen when the whole Worker resumes from a pause.
     pub fn set_job_frozen(&self, job_id: &str, frozen: bool) -> Result<()> {

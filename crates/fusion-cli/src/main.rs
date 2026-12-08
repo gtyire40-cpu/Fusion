@@ -80,6 +80,11 @@ enum Command {
         #[command(subcommand)]
         command: UnitCommand,
     },
+    /// Show or change the language of Fusion's messages (en, es).
+    Language {
+        /// en (English) or es (Español). Without it, shows the current one.
+        lang: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -442,7 +447,11 @@ async fn run() -> Result<()> {
     ) {
         quiet_broken_pipe();
     }
+    if !matches!(cli.command, Command::Language { .. }) {
+        fusion_i18n::ask_if_first_run();
+    }
     match cli.command {
+        Command::Language { lang } => language(lang),
         Command::Master { command } => fusion_master::run(command).await,
         Command::Worker { command } => fusion_worker::run(command).await,
         Command::Nodes {
@@ -635,4 +644,35 @@ async fn run_job_command(command: JobCommand) -> Result<()> {
         }
         JobCommand::Retry { job, data_dir } => jobs::retry_job(&resolve_data_dir(data_dir)?, &job),
     }
+}
+
+/// `fusion language [en|es]`.
+fn language(lang: Option<String>) -> Result<()> {
+    use fusion_i18n::{Lang, t};
+    let Some(text) = lang else {
+        let source = if std::env::var_os(fusion_i18n::ENV).is_some() {
+            t!("from {}", "por {}", fusion_i18n::ENV)
+        } else if fusion_i18n::saved().is_some() {
+            t!("saved", "guardado")
+        } else {
+            t!("default; not chosen yet", "por defecto; aún no elegido")
+        };
+        println!("{} ({source})", fusion_i18n::lang().code());
+        return Ok(());
+    };
+    let Some(chosen) = Lang::parse(&text) else {
+        anyhow::bail!(t!(
+            "Unknown language {text:?}: use en or es.",
+            "Idioma desconocido {text:?}: usa en o es."
+        ));
+    };
+    fusion_i18n::save(chosen)?;
+    println!(
+        "{}",
+        match chosen {
+            Lang::En => "Fusion's messages are now in English.",
+            Lang::Es => "Los mensajes de Fusion ahora están en español.",
+        }
+    );
+    Ok(())
 }

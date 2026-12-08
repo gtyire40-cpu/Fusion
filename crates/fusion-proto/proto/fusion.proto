@@ -320,6 +320,15 @@ message HeartbeatRequest {
   // Phase 5c: its owner paused it (`fusion worker pause`): the Master sends
   // it no new jobs or units. False from Workers from before.
   bool paused = 2;
+  // Phase 5: its budget for jobs now (`fusion worker budget` changes it
+  // without a restart). Absent from Workers from before: the one it
+  // registered with.
+  JobBudget budget = 3;
+}
+
+message JobBudget {
+  uint32 cpu_millicores = 1;
+  uint64 memory_max_bytes = 2;
 }
 
 message NodeStatus {

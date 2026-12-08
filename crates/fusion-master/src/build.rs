@@ -161,6 +161,21 @@ impl UnitHub {
         );
     }
 
+    /// A Worker's budget for jobs now (heartbeat): the Master places jobs
+    /// within it from now on.
+    pub fn set_job_budget(&self, node_id: &str, cpu_millicores: u32, memory_max_bytes: u64) {
+        if let Some(jobs) = self
+            .features
+            .lock()
+            .expect("features lock")
+            .get_mut(node_id)
+            .and_then(|features| features.jobs.as_mut())
+        {
+            jobs.cpu_millicores = cpu_millicores;
+            jobs.memory_max_bytes = memory_max_bytes;
+        }
+    }
+
     /// Handles a job event if it belongs to a unit. Returns whether it did.
     pub fn take_event(&self, node_id: &str, event: &Event) -> bool {
         let job_id = match event {

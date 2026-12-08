@@ -16,6 +16,7 @@ use std::{
 };
 
 use fusion_discovery::HostFacts;
+use fusion_i18n::t;
 use fusion_proto::v1::{
     CompileUnit, JobAccept, JobCancel, JobComplete, JobFailed, JobFailureKind, JobLimits,
     JobProgress, JobRequirements, JobStart, JobSubmit, MasterJobCommand, OutputStream,
@@ -108,6 +109,8 @@ pub struct Executor {
     paused: watch::Sender<bool>,
     /// Output of running and recently finished jobs (R6).
     outputs: HashMap<String, SharedOutput>,
+    /// Its budget for jobs now (`fusion worker budget` changes it).
+    budget: watch::Sender<Budget>,
 }
 
 struct RunningJob {
@@ -149,6 +152,7 @@ impl Executor {
         policy: Arc<ExecutionPolicy>,
     ) -> Self {
         Self {
+            budget: watch::channel(policy.budget).0,
             registry,
             events,
             work_root,
@@ -159,6 +163,56 @@ impl Executor {
             paused: watch::channel(false).0,
             outputs: HashMap::new(),
         }
+    }
+
+    /// Its budget for jobs, now and as it changes.
+    pub fn budget(&self) -> watch::Receiver<Budget> {
+        self.budget.subscribe()
+    }
+
+    /// Changes the budget for jobs without a restart. Running jobs keep
+    /// their own limits; together they may not use more than the new
+    /// budget, so it is refused if they already use more memory than it
+    /// (lowering it would make the kernel kill them). Returns what
+    /// happened, to tell the owner (empty: nothing changed).
+    pub fn set_budget(&mut self, budget: Budget) -> String {
+        if *self.budget.borrow() == budget {
+            return String::new();
+        }
+        if let Some(cgroups) = &self.policy.cgroups {
+            if let Some(used) = cgroups
+                .memory_current()
+                .filter(|used| *used > budget.memory_max_bytes)
+            {
+                let (used, new) = (format_bytes(used), format_bytes(budget.memory_max_bytes));
+                return t!(
+                    "Budget not changed: the running jobs use {used} of memory, more than the new {new} (they would be killed). Try again when they end.",
+                    "Presupuesto sin cambiar: los trabajos en marcha usan {used} de memoria, más que los nuevos {new} (los mataría). Prueba otra vez cuando terminen."
+                );
+            }
+            if let Err(error) = cgroups.apply_budget(&budget) {
+                return t!(
+                    "Budget not changed: {error:#}",
+                    "Presupuesto sin cambiar: {error:#}"
+                );
+            }
+        }
+        self.budget.send_replace(budget);
+        let memory = format_bytes(budget.memory_max_bytes);
+        let cpus = fusion_resources::format_cpus(budget.cpu_millicores);
+        let pids = budget.pids_max;
+        let note = if self.policy.cgroups.is_some() {
+            String::new()
+        } else {
+            t!(
+                " (not enforced: no cgroups; only for choosing jobs)",
+                " (sin aplicar: no hay cgroups; solo para elegir trabajos)"
+            )
+        };
+        t!(
+            "Budget for jobs now: memory {memory}, CPU {cpus}, processes {pids}{note}.",
+            "Presupuesto de trabajos ahora: memoria {memory}, CPU {cpus}, procesos {pids}{note}."
+        )
     }
 
     /// Whether its owner paused it, now and as it changes.
@@ -437,8 +491,8 @@ impl Executor {
             pids_max: limits.pids_max,
         });
         let limits = self
-            .policy
             .budget
+            .borrow()
             .effective(requested)
             .map_err(|error| format!("{error:#}"))?;
         if requested.cpu_millicores.is_some()
@@ -1440,6 +1494,33 @@ mod tests {
                 assert!(!accept.accepted);
                 assert!(accept.reason.contains("at most"), "{}", accept.reason);
             }
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lower_budget_applies_to_the_next_jobs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut executor, mut events) = executor(dir.path(), JobRegistry::defaults());
+        let budget = executor.budget();
+        let lower = Budget {
+            memory_max_bytes: 1 << 20,
+            ..test_budget()
+        };
+        let told = executor.set_budget(lower);
+        assert!(told.contains("memory 1.0 MiB"), "{told}");
+        assert_eq!(*budget.borrow(), lower);
+        assert_eq!(executor.set_budget(lower), "", "nothing changed");
+        let mut command = submit(&uuid::Uuid::new_v4().to_string(), "echo", &["x"], 10);
+        if let Some(Command::Submit(submit)) = command.command.as_mut() {
+            submit.limits = Some(JobLimits {
+                memory_max_bytes: Some(2 << 20),
+                ..JobLimits::default()
+            });
+        }
+        executor.handle(command).await;
+        match first_event(&mut events).await {
+            Event::Accept(accept) => assert!(!accept.accepted, "a job over the new budget ran"),
             other => panic!("unexpected event {other:?}"),
         }
     }

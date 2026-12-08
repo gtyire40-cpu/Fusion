@@ -19,6 +19,7 @@ use clap::Subcommand;
 use fusion_discovery::{
     ConnectionType, CpuCapabilities, HardwareSnapshot, MemoryCapabilities, NetworkInterface,
 };
+use fusion_i18n::t;
 use fusion_network::{
     ca_fingerprint, default_data_dir, master_identity, protocol, sign_worker_csr,
     tonic_ca_certificate, tonic_identity, validate_worker_csr,
@@ -211,18 +212,41 @@ pub async fn run(command: MasterCommand) -> Result<()> {
                 }
                 None => backup::make(&data_dir, "manual-")?,
             };
-            println!("Database copied to {} (checked).", path.display());
+            let path = path.display();
             println!(
-                "The CA files (ca.pem, ca-key.pem) are not in it: back them up apart, and keep \
-                 ca-key.pem private."
+                "{}",
+                t!(
+                    "Database copied to {path} (checked).",
+                    "Base de datos copiada a {path} (comprobada)."
+                )
+            );
+            println!(
+                "{}",
+                t!(
+                    "The CA files (ca.pem, ca-key.pem) are not in it: back them up apart, and keep ca-key.pem private.",
+                    "Los archivos de la CA (ca.pem, ca-key.pem) no van dentro: cópialos aparte y guarda ca-key.pem en privado."
+                )
             );
             Ok(())
         }
         MasterCommand::Restore { backup, data_dir } => {
             let data_dir = resolve_data_dir(data_dir)?;
             let kept = backup::restore(&data_dir, &backup)?;
-            println!("Restored the database from {}.", backup.display());
-            println!("The one it replaced is kept as {}.", kept.display());
+            let (backup, kept) = (backup.display(), kept.display());
+            println!(
+                "{}",
+                t!(
+                    "Restored the database from {backup}.",
+                    "Base de datos restaurada desde {backup}."
+                )
+            );
+            println!(
+                "{}",
+                t!(
+                    "The one it replaced is kept as {kept}.",
+                    "La que había se guarda como {kept}."
+                )
+            );
             Ok(())
         }
     }
@@ -257,24 +281,32 @@ pub fn list_nodes(data_dir: &Path) -> Result<()> {
             row.get::<_, i64>(6)?,
         ))
     })?;
-    println!("{:<36}  {:<20}  STATUS", "NODE ID", "NAME");
+    println!(
+        "{:<36}  {:<20}  {}",
+        t!("NODE ID", "ID DEL NODO"),
+        t!("NAME", "NOMBRE"),
+        t!("STATUS", "ESTADO")
+    );
     for row in rows {
         let (node_id, node_name, last_seen_ms, revoked, drained, paused, running) = row?;
         let online = now.saturating_sub(last_seen_ms) <= OFFLINE_AFTER_MS;
         let mut status = if revoked {
-            "revoked".to_owned()
+            t!("revoked", "revocado")
         } else if online {
-            "online".to_owned()
+            t!("online", "conectado")
         } else {
-            "offline".to_owned()
+            t!("offline", "desconectado")
         };
         if !revoked && online && paused {
-            status.push_str(", paused by its owner");
+            status.push_str(&t!(", paused by its owner", ", pausado por su dueño"));
         }
         if !revoked && drained {
             status.push_str(&match running {
-                0 => ", drained (no jobs left)".to_owned(),
-                n => format!(", draining ({n} job(s) left)"),
+                0 => t!(", drained (no jobs left)", ", drenado (sin trabajos)"),
+                n => t!(
+                    ", draining ({n} job(s) left)",
+                    ", drenando (quedan {n} trabajo(s))"
+                ),
             });
         }
         println!("{node_id:<36}  {node_name:<20}  {status}");
@@ -332,73 +364,109 @@ struct NodeDetail<'a> {
 fn print_node_detail(detail: &NodeDetail<'_>) {
     let cpu = &detail.capabilities.cpu;
     let memory = &detail.capabilities.memory;
-    println!("Node: {} ({})", detail.node_name, detail.node_id);
+    let (name, id) = (&detail.node_name, detail.node_id);
+    println!("{}", t!("Node: {name} ({id})", "Nodo: {name} ({id})"));
+    let status = if detail.online {
+        t!("online", "conectado")
+    } else {
+        t!("offline", "desconectado")
+    };
+    println!("{}", t!("Status: {status}", "Estado: {status}"));
+    let updated = detail.capabilities_updated_unix_ms;
     println!(
-        "Status: {}",
-        if detail.online { "online" } else { "offline" }
-    );
-    println!(
-        "Capabilities updated: {} ms (Unix)",
-        detail.capabilities_updated_unix_ms
+        "{}",
+        t!(
+            "Capabilities updated: {updated} ms (Unix)",
+            "Datos del equipo actualizados: {updated} ms (Unix)"
+        )
     );
     println!("CPU: {} {} ({})", cpu.vendor, cpu.model, cpu.architecture);
+    let physical = cpu
+        .physical_cores
+        .map_or_else(|| t!("unknown", "desconocidos"), |value| value.to_string());
+    let logical = cpu.logical_threads;
     println!(
-        "Cores: {} physical / {} logical",
-        cpu.physical_cores
-            .map_or_else(|| "unknown".to_owned(), |value| value.to_string()),
-        cpu.logical_threads
+        "{}",
+        t!(
+            "Cores: {physical} physical / {logical} logical",
+            "Núcleos: {physical} físicos / {logical} lógicos"
+        )
     );
     print_optional(
-        "CPU maximum frequency",
+        &t!("CPU maximum frequency", "Frecuencia máxima de CPU"),
         cpu.max_frequency_mhz.map(|value| format!("{value} MHz")),
     );
     print_optional(
-        "CPU utilization",
+        &t!("CPU utilization", "Uso de CPU"),
         cpu.utilization_percent.map(|value| format!("{value:.1}%")),
     );
     print_optional(
-        "CPU temperature",
+        &t!("CPU temperature", "Temperatura de CPU"),
         cpu.temperature_celsius.map(|value| format!("{value:.1} C")),
     );
-    println!(
-        "Load average: {} / {} / {}",
+    let (one, five, fifteen) = (
         format_optional(cpu.load_average_1),
         format_optional(cpu.load_average_5),
-        format_optional(cpu.load_average_15)
+        format_optional(cpu.load_average_15),
     );
-    println!("Memory total: {}", format_bytes(memory.total_bytes));
-    println!("Memory used: {}", format_bytes(memory.used_bytes));
-    println!("Memory available: {}", format_bytes(memory.available_bytes));
-    println!("Memory free: {}", format_bytes(memory.free_bytes));
+    println!(
+        "{}",
+        t!(
+            "Load average: {one} / {five} / {fifteen}",
+            "Carga media: {one} / {five} / {fifteen}"
+        )
+    );
+    let total = format_bytes(memory.total_bytes);
+    let used = format_bytes(memory.used_bytes);
+    let available = format_bytes(memory.available_bytes);
+    let free = format_bytes(memory.free_bytes);
+    println!("{}", t!("Memory total: {total}", "Memoria total: {total}"));
+    println!("{}", t!("Memory used: {used}", "Memoria usada: {used}"));
+    println!(
+        "{}",
+        t!(
+            "Memory available: {available}",
+            "Memoria disponible: {available}"
+        )
+    );
+    println!("{}", t!("Memory free: {free}", "Memoria libre: {free}"));
     print_optional(
-        "Primary local IP",
+        &t!("Primary local IP", "IP local principal"),
         detail.capabilities.primary_local_ip.clone(),
     );
     print_optional(
-        "Master round-trip latency",
+        &t!(
+            "Master round-trip latency",
+            "Latencia de ida y vuelta al Master"
+        ),
         detail
             .capabilities
             .master_latency_ms
             .map(|value| format!("{value:.2} ms")),
     );
-    println!("Network interfaces:");
+    println!("{}", t!("Network interfaces:", "Interfaces de red:"));
     for interface in &detail.capabilities.network_interfaces {
         println!(
             "  {} ({:?}, {})",
             interface.name,
             interface.connection_type,
-            if interface.is_up { "up" } else { "down" }
-        );
-        println!(
-            "    addresses: {}",
-            if interface.addresses.is_empty() {
-                "none".to_owned()
+            if interface.is_up {
+                t!("up", "activa")
             } else {
-                interface.addresses.join(", ")
+                t!("down", "inactiva")
             }
         );
+        let addresses = if interface.addresses.is_empty() {
+            t!("none", "ninguna")
+        } else {
+            interface.addresses.join(", ")
+        };
+        println!(
+            "{}",
+            t!("    addresses: {addresses}", "    direcciones: {addresses}")
+        );
         print_optional(
-            "    link speed",
+            &t!("    link speed", "    velocidad del enlace"),
             interface.speed_mbps.map(|value| format!("{value} Mbps")),
         );
     }
@@ -407,12 +475,15 @@ fn print_node_detail(detail: &NodeDetail<'_>) {
 fn print_optional(label: &str, value: Option<String>) {
     println!(
         "{label}: {}",
-        value.unwrap_or_else(|| "unavailable".to_owned())
+        value.unwrap_or_else(|| t!("unavailable", "no disponible"))
     );
 }
 
 fn format_optional(value: Option<f64>) -> String {
-    value.map_or_else(|| "unavailable".to_owned(), |value| format!("{value:.2}"))
+    value.map_or_else(
+        || t!("unavailable", "no disponible"),
+        |value| format!("{value:.2}"),
+    )
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -441,7 +512,13 @@ fn list_pending(data_dir: &Path) -> Result<()> {
         println!("{node_id}  {node_name}");
     }
     if !any {
-        println!("No pending pairing requests.");
+        println!(
+            "{}",
+            t!(
+                "No pending pairing requests.",
+                "No hay solicitudes de emparejamiento pendientes."
+            )
+        );
     }
     Ok(())
 }
@@ -467,7 +544,13 @@ fn approve(data_dir: &Path, node_id: &str) -> Result<()> {
     if changed != 1 {
         bail!("pairing request for {node_id} changed while it was being approved");
     }
-    println!("Approved worker {node_id}. It can now connect to the Master.");
+    println!(
+        "{}",
+        t!(
+            "Approved worker {node_id}. It can now connect to the Master.",
+            "Worker {node_id} aprobado. Ya puede conectarse al Master."
+        )
+    );
     Ok(())
 }
 
@@ -487,18 +570,36 @@ fn revoke(data_dir: &Path, node: &str) -> Result<()> {
             .ok_or(error)?,
     };
     if is_revoked(&connection, &node_id)? {
-        println!("{node_name} ({node_id}) was already revoked.");
+        println!(
+            "{}",
+            t!(
+                "{node_name} ({node_id}) was already revoked.",
+                "{node_name} ({node_id}) ya estaba revocado."
+            )
+        );
         return Ok(());
     }
     let cancelled = revoke_node(&connection, &node_id, &node_name, now_unix_ms()?)?;
-    println!("Revoked {node_name} ({node_id}).");
     println!(
-        "It is refused on every connection from now on; a running Master closes its job \
-         channel within a second. Unfinished jobs cancelled: {cancelled}."
+        "{}",
+        t!(
+            "Revoked {node_name} ({node_id}).",
+            "{node_name} ({node_id}) revocado."
+        )
     );
     println!(
-        "To use that machine again, pair it again as a new Worker (move its \
-         worker-identity.json and worker-{node_id} directory aside first)."
+        "{}",
+        t!(
+            "It is refused on every connection from now on; a running Master closes its job channel within a second. Unfinished jobs cancelled: {cancelled}.",
+            "Desde ahora se rechaza cada conexión suya; un Master en marcha cierra su canal de trabajos en un segundo. Trabajos sin terminar cancelados: {cancelled}."
+        )
+    );
+    println!(
+        "{}",
+        t!(
+            "To use that machine again, pair it again as a new Worker (move its worker-identity.json and worker-{node_id} directory aside first).",
+            "Para volver a usar ese equipo, emparéjalo otra vez como Worker nuevo (antes aparta su worker-identity.json y la carpeta worker-{node_id})."
+        )
     );
     Ok(())
 }
@@ -681,7 +782,10 @@ fn reject(data_dir: &Path, node_id: &str) -> Result<()> {
     if changed != 1 {
         bail!("no pending pairing request for {node_id}");
     }
-    println!("Rejected worker {node_id}.");
+    println!(
+        "{}",
+        t!("Rejected worker {node_id}.", "Worker {node_id} rechazado.")
+    );
     Ok(())
 }
 
@@ -703,7 +807,13 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
         mdns,
     } = binds;
     let local_ips = fusion_discovery::local_ip_addresses().unwrap_or_else(|error| {
-        eprintln!("WARNING: could not list local IP addresses ({error:#}); Workers that verify this Master by IP address (older versions) may fail to connect.");
+        eprintln!(
+            "{}",
+            t!(
+                "WARNING: could not list local IP addresses ({error:#}); Workers that verify this Master by IP address (older versions) may fail to connect.",
+                "AVISO: no se pudieron listar las IP locales ({error:#}); los Workers que comprueban este Master por su IP (versiones anteriores) pueden no conectarse."
+            )
+        );
         Vec::new()
     });
     // Before the CA and the database: one Master per data directory.
@@ -722,22 +832,62 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
         .with_context(|| format!("binding code pairing service at {pairing_code_bind}"))?;
 
     let fingerprint = ca_fingerprint(&identity.ca_pem)?;
-    println!("Fusion Master starting.");
-    println!("Master CA SHA-256 fingerprint: {fingerprint}");
     println!(
-        "TLS certificate valid for: {}",
-        identity.certificate_names.join(", ")
+        "{}",
+        t!("Fusion Master starting.", "Arrancando el Master de Fusion.")
     );
-    println!("Pairing TLS: {pairing_bind}");
-    println!("Node mTLS:   {node_bind}");
-    println!("CA download: http://{ca_bind}/ca.pem");
-    println!("Code pairing: {pairing_code_bind} (create a code with: fusion master pair)");
+    println!(
+        "{}",
+        t!(
+            "Master CA SHA-256 fingerprint: {fingerprint}",
+            "Huella SHA-256 de la CA del Master: {fingerprint}"
+        )
+    );
+    let names = identity.certificate_names.join(", ");
+    println!(
+        "{}",
+        t!(
+            "TLS certificate valid for: {names}",
+            "Certificado TLS válido para: {names}"
+        )
+    );
+    println!(
+        "{}",
+        t!(
+            "Pairing TLS: {pairing_bind}",
+            "Emparejamiento TLS: {pairing_bind}"
+        )
+    );
+    println!(
+        "{}",
+        t!("Node mTLS:   {node_bind}", "Nodos mTLS:   {node_bind}")
+    );
+    println!(
+        "{}",
+        t!(
+            "CA download: http://{ca_bind}/ca.pem",
+            "Descarga de la CA: http://{ca_bind}/ca.pem"
+        )
+    );
+    println!(
+        "{}",
+        t!(
+            "Code pairing: {pairing_code_bind} (create a code with: fusion master pair)",
+            "Emparejar con código: {pairing_code_bind} (crea un código con: fusion master pair)"
+        )
+    );
     // Kept while the Master runs and withdrawn when it stops. Being found
     // grants nothing: Workers still need a code or the CA they saved when
     // pairing.
     let announcement = match &mdns {
         None => {
-            println!("mDNS: disabled (--no-mdns); Workers must be given this Master's IP.");
+            println!(
+                "{}",
+                t!(
+                    "mDNS: disabled (--no-mdns); Workers must be given this Master's IP.",
+                    "mDNS: desactivado (--no-mdns); hay que dar a los Workers la IP de este Master."
+                )
+            );
             None
         }
         Some(interfaces) => {
@@ -757,31 +907,54 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
                 listen: node.ip(),
             }) {
                 Ok(announcement) => {
+                    let (instance, service) =
+                        (&announcement.instance, fusion_discovery::mdns::SERVICE_TYPE);
+                    let on = if interfaces.is_empty() {
+                        t!("all interfaces", "todas las interfaces")
+                    } else {
+                        interfaces.join(", ")
+                    };
                     println!(
-                        "mDNS: announcing {} ({}) on {}.",
-                        announcement.instance,
-                        fusion_discovery::mdns::SERVICE_TYPE,
-                        if interfaces.is_empty() {
-                            "all interfaces".to_owned()
-                        } else {
-                            interfaces.join(", ")
-                        }
+                        "{}",
+                        t!(
+                            "mDNS: announcing {instance} ({service}) on {on}.",
+                            "mDNS: anunciando {instance} ({service}) en {on}."
+                        )
                     );
                     Some(announcement)
                 }
                 Err(error) => {
-                    println!("mDNS: not announced; Workers must be given this Master's IP.");
+                    println!(
+                        "{}",
+                        t!(
+                            "mDNS: not announced; Workers must be given this Master's IP.",
+                            "mDNS: sin anunciar; hay que dar a los Workers la IP de este Master."
+                        )
+                    );
                     eprintln!(
-                        "WARNING: mDNS announcement failed ({error:#}). Check that UDP 5353 is \
-                         allowed."
+                        "{}",
+                        t!(
+                            "WARNING: mDNS announcement failed ({error:#}). Check that UDP 5353 is allowed.",
+                            "AVISO: falló el anuncio mDNS ({error:#}). Comprueba que se permite UDP 5353."
+                        )
                     );
                     None
                 }
             }
         }
     };
-    println!("Approve requests with: fusion master pending / fusion master approve <node-id>");
-    println!("Data directory: {}", data_dir.display());
+    println!(
+        "{}",
+        t!(
+            "Approve requests with: fusion master pending / fusion master approve <node-id>",
+            "Aprueba solicitudes con: fusion master pending / fusion master approve <id-del-nodo>"
+        )
+    );
+    let shown = data_dir.display();
+    println!(
+        "{}",
+        t!("Data directory: {shown}", "Carpeta de datos: {shown}")
+    );
 
     let pair_tls = ServerTlsConfig::new().identity(tonic_identity(
         &identity.server_cert_pem,
@@ -867,7 +1040,7 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
         result = &mut build_server => result.context("compilation request service stopped"),
         result = tokio::signal::ctrl_c() => {
             result.context("waiting for shutdown signal")?;
-            println!("Stopping Fusion Master.");
+            println!("{}", t!("Stopping Fusion Master.", "Parando el Master de Fusion."));
             Ok(())
         }
     };
@@ -1223,6 +1396,13 @@ impl NodeService for NodeApi {
                 params![heartbeat.node_id, last_seen, heartbeat.paused],
             )
             .map_err(|error| Status::internal(format!("updating heartbeat: {error}")))?;
+        if let Some(budget) = heartbeat.budget {
+            self.hub.set_job_budget(
+                &cert_node_id,
+                budget.cpu_millicores,
+                budget.memory_max_bytes,
+            );
+        }
         Ok(Response::new(node_status(
             heartbeat.node_id,
             node_name,
@@ -1647,15 +1827,27 @@ pub fn set_drained(data_dir: &Path, node: &str, drained: bool) -> Result<()> {
             |row| row.get(0),
         )?;
         println!(
-            "{node_name} ({node_id}) is drained: within a second it takes no new jobs or \
-             compilation units, and it finishes the {running} job(s) it has."
+            "{}",
+            t!(
+                "{node_name} ({node_id}) is drained: within a second it takes no new jobs or compilation units, and it finishes the {running} job(s) it has.",
+                "{node_name} ({node_id}) drenado: en un segundo deja de recibir trabajos y unidades de compilación, y termina los {running} trabajo(s) que tiene."
+            )
         );
         println!(
-            "`fusion nodes list` says when it has none left. Undo with \
-             `fusion nodes undrain {node_name}`."
+            "{}",
+            t!(
+                "`fusion nodes list` says when it has none left. Undo with `fusion nodes undrain {node_name}`.",
+                "`fusion nodes list` dice cuándo ya no le quedan. Para deshacerlo: `fusion nodes undrain {node_name}`."
+            )
         );
     } else {
-        println!("{node_name} ({node_id}) takes jobs and compilation units again within a second.");
+        println!(
+            "{}",
+            t!(
+                "{node_name} ({node_id}) takes jobs and compilation units again within a second.",
+                "{node_name} ({node_id}) vuelve a recibir trabajos y unidades de compilación en un segundo."
+            )
+        );
     }
     Ok(())
 }

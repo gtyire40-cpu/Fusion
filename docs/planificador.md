@@ -1,5 +1,7 @@
 # Fase 5: planificador y presupuestos
 
+*English: [en/scheduler.md](en/scheduler.md)*
+
 Objetivo de la fase (ver [ROADMAP](../ROADMAP.md#fase-5-scheduler-y-resource-manager)): que el Master decida dónde se ejecuta cada trabajo y que nadie supere el presupuesto de un Worker. Entregable: `fusion job submit` ya no necesita `--node`. Criterio de finalización: con varios trabajos a la vez, el reparto respeta los presupuestos y ningún Worker supera su límite.
 
 Este documento trata los **trabajos** (`fusion job`). Las unidades de compilación de la Fase 4 tienen su propio planificador (`fusion-scheduler`, ver [compilacion-distribuida.md](compilacion-distribuida.md)).
@@ -108,11 +110,17 @@ En el Master, en el despachador que cada 500 ms envía a los Workers conectados 
 
 - El Worker se relanza en su scope de systemd con `CPUWeight=20` (por defecto es 100): con la CPU llena, el dueño del equipo tiene preferencia sobre los trabajos, que se reparten lo que sobra. Se cambia con `--cpu-weight <1-10000>`. Si systemd no acepta el peso, el Worker arranca sin él y lo avisa.
 
+### Cambiar el presupuesto sin reiniciar
+
+- `fusion worker budget --cpus/--memory/--pids` escribe el archivo `budget` en la carpeta del Worker (solo lo que se indica; `--reset` lo borra). El Worker lo lee cada segundo, como la marca de pausa, así que solo lo cambia quien maneja el equipo. Se aplica también al volver a arrancar.
+- El Worker cambia los límites de su cgroup de trabajos (`memory.max`, `cpu.max`, `pids.max`) y los trabajos siguientes reciben el nuevo presupuesto. Si los trabajos en marcha ya usan más memoria que el nuevo límite, no lo cambia y lo dice: bajarlo los mataría.
+- El latido lleva el presupuesto (campo nuevo `HeartbeatRequest.budget`) y se envía en el momento del cambio, así que el Master reparte enseguida con el presupuesto nuevo. Un Worker anterior no lo envía y el Master sigue con el del registro.
+- Pruebas: unitarias (el archivo solo cambia lo que dice; un presupuesto menor vale para el siguiente trabajo), extremo a extremo en `phase5_assign` (con 0.5 CPUs un trabajo de 1 CPU espera y dice por qué; con `--reset` termina; se comprobó que falla sin el cambio) y con cgroups reales en `phase3b_limits` (rechaza bajar la memoria por debajo de lo usado; aplica `memory.max` y `cpu.max` con un trabajo en marcha).
+
 ### Lo que no hace todavía
 
 - Pausar sola con batería o "modo juego": eso son los perfiles de la Fase 6.
 - Fijar los trabajos a unos núcleos concretos (afinidad).
-- Cambiar el presupuesto (`--max-job-*`) sin reiniciar el Worker.
 
 ### Pruebas
 

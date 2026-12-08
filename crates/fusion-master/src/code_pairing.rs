@@ -15,6 +15,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use fusion_i18n::t;
 use fusion_network::{
     code_pairing::{self, SessionKey},
     sign_worker_csr, validate_worker_csr,
@@ -196,17 +197,34 @@ fn finished_state(
 pub async fn pair_command(data_dir: &Path, ttl: Duration, require_approval: bool) -> Result<()> {
     let connection = open_database(data_dir)?;
     let (id, code) = create_code(&connection, ttl, require_approval, now_unix_ms()?)?;
-    println!("Pairing code: {}", code_pairing::format_code(&code));
+    let shown = code_pairing::format_code(&code);
     println!(
-        "Valid for {} min, for one Worker, with {MAX_ATTEMPTS} attempts. \
-         On the new Worker run: fusion worker join <Master IP>",
-        ttl.as_secs().div_ceil(60)
+        "{}",
+        t!("Pairing code: {shown}", "Código de emparejamiento: {shown}")
+    );
+    let minutes = ttl.as_secs().div_ceil(60);
+    println!(
+        "{}",
+        t!(
+            "Valid for {minutes} min, for one Worker, with {MAX_ATTEMPTS} attempts. On the new Worker run: fusion worker join <Master IP>",
+            "Vale {minutes} min, para un Worker, con {MAX_ATTEMPTS} intentos. En el Worker nuevo ejecuta: fusion worker join <IP del Master>"
+        )
     );
     if require_approval {
-        println!("The Worker will still need: fusion master approve <node-id>");
+        println!(
+            "{}",
+            t!(
+                "The Worker will still need: fusion master approve <node-id>",
+                "Después el Worker necesitará: fusion master approve <id-del-nodo>"
+            )
+        );
     }
     println!(
-        "The Master (fusion master start) must be running. Waiting... (Ctrl+C cancels the code)"
+        "{}",
+        t!(
+            "The Master (fusion master start) must be running. Waiting... (Ctrl+C cancels the code)",
+            "El Master (fusion master start) tiene que estar en marcha. Esperando... (Ctrl+C cancela el código)"
+        )
     );
     let mut interval = tokio::time::interval(Duration::from_millis(500));
     loop {
@@ -218,7 +236,7 @@ pub async fn pair_command(data_dir: &Path, ttl: Duration, require_approval: bool
                     "UPDATE pairing_codes SET state = 'cancelled' WHERE id = ?1 AND state = 'active'",
                     [id],
                 )?;
-                println!("Code cancelled.");
+                println!("{}", t!("Code cancelled.", "Código cancelado."));
                 return Ok(());
             }
         }
@@ -227,15 +245,27 @@ pub async fn pair_command(data_dir: &Path, ttl: Duration, require_approval: bool
             CodeState::Used { node_id, node_name } => {
                 if require_approval {
                     println!(
-                        "{node_name} ({node_id}) used the code and is waiting for approval: \
-                         fusion master approve {node_id}"
+                        "{}",
+                        t!(
+                            "{node_name} ({node_id}) used the code and is waiting for approval: fusion master approve {node_id}",
+                            "{node_name} ({node_id}) usó el código y espera aprobación: fusion master approve {node_id}"
+                        )
                     );
                 } else {
-                    println!("{node_name} ({node_id}) has joined.");
+                    println!(
+                        "{}",
+                        t!(
+                            "{node_name} ({node_id}) has joined.",
+                            "{node_name} ({node_id}) se ha unido."
+                        )
+                    );
                 }
                 return Ok(());
             }
-            CodeState::Expired => bail!("the code expired before a Worker used it"),
+            CodeState::Expired => bail!(t!(
+                "the code expired before a Worker used it",
+                "el código caducó antes de que lo usara un Worker"
+            )),
             CodeState::Exhausted => bail!(
                 "the code was invalidated after {MAX_ATTEMPTS} attempts with a wrong code; \
                  run `fusion master pair` again"
@@ -491,14 +521,21 @@ impl CodePairingService for CodePairingApi {
         transaction.commit().map_err(internal)?;
 
         let approved = !session.require_approval;
+        let name = &finish.node_name;
+        let waiting = if approved {
+            String::new()
+        } else {
+            t!(
+                "; waiting for `fusion master approve`",
+                "; espera `fusion master approve`"
+            )
+        };
         println!(
-            "{} ({node_id}) paired with a code{}.",
-            finish.node_name,
-            if approved {
-                ""
-            } else {
-                "; waiting for `fusion master approve`"
-            }
+            "{}",
+            t!(
+                "{name} ({node_id}) paired with a code{waiting}.",
+                "{name} ({node_id}) emparejado con código{waiting}."
+            )
         );
         Ok(Response::new(CodePairingResult {
             state: if approved {

@@ -1,5 +1,7 @@
 # Resultados de la compilación con Fusion
 
+*English: [en/compilation-results.md](en/compilation-results.md)*
+
 Mediciones reales con `bench/bench.sh` (parte 4f). Se publican tal como salen, buenas o malas. Cada caso es la mediana de 3 ejecuciones, siempre después de `make clean`.
 
 ## Git 2.47.1 en un solo equipo (06-12-2026)

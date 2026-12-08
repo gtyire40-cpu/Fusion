@@ -1,5 +1,7 @@
 # Contribuir a Fusion
 
+*English: [CONTRIBUTING.en.md](CONTRIBUTING.en.md)*
+
 Gracias por ayudar a construir Fusion. Este repositorio está organizado como un
 workspace de Cargo y sigue las fases descritas en [ROADMAP.md](ROADMAP.md).
 
@@ -95,7 +97,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 - Ejecuta format, build, tests y clippy antes de abrir una solicitud de cambios.
 - Documenta los cambios visibles en `README.md`, `ROADMAP.md` o en el documento
   de diseño correspondiente.
-- La documentación va en español; el código y sus comentarios, en inglés.
+- La documentación va en español, con su versión en inglés (`README.en.md`,
+  `CONTRIBUTING.en.md`, `SECURITY.en.md` y `docs/en/`): si cambias una, cambia
+  la otra. El código y sus comentarios, en inglés.
+- Los mensajes que ve el usuario se escriben en los dos idiomas con
+  `fusion_i18n::t!("English", "Español")`. Los textos que se guardan en la base
+  de datos o viajan a otro equipo van en inglés (un equipo no sabe el idioma
+  del otro). Los tests leen los mensajes en inglés (`.cargo/config.toml` fija
+  `FUSION_LANG=en`).
 
 ## Pruebas con hardware
 

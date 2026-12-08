@@ -1,0 +1,10 @@
+[package]
+name = "fusion-i18n"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+description = "Language of Fusion's messages: English or Spanish"
+
+[lints]
+workspace = true

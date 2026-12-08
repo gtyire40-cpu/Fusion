@@ -509,6 +509,7 @@ dependencies = [
  "anyhow",
  "clap",
  "fusion-build",
+ "fusion-i18n",
  "fusion-master",
  "fusion-network",
  "fusion-resources",
@@ -531,6 +532,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "fusion-i18n"
+version = "0.1.0"
+
+[[package]]
 name = "fusion-master"
 version = "0.1.0"
 dependencies = [
@@ -538,6 +543,7 @@ dependencies = [
  "clap",
  "fusion-build",
  "fusion-discovery",
+ "fusion-i18n",
  "fusion-network",
  "fusion-proto",
  "fusion-resources",
@@ -610,6 +616,7 @@ dependencies = [
  "clap",
  "fusion-build",
  "fusion-discovery",
+ "fusion-i18n",
  "fusion-network",
  "fusion-proto",
  "fusion-resources",

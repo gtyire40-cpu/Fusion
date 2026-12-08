@@ -17,6 +17,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use fusion_i18n::t;
 use fusion_network::protocol;
 use fusion_proto::v1::{
     JobCancel, JobFailureKind, JobFreeze, JobLimits, JobRequirements, JobSubmit, MasterJobCommand,
@@ -283,12 +284,36 @@ pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
         ],
     )?;
     if options.node.is_some() {
-        println!("Job {job_id} queued on {node_name}.");
+        println!(
+            "{}",
+            t!(
+                "Job {job_id} queued on {node_name}.",
+                "Trabajo {job_id} en cola en {node_name}."
+            )
+        );
     } else {
-        println!("Job {job_id} queued; the Master chooses its Worker.");
-        println!("See where and why with: fusion job show {job_id}");
+        println!(
+            "{}",
+            t!(
+                "Job {job_id} queued; the Master chooses its Worker.",
+                "Trabajo {job_id} en cola; el Master elige su Worker."
+            )
+        );
+        println!(
+            "{}",
+            t!(
+                "See where and why with: fusion job show {job_id}",
+                "Dónde y por qué: fusion job show {job_id}"
+            )
+        );
     }
-    println!("Follow it with: fusion job logs {job_id} --follow");
+    println!(
+        "{}",
+        t!(
+            "Follow it with: fusion job logs {job_id} --follow",
+            "Para seguirlo: fusion job logs {job_id} --follow"
+        )
+    );
     Ok(job_id)
 }
 
@@ -314,8 +339,13 @@ pub fn list_jobs(data_dir: &Path, limit: u32) -> Result<()> {
         ))
     })?;
     println!(
-        "{:<36}  {:<16}  {:<12}  {:<11}  {:>4}  ATTEMPTS",
-        "JOB ID", "NODE", "TYPE", "STATE", "EXIT"
+        "{:<36}  {:<16}  {:<12}  {:<11}  {:>4}  {}",
+        t!("JOB ID", "TRABAJO"),
+        t!("NODE", "NODO"),
+        t!("TYPE", "TIPO"),
+        t!("STATE", "ESTADO"),
+        t!("EXIT", "SAL."),
+        t!("ATTEMPTS", "INTENTOS")
     );
     for row in rows {
         let (job_id, node, job_type, state, exit_code, attempts) = row?;
@@ -335,7 +365,13 @@ pub fn list_jobs(data_dir: &Path, limit: u32) -> Result<()> {
 pub fn job_stats(data_dir: &Path, minutes: u32) -> Result<()> {
     let connection = open_database(data_dir)?;
     let since = now_unix_ms()? - i64::from(minutes) * 60_000;
-    println!("Jobs in the last {minutes} min:");
+    println!(
+        "{}",
+        t!(
+            "Jobs in the last {minutes} min:",
+            "Trabajos de los últimos {minutes} min:"
+        )
+    );
     let ended = connection
         .prepare(
             "SELECT state, COUNT(*) FROM jobs WHERE finished_ms >= ?1
@@ -351,14 +387,18 @@ pub fn job_stats(data_dir: &Path, minutes: u32) -> Result<()> {
         .map(|(state, count)| format!("{count} {state}"))
         .collect::<Vec<_>>()
         .join(", ");
+    let how = if how.is_empty() {
+        String::new()
+    } else {
+        format!(" ({how})")
+    };
+    let per_minute = total as f64 / f64::from(minutes.max(1));
     println!(
-        "  Ended: {total}{}; {:.2} per minute",
-        if how.is_empty() {
-            String::new()
-        } else {
-            format!(" ({how})")
-        },
-        total as f64 / f64::from(minutes.max(1))
+        "{}",
+        t!(
+            "  Ended: {total}{how}; {per_minute:.2} per minute",
+            "  Terminados: {total}{how}; {per_minute:.2} por minuto"
+        )
     );
     let (queued, active): (i64, i64) = connection.query_row(
         &format!(
@@ -368,23 +408,41 @@ pub fn job_stats(data_dir: &Path, minutes: u32) -> Result<()> {
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    println!("  Now: {active} running, {queued} queued");
+    println!(
+        "{}",
+        t!(
+            "  Now: {active} running, {queued} queued",
+            "  Ahora: {active} en marcha, {queued} en cola"
+        )
+    );
     // From submission to start (retries and their waits included).
     let mut waits = connection
         .prepare("SELECT started_ms - created_ms FROM jobs WHERE started_ms >= ?1")?
         .query_map([since], |row| row.get::<_, i64>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if waits.is_empty() {
-        println!("  Time in the queue: no job started");
+        println!(
+            "{}",
+            t!(
+                "  Time in the queue: no job started",
+                "  Tiempo en cola: no empezó ningún trabajo"
+            )
+        );
     } else {
         waits.sort_unstable();
         let seconds = |ms: i64| format!("{:.1} s", ms.max(0) as f64 / 1000.0);
-        println!(
-            "  Time in the queue: median {}, 95th percentile {}, longest {} ({} started)",
+        let (median, p95, longest, started) = (
             seconds(percentile(&waits, 50)),
             seconds(percentile(&waits, 95)),
             seconds(*waits.last().unwrap_or(&0)),
-            waits.len()
+            waits.len(),
+        );
+        println!(
+            "{}",
+            t!(
+                "  Time in the queue: median {median}, 95th percentile {p95}, longest {longest} ({started} started)",
+                "  Tiempo en cola: mediana {median}, percentil 95 {p95}, máximo {longest} ({started} empezados)"
+            )
         );
     }
     let workers = connection
@@ -413,28 +471,40 @@ pub fn job_stats(data_dir: &Path, minutes: u32) -> Result<()> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if !workers.is_empty() {
-        println!("By Worker (jobs that ran and ended):");
+        println!(
+            "{}",
+            t!(
+                "By Worker (jobs that ran and ended):",
+                "Por Worker (trabajos que corrieron y terminaron):"
+            )
+        );
     }
     for (name, jobs, run_ms, measured_ms, cpu_usec, reserved, peak) in workers {
-        let mut line = format!(
-            "  {name}: {jobs} job(s), {:.1} s running",
-            run_ms as f64 / 1000.0
+        let seconds = run_ms as f64 / 1000.0;
+        let mut line = t!(
+            "  {name}: {jobs} job(s), {seconds:.1} s running",
+            "  {name}: {jobs} trabajo(s), {seconds:.1} s en marcha"
         );
         match (measured_ms, cpu_usec, reserved) {
             (Some(ms), Some(usec), Some(reserved)) if ms > 0 && reserved > 0 => {
                 let used = usec as f64 / 1000.0 / ms as f64;
                 let reserved = reserved as f64 / 1000.0 / ms as f64;
-                line.push_str(&format!(
-                    "; used {used:.2} of the {reserved:.2} CPUs reserved ({:.0} %)",
-                    100.0 * used / reserved
+                let percent = 100.0 * used / reserved;
+                line.push_str(&t!(
+                    "; used {used:.2} of the {reserved:.2} CPUs reserved ({percent:.0} %)",
+                    "; usó {used:.2} de las {reserved:.2} CPUs reservadas ({percent:.0} %)"
                 ));
             }
-            _ => line.push_str("; real use unknown (no cgroups, or an older Worker)"),
+            _ => line.push_str(&t!(
+                "; real use unknown (no cgroups, or an older Worker)",
+                "; uso real desconocido (sin cgroups, o un Worker anterior)"
+            )),
         }
         if let Some(peak) = peak {
-            line.push_str(&format!(
-                "; largest memory peak {}",
-                format_bytes(peak.max(0) as u64)
+            let peak = format_bytes(peak.max(0) as u64);
+            line.push_str(&t!(
+                "; largest memory peak {peak}",
+                "; mayor pico de memoria {peak}"
             ));
         }
         println!("{line}");
@@ -486,81 +556,155 @@ pub fn show_job(data_dir: &Path, job: &str) -> Result<()> {
         },
     )?;
     let args: Vec<String> = serde_json::from_str(&row.3).unwrap_or_default();
-    println!("Job: {job_id}");
+    println!("{}", t!("Job: {job_id}", "Trabajo: {job_id}"));
     if row.0 == UNCHOSEN {
-        println!("Node: not chosen yet");
+        println!("{}", t!("Node: not chosen yet", "Nodo: aún sin elegir"));
     } else {
-        println!("Node: {} ({})", row.1, row.0);
+        let (name, id) = (&row.1, &row.0);
+        println!("{}", t!("Node: {name} ({id})", "Nodo: {name} ({id})"));
     }
     if let Some(placement) = &row.16 {
-        println!("Placement: {placement}");
+        println!("{}", t!("Placement: {placement}", "Elección: {placement}"));
     }
     if row.5 == "queued" && row.0 != UNCHOSEN {
         let held = connection
             .query_row(
                 "SELECT drained, paused FROM nodes WHERE node_id = ?1",
                 [&row.0],
-                |held| Ok(crate::hold_reason(held.get(0)?, held.get(1)?)),
+                |held| {
+                    Ok(match (held.get(0)?, held.get(1)?) {
+                        (true, _) => Some(t!(
+                            "drained (fusion nodes undrain to use it again)",
+                            "drenado (fusion nodes undrain para volver a usarlo)"
+                        )),
+                        (false, true) => Some(t!("paused by its owner", "pausado por su dueño")),
+                        (false, false) => None,
+                    })
+                },
             )
             .optional()?
             .flatten();
         if let Some(why) = held {
-            println!("Waiting: {} is {why}", row.1);
+            let name = &row.1;
+            println!(
+                "{}",
+                t!("Waiting: {name} is {why}", "Esperando: {name} está {why}")
+            );
         }
     }
-    println!("Type: {}  Args: {args:?}", row.2);
+    let job_type = &row.2;
+    println!(
+        "{}",
+        t!(
+            "Type: {job_type}  Args: {args:?}",
+            "Tipo: {job_type}  Argumentos: {args:?}"
+        )
+    );
     let frozen: bool = connection.query_row(
         "SELECT COALESCE(freeze_wanted, 0) FROM jobs WHERE job_id = ?1",
         [&job_id],
         |frozen| frozen.get(0),
     )?;
+    let state = &row.5;
+    let frozen = if frozen && row.5 == "running" {
+        t!(
+            " (frozen for a higher-priority job)",
+            " (congelado por un trabajo de más prioridad)"
+        )
+    } else {
+        String::new()
+    };
+    let cancel = if row.8 {
+        t!(" (cancel requested)", " (cancelación pedida)")
+    } else {
+        String::new()
+    };
     println!(
-        "State: {}{}{}",
-        row.5,
-        if frozen && row.5 == "running" {
-            " (frozen for a higher-priority job)"
-        } else {
-            ""
-        },
-        if row.8 { " (cancel requested)" } else { "" }
+        "{}",
+        t!(
+            "State: {state}{frozen}{cancel}",
+            "Estado: {state}{frozen}{cancel}"
+        )
     );
+    let priority = match row.17 {
+        ..0 => t!("low", "baja"),
+        0 => t!("normal", "normal"),
+        _ => t!("high", "alta"),
+    };
+    println!("{}", t!("Priority: {priority}", "Prioridad: {priority}"));
+    let (attempts, max_attempts, retry_on) = (row.6, row.7, &row.18);
     println!(
-        "Priority: {}",
-        match row.17 {
-            ..0 => "low",
-            0 => "normal",
-            _ => "high",
-        }
+        "{}",
+        t!(
+            "Attempts: {attempts}/{max_attempts}  Retry on: {retry_on}",
+            "Intentos: {attempts}/{max_attempts}  Reintentar si: {retry_on}"
+        )
     );
-    println!("Attempts: {}/{}  Retry on: {}", row.6, row.7, row.18);
     if row.20 {
-        println!("Not idempotent: never retried by itself (fusion job retry)");
+        println!(
+            "{}",
+            t!(
+                "Not idempotent: never retried by itself (fusion job retry)",
+                "No idempotente: nunca se reintenta solo (fusion job retry)"
+            )
+        );
     }
     if let Some(wait) = row.19.map(|at| at - now_unix_ms().unwrap_or(at)) {
         if row.5 == "queued" && wait > 0 {
-            println!("Next attempt: in {:.1} s", wait as f64 / 1000.0);
+            let wait = wait as f64 / 1000.0;
+            println!(
+                "{}",
+                t!(
+                    "Next attempt: in {wait:.1} s",
+                    "Siguiente intento: en {wait:.1} s"
+                )
+            );
         }
     }
+    let timeout = row.4;
     if row.15 {
         println!(
-            "Timeout: {} s (default: less if the job type allows less)",
-            row.4
+            "{}",
+            t!(
+                "Timeout: {timeout} s (default: less if the job type allows less)",
+                "Tiempo máximo: {timeout} s (por defecto: menos si el tipo de trabajo permite menos)"
+            )
         );
     } else {
-        println!("Timeout: {} s", row.4);
+        println!(
+            "{}",
+            t!("Timeout: {timeout} s", "Tiempo máximo: {timeout} s")
+        );
     }
     if let Some(code) = row.9 {
-        println!("Exit code: {code}");
+        println!("{}", t!("Exit code: {code}", "Código de salida: {code}"));
     }
     if let Some(message) = row.10.filter(|message| !message.is_empty()) {
-        println!("Message: {message}");
+        println!("{}", t!("Message: {message}", "Mensaje: {message}"));
     }
-    println!("Created: {} ms (Unix)", row.11);
+    let created = row.11;
+    println!(
+        "{}",
+        t!(
+            "Created: {created} ms (Unix)",
+            "Creado: {created} ms (Unix)"
+        )
+    );
     if let Some(started) = row.12 {
-        println!("Started: {started} ms (Unix)");
+        println!(
+            "{}",
+            t!(
+                "Started: {started} ms (Unix)",
+                "Empezó: {started} ms (Unix)"
+            )
+        );
     }
     if let (Some(started), Some(finished)) = (row.12, row.13) {
-        println!("Duration: {:.2} s", (finished - started) as f64 / 1000.0);
+        let seconds = (finished - started) as f64 / 1000.0;
+        println!(
+            "{}",
+            t!("Duration: {seconds:.2} s", "Duración: {seconds:.2} s")
+        );
     }
     let (cpu_usec, peak): (Option<i64>, Option<i64>) = connection.query_row(
         "SELECT used_cpu_usec, used_memory_peak_bytes FROM jobs WHERE job_id = ?1",
@@ -569,23 +713,36 @@ pub fn show_job(data_dir: &Path, job: &str) -> Result<()> {
     )?;
     if cpu_usec.is_some() || peak.is_some() {
         let cpu = cpu_usec.map_or_else(
-            || "CPU unknown".to_owned(),
+            || t!("CPU unknown", "CPU desconocida"),
             |usec| match (row.12, row.13) {
-                (Some(started), Some(finished)) if finished > started => format!(
-                    "CPU {:.3} s ({:.2} CPUs on average)",
-                    usec as f64 / 1e6,
-                    usec as f64 / 1000.0 / (finished - started) as f64
-                ),
+                (Some(started), Some(finished)) if finished > started => {
+                    let seconds = usec as f64 / 1e6;
+                    let average = usec as f64 / 1000.0 / (finished - started) as f64;
+                    t!(
+                        "CPU {seconds:.3} s ({average:.2} CPUs on average)",
+                        "CPU {seconds:.3} s ({average:.2} CPUs de media)"
+                    )
+                }
                 _ => format!("CPU {:.3} s", usec as f64 / 1e6),
             },
         );
         let memory = peak.map_or_else(
-            || "memory peak unknown".to_owned(),
-            |peak| format!("memory peak {}", format_bytes(peak.max(0) as u64)),
+            || t!("memory peak unknown", "pico de memoria desconocido"),
+            |peak| {
+                let peak = format_bytes(peak.max(0) as u64);
+                t!("memory peak {peak}", "pico de memoria {peak}")
+            },
         );
-        println!("Used: {cpu}, {memory}");
+        println!("{}", t!("Used: {cpu}, {memory}", "Usado: {cpu}, {memory}"));
     }
-    println!("Output stored: {} bytes", row.14);
+    let stored = row.14;
+    println!(
+        "{}",
+        t!(
+            "Output stored: {stored} bytes",
+            "Salida guardada: {stored} bytes"
+        )
+    );
     print_job_requirements(&connection, &job_id)?;
     print_job_limits(&connection, &job_id)?;
     print_job_versions(&connection, &job_id)?;
@@ -602,24 +759,30 @@ fn print_job_requirements(connection: &Connection, job_id: &str) -> Result<()> {
         )?;
     let mut parts = Vec::new();
     if let Some(cpus) = cpus {
-        parts.push(format!("at least {cpus} logical CPUs"));
+        parts.push(t!(
+            "at least {cpus} logical CPUs",
+            "al menos {cpus} CPUs lógicas"
+        ));
     }
     if let Some(memory) = memory.and_then(|value| u64::try_from(value).ok()) {
-        parts.push(format!(
-            "at least {} available memory",
-            format_bytes(memory)
+        let memory = format_bytes(memory);
+        parts.push(t!(
+            "at least {memory} available memory",
+            "al menos {memory} de memoria disponible"
         ));
     }
     if let Some(architectures) = architectures.filter(|value| !value.is_empty()) {
-        parts.push(format!(
-            "architecture {}",
-            architectures.replace(',', " or ")
+        let architectures = architectures.replace(',', &t!(" or ", " o "));
+        parts.push(t!(
+            "architecture {architectures}",
+            "arquitectura {architectures}"
         ));
     }
     if parts.is_empty() {
-        println!("Requirements: none");
+        println!("{}", t!("Requirements: none", "Requisitos: ninguno"));
     } else {
-        println!("Requirements: {}", parts.join(", "));
+        let parts = parts.join(", ");
+        println!("{}", t!("Requirements: {parts}", "Requisitos: {parts}"));
     }
     Ok(())
 }
@@ -652,28 +815,49 @@ fn print_job_limits(connection: &Connection, job_id: &str) -> Result<()> {
             ))
         },
     )?;
-    let bytes = |value: Option<i64>| {
+    let bytes = |value: Option<i64>, none: &str| {
         value
             .and_then(|value| u64::try_from(value).ok())
-            .map_or_else(|| "Worker default".to_owned(), format_bytes)
+            .map_or_else(|| none.to_owned(), format_bytes)
     };
-    let cpus = |value: Option<u32>| value.map_or_else(|| "Worker default".to_owned(), format_cpus);
-    println!(
-        "Requested limits: memory {}, CPU {}, processes {}",
-        bytes(memory),
-        cpus(cpu),
-        pids.map_or_else(|| "Worker default".to_owned(), |pids| pids.to_string()),
+    let cpus = |value: Option<u32>, none: &str| value.map_or_else(|| none.to_owned(), format_cpus);
+    let pids_text = |value: Option<i64>, none: &str| {
+        value.map_or_else(|| none.to_owned(), |pids| pids.to_string())
+    };
+    let default = t!("Worker default", "por defecto del Worker");
+    let (m, c, p) = (
+        bytes(memory, &default),
+        cpus(cpu, &default),
+        pids_text(pids, &default),
     );
-    match enforced {
-        None => println!("Applied limits: (job has not started)"),
-        Some(false) => println!("Applied limits: NONE (Worker runs without cgroups v2)"),
-        Some(true) => println!(
-            "Applied limits: memory {}, CPU {}, processes {}",
-            bytes(eff_memory).replace("Worker default", "not limited"),
-            cpus(eff_cpu).replace("Worker default", "not limited"),
-            eff_pids.map_or_else(|| "not limited".to_owned(), |pids| pids.to_string()),
+    println!(
+        "{}",
+        t!(
+            "Requested limits: memory {m}, CPU {c}, processes {p}",
+            "Límites pedidos: memoria {m}, CPU {c}, procesos {p}"
+        )
+    );
+    let unlimited = t!("not limited", "sin límite");
+    let (m, c, p) = (
+        bytes(eff_memory, &unlimited),
+        cpus(eff_cpu, &unlimited),
+        pids_text(eff_pids, &unlimited),
+    );
+    let applied = match enforced {
+        None => t!(
+            "Applied limits: (job has not started)",
+            "Límites aplicados: (el trabajo no ha empezado)"
         ),
-    }
+        Some(false) => t!(
+            "Applied limits: NONE (Worker runs without cgroups v2)",
+            "Límites aplicados: NINGUNO (el Worker funciona sin cgroups v2)"
+        ),
+        Some(true) => t!(
+            "Applied limits: memory {m}, CPU {c}, processes {p}",
+            "Límites aplicados: memoria {m}, CPU {c}, procesos {p}"
+        ),
+    };
+    println!("{applied}");
     Ok(())
 }
 
@@ -693,13 +877,41 @@ fn print_job_versions(connection: &Connection, job_id: &str) -> Result<()> {
     if started.is_none() {
         return Ok(());
     }
-    let unknown = || "unknown (Worker from before Fusion recorded it)".to_owned();
-    println!("Processed by: Fusion {}", worker.unwrap_or_else(unknown));
+    let unknown = || {
+        t!(
+            "unknown (Worker from before Fusion recorded it)",
+            "desconocido (Worker de antes de que Fusion lo guardara)"
+        )
+    };
+    let worker = worker.unwrap_or_else(unknown);
     println!(
-        "Job type version: {}",
-        job_type.unwrap_or_else(|| "not declared in the Worker's job-types.json".to_owned())
+        "{}",
+        t!(
+            "Processed by: Fusion {worker}",
+            "Procesado por: Fusion {worker}"
+        )
     );
-    println!("Program SHA-256: {}", program.unwrap_or_else(unknown));
+    let job_type = job_type.unwrap_or_else(|| {
+        t!(
+            "not declared in the Worker's job-types.json",
+            "no declarada en el job-types.json del Worker"
+        )
+    });
+    println!(
+        "{}",
+        t!(
+            "Job type version: {job_type}",
+            "Versión del tipo de trabajo: {job_type}"
+        )
+    );
+    let program = program.unwrap_or_else(unknown);
+    println!(
+        "{}",
+        t!(
+            "Program SHA-256: {program}",
+            "SHA-256 del programa: {program}"
+        )
+    );
     Ok(())
 }
 
@@ -714,7 +926,13 @@ pub fn cancel_job(data_dir: &Path, job: &str) -> Result<()> {
         params![job_id, now],
     )?;
     if queued == 1 {
-        println!("Job {job_id} cancelled before it started.");
+        println!(
+            "{}",
+            t!(
+                "Job {job_id} cancelled before it started.",
+                "Trabajo {job_id} cancelado antes de empezar."
+            )
+        );
         return Ok(());
     }
     let active = connection.execute(
@@ -724,7 +942,13 @@ pub fn cancel_job(data_dir: &Path, job: &str) -> Result<()> {
         [&job_id],
     )?;
     if active == 1 {
-        println!("Cancellation requested for job {job_id}. The Master will stop it on the Worker.");
+        println!(
+            "{}",
+            t!(
+                "Cancellation requested for job {job_id}. The Master will stop it on the Worker.",
+                "Cancelación pedida para el trabajo {job_id}. El Master lo parará en el Worker."
+            )
+        );
         return Ok(());
     }
     let state: String = connection.query_row(
@@ -732,7 +956,10 @@ pub fn cancel_job(data_dir: &Path, job: &str) -> Result<()> {
         [&job_id],
         |row| row.get(0),
     )?;
-    bail!("job {job_id} already finished ({state})")
+    bail!(t!(
+        "job {job_id} already finished ({state})",
+        "el trabajo {job_id} ya terminó ({state})"
+    ))
 }
 
 /// R2: the user queues again a job that ended without completing (one
@@ -757,15 +984,30 @@ pub fn retry_job(data_dir: &Path, job: &str) -> Result<()> {
             [&job_id],
             |row| row.get(0),
         )?;
-        bail!("job {job_id} is {state}; only a job that ended without completing can be retried");
+        bail!(t!(
+            "job {job_id} is {state}; only a job that ended without completing can be retried",
+            "el trabajo {job_id} está {state}; solo se puede reintentar uno que terminó sin completarse"
+        ));
     }
     append_system_log(
         &connection,
         &job_id,
         "queued again by the user (fusion job retry)",
     )?;
-    println!("Job {job_id} queued again.");
-    println!("Follow it with: fusion job logs {job_id} --follow");
+    println!(
+        "{}",
+        t!(
+            "Job {job_id} queued again.",
+            "Trabajo {job_id} otra vez en cola."
+        )
+    );
+    println!(
+        "{}",
+        t!(
+            "Follow it with: fusion job logs {job_id} --follow",
+            "Para seguirlo: fusion job logs {job_id} --follow"
+        )
+    );
     Ok(())
 }
 
@@ -783,7 +1025,13 @@ pub async fn job_logs(data_dir: &Path, job: &str, follow: bool, all_attempts: bo
         |row| row.get(0),
     )?;
     if earlier && !all_attempts {
-        eprintln!("[fusion] output of earlier attempts not shown (--all-attempts shows it)");
+        eprintln!(
+            "{}",
+            t!(
+                "[fusion] output of earlier attempts not shown (--all-attempts shows it)",
+                "[fusion] no se muestra la salida de intentos anteriores (--all-attempts la muestra)"
+            )
+        );
     }
     let stdout = std::io::stdout();
     let stderr = std::io::stderr();
@@ -823,12 +1071,16 @@ pub async fn job_logs(data_dir: &Path, job: &str, follow: bool, all_attempts: bo
         let terminal = TERMINAL_STATES.contains(&state.as_str());
         if !follow || terminal {
             if follow || terminal {
+                let message = message
+                    .filter(|message| !message.is_empty())
+                    .map(|message| format!(": {message}"))
+                    .unwrap_or_default();
                 eprintln!(
-                    "[fusion] job {state}{}",
-                    message
-                        .filter(|message| !message.is_empty())
-                        .map(|message| format!(": {message}"))
-                        .unwrap_or_default()
+                    "{}",
+                    t!(
+                        "[fusion] job {state}{message}",
+                        "[fusion] trabajo {state}{message}"
+                    )
                 );
             }
             return Ok(());
@@ -1004,7 +1256,13 @@ impl JobService for JobApi {
                 commands,
             },
         );
-        println!("Job channel open for {node_name} ({node_id}).");
+        println!(
+            "{}",
+            t!(
+                "Job channel open for {node_name} ({node_id}).",
+                "Canal de trabajos abierto para {node_name} ({node_id})."
+            )
+        );
 
         let mut events = request.into_inner();
         let workers = self.workers.clone();
@@ -1022,7 +1280,13 @@ impl JobService for JobApi {
                                 not_expected,
                             }) => {
                                 if taken > 0 {
-                                    println!("{node_name} reconnected and kept {taken} job(s).");
+                                    println!(
+                                        "{}",
+                                        t!(
+                                            "{node_name} reconnected and kept {taken} job(s).",
+                                            "{node_name} se reconectó y conservó {taken} trabajo(s)."
+                                        )
+                                    );
                                 }
                                 // Jobs the Master no longer waits for (they
                                 // were interrupted or finished): stop them.
@@ -1096,7 +1360,13 @@ impl JobService for JobApi {
             drop(events);
             workers.remove_session(&node_id, &session);
             hub.session_closed(&node_id, &session);
-            println!("Job channel closed for {node_name} ({node_id}).");
+            println!(
+                "{}",
+                t!(
+                    "Job channel closed for {node_name} ({node_id}).",
+                    "Canal de trabajos cerrado para {node_name} ({node_id})."
+                )
+            );
             let revoked = is_revoked(&connection, &node_id).unwrap_or(true);
             if !resumable || revoked {
                 if let Err(error) = interrupt_session(&connection, &session, false) {
@@ -1158,7 +1428,13 @@ pub async fn run_dispatcher(
                     .send(Err(Status::permission_denied(REVOKED_MESSAGE)))
                     .await;
                 workers.remove_session(&node_id, &session);
-                println!("Closed the job channel of revoked node {node_id}.");
+                println!(
+                    "{}",
+                    t!(
+                        "Closed the job channel of revoked node {node_id}.",
+                        "Cerrado el canal de trabajos del nodo revocado {node_id}."
+                    )
+                );
                 continue;
             }
             let commands = match collect_commands(&connection, &node_id, &session) {
@@ -1900,7 +2176,11 @@ pub async fn expire_after_restart(data_dir: PathBuf, earlier: Vec<(String, Optio
     match result {
         Ok(0) => {}
         Ok(count) => println!(
-            "{count} job(s) from before the restart ended interrupted: their Worker did not come back."
+            "{}",
+            t!(
+                "{count} job(s) from before the restart ended interrupted: their Worker did not come back.",
+                "{count} trabajo(s) de antes del reinicio terminaron interrumpidos: su Worker no volvió."
+            )
         ),
         Err(error) => eprintln!("Failed to recover jobs from before the restart: {error:#}"),
     }

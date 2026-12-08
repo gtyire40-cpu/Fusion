@@ -1,0 +1,4 @@
+# Tests and `cargo run` speak English whatever language the developer chose
+# with `fusion language` (tests check English messages).
+[env]
+FUSION_LANG = "en"

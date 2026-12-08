@@ -1,5 +1,7 @@
 # Fase 4: compilación distribuida — diseño y algoritmos
 
+*English: [en/distributed-compilation.md](en/distributed-compilation.md)*
+
 Estado (07-12-2026): **todas las partes (4a–4g) implementadas y probadas de forma automática**, también en seis distribuciones; protocolo 5 (el 6, de la Fase 5d, solo cambia la salida de los trabajos). En los equipos, por Wi-Fi, Git lanzado desde el X280 tarda 24,2 s repartido frente a 97,5 s sin Fusion ([resultados](resultados-compilacion.md)). Nada se da por cerrado hasta probarlo por cable y con el T410.
 
 Objetivo de la fase (ver [ROADMAP](../ROADMAP.md#fase-4-compilación-distribuida)): demostrar con un caso real que Fusion acelera una tarea, o documentar con datos por qué no y qué cambiar.

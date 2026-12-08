@@ -12,7 +12,9 @@ mod common;
 
 use std::{path::Path, time::Duration};
 
-use common::{fusion, fusion_output, start_master, start_worker, submit, wait_for_state};
+use common::{
+    fusion, fusion_output, read_until, start_master, start_worker, submit, wait_for_state,
+};
 
 // forkbomb: the forks run in a background subshell while the main shell
 // waits on a long `sleep`. dash (/bin/sh on Debian, Ubuntu and Pop!_OS)
@@ -347,6 +349,75 @@ fn an_urgent_job_freezes_a_lower_priority_one() {
         system.contains("frozen to make room") && system.contains("thawed"),
         "{system}"
     );
+}
+
+/// Phase 5: `fusion worker budget` changes the jobs cgroup of a running
+/// Worker, but never below the memory its jobs already use.
+#[test]
+#[ignore = "needs real cgroups v2 delegation (run from a normal terminal)"]
+fn the_budget_changes_without_a_restart() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let worker_dir = tempfile::tempdir().expect("tempdir");
+    // Holds about 100 MB until cancelled.
+    std::fs::write(
+        worker_dir.path().join("job-types.json"),
+        r#"{ "hold": { "program": "/bin/sh", "fixed_args": ["-c",
+            "echo \"cgroup=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)\"; x=$(head -c 100000000 /dev/zero | tr '\\0' a); echo held; sleep 60"] } }"#,
+    )
+    .expect("job types");
+    let ports = common::free_ports();
+    let (_master, _master_out, fingerprint) = start_master(data_dir.path(), ports);
+    let (_worker, mut worker_lines, _, startup) = start_worker(
+        data_dir.path(),
+        worker_dir.path(),
+        ports,
+        &fingerprint,
+        &["--max-job-memory", "512M", "--max-job-cpus", "2"],
+    );
+    assert!(
+        startup.contains("Resource limits: cgroups v2 at"),
+        "{startup}"
+    );
+    let job = submit(data_dir.path(), &["hold"]);
+    let cgroup = wait_for(Duration::from_secs(20), || {
+        let logs = logs(data_dir.path(), &job);
+        logs.contains("held")
+            .then(|| {
+                logs.lines()
+                    .find_map(|line| line.strip_prefix("cgroup="))
+                    .map(|path| std::path::PathBuf::from(path.trim()))
+            })
+            .flatten()
+    })
+    .expect("the job holds its memory");
+    let jobs_dir = cgroup.parent().expect("jobs cgroup").to_path_buf();
+    let read = |file: &str| {
+        std::fs::read_to_string(jobs_dir.join(file))
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    };
+    assert_eq!(read("memory.max"), (512u64 << 20).to_string());
+
+    // Below what the job uses: refused, nothing killed.
+    fusion(worker_dir.path(), &["worker", "budget", "--memory", "50M"]);
+    let line = read_until(&mut worker_lines, "Budget not changed");
+    println!("{line}");
+    assert!(line.contains("the running jobs use"), "{line}");
+    assert_eq!(read("memory.max"), (512u64 << 20).to_string());
+    // Above it: applied to the cgroup at once.
+    fusion(
+        worker_dir.path(),
+        &["worker", "budget", "--memory", "400M", "--cpus", "1"],
+    );
+    let line = read_until(&mut worker_lines, "Budget for jobs now");
+    println!("{line}");
+    assert_eq!(read("memory.max"), (400u64 << 20).to_string());
+    assert_eq!(read("cpu.max"), "100000 100000");
+    let show = fusion(data_dir.path(), &["job", "show", &job]);
+    assert!(show.contains("State: running"), "{show}");
+    fusion(data_dir.path(), &["job", "cancel", &job]);
+    wait_for_state(data_dir.path(), &job, "cancelled");
 }
 
 /// Polls `check` until it returns `Some` or `timeout` passes.

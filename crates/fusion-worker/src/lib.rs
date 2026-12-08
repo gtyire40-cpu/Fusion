@@ -40,13 +40,14 @@ use fusion_discovery::{
     ConnectionType, HardwareProbe, HardwareSnapshot,
     mdns::{self, DiscoveredMaster, MasterAddress},
 };
+use fusion_i18n::t;
 use fusion_network::{
     MASTER_SERVER_NAME, code_pairing, create_worker_csr, default_data_dir, protocol,
     tonic_ca_certificate, tonic_identity, verify_fingerprint, write_private_file,
 };
 use fusion_proto::v1::{
     CodePairingFinish, CodePairingStart, CompileSupport, ConnectionType as ProtoConnectionType,
-    CpuCapabilities as ProtoCpuCapabilities, HeartbeatRequest, JobResume, JobSupport,
+    CpuCapabilities as ProtoCpuCapabilities, HeartbeatRequest, JobBudget, JobResume, JobSupport,
     MasterJobCommand, MemoryCapabilities as ProtoMemoryCapabilities,
     NetworkInterface as ProtoNetworkInterface, NodeCapabilities as ProtoNodeCapabilities,
     NodeRegister, PairingRequest, PairingState, PairingStatusRequest, ResourceUpdate,
@@ -196,6 +197,25 @@ pub enum WorkerCommand {
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
+    /// Change this machine's budget for jobs without restarting the Worker
+    /// (over its --max-job-* options; it stays after a restart). Running
+    /// jobs go on. Without options, shows what was set.
+    Budget {
+        /// Total CPUs all jobs may use together (e.g. 2.5).
+        #[arg(long, value_name = "CPUS")]
+        cpus: Option<String>,
+        /// Total memory all jobs may use together (e.g. 4G).
+        #[arg(long, value_name = "SIZE")]
+        memory: Option<String>,
+        /// Maximum number of processes across all jobs.
+        #[arg(long, value_name = "N")]
+        pids: Option<u64>,
+        /// Go back to the Worker's options.
+        #[arg(long, conflicts_with_all = ["cpus", "memory", "pids"])]
+        reset: bool,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
     /// List the Fusion Masters announced on the local network (mDNS).
     Discover {
         /// Seconds to listen for announcements.
@@ -207,6 +227,9 @@ pub enum WorkerCommand {
 }
 
 struct JoinOptions {
+    /// The budget of its --max-job-* options (`fusion worker budget` goes
+    /// over it).
+    base_budget: fusion_resources::Budget,
     master_ip: Option<MasterAddress>,
     master_name: Option<String>,
     mdns: bool,
@@ -370,6 +393,7 @@ pub async fn run(command: WorkerCommand) -> Result<()> {
             };
             let policy = limits::prepare(&limits, &data_dir)?;
             join(JoinOptions {
+                base_budget: limits::budget(&limits)?,
                 master_ip,
                 master_name,
                 mdns: !no_mdns,
@@ -391,6 +415,19 @@ pub async fn run(command: WorkerCommand) -> Result<()> {
         }
         WorkerCommand::Pause { data_dir } => set_pause_mark(data_dir, true),
         WorkerCommand::Resume { data_dir } => set_pause_mark(data_dir, false),
+        WorkerCommand::Budget {
+            cpus,
+            memory,
+            pids,
+            reset,
+            data_dir,
+        } => {
+            let data_dir = match data_dir {
+                Some(path) => path,
+                None => default_data_dir()?,
+            };
+            set_budget_file(&data_dir, cpus, memory, pids, reset)
+        }
         WorkerCommand::Discover { seconds, data_dir } => {
             let data_dir = match data_dir {
                 Some(path) => path,
@@ -403,18 +440,27 @@ pub async fn run(command: WorkerCommand) -> Result<()> {
 
 /// `fusion worker discover`: what this machine sees on the network.
 async fn discover(listen: Duration, data_dir: &Path) -> Result<()> {
+    let (service, seconds) = (mdns::SERVICE_TYPE, listen.as_secs());
     say!(
-        "Listening for Fusion Masters ({}) for {} s...",
-        mdns::SERVICE_TYPE,
-        listen.as_secs()
+        "{}",
+        t!(
+            "Listening for Fusion Masters ({service}) for {seconds} s...",
+            "Buscando Masters de Fusion ({service}) durante {seconds} s..."
+        )
     );
     let masters = browse_masters(listen, None).await?;
     let saved_ca = load_worker_identity(data_dir)?.map(|identity| identity.ca_fingerprint);
     if masters.is_empty() {
-        say!("No Master found.");
         say!(
-            "Check that `fusion master start` is running without --no-mdns, that both \
-             machines share a network link, and that UDP port 5353 is allowed by the firewall."
+            "{}",
+            t!("No Master found.", "No se encontró ningún Master.")
+        );
+        say!(
+            "{}",
+            t!(
+                "Check that `fusion master start` is running without --no-mdns, that both machines share a network link, and that UDP port 5353 is allowed by the firewall.",
+                "Comprueba que `fusion master start` está en marcha sin --no-mdns, que los dos equipos comparten una red y que el cortafuegos permite el puerto UDP 5353."
+            )
         );
         return Ok(());
     }
@@ -425,24 +471,47 @@ async fn discover(listen: Duration, data_dir: &Path) -> Result<()> {
         say!(
             "{}{}",
             master.instance,
-            if ours { "  (this Worker's Master)" } else { "" }
+            if ours {
+                t!("  (this Worker's Master)", "  (el Master de este Worker)")
+            } else {
+                String::new()
+            }
         );
-        say!("  CA fingerprint starts with: {}", master.ca_prefix);
+        let prefix = &master.ca_prefix;
         say!(
-            "  node port {}, code pairing port {}",
-            master.node_port,
-            master
-                .pairing_port
-                .map_or_else(|| "not announced".to_owned(), |port| port.to_string())
+            "{}",
+            t!(
+                "  CA fingerprint starts with: {prefix}",
+                "  la huella de la CA empieza por: {prefix}"
+            )
+        );
+        let node_port = master.node_port;
+        let pairing_port = master.pairing_port.map_or_else(
+            || t!("not announced", "sin anunciar"),
+            |port| port.to_string(),
+        );
+        say!(
+            "{}",
+            t!(
+                "  node port {node_port}, code pairing port {pairing_port}",
+                "  puerto de nodos {node_port}, puerto para emparejar con código {pairing_port}"
+            )
         );
         if master.addresses.is_empty() {
-            say!("  no usable address announced");
+            say!(
+                "{}",
+                t!(
+                    "  no usable address announced",
+                    "  no anunció ninguna dirección utilizable"
+                )
+            );
         }
         for address in &master.addresses {
-            say!(
-                "  {address} ({})",
-                address.interface.as_deref().unwrap_or("unknown interface")
-            );
+            let interface = address
+                .interface
+                .clone()
+                .unwrap_or_else(|| t!("unknown interface", "interfaz desconocida"));
+            say!("  {address} ({interface})");
         }
     }
     Ok(())
@@ -583,7 +652,14 @@ async fn legacy_identity(
             .context("reading saved Worker certificate")?;
         let private_key_pem = fs::read_to_string(worker_dir.join("worker-key.pem"))
             .context("reading saved Worker private key")?;
-        say!("Reusing Worker ID: {}", identity.node_id);
+        let id = &identity.node_id;
+        say!(
+            "{}",
+            t!(
+                "Reusing Worker ID: {id}",
+                "Se reutiliza el ID del Worker: {id}"
+            )
+        );
         (
             identity.node_id,
             identity.node_name,
@@ -624,8 +700,20 @@ async fn legacy_identity(
             }
         }
 
-        say!("Pairing request sent. Worker ID: {node_id}");
-        say!("Approve it on the Master with: fusion master approve {node_id}");
+        say!(
+            "{}",
+            t!(
+                "Pairing request sent. Worker ID: {node_id}",
+                "Solicitud de emparejamiento enviada. ID del Worker: {node_id}"
+            )
+        );
+        say!(
+            "{}",
+            t!(
+                "Approve it on the Master with: fusion master approve {node_id}",
+                "Apruébalo en el Master con: fusion master approve {node_id}"
+            )
+        );
         let certificate_pem =
             wait_for_approval(&mut pairing_client, &node_id, options.approval_timeout_secs).await?;
         store_new_identity(
@@ -663,8 +751,11 @@ async fn saved_or_code_identity(options: &JoinOptions) -> Result<Resolved> {
     if let Some(identity) = load_worker_identity(&options.data_dir)? {
         if options.master_name.is_some() {
             say_err!(
-                "WARNING: --master only chooses a Master when pairing; this Worker is already \
-                 paired and connects to its own Master."
+                "{}",
+                t!(
+                    "WARNING: --master only chooses a Master when pairing; this Worker is already paired and connects to its own Master.",
+                    "AVISO: --master solo elige Master al emparejar; este Worker ya está emparejado y se conecta a su propio Master."
+                )
             );
         }
         if options.code.is_some() {
@@ -696,7 +787,14 @@ async fn saved_or_code_identity(options: &JoinOptions) -> Result<Resolved> {
             .context("reading saved Worker certificate")?;
         let private_key_pem = fs::read_to_string(worker_dir.join("worker-key.pem"))
             .context("reading saved Worker private key")?;
-        say!("Reusing Worker ID: {}", identity.node_id);
+        let id = &identity.node_id;
+        say!(
+            "{}",
+            t!(
+                "Reusing Worker ID: {id}",
+                "Se reutiliza el ID del Worker: {id}"
+            )
+        );
         return Ok(Resolved {
             ca_pem,
             node_id: identity.node_id,
@@ -728,13 +826,22 @@ async fn code_pairing_identity(options: &JoinOptions) -> Result<Resolved> {
              (fusion worker join <IP>) or allow mDNS discovery (remove --no-mdns)"
         ),
         None => {
-            say!("Looking for Fusion Masters on the local network (mDNS)...");
+            say!(
+                "{}",
+                t!(
+                    "Looking for Fusion Masters on the local network (mDNS)...",
+                    "Buscando Masters de Fusion en la red local (mDNS)..."
+                )
+            );
             let masters = browse_masters(mdns::BROWSE_TIME, None).await?;
             let master = select_master(masters, options.master_name.as_deref())?;
+            let (instance, prefix) = (&master.instance, &master.ca_prefix);
             say!(
-                "Found Master {} (CA fingerprint starts with {}).",
-                master.instance,
-                master.ca_prefix
+                "{}",
+                t!(
+                    "Found Master {instance} (CA fingerprint starts with {prefix}).",
+                    "Encontrado el Master {instance} (la huella de la CA empieza por {prefix})."
+                )
             );
             // Ports as the Master announced them; the options are fallbacks.
             let ports = AnnouncedPorts {
@@ -789,7 +896,13 @@ async fn code_pairing_identity(options: &JoinOptions) -> Result<Resolved> {
     key.verify_ca(&challenge.ca_pem, &challenge.ca_mac)?;
     let ca_pem = challenge.ca_pem;
     let ca_fingerprint = fusion_network::ca_fingerprint(&ca_pem)?;
-    say!("Code accepted. Master CA SHA-256 fingerprint: {ca_fingerprint}");
+    say!(
+        "{}",
+        t!(
+            "Code accepted. Master CA SHA-256 fingerprint: {ca_fingerprint}",
+            "Código aceptado. Huella SHA-256 de la CA del Master: {ca_fingerprint}"
+        )
+    );
 
     let (csr_pem, private_key_pem) = create_worker_csr(&node_id, &node_name)?;
     let result = client
@@ -805,14 +918,26 @@ async fn code_pairing_identity(options: &JoinOptions) -> Result<Resolved> {
         .into_inner();
     let approved = result.state == PairingState::Approved as i32;
     key.verify_result(approved, &result.certificate_pem, &result.result_mac)?;
-    say!("Paired with a code. Worker ID: {node_id}");
+    say!(
+        "{}",
+        t!(
+            "Paired with a code. Worker ID: {node_id}",
+            "Emparejado con código. ID del Worker: {node_id}"
+        )
+    );
     let certificate_pem = if approved {
         if result.certificate_pem.is_empty() {
             bail!("the Master accepted the code but returned no certificate");
         }
         result.certificate_pem
     } else if result.state == PairingState::Pending as i32 {
-        say!("Approve it on the Master with: fusion master approve {node_id}");
+        say!(
+            "{}",
+            t!(
+                "Approve it on the Master with: fusion master approve {node_id}",
+                "Apruébalo en el Master con: fusion master approve {node_id}"
+            )
+        );
         let channel = tls_channel(pairing_address.socket_addr(ports.approval), &ca_pem, None)
             .await
             .context("connecting to the Master pairing service")?;
@@ -976,7 +1101,13 @@ fn set_pause_mark(data_dir: Option<PathBuf>, paused: bool) -> Result<()> {
         match fs::remove_file(&mark) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                say!("The Worker was not paused.");
+                say!(
+                    "{}",
+                    t!(
+                        "The Worker was not paused.",
+                        "El Worker no estaba en pausa."
+                    )
+                );
                 return Ok(());
             }
             Err(error) => {
@@ -988,26 +1119,173 @@ fn set_pause_mark(data_dir: Option<PathBuf>, paused: bool) -> Result<()> {
     let running = hold_instance_lock(&data_dir).is_err();
     match (paused, running) {
         (true, true) => say!(
-            "The Worker pauses within a second: its jobs are frozen and the Master sends it \
-             nothing new. `fusion worker resume` to go on."
+            "{}",
+            t!(
+                "The Worker pauses within a second: its jobs are frozen and the Master sends it nothing new. `fusion worker resume` to go on.",
+                "El Worker se pausa en un segundo: sus trabajos se congelan y el Master no le manda nada nuevo. `fusion worker resume` para seguir."
+            )
         ),
-        (true, false) => say!("No Worker is running here; it will start paused."),
-        (false, true) => say!("The Worker resumes within a second."),
-        (false, false) => say!("No Worker is running here; it will start normally."),
+        (true, false) => say!(
+            "{}",
+            t!(
+                "No Worker is running here; it will start paused.",
+                "Aquí no hay ningún Worker en marcha; arrancará en pausa."
+            )
+        ),
+        (false, true) => say!(
+            "{}",
+            t!(
+                "The Worker resumes within a second.",
+                "El Worker sigue en un segundo."
+            )
+        ),
+        (false, false) => say!(
+            "{}",
+            t!(
+                "No Worker is running here; it will start normally.",
+                "Aquí no hay ningún Worker en marcha; arrancará con normalidad."
+            )
+        ),
     }
     Ok(())
 }
 
-/// Follows the pause mark for as long as the Worker runs.
-async fn follow_pause_mark(data_dir: PathBuf, executor: Arc<tokio::sync::Mutex<Executor>>) {
+/// `fusion worker budget`: writes what changes over the options (keeping
+/// what was set before), or removes it all with `reset`. The running
+/// Worker follows it within [`PAUSE_CHECK`].
+fn set_budget_file(
+    data_dir: &Path,
+    cpus: Option<String>,
+    memory: Option<String>,
+    pids: Option<u64>,
+    reset: bool,
+) -> Result<()> {
+    let path = data_dir.join(limits::BUDGET_FILE);
+    let running = hold_instance_lock(data_dir).is_err();
+    if reset {
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("removing {}", path.display()));
+            }
+        }
+        if running {
+            say!(
+                "{}",
+                t!(
+                    "Budget back to the Worker's options within a second.",
+                    "El presupuesto vuelve a las opciones del Worker en un segundo."
+                )
+            );
+        } else {
+            say!(
+                "{}",
+                t!(
+                    "Budget back to the Worker's options.",
+                    "El presupuesto vuelve a las opciones del Worker."
+                )
+            );
+        }
+        return Ok(());
+    }
+    let mut set: Vec<(String, String)> = limits::read_budget_file(data_dir)
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(key, value)| (key.trim().to_owned(), value.trim().to_owned()))
+        .collect();
+    let changes = [
+        ("cpus", cpus),
+        ("memory", memory),
+        ("pids", pids.map(|pids| pids.to_string())),
+    ];
+    if changes.iter().all(|(_, value)| value.is_none()) {
+        if set.is_empty() {
+            say!(
+                "{}",
+                t!(
+                    "No budget set here: the Worker uses its options (--max-job-*).",
+                    "Aquí no hay presupuesto fijado: el Worker usa sus opciones (--max-job-*)."
+                )
+            );
+        } else {
+            for (key, value) in &set {
+                say!("{key} = {value}");
+            }
+        }
+        return Ok(());
+    }
+    for (key, value) in changes {
+        if let Some(value) = value {
+            set.retain(|(existing, _)| existing != key);
+            set.push((key.to_owned(), value));
+        }
+    }
+    let mut text = String::new();
+    for (key, value) in &set {
+        text.push_str(&format!("{key}={value}\n"));
+    }
+    // Checked here, so a mistake is told now and not in the Worker's log.
+    limits::set_budget(fusion_resources::Budget::detect_default()?, &text)?;
+    fs::create_dir_all(data_dir).with_context(|| format!("creating {}", data_dir.display()))?;
+    let temporary = path.with_extension("tmp");
+    fs::write(&temporary, &text).with_context(|| format!("writing {}", temporary.display()))?;
+    fs::rename(&temporary, &path).with_context(|| format!("writing {}", path.display()))?;
+    if running {
+        say!(
+            "{}",
+            t!(
+                "The Worker changes its budget within a second (its output says whether it could) and tells the Master. Running jobs go on.",
+                "El Worker cambia su presupuesto en un segundo (su salida dice si pudo) y se lo dice al Master. Los trabajos en marcha siguen."
+            )
+        );
+    } else {
+        say!(
+            "{}",
+            t!(
+                "No Worker is running here; it will start with this budget.",
+                "Aquí no hay ningún Worker en marcha; arrancará con este presupuesto."
+            )
+        );
+    }
+    Ok(())
+}
+
+/// Follows the pause mark and the budget file for as long as the Worker
+/// runs (`base`: the budget of its options).
+async fn follow_owner(
+    data_dir: PathBuf,
+    executor: Arc<tokio::sync::Mutex<Executor>>,
+    base: fusion_resources::Budget,
+) {
     let mark = data_dir.join(PAUSE_MARK);
     let mut tick = tokio::time::interval(PAUSE_CHECK);
+    let mut budget_file = limits::read_budget_file(&data_dir);
     loop {
         tick.tick().await;
         let paused = mark.exists();
         let told = executor.lock().await.set_paused(paused).await;
         if !told.is_empty() {
             say!("{told}");
+        }
+        let file = limits::read_budget_file(&data_dir);
+        if file != budget_file {
+            budget_file = file;
+            match limits::set_budget(base, &budget_file) {
+                Ok(budget) => {
+                    let told = executor.lock().await.set_budget(budget);
+                    if !told.is_empty() {
+                        say!("{told}");
+                    }
+                }
+                Err(error) => say_err!(
+                    "{}",
+                    t!(
+                        "Budget not changed: {error:#}",
+                        "Presupuesto sin cambiar: {error:#}"
+                    )
+                ),
+            }
         }
     }
 }
@@ -1075,9 +1353,13 @@ async fn join(options: JoinOptions) -> Result<()> {
     };
     let registry =
         Arc::new(JobRegistry::load(&options.data_dir).context("loading the allowed job types")?);
+    let names = registry.names().collect::<Vec<_>>().join(", ");
     say!(
-        "Allowed job types: {}",
-        registry.names().collect::<Vec<_>>().join(", ")
+        "{}",
+        t!(
+            "Allowed job types: {names}",
+            "Tipos de trabajo permitidos: {names}"
+        )
     );
     let first_addresses: Vec<(MasterAddress, u16)> = options
         .master_ip
@@ -1096,11 +1378,26 @@ async fn join(options: JoinOptions) -> Result<()> {
     let (compile_support, bwrap) = compile::support(options.compile_units);
     if options.compile_units {
         match &bwrap {
-            Some(path) => say!("Compilation units: enabled (sandbox: {}).", path.display()),
-            None => say_err!(
-                "WARNING: compilation units are disabled: {}",
-                compile_support.unavailable_reason
-            ),
+            Some(path) => {
+                let path = path.display();
+                say!(
+                    "{}",
+                    t!(
+                        "Compilation units: enabled (sandbox: {path}).",
+                        "Unidades de compilación: activadas (aislamiento: {path})."
+                    )
+                )
+            }
+            None => {
+                let reason = &compile_support.unavailable_reason;
+                say_err!(
+                    "{}",
+                    t!(
+                        "WARNING: compilation units are disabled: {reason}",
+                        "AVISO: las unidades de compilación están desactivadas: {reason}"
+                    )
+                )
+            }
         }
     }
     let mut compile_support = compile_support;
@@ -1121,22 +1418,31 @@ async fn join(options: JoinOptions) -> Result<()> {
     );
     let leftovers = executor.clear_leftovers();
     if leftovers > 0 {
-        say!("Deleted {leftovers} job director(ies) left by an earlier run.");
+        say!(
+            "{}",
+            t!(
+                "Deleted {leftovers} job director(ies) left by an earlier run.",
+                "Borradas {leftovers} carpeta(s) de trabajos de una ejecución anterior."
+            )
+        );
     }
     // Builds launched on this machine, relayed to the Master while connected.
     let relay = build_relay::Relay::new(options.data_dir.clone());
     let _relay_server =
         build_relay::start(relay.clone()).map(|(task, guard)| (AbortOnDrop(task), guard));
     let paused = executor.paused();
+    let budget = executor.budget();
     let executor = Arc::new(tokio::sync::Mutex::new(executor));
-    let _pause = AbortOnDrop(tokio::spawn(follow_pause_mark(
+    let _owner = AbortOnDrop(tokio::spawn(follow_owner(
         options.data_dir.clone(),
         Arc::clone(&executor),
+        options.base_budget,
     )));
     let mut session = Session {
         relay,
         executor,
         paused,
+        budget,
         events: Arc::new(tokio::sync::Mutex::new(event_rx)),
         generation: Arc::new(AtomicU64::new(0)),
         first_addresses,
@@ -1175,19 +1481,42 @@ async fn join(options: JoinOptions) -> Result<()> {
             return Err(error);
         }
         if connected_once {
-            say_err!("Lost connection to the Master: {error:#}");
-            say_err!("Reconnecting in {} s.", RECONNECT_DELAY.as_secs());
-        } else {
-            say_err!("The Master is not reachable yet: {error:#}");
+            let seconds = RECONNECT_DELAY.as_secs();
             say_err!(
-                "Trying again in {} s (Ctrl+C to stop).",
-                RECONNECT_DELAY.as_secs()
+                "{}",
+                t!(
+                    "Lost connection to the Master: {error:#}",
+                    "Se perdió la conexión con el Master: {error:#}"
+                )
+            );
+            say_err!(
+                "{}",
+                t!(
+                    "Reconnecting in {seconds} s.",
+                    "Reconectando en {seconds} s."
+                )
+            );
+        } else {
+            let seconds = RECONNECT_DELAY.as_secs();
+            say_err!(
+                "{}",
+                t!(
+                    "The Master is not reachable yet: {error:#}",
+                    "Aún no se llega al Master: {error:#}"
+                )
+            );
+            say_err!(
+                "{}",
+                t!(
+                    "Trying again in {seconds} s (Ctrl+C to stop).",
+                    "Se vuelve a intentar en {seconds} s (Ctrl+C para parar)."
+                )
             );
         }
         tokio::select! {
             result = tokio::signal::ctrl_c() => {
                 result.context("waiting for shutdown signal")?;
-                say!("Stopping Worker.");
+                say!("{}", t!("Stopping Worker.", "Parando el Worker."));
                 session.stop_jobs("Worker is shutting down").await;
                 return Ok(());
             }
@@ -1213,6 +1542,8 @@ struct Session {
     executor: Arc<tokio::sync::Mutex<Executor>>,
     /// Whether its owner paused it, told to the Master in each heartbeat.
     paused: tokio::sync::watch::Receiver<bool>,
+    /// Its budget for jobs now, told to the Master in each heartbeat.
+    budget: tokio::sync::watch::Receiver<fusion_resources::Budget>,
     /// Events of the jobs, forwarded to whichever job channel is open.
     events: Arc<tokio::sync::Mutex<mpsc::Receiver<WorkerJobEvent>>>,
     /// Counts job channels; a grace period ends only if no new one opened.
@@ -1250,7 +1581,7 @@ impl Session {
             connected = self.connect() => connected?,
             result = tokio::signal::ctrl_c() => {
                 result.context("waiting for shutdown signal")?;
-                say!("Stopping Worker.");
+                say!("{}", t!("Stopping Worker.", "Parando el Worker."));
                 return Ok(());
             }
         };
@@ -1300,14 +1631,33 @@ impl Session {
             .context("sending initial hardware capabilities")?;
         // Printed once the Master has stored the capabilities, so the line
         // means "ready". Keep its text: scripts and tests wait for it.
-        say!("Worker registered and connected. Sending heartbeat every 5 seconds.");
-        say!("Master address: {master}");
+        say!(
+            "{}",
+            t!(
+                "Worker registered and connected. Sending heartbeat every 5 seconds.",
+                "Worker registrado y conectado. Envía un latido cada 5 segundos."
+            )
+        );
+        say!(
+            "{}",
+            t!("Master address: {master}", "Dirección del Master: {master}")
+        );
         if status.software_version.is_empty() {
-            say!("Protocol version: {negotiated} (Master from before version negotiation)");
-        } else {
             say!(
-                "Protocol version: {negotiated} (Master: Fusion {})",
-                status.software_version
+                "{}",
+                t!(
+                    "Protocol version: {negotiated} (Master from before version negotiation)",
+                    "Versión del protocolo: {negotiated} (Master de antes de negociar versiones)"
+                )
+            );
+        } else {
+            let version = &status.software_version;
+            say!(
+                "{}",
+                t!(
+                    "Protocol version: {negotiated} (Master: Fusion {version})",
+                    "Versión del protocolo: {negotiated} (Master: Fusion {version})"
+                )
             );
         }
 
@@ -1360,9 +1710,13 @@ impl Session {
                 let kept = executor.running_jobs();
                 drop(executor);
                 if kept > 0 {
+                    let seconds = JOB_GRACE.as_secs();
                     say!(
-                        "Keeping {kept} running job(s) for up to {} s while reconnecting.",
-                        JOB_GRACE.as_secs()
+                        "{}",
+                        t!(
+                            "Keeping {kept} running job(s) for up to {seconds} s while reconnecting.",
+                            "Se mantienen {kept} trabajo(s) en marcha hasta {seconds} s mientras se reconecta."
+                        )
                     );
                 }
                 self.watch_grace();
@@ -1373,7 +1727,16 @@ impl Session {
                     Err(_) => "Worker lost the connection to the Master",
                 };
                 if executor.running_jobs() > 0 {
-                    say!("Stopping {} running job(s).", executor.running_jobs());
+                    {
+                        let running = executor.running_jobs();
+                        say!(
+                            "{}",
+                            t!(
+                                "Stopping {running} running job(s).",
+                                "Parando {running} trabajo(s) en marcha."
+                            )
+                        );
+                    }
                 }
                 executor.shutdown(reason).await;
             }
@@ -1413,8 +1776,11 @@ impl Session {
                 let left = executor.running_jobs();
                 if left > 0 {
                     say!(
-                        "Stopping {left} job(s) from the previous connection: this Master \
-                         cannot take them back."
+                        "{}",
+                        t!(
+                            "Stopping {left} job(s) from the previous connection: this Master cannot take them back.",
+                            "Parando {left} trabajo(s) de la conexión anterior: este Master no puede recuperarlos."
+                        )
                     );
                 }
                 executor
@@ -1462,9 +1828,21 @@ impl Session {
             .await
             .context("opening the job channel")?
             .into_inner();
-        say!("Job channel open. Waiting for jobs.");
+        say!(
+            "{}",
+            t!(
+                "Job channel open. Waiting for jobs.",
+                "Canal de trabajos abierto. Esperando trabajos."
+            )
+        );
         if kept > 0 {
-            say!("Told the Master about {kept} recent job(s) to take back.");
+            say!(
+                "{}",
+                t!(
+                    "Told the Master about {kept} recent job(s) to take back.",
+                    "Avisado el Master de {kept} trabajo(s) recientes para recuperar."
+                )
+            );
         }
         let executor = Arc::clone(&self.executor);
         self.serve(node_client, &mut commands, &executor, master_addr)
@@ -1486,9 +1864,13 @@ impl Session {
             }
             let running = executor.running_jobs();
             if running > 0 {
+                let seconds = JOB_GRACE.as_secs();
                 say!(
-                    "The Master did not come back in {} s: stopping {running} running job(s).",
-                    JOB_GRACE.as_secs()
+                    "{}",
+                    t!(
+                        "The Master did not come back in {seconds} s: stopping {running} running job(s).",
+                        "El Master no volvió en {seconds} s: parando {running} trabajo(s) en marcha."
+                    )
                 );
             }
             executor
@@ -1506,7 +1888,16 @@ impl Session {
     async fn stop_jobs(&self, reason: &str) {
         let mut executor = self.executor.lock().await;
         if executor.running_jobs() > 0 {
-            say!("Stopping {} running job(s).", executor.running_jobs());
+            {
+                let running = executor.running_jobs();
+                say!(
+                    "{}",
+                    t!(
+                        "Stopping {running} running job(s).",
+                        "Parando {running} trabajo(s) en marcha."
+                    )
+                );
+            }
         }
         executor.shutdown(reason).await;
     }
@@ -1581,13 +1972,15 @@ impl Session {
         telemetry.tick().await;
         let mut master_latency_ms = None;
         let mut paused = self.paused.clone();
+        let mut budget = self.budget.clone();
         loop {
             tokio::select! {
                 // Told to the Master at once, not at the next heartbeat.
                 Ok(()) = paused.changed() => heartbeat.reset_immediately(),
+                Ok(()) = budget.changed() => heartbeat.reset_immediately(),
                 result = tokio::signal::ctrl_c() => {
                     result.context("waiting for shutdown signal")?;
-                    say!("Stopping Worker.");
+                    say!("{}", t!("Stopping Worker.", "Parando el Worker."));
                     return Ok(());
                 }
                 command = commands.message() => {
@@ -1603,6 +1996,13 @@ impl Session {
                         node_client.heartbeat(HeartbeatRequest {
                             node_id: self.node_id.clone(),
                             paused: *paused.borrow(),
+                            budget: Some({
+                                let budget = *budget.borrow();
+                                JobBudget {
+                                    cpu_millicores: budget.cpu_millicores,
+                                    memory_max_bytes: budget.memory_max_bytes,
+                                }
+                            }),
                         }),
                     )
                     .await
@@ -1623,7 +2023,13 @@ impl Session {
                                     "{MAX_MISSED_HEARTBEATS} heartbeats in a row failed"
                                 )));
                             }
-                            say_err!("Heartbeat failed ({missed_heartbeats}): {error:#}");
+                            say_err!(
+                            "{}",
+                            t!(
+                                "Heartbeat failed ({missed_heartbeats}): {error:#}",
+                                "Falló el latido ({missed_heartbeats}): {error:#}"
+                            )
+                        );
                         }
                     }
                 }
@@ -1758,7 +2164,13 @@ fn recover_legacy_worker_identity(
         last_master_addresses: Vec::new(),
         last_master_node_port: None,
     };
-    say!("Recovered legacy Worker ID: {node_id}");
+    say!(
+        "{}",
+        t!(
+            "Recovered legacy Worker ID: {node_id}",
+            "Recuperado el ID antiguo del Worker: {node_id}"
+        )
+    );
     Ok(Some(identity))
 }
 

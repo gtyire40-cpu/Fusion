@@ -192,6 +192,33 @@ fn the_master_chooses_a_worker_that_runs_the_job_and_has_room() {
     wait_for_state(data_dir.path(), &waiting, "completed");
     wait_for_state(data_dir.path(), &named, "completed");
 
+    // Its budget changes without a restart: the Master places within the
+    // new one (it learns it in the next heartbeat), and back.
+    let set = fusion(
+        dir_b.path(),
+        &["worker", "budget", "--cpus", "0.5", "--memory", "64M"],
+    );
+    assert!(set.contains("within a second"), "{set}");
+    let shown = fusion(dir_b.path(), &["worker", "budget"]);
+    assert!(
+        shown.contains("cpus = 0.5") && shown.contains("memory = 64M"),
+        "{shown}"
+    );
+    // The Worker reads it within a second and tells the Master at once.
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let too_big = submit_anywhere(data_dir.path(), &["--cpus", "1", "sleep", "1"]);
+    let mut last = String::new();
+    for _ in 0..40 {
+        last = fusion(data_dir.path(), &["job", "show", &too_big]);
+        if last.contains("its budget is 0.5 CPUs") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    assert!(last.contains("its budget is 0.5 CPUs"), "{last}");
+    fusion(dir_b.path(), &["worker", "budget", "--reset"]);
+    wait_for_state(data_dir.path(), &too_big, "completed");
+
     // 5d (E2): the jobs that ended, the queue and the Workers. Without
     // cgroups, their real use is unknown.
     let stats = fusion(data_dir.path(), &["job", "stats"]);

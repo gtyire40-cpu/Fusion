@@ -254,7 +254,7 @@ Diseño, algoritmos, mediciones y plan por partes (4a–4g) en [docs/compilacion
 - [ ] Tareas de Fiabilidad y operación de esta fase: **R1** y **R2** (política de reintentos e idempotencia), **R6** (pruebas de caos), **D3** (modo drenar), **P1** y **P2** (prioridades y expropiación) y **E2** (métricas de eficiencia).
 - [ ] Filtrado de nodos por requisitos (arquitectura, RAM, tipo de trabajo, disponibilidad). *Hecho en 5a; falta validarlo con el T410.*
 - [ ] Puntuación de nodos: CPU libre, RAM, latencia y velocidad de red. *CPU libre y memoria en 5a; latencia y red, cuando los trabajos transfieran datos (Fase 7).*
-- [ ] Presupuesto de CPU por Worker (hilos) y de memoria (GB) configurables. *Al arrancar, con `--max-job-cpus` y `--max-job-memory` (Fase 3b); cambiarlo sin reiniciar el Worker, pendiente.*
+- [ ] Presupuesto de CPU por Worker (hilos) y de memoria (GB) configurables. *Al arrancar, con `--max-job-cpus` y `--max-job-memory` (Fase 3b); sin reiniciar, con `fusion worker budget` (08-12-2026), probado en el ASUS (cgroups reales) y el X280 (el Master deja de elegirlo y vuelve a elegirlo al restaurarlo); falta el T410.*
 - [ ] Afinidad y prioridad de procesos (nice). *5c, 08-12-2026: el Worker corre con `CPUWeight=20` (`--cpu-weight`), comprobado con cgroups reales en el ASUS y el X280; la afinidad, pendiente.*
 - [ ] Reintentos y reasignación automáticos. *Hecho en 5a y 5b (ver R1 y R2); falta el T410.*
 - [ ] Política cuando el usuario del Worker necesita su equipo: pausar o reducir trabajos. *5c, 08-12-2026: `fusion worker pause`/`resume` congela los trabajos y para el reparto; probado en el ASUS y el X280; falta el T410.*
@@ -281,6 +281,7 @@ Diseño, algoritmos, mediciones y plan por partes (4a–4g) en [docs/compilacion
 - [ ] Archivo de configuración documentado y valores por defecto razonables.
 - [ ] Mensajes de error claros y guía de resolución de problemas.
 - [ ] Documentación de usuario y tutorial de inicio rápido.
+- [ ] Inglés y español. *Adelantado (08-12-2026): la primera vez en una terminal `fusion` pregunta el idioma y lo guarda; `fusion language es|en` lo cambia y `FUSION_LANG` lo fija para una orden. Traducidos los mensajes de `master start`, emparejar, `nodes`, `job` y `worker`; probado en el ASUS y el X280. Documentación en inglés: `README.en.md`, `CONTRIBUTING.en.md`, `SECURITY.en.md` y `docs/en/` (este ROADMAP y las notas internas siguen solo en español). Falta: la ayuda (`--help`), los mensajes de los builds y los errores, y los textos que llegan de otro equipo (por qué se eligió un Worker, el registro del sistema de un trabajo), que hoy se guardan ya escritos en inglés.*
 
 **Entregable:** instalación y conexión de un nodo nuevo en pocos minutos.
 

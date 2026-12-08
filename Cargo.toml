@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/fusion-proto",
+    "crates/fusion-i18n",
     "crates/fusion-network",
     "crates/fusion-discovery",
     "crates/fusion-resources",
@@ -13,6 +14,7 @@ members = [
 ]
 default-members = [
     "crates/fusion-proto",
+    "crates/fusion-i18n",
     "crates/fusion-network",
     "crates/fusion-discovery",
     "crates/fusion-resources",

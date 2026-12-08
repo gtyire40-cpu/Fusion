@@ -1,5 +1,7 @@
 # Fusion
 
+*English: [README.en.md](README.en.md)*
+
 **Computación distribuida y administración de recursos para ordenadores Linux.**
 Open source · Rust · Linux · GPL-3.0 · Independiente del hardware
 
@@ -91,7 +93,7 @@ Definidos en [`fusion.proto`](crates/fusion-proto/proto/fusion.proto):
 | `RemoteBuildService` | 50052 (mTLS) | Builds lanzados desde otro nodo con permiso: subir su compilador empaquetado, colocar unidades (`Place`) y preguntar cuántas pueden compilar a la vez (`Capacity`). |
 | `BuildService` | `build.sock` (socket Unix, `0600`) | Builds y `fusion unit compile` en el equipo del Master. |
 
-**Versión del protocolo.** Al registrarse, el Worker indica qué versiones del protocolo habla y el Master elige la más alta que hablen los dos (versión actual: 5; la 3 añade las unidades de compilación, la 4 conserva los trabajos durante los cortes de red y la 5 envía las unidades comprimidas contra otra anterior). Si no hay ninguna común, el Worker se detiene con un mensaje que dice qué equipo actualizar, en vez de reintentar. Los binarios anteriores a esta negociación siguen funcionando en los dos sentidos.
+**Versión del protocolo.** Al registrarse, el Worker indica qué versiones del protocolo habla y el Master elige la más alta que hablen los dos (versión actual: 6; la 3 añade las unidades de compilación, la 4 conserva los trabajos durante los cortes de red, la 5 envía las unidades comprimidas contra otra anterior y la 6 reenvía la salida de los trabajos tras un corte sin duplicarla). Si no hay ninguna común, el Worker se detiene con un mensaje que dice qué equipo actualizar, en vez de reintentar. Los binarios anteriores a esta negociación siguen funcionando en los dos sentidos.
 
 ---
 
@@ -99,14 +101,14 @@ Definidos en [`fusion.proto`](crates/fusion-proto/proto/fusion.proto):
 
 Cada fase deja algo funcionando y demostrable, y no se cierra sin cumplir su criterio de finalización en equipos reales. Tareas, criterios y pruebas: [ROADMAP.md](ROADMAP.md). Equipos de prueba: un ASUS TUF Gaming A16 con Pop!_OS (Master), un ThinkPad T410 con Manjaro y un ThinkPad X280 con Linux Mint (Workers).
 
-| Fase | Qué | Estado (07-12-2026) |
+| Fase | Qué | Estado (08-12-2026) |
 | --- | --- | --- |
 | 1 | Red y emparejamiento seguro (CA propia, mTLS) | Hecha |
 | 2 | Hardware Discovery básico | Hecha |
 | 3 | Ejecución remota con límites (cgroups v2) | Criterio cumplido; faltan los requisitos en el T410 y el corte de un cable |
 | 3.5 | Descubrimiento y emparejamiento sin configuración (mDNS, código con SPAKE2). Diseño: [docs/descubrimiento-y-emparejamiento.md](docs/descubrimiento-y-emparejamiento.md) | Criterio cumplido; falta la conexión solo por `fe80::` |
 | 4 | Compilación distribuida. Diseño: [docs/compilacion-distribuida.md](docs/compilacion-distribuida.md) | En curso: todo implementado; con Git lanzado desde el X280, 24,2 s repartido frente a 97,5 s sin Fusion ([resultados](docs/resultados-compilacion.md)). Faltan las pruebas por cable y con el T410 |
-| 5 | Scheduler y Resource Manager: el Master elige dónde ejecutar y respeta presupuestos. Diseño: [docs/planificador.md](docs/planificador.md) | En curso: 5a (elegir Worker), 5b (prioridades y reintentos) y 5c (drenar y pausar) hechas; falta 5d |
+| 5 | Scheduler y Resource Manager: el Master elige dónde ejecutar y respeta presupuestos. Diseño: [docs/planificador.md](docs/planificador.md) | En curso: 5a–5d hechas y probadas en el ASUS y el X280 (elegir Worker, prioridades y reintentos, drenar y pausar, expropiación, métricas y presupuesto sin reiniciar); falta el T410 |
 | 6 | Experiencia de uso: paquetes, servicio systemd, dashboard, perfiles | Pendiente |
 | 7 | Nuevos tipos de trabajo: render por fotogramas, datos, almacenamiento | Pendiente |
 | 8 | GPU, ARM64 y más distribuciones | Pendiente |
@@ -182,6 +184,7 @@ fusion/
 ├── Cargo.toml              # workspace
 ├── crates/
 │   ├── fusion-proto/       # mensajes Protocol Buffers
+│   ├── fusion-i18n/        # idioma de los mensajes (inglés o español)
 │   ├── fusion-network/     # CA, certificados, mTLS y emparejamiento por código (SPAKE2)
 │   ├── fusion-discovery/   # Hardware Discovery (CPU, RAM, red)
 │   ├── fusion-resources/   # límites con cgroups v2 y presupuesto del Worker
@@ -224,6 +227,17 @@ Compila con `cargo build --release` o usa `cargo run -p fusion-cli -- <orden>` c
 ```bash
 cargo run -p fusion-cli -- master start
 ```
+
+#### Idioma
+
+La primera vez que usas `fusion` en una terminal, te pregunta el idioma de sus mensajes (inglés o español) y lo guarda en `~/.config/fusion/language`. Para cambiarlo:
+
+```bash
+fusion language es        # o en; sin nada, muestra el actual
+FUSION_LANG=en fusion job list   # solo para una orden
+```
+
+Sin terminal (un servicio, un script) no pregunta y usa el idioma guardado, o inglés si no hay. Por ahora se traducen los mensajes de `master start`, emparejar, `nodes`, `job` y `worker`; la ayuda (`--help`), los builds y los textos que llegan de otro equipo (por ejemplo, por qué el Master eligió un Worker) siguen en inglés. Las pruebas y `cargo run` usan siempre inglés (`.cargo/config.toml`).
 
 #### Emparejar con un código (recomendado)
 
@@ -381,6 +395,16 @@ El propietario del Worker fija un **presupuesto** para todos los trabajos juntos
 ```bash
 fusion worker join --max-job-memory 4G --max-job-cpus 2 --max-job-pids 512
 ```
+
+Se cambia **sin reiniciar el Worker** (en otra terminal del mismo equipo); vale para los trabajos siguientes y el Master lo sabe en un segundo:
+
+```bash
+fusion worker budget --cpus 1 --memory 2G   # cambia solo lo que dices
+fusion worker budget                        # muestra el cambio guardado
+fusion worker budget --reset                # vuelve a lo del arranque
+```
+
+Si los trabajos en marcha ya usan más memoria que el nuevo límite, no se cambia (el kernel los mataría) y lo dice. El cambio se guarda en el archivo `budget` de la carpeta del Worker y se aplica también al volver a arrancar.
 
 Un trabajo sin `--memory`/`--cpus`/`--pids` recibe el presupuesto completo; uno que pide más que el presupuesto se rechaza (nunca se reduce en silencio). `fusion job show <id>` muestra los límites pedidos y los aplicados.
 

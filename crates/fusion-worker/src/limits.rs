@@ -9,6 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use fusion_i18n::t;
 use fusion_resources::{
     Budget, CgroupManager, DEFAULT_CGROUP_ROOT, format_bytes, format_cpus, parse_cpus, parse_size,
 };
@@ -19,6 +20,9 @@ use crate::executor::ExecutionPolicy;
 const IN_SCOPE_ENV: &str = "FUSION_WORKER_IN_SCOPE";
 /// Remembers the previous run's job cgroups to clean them up.
 const CGROUP_STATE_FILE: &str = "worker-cgroup";
+/// The budget its owner set with `fusion worker budget`, over the options
+/// the Worker started with: `cpus=2.5`, `memory=4G`, `pids=100` lines.
+pub const BUDGET_FILE: &str = "budget";
 
 #[derive(Clone, Debug, Default, clap::Args)]
 pub struct LimitOptions {
@@ -49,7 +53,16 @@ pub struct LimitOptions {
 /// Worker is not yet in its own scope, it re-executes itself through
 /// `systemd-run --user --scope -p Delegate=yes`; this call then never returns.
 pub fn prepare(options: &LimitOptions, data_dir: &Path) -> Result<ExecutionPolicy> {
-    let budget = budget(options)?;
+    let budget = set_budget(budget(options)?, &read_budget_file(data_dir))?;
+    if data_dir.join(BUDGET_FILE).exists() {
+        say!(
+            "{}",
+            t!(
+                "Budget set with `fusion worker budget` (`fusion worker budget --reset` goes back to the options).",
+                "Presupuesto fijado con `fusion worker budget` (`fusion worker budget --reset` vuelve a las opciones)."
+            )
+        );
+    }
     let attempt = fs::read_to_string("/proc/self/cgroup")
         .context("reading /proc/self/cgroup")
         .and_then(|self_cgroup| {
@@ -67,13 +80,34 @@ pub fn prepare(options: &LimitOptions, data_dir: &Path) -> Result<ExecutionPolic
             }
             let reason = format!("{error:#}");
             if options.allow_unlimited {
-                say_err!("WARNING: resource limits are disabled: {reason}");
-                say_err!("WARNING: jobs will run without CPU, memory or process limits.");
-            } else {
-                say_err!("WARNING: resource limits are unavailable: {reason}");
                 say_err!(
-                    "WARNING: this Worker will refuse jobs. Fix the cgroup delegation \
-                     (see README) or pass --allow-unlimited."
+                    "{}",
+                    t!(
+                        "WARNING: resource limits are disabled: {reason}",
+                        "AVISO: los límites de recursos están desactivados: {reason}"
+                    )
+                );
+                say_err!(
+                    "{}",
+                    t!(
+                        "WARNING: jobs will run without CPU, memory or process limits.",
+                        "AVISO: los trabajos correrán sin límites de CPU, memoria ni procesos."
+                    )
+                );
+            } else {
+                say_err!(
+                    "{}",
+                    t!(
+                        "WARNING: resource limits are unavailable: {reason}",
+                        "AVISO: los límites de recursos no están disponibles: {reason}"
+                    )
+                );
+                say_err!(
+                    "{}",
+                    t!(
+                        "WARNING: this Worker will refuse jobs. Fix the cgroup delegation (see README) or pass --allow-unlimited.",
+                        "AVISO: este Worker rechazará los trabajos. Arregla la delegación de cgroups (ver README) o usa --allow-unlimited."
+                    )
                 );
             }
             return Ok(ExecutionPolicy {
@@ -89,23 +123,29 @@ pub fn prepare(options: &LimitOptions, data_dir: &Path) -> Result<ExecutionPolic
         .context("applying the Worker budget to the jobs cgroup")?;
     cleanup_previous_run(data_dir, manager.jobs_dir());
     let controllers = manager.controllers();
+    let dir = manager.jobs_dir().display();
+    let described = controllers.describe();
+    let memory = format_bytes(budget.memory_max_bytes);
+    let cpus = if controllers.cpu {
+        format_cpus(budget.cpu_millicores)
+    } else {
+        t!("not limited", "sin límite")
+    };
+    let pids = budget.pids_max;
     say!(
-        "Resource limits: cgroups v2 at {} (controllers: {}; budget: memory {}, CPU {}, processes {}).",
-        manager.jobs_dir().display(),
-        controllers.describe(),
-        format_bytes(budget.memory_max_bytes),
-        if controllers.cpu {
-            format_cpus(budget.cpu_millicores)
-        } else {
-            "not limited".to_owned()
-        },
-        budget.pids_max,
+        "{}",
+        t!(
+            "Resource limits: cgroups v2 at {dir} (controllers: {described}; budget: memory {memory}, CPU {cpus}, processes {pids}).",
+            "Límites de recursos: cgroups v2 en {dir} (controladores: {described}; presupuesto: memoria {memory}, CPU {cpus}, procesos {pids})."
+        )
     );
     if !controllers.cpu {
         say_err!(
-            "WARNING: the cpu controller is not delegated to this user; CPU use is not limited \
-             and jobs that request --cpus will be refused. See the README for the systemd \
-             Delegate= setting."
+            "{}",
+            t!(
+                "WARNING: the cpu controller is not delegated to this user; CPU use is not limited and jobs that request --cpus will be refused. See the README for the systemd Delegate= setting.",
+                "AVISO: el controlador cpu no está delegado a este usuario; el uso de CPU no se limita y se rechazarán los trabajos que pidan --cpus. Mira en el README el ajuste Delegate= de systemd."
+            )
         );
     }
     Ok(ExecutionPolicy {
@@ -116,7 +156,34 @@ pub fn prepare(options: &LimitOptions, data_dir: &Path) -> Result<ExecutionPolic
     })
 }
 
-fn budget(options: &LimitOptions) -> Result<Budget> {
+/// The owner's budget file, empty if there is none.
+pub fn read_budget_file(data_dir: &Path) -> String {
+    fs::read_to_string(data_dir.join(BUDGET_FILE)).unwrap_or_default()
+}
+
+/// `base` with what the budget file says over it.
+pub fn set_budget(mut base: Budget, file: &str) -> Result<Budget> {
+    for line in file.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let (key, value) = line
+            .split_once('=')
+            .with_context(|| format!("budget file: {line:?} is not key=value"))?;
+        match key.trim() {
+            "cpus" => base.cpu_millicores = parse_cpus(value.trim()).context("budget cpus")?,
+            "memory" => {
+                base.memory_max_bytes = parse_size(value.trim()).context("budget memory")?
+            }
+            "pids" => {
+                base.pids_max = value.trim().parse().context("budget pids")?;
+                anyhow::ensure!(base.pids_max > 0, "budget pids must be greater than zero");
+            }
+            other => anyhow::bail!("budget file: unknown key {other:?}"),
+        }
+    }
+    Ok(base)
+}
+
+/// The budget from the options alone (or the defaults).
+pub fn budget(options: &LimitOptions) -> Result<Budget> {
     let mut budget = Budget::detect_default()?;
     if let Some(memory) = &options.max_job_memory {
         budget.memory_max_bytes = parse_size(memory).context("--max-job-memory")?;
@@ -165,7 +232,13 @@ fn reexec_in_systemd_scope(cpu_weight: u16) {
     if probe(&["-p", &weight]) {
         scope_args.extend(["-p", &weight]);
     } else if probe(&[]) {
-        say_err!("WARNING: systemd refused {weight}; the Worker gets the usual CPU share.");
+        say_err!(
+            "{}",
+            t!(
+                "WARNING: systemd refused {weight}; the Worker gets the usual CPU share.",
+                "AVISO: systemd no aceptó {weight}; el Worker recibe la parte de CPU habitual."
+            )
+        );
     } else {
         return;
     }
@@ -173,7 +246,13 @@ fn reexec_in_systemd_scope(cpu_weight: u16) {
     let Ok(current_exe) = std::env::current_exe() else {
         return;
     };
-    say!("Restarting the Worker in its own systemd scope to enable resource limits.");
+    say!(
+        "{}",
+        t!(
+            "Restarting the Worker in its own systemd scope to enable resource limits.",
+            "Reiniciando el Worker en su propio scope de systemd para activar los límites de recursos."
+        )
+    );
     let error = Command::new(&systemd_run)
         .args(scope_args)
         .arg(current_exe)
@@ -203,7 +282,13 @@ fn cleanup_previous_run(data_dir: &Path, current_jobs_dir: &Path) {
         if is_safe_cgroup_path(&previous) {
             let cleaned = CgroupManager::cleanup_stale_jobs_dir(&previous, Some(current_jobs_dir));
             if cleaned > 0 {
-                say!("Stopped {cleaned} job(s) left behind by a previous Worker run.");
+                say!(
+                    "{}",
+                    t!(
+                        "Stopped {cleaned} job(s) left behind by a previous Worker run.",
+                        "Parados {cleaned} trabajo(s) que dejó una ejecución anterior del Worker."
+                    )
+                );
             }
         }
     }
@@ -228,6 +313,24 @@ fn is_safe_cgroup_path(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_budget_file_overrides_only_what_it_says() {
+        let base = Budget {
+            memory_max_bytes: 8 << 30,
+            cpu_millicores: 4000,
+            pids_max: 1024,
+        };
+        assert_eq!(set_budget(base, "").unwrap(), base);
+        let set = set_budget(base, "cpus=1.5\n\nmemory=2G\n").unwrap();
+        assert_eq!(
+            (set.cpu_millicores, set.memory_max_bytes, set.pids_max),
+            (1500, 2 << 30, 1024)
+        );
+        assert!(set_budget(base, "cpus=lots").is_err());
+        assert!(set_budget(base, "pids=0").is_err());
+        assert!(set_budget(base, "disk=1G").is_err());
+    }
 
     #[test]
     fn only_jobs_dirs_inside_the_cgroup_fs_are_cleaned() {

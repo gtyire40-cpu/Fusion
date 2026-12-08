@@ -1,5 +1,7 @@
 # Seguridad
 
+*English: [SECURITY.en.md](SECURITY.en.md)*
+
 Fusion ejecuta trabajos en equipos remotos y debe tratar esa ejecución como
 ejecución remota de código controlada. Este documento explica cómo reportar
 un problema, qué protege Fusion y qué no.

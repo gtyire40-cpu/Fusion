@@ -870,6 +870,15 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
     let pairing_code_listener = bind_listener(pairing_code_bind)
         .with_context(|| format!("binding code pairing service at {pairing_code_bind}"))?;
     let dashboard_listener = dashboard_bind.map(dashboard::bind).transpose()?;
+    let mut ports = vec![
+        ("node", node_listener.local_addr()?),
+        ("pairing", pairing_listener.local_addr()?),
+        ("code", pairing_code_listener.local_addr()?),
+        ("ca", ca_listener.local_addr()?),
+    ];
+    if let Some(listener) = &dashboard_listener {
+        ports.push(("dashboard", listener.local_addr()?));
+    }
 
     let fingerprint = ca_fingerprint(&identity.ca_pem)?;
     println!(
@@ -1040,12 +1049,18 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
     // owns the Workers' slots.
     let planner = placement::Planner::new(build_api.clone());
     let dashboard_server = {
+        let setup = dashboard::Setup {
+            fingerprint: fingerprint.clone(),
+            ports,
+            mdns: mdns.clone(),
+            announcing: announcement.is_some(),
+        };
         let shared = planner.shared_cache();
         let (data_dir, hub) = (data_dir.clone(), Arc::clone(&hub));
         async move {
             match dashboard_listener {
                 Some(listener) => {
-                    let page = dashboard::Dashboard::new(data_dir, hub, shared)?;
+                    let page = dashboard::Dashboard::new(data_dir, hub, shared, setup)?;
                     dashboard::serve(listener, Arc::new(page)).await
                 }
                 None => std::future::pending().await,

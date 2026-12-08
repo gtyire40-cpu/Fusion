@@ -61,16 +61,17 @@
       </nav>
       <div class="side-foot">
         <svg class="penguin" aria-hidden="true"><use href="#i-penguin"/></svg>
-        <p>Fusion v<span id="version"></span><br>GPL-3.0</p>
+        <p>Fusion<span id="version"></span><br>GPL-3.0</p>
       </div>
     </aside>
 
     <main id="contenido" class="main">
       <noscript><p class="notice">The dashboard needs JavaScript to read the Master’s data. The same data is in the CLI: <code>fusion nodes list</code>, <code>fusion job list</code>.</p></noscript>
       <header class="page-bar">
-        <svg class="icon" aria-hidden="true"><use href="#i-cube"/></svg>
+        <svg class="icon" aria-hidden="true"><use id="page-icon" href="#i-cube"/></svg>
         <h1 id="title" data-i18n="title_overview">Cluster overview</h1>
         <p class="page-updated" id="updated"></p>
+        <p class="page-clock num" id="page-clock"></p>
         <button type="button" class="tool" id="refresh" aria-label="Refresh" data-i18n-label="refresh"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button>
       </header>
 
@@ -104,6 +105,114 @@
           <p data-i18n="soon_text">This section is designed (docs/dashboard.md) but not built yet. The Overview already shows real data.</p>
         </div>
       </section>
+
+      <div class="view view-nodes grid" id="node-cards"></div>
+
+      <div class="view view-node grid">
+        <p class="node-back"><a class="btn" href="#/nodes" data-i18n="back_nodes">All machines</a></p>
+        <section class="win n-hw" aria-labelledby="t-n-hw">
+          <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-chip"/></svg><h2 id="t-n-hw" data-i18n="n_hw_title">Hardware</h2><button type="button" class="fold" aria-controls="b-n-hw" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-n-hw">
+            <dl class="facts" id="n-hw"></dl>
+          </div>
+        </section>
+        <section class="win n-work" aria-labelledby="t-n-work">
+          <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-play"/></svg><h2 id="t-n-work" data-i18n="n_work_title">Work and budget</h2><button type="button" class="fold" aria-controls="b-n-work" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-n-work">
+            <dl class="facts" id="n-work"></dl>
+            <div class="node-bars" id="n-bars"></div>
+          </div>
+        </section>
+        <section class="win n-net" aria-labelledby="t-n-net">
+          <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-topo"/></svg><h2 id="t-n-net" data-i18n="n_net_title">Network</h2><button type="button" class="fold" aria-controls="b-n-net" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-n-net">
+            <dl class="facts" id="n-net"></dl>
+            <table>
+              <thead><tr><th scope="col" data-i18n="col_iface">Interface</th><th scope="col" data-i18n="col_kind">Type</th><th scope="col" class="r" data-i18n="col_speed">Speed</th><th scope="col" data-i18n="col_addresses">Addresses</th></tr></thead>
+              <tbody id="n-ifaces"></tbody>
+            </table>
+          </div>
+        </section>
+        <section class="win n-chart" aria-labelledby="t-n-chart">
+          <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-chart"/></svg><h2 id="t-n-chart" data-i18n="n_chart_title">Last 2 hours</h2><button type="button" class="fold" aria-controls="b-n-chart" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-n-chart">
+            <div id="n-chart-box"></div>
+          </div>
+        </section>
+      </div>
+
+      <div class="view view-settings grid">
+        <section class="win set-master" aria-labelledby="t-set-master">
+          <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-server"/></svg><h2 id="t-set-master" data-i18n="set_master_title">Master</h2><button type="button" class="fold" aria-controls="b-set-master" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-set-master">
+            <dl class="facts" id="set-master"></dl>
+            <table>
+              <thead><tr><th scope="col" data-i18n="col_service">Service</th><th scope="col" data-i18n="col_address">Address</th></tr></thead>
+              <tbody id="set-ports"></tbody>
+            </table>
+            <p class="facts-label" data-i18n="fingerprint">CA SHA-256 fingerprint</p>
+            <pre><code id="set-fingerprint"></code></pre>
+            <p class="legend muted" data-i18n="fingerprint_help">A Worker that pairs checks this same fingerprint, so it cannot join a different Master by mistake.</p>
+          </div>
+        </section>
+
+        <section class="win set-db" aria-labelledby="t-set-db">
+          <header class="win-title"><svg class="icon c-mem" aria-hidden="true"><use href="#i-ram"/></svg><h2 id="t-set-db" data-i18n="set_db_title">Database and backups</h2><button type="button" class="fold" aria-controls="b-set-db" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-set-db">
+            <dl class="facts" id="set-db"></dl>
+            <p class="notice-line" id="set-backup-warn" hidden></p>
+            <ol class="events" id="set-backups"></ol>
+            <p class="facts-label" data-i18n="backup_now">Make a copy now (on the Master’s machine):</p>
+            <pre><code>fusion master backup</code></pre>
+          </div>
+        </section>
+
+        <section class="win set-access" aria-labelledby="t-set-access">
+          <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-topo"/></svg><h2 id="t-set-access" data-i18n="set_access_title">Security and access</h2><button type="button" class="fold" aria-controls="b-set-access" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-set-access">
+            <dl class="facts" id="set-access"></dl>
+            <p class="facts-label" data-i18n="pending_title">Waiting for approval</p>
+            <ul class="events" id="set-pending"></ul>
+            <p class="facts-label" data-i18n="build_title">Allowed to launch builds through the Master</p>
+            <ul class="events" id="set-build"></ul>
+          </div>
+        </section>
+
+        <section class="win set-page" aria-labelledby="t-set-page">
+          <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-gear"/></svg><h2 id="t-set-page" data-i18n="set_page_title">This page</h2><button type="button" class="fold" aria-controls="b-set-page" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-set-page">
+            <div class="field">
+              <label for="pref-lang" data-i18n="pref_lang">Language</label>
+              <select id="pref-lang">
+                <option value="auto" data-i18n="lang_auto">Same as the Master</option>
+                <option value="es">Español</option>
+                <option value="en">English</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="pref-poll" data-i18n="pref_poll">Refresh</label>
+              <select id="pref-poll">
+                <option value="2000" data-i18n="poll_2">Every 2 s</option>
+                <option value="5000" data-i18n="poll_5">Every 5 s</option>
+                <option value="10000" data-i18n="poll_10">Every 10 s</option>
+                <option value="0" data-i18n="poll_off">Paused (refresh button only)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="pref-clock" data-i18n="pref_clock">Clock</label>
+              <select id="pref-clock">
+                <option value="24" data-i18n="clock_24">24 hours</option>
+                <option value="12" data-i18n="clock_12">12 hours</option>
+              </select>
+            </div>
+            <div class="field">
+              <span class="facts-label" data-i18n="pref_windows">Windows</span>
+              <button type="button" class="btn" id="unfold-all" data-i18n="unfold_all">Unfold every window</button>
+            </div>
+            <p class="legend muted" data-i18n="pref_note">Saved in this browser only. Nothing here changes the cluster.</p>
+          </div>
+        </section>
+      </div>
 
       <div class="view view-full grid">
         <section class="tile" aria-labelledby="k1">

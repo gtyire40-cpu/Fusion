@@ -1,10 +1,9 @@
 /* Hallmark · shape: app screen · genre: modern-minimal · theme: custom · idea: "the cluster as one 90s workstation console, every window fed by real Master data" · vibe: "retro workstation console, pixel type, dark, exact" · data: live, from /api/v1/overview
  * paper: oklch(18.3% 0.031 263) · accent: oklch(54.6% 0.215 263) · display: VT323 (OFL, embedded) · body: VT323
- * nav: sidebar of seven sections with icons (user's choice), a scrolling bar under 60rem · signature: the cluster topology, links drawn by real traffic · states: full, loading, empty, error, coming
+ * nav: sidebar of seven sections with icons (user's choice), a scrolling bar under 60rem · signature: the cluster topology, links drawn by real traffic · states: full, loading, empty, error, coming, settings
  * axes: dark/pixel/chromatic-blue · posture: full palette (blue CPU, green memory, violet queue, cyan units, three state colours) · contrast: pass · v2.0.0 */
 /* Hallmark · pre-emit critique: P4 H4 E4 S5 R3 V4 · weakest: R, the user's reference asks for chrome on every window; kept it to title bars that fold for real, no fake window buttons */
 /* Hallmark · waive 29 · one soft halo stroke only on topology links carrying units now · the user asked that busy cluster links glow */
-/* Hallmark · waive 26b · not a form control, no aria-disabled anywhere · the refresh and fold buttons always work, so none is ever disabled */
 @import url("./tokens.css");
 @import url("./base.css");
 
@@ -28,6 +27,7 @@ body { line-height: 1.2; background: var(--color-frame-dark); }
 .c-queue { color: var(--color-queue); }
 .c-use { color: var(--color-use); }
 .c-ink { color: var(--color-ink); }
+.c-muted { color: var(--color-muted); }
 .state-ok { color: var(--color-ok); }
 .state-bad { color: var(--color-bad); }
 
@@ -37,7 +37,7 @@ body { line-height: 1.2; background: var(--color-frame-dark); }
   border-color: var(--color-frame) var(--color-frame-dark) var(--color-frame-dark) var(--color-frame);
 }
 /* A sunken one: the other way round */
-.topo-scroll, .events, .chart-box, .bar, .tool {
+.topo-scroll, .events, .chart-box, .bar, .tool, select {
   border: var(--bevel) solid;
   border-color: var(--color-frame-dark) var(--color-edge-light) var(--color-edge-light) var(--color-frame-dark);
 }
@@ -203,12 +203,57 @@ tbody th { font-weight: 400; white-space: nowrap; font-variant-numeric: tabular-
 pre { margin: 0; padding: var(--space-xs) var(--space-sm); background: var(--color-paper-2); border-left: var(--bevel) solid var(--color-use); overflow-x: auto; }
 code { font-family: var(--font-body); }
 
-/* The states: loading, empty, error (with or without the last data), full, and sections still to build */
+/* Nodes: one card per machine, and a sheet for one */
+.node-card { grid-column: span 4; }
+.node-card .win-title h2 { overflow-wrap: anywhere; }
+.badge { padding: 0 var(--space-xs); border: 1px solid currentColor; white-space: nowrap; }
+.node-bars { display: grid; gap: var(--space-3xs); }
+.node-bars .mem .use-figure { color: var(--color-mem); }
+.node-back { grid-column: 1 / -1; margin: 0; }
+.n-hw, .n-work, .n-net, .n-chart { grid-column: span 6; }
+.n-net td, .n-net th { overflow-wrap: anywhere; }
+a.btn { display: inline-flex; align-items: center; text-decoration: none; justify-self: start; }
+.bad { color: var(--color-bad); }
+.page-clock { display: none; }
+
+/* Settings: four windows of facts and this page's own preferences */
+.set-master { grid-column: span 7; }
+.set-db { grid-column: span 5; }
+.set-access { grid-column: span 7; }
+.set-page { grid-column: span 5; }
+.set-master tbody th { white-space: normal; }
+.facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--space-2xs) var(--space-md); margin: 0; }
+.facts dt { color: var(--color-ink-2); }
+.facts dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.facts-label { color: var(--color-ink-2); margin-top: var(--space-xs); }
+#set-fingerprint { overflow-wrap: anywhere; white-space: pre-wrap; color: var(--color-use); }
+.notice-line { padding: var(--space-2xs) var(--space-sm); border-left: var(--bevel) solid var(--color-warn); background: var(--color-paper-2); color: var(--color-warn); }
+.events.plain li { grid-template-columns: minmax(0, 1fr) auto; }
+.yes { color: var(--color-ok); }
+.no { color: var(--color-warn); }
+.field { display: grid; grid-template-columns: 9rem minmax(0, 1fr); align-items: center; gap: var(--space-sm); }
+select, .btn { font: inherit; color: var(--color-ink); background: var(--color-paper-2); min-height: 44px; padding: 0 var(--space-sm); cursor: pointer; }
+select { appearance: none; background-image: linear-gradient(45deg, transparent 50%, var(--color-ink) 50%), linear-gradient(135deg, var(--color-ink) 50%, transparent 50%); background-position: right 18px center, right 12px center; background-size: 6px 6px; background-repeat: no-repeat; padding-right: 2.2rem; }
+select:hover, .btn:hover { background-color: var(--color-paper-3); }
+.btn { border: var(--bevel) solid; border-color: var(--color-frame) var(--color-frame-dark) var(--color-frame-dark) var(--color-frame); justify-self: start; }
+.btn:active { border-color: var(--color-frame-dark) var(--color-frame) var(--color-frame) var(--color-frame-dark); transform: translateY(1px); }
+select:disabled, .btn:disabled { color: var(--color-muted); cursor: not-allowed; }
+option { background: var(--color-paper); color: var(--color-ink); }
+
+/* The states: loading, empty, error (with or without the last data), full, settings, and sections still to build */
 .view-loading, .view-empty, .view-error, .view-soon { display: none; }
+body:not([data-estado^="ajustes"]) .view-settings { display: none; }
+body:not([data-estado^="equipos"]) .view-nodes { display: none; }
+body:not([data-estado^="ficha"]) .view-node { display: none; }
+[data-estado="equipos-error"] .view-nodes, [data-estado="ficha-error"] .view-node { opacity: 0.55; }
+/* Without the Master's data, Settings keeps only this page's own preferences */
+[data-estado="ajustes-sin-datos"] .view-settings > :not(.set-page) { display: none; }
+[data-estado="ajustes-sin-datos"] .set-page { grid-column: 1 / -1; max-width: 44rem; }
+[data-estado="ajustes-error"] .view-settings > :not(.set-page) { opacity: 0.55; }
 body:not([data-estado="completo"]):not([data-estado="error"]) .view-full { display: none; }
 [data-estado="cargando"] .view-loading { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: var(--space-sm); }
 [data-estado="vacio"] .view-empty, [data-estado="pronto"] .view-soon { display: flex; }
-[data-estado="error"] .view-error, [data-estado="error-sin-datos"] .view-error { display: flex; border-color: var(--color-bad); }
+[data-estado="error"] .view-error, [data-estado="error-sin-datos"] .view-error, [data-estado="ajustes-error"] .view-error, [data-estado="ajustes-sin-datos"] .view-error, [data-estado="equipos-error"] .view-error, [data-estado="ficha-error"] .view-error, [data-estado="error-sin-datos-ficha"] .view-error { display: flex; border-color: var(--color-bad); }
 [data-estado="error"] .view-full { opacity: 0.55; }
 .skel { background: var(--color-paper); border: var(--bevel) solid var(--color-rule); }
 .skel-tiles { grid-column: span 12; height: 120px; }
@@ -219,7 +264,8 @@ body:not([data-estado="completo"]):not([data-estado="error"]) .view-full { displ
 /* Under 90rem: tiles three a row, windows full width */
 @media (max-width: 90rem) {
   .tile { grid-column: span 4; }
-  .map, .activity, .share, .perf { grid-column: span 12; }
+  .map, .activity, .share, .perf, .set-master, .set-db, .set-access, .set-page, .n-hw, .n-work, .n-net, .n-chart { grid-column: span 12; }
+  .node-card { grid-column: span 6; }
 }
 /* Under 60rem: the sidebar becomes a top bar that scrolls sideways */
 @media (max-width: 60rem) {
@@ -231,6 +277,8 @@ body:not([data-estado="completo"]):not([data-estado="error"]) .view-full { displ
   .side ul { grid-auto-flow: column; }
   .side nav a { white-space: nowrap; min-height: 44px; }
   .main { padding: var(--space-xs); }
+  .node-card { grid-column: span 12; }
+  .page-clock { display: block; color: var(--color-ink-2); }
   .tile { grid-column: span 6; }
   .builds-body { grid-template-columns: minmax(0, 1fr); }
   .builds table { display: block; overflow-x: auto; }
@@ -239,6 +287,7 @@ body:not([data-estado="completo"]):not([data-estado="error"]) .view-full { displ
 }
 @media (max-width: 40rem) {
   .page-updated { display: none; }
+  .page-clock { margin-left: auto; }
   .share thead { display: none; }
   .share table, .share tbody { display: block; }
   .share tr { display: grid; grid-template-columns: minmax(0, 1fr); padding-block: var(--space-xs); border-top: 1px solid var(--color-rule); }
@@ -246,4 +295,6 @@ body:not([data-estado="completo"]):not([data-estado="error"]) .view-full { displ
   .share td::before { content: attr(data-label); color: var(--color-muted); }
   .chart-box { grid-template-columns: auto minmax(0, 1fr); }
   .chart-legend { grid-column: 1 / -1; grid-auto-flow: column; justify-content: start; }
+  .facts, .field { grid-template-columns: minmax(0, 1fr); }
+  .facts dd { margin-bottom: var(--space-2xs); }
 }

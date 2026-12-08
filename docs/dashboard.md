@@ -135,20 +135,18 @@ Fuente: `/api/v1/overview`, `/api/v1/history` y `/api/v1/builds`. **v1: sí.** L
 
 ### 5.2 Equipos
 
-- **Lista:** una tarjeta por equipo con:
-  - nombre, estado (conectado, desconectado, en pausa, drenado, revocado) y último latido;
-  - arquitectura, CPU (modelo, núcleos e hilos) y RAM;
-  - presupuesto y uso real;
-  - temperatura;
-  - si acepta unidades de compilación y su velocidad aprendida.
-- **Ficha de un equipo:**
-  - el hardware completo (lo que da `fusion nodes show`);
-  - las interfaces de red (Ethernet o Wi-Fi, velocidad) y la latencia al Master;
-  - la versión del protocolo;
-  - sus trabajos y unidades ahora mismo;
-  - sus gráficas de las últimas 2 h.
+Hecho.
 
-Fuente: tabla `nodes` (capacidades de la última telemetría), latidos, planificador. **v1: sí.**
+- **Lista:** una tarjeta por equipo (los revocados también), con estado (conectado, desconectado, en pausa, drenado, revocado), último latido, arquitectura, CPU, núcleos e hilos, memoria, temperatura, si compila unidades y cuántas a la vez, y las barras de uso y presupuesto. El botón "Abrir su ficha" lleva a `#/nodes/<id>`.
+- **Ficha de un equipo:**
+  - Hardware: fabricante, modelo, arquitectura, núcleos e hilos, frecuencia máxima, memoria total, en uso y disponible, temperatura y la edad de esos datos.
+  - Trabajo y presupuesto: estado, protocolo, trabajos y unidades ahora, unidades compiladas, errores, tiempo medio por unidad, ID y las barras.
+  - Red: latencia al Master, IP principal y cada interfaz (tipo, velocidad, direcciones, si está apagada).
+  - Gráfica de CPU y memoria de las últimas 2 h (en memoria del Master, se pierde al reiniciarlo).
+
+Fuente: tabla `nodes` (última telemetría), latidos, contadores de unidades del Master y `/api/v1/nodes/{id}` para la gráfica.
+
+*Pendiente:* la velocidad aprendida por el planificador. Depende del compilador y vive dentro del planificador; de momento se muestra el tiempo medio por unidad.
 
 ### 5.3 Recursos
 
@@ -201,14 +199,14 @@ Fuente: contadores en memoria (2.3), planificador, caché compartida. **v1: sí,
 
 ### 5.7 Ajustes
 
-- **Master:**
-  - nombre, versión, protocolo y tiempo en marcha;
-  - carpeta de datos, puertos y huella de la CA;
-  - tamaño de la base de datos y última copia.
-- **Acceso:** dónde escucha la dashboard y desde dónde se puede abrir.
-- **Página:** idioma y frecuencia de actualización (guardados en el navegador).
+Hecho. Cuatro ventanas:
 
-**v1: solo mirar.**
+- **Master:** nombre, versión, protocolo, tiempo en marcha, carpeta de datos, mDNS, los puertos que escucha de verdad y la huella de la CA.
+- **Base de datos y copias:** tamaño, versión del esquema, las últimas 10 copias y el comando `fusion master backup`. Avisa si la última copia tiene más de un día.
+- **Seguridad y acceso:** dónde escucha la dashboard, los nombres que acepta, equipos emparejados y revocados, peticiones pendientes (con el comando para aprobarlas) y equipos que pueden lanzar builds.
+- **Esta página:** idioma (el del Master, español o inglés), cada cuánto se actualiza (2, 5 o 10 s, o en pausa), reloj de 24 o 12 horas y un botón para desplegar todas las ventanas. Se guarda en el navegador (`localStorage`).
+
+**Solo mirar:** nada de esta pantalla cambia el clúster. Los cambios (emparejar, aprobar, presupuestos) llegarán con el acceso remoto (B1), con protección CSRF y confirmación.
 
 ## 6. API
 
@@ -218,7 +216,7 @@ Todas son `GET` y devuelven JSON. Un dato que no existe va como `null` (la pági
 |---|---|
 | `/api/v1/overview` | Cifras del conjunto, equipos con estado y las tres capas de recursos, actividad en vuelo, últimos sucesos |
 | `/api/v1/nodes` | Lista de equipos |
-| `/api/v1/nodes/{id}` | Ficha completa |
+| `/api/v1/nodes/{id}` | Gráfica de 2 h de un equipo (lo demás de la ficha sale de `/api/v1/overview`) |
 | `/api/v1/history?minutes=60&node=` | Serie temporal de CPU, memoria, temperatura y carga |
 | `/api/v1/jobs?state=&type=&node=&limit=` | Trabajos (en marcha, cola, historial) |
 | `/api/v1/jobs/{id}` | Detalle e intentos |
@@ -226,7 +224,7 @@ Todas son `GET` y devuelven JSON. Un dato que no existe va como `null` (la pági
 | `/api/v1/stats?minutes=60` | Métricas E2 (lo de `fusion job stats`) |
 | `/api/v1/builds` | Contadores por equipo, unidades en vuelo, velocidades y calibraciones |
 | `/api/v1/cache` | Caché compartida |
-| `/api/v1/master` | Datos de Ajustes |
+| `/api/v1/settings` | Datos de Ajustes |
 
 El número de versión (`v1`) deja cambiar la API sin romper una página abierta de una versión anterior.
 

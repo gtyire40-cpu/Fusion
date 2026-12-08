@@ -135,20 +135,18 @@ Source: `/api/v1/overview`, `/api/v1/history` and `/api/v1/builds`. **v1: yes.**
 
 ### 5.2 Nodes
 
-- **List:** one card per machine with:
-  - name, state (connected, disconnected, paused, drained, revoked) and last heartbeat;
-  - architecture, CPU (model, cores and threads) and RAM;
-  - budget and real use;
-  - temperature;
-  - whether it takes compilation units and its learned speed.
-- **Machine page:**
-  - the full hardware (what `fusion nodes show` prints);
-  - network interfaces (Ethernet or Wi-Fi, speed) and latency to the Master;
-  - protocol version;
-  - its jobs and units right now;
-  - its charts for the last 2 h.
+Done.
 
-Source: the `nodes` table (capabilities from the latest telemetry), heartbeats, planner. **v1: yes.**
+- **List:** one card per machine (revoked ones too), with state (connected, disconnected, paused, drained, revoked), last heartbeat, architecture, CPU, cores and threads, memory, temperature, whether it compiles units and how many at once, and the use and budget bars. The "Open its sheet" button goes to `#/nodes/<id>`.
+- **A machine's sheet:**
+  - Hardware: maker, model, architecture, cores and threads, max frequency, total, used and available memory, temperature and the age of that data.
+  - Work and budget: state, protocol, jobs and units now, units compiled, errors, mean time per unit, ID and the bars.
+  - Network: latency to the Master, main IP and each interface (type, speed, addresses, whether it is down).
+  - CPU and memory chart for the last 2 h (kept in the Master's memory, lost when it restarts).
+
+Source: the `nodes` table (last telemetry), heartbeats, the Master's unit counters and `/api/v1/nodes/{id}` for the chart.
+
+*Still to do:* the speed the scheduler learned. It depends on the compiler and lives inside the scheduler; for now the mean time per unit is shown.
 
 ### 5.3 Resources
 
@@ -201,14 +199,14 @@ Source: in-memory counters (2.3), planner, shared cache. **v1: yes, since the Ma
 
 ### 5.7 Settings
 
-- **Master:**
-  - name, version, protocol and uptime;
-  - data directory, ports and CA fingerprint;
-  - database size and last backup.
-- **Access:** where the dashboard listens and where it can be opened from.
-- **Page:** language and refresh rate (stored in the browser).
+Done. Four windows:
 
-**v1: view only.**
+- **Master:** name, version, protocol, uptime, data directory, mDNS, the ports it really listens on and the CA fingerprint.
+- **Database and backups:** size, schema version, the last 10 copies and the `fusion master backup` command. It warns when the last copy is more than a day old.
+- **Security and access:** where the dashboard listens, the host names it accepts, paired and revoked machines, pending requests (with the command to approve them) and machines allowed to launch builds.
+- **This page:** language (the Master's, Spanish or English), refresh rate (2, 5 or 10 s, or paused), 24 or 12 hour clock and a button to unfold every window. Stored in the browser (`localStorage`).
+
+**View only:** nothing on this screen changes the cluster. Changes (pairing, approving, budgets) come with remote access (B1), with CSRF protection and confirmation.
 
 ## 6. API
 
@@ -218,7 +216,7 @@ All `GET`, all JSON. Missing data is `null` (the page says "no data"), never `0`
 |---|---|
 | `/api/v1/overview` | Cluster figures, machines with state and the three resource layers, activity in flight, latest events |
 | `/api/v1/nodes` | Machine list |
-| `/api/v1/nodes/{id}` | Full machine page |
+| `/api/v1/nodes/{id}` | One machine’s 2 h chart (the rest of its sheet comes from `/api/v1/overview`) |
 | `/api/v1/history?minutes=60&node=` | Time series of CPU, memory, temperature and load |
 | `/api/v1/jobs?state=&type=&node=&limit=` | Jobs (running, queued, history) |
 | `/api/v1/jobs/{id}` | Detail and attempts |
@@ -226,7 +224,7 @@ All `GET`, all JSON. Missing data is `null` (the page says "no data"), never `0`
 | `/api/v1/stats?minutes=60` | E2 metrics (what `fusion job stats` prints) |
 | `/api/v1/builds` | Per-machine counters, units in flight, speeds and calibrations |
 | `/api/v1/cache` | Shared cache |
-| `/api/v1/master` | Settings data |
+| `/api/v1/settings` | Settings data |
 
 The version number (`v1`) lets the API change without breaking an open page from an older version.
 

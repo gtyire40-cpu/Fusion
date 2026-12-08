@@ -55,7 +55,23 @@ pub struct Dashboard {
     started_ms: i64,
     history: Mutex<VecDeque<Sample>>,
     cache_usage: Mutex<Option<(u64, u64)>>,
+    setup: Setup,
 }
+
+/// How this Master was started, for the Settings screen.
+#[derive(Debug)]
+pub struct Setup {
+    pub fingerprint: String,
+    /// Each service and the address it really listens on.
+    pub ports: Vec<(&'static str, SocketAddr)>,
+    /// The interfaces asked for (empty: all), or `None` with `--no-mdns`.
+    pub mdns: Option<Vec<String>>,
+    /// Whether the announcement is running now.
+    pub announcing: bool,
+}
+
+/// Copies listed on the Settings screen, newest first.
+const BACKUPS_SHOWN: usize = 10;
 
 /// The cluster at one moment, for the charts.
 #[derive(Clone, Debug, Serialize)]
@@ -66,6 +82,17 @@ struct Sample {
     units_in_flight: u64,
     /// Over the connected machines with fresh telemetry, weighted by their
     /// threads; `None` when there is none.
+    cpu_percent: Option<f64>,
+    memory_percent: Option<f64>,
+    /// Each machine with fresh telemetry, for its own chart; served by
+    /// `/api/v1/nodes/{id}`, not with the overview.
+    #[serde(skip)]
+    per_node: Vec<NodePoint>,
+}
+
+#[derive(Clone, Debug)]
+struct NodePoint {
+    id: String,
     cpu_percent: Option<f64>,
     memory_percent: Option<f64>,
 }
@@ -108,7 +135,12 @@ struct Compile {
 }
 
 impl Dashboard {
-    pub fn new(data_dir: PathBuf, hub: Arc<UnitHub>, cache: Arc<SharedCache>) -> Result<Self> {
+    pub fn new(
+        data_dir: PathBuf,
+        hub: Arc<UnitHub>,
+        cache: Arc<SharedCache>,
+        setup: Setup,
+    ) -> Result<Self> {
         let name = std::fs::read_to_string("/proc/sys/kernel/hostname")
             .map(|name| name.trim().to_owned())
             .ok()
@@ -122,6 +154,7 @@ impl Dashboard {
             started_ms: crate::now_unix_ms()?,
             history: Mutex::new(VecDeque::new()),
             cache_usage: Mutex::new(None),
+            setup,
         })
     }
 
@@ -270,15 +303,117 @@ impl Dashboard {
         }))
     }
 
+    /// One machine's chart: its use at every sample of the last two hours,
+    /// `null` where it sent nothing fresh.
+    fn node_history(&self, id: &str) -> Value {
+        let history = self.history.lock().expect("history lock");
+        let points: Vec<Value> = history
+            .iter()
+            .map(|sample| {
+                let point = sample.per_node.iter().find(|point| point.id == id);
+                json!({
+                    "ms": sample.ms,
+                    "cpu_percent": point.and_then(|point| point.cpu_percent),
+                    "memory_percent": point.and_then(|point| point.memory_percent),
+                })
+            })
+            .collect();
+        json!({ "id": id, "history": points })
+    }
+
+    /// Everything the Settings screen shows. Read-only, like the rest.
+    fn settings(&self, dashboard: SocketAddr) -> Result<Value> {
+        let connection = crate::open_database(&self.data_dir)?;
+        let database = crate::backup::database_path(&self.data_dir);
+        let size = |path: &std::path::Path| std::fs::metadata(path).map_or(0, |meta| meta.len());
+        let mut wal = database.clone().into_os_string();
+        wal.push("-wal");
+        let mut backups: Vec<(i64, String, u64)> =
+            std::fs::read_dir(crate::backup::backups_dir(&self.data_dir))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name().into_string().ok()?;
+                    let meta = entry.metadata().ok()?;
+                    let ms = meta
+                        .modified()
+                        .ok()?
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()?
+                        .as_millis();
+                    (meta.is_file() && name.ends_with(".sqlite3"))
+                        .then(|| (i64::try_from(ms).unwrap_or(i64::MAX), name, meta.len()))
+                })
+                .collect();
+        backups.sort_by(|a, b| b.0.cmp(&a.0));
+        let backup_count = backups.len();
+        let named = |sql: &str| -> Result<Vec<Value>> {
+            let mut statement = connection.prepare(sql)?;
+            let rows = statement.query_map([], |row| {
+                Ok(json!({ "id": row.get::<_, String>(0)?, "name": row.get::<_, Option<String>>(1)? }))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        };
+        let count =
+            |sql: &str| -> Result<i64> { Ok(connection.query_row(sql, [], |row| row.get(0))?) };
+        Ok(json!({
+            "master": {
+                "name": self.name,
+                "version": env!("CARGO_PKG_VERSION"),
+                "protocol_min": fusion_network::protocol::MIN_PROTOCOL,
+                "protocol_max": fusion_network::protocol::MAX_PROTOCOL,
+                "started_ms": self.started_ms,
+                "now_ms": crate::now_unix_ms()?,
+                "data_dir": self.data_dir.display().to_string(),
+                "fingerprint": self.setup.fingerprint,
+                "ports": self.setup.ports.iter()
+                    .map(|(service, address)| json!({ "service": service, "address": address.to_string() }))
+                    .collect::<Vec<_>>(),
+                "mdns": {
+                    "enabled": self.setup.mdns.is_some(),
+                    "announcing": self.setup.announcing,
+                    "interfaces": self.setup.mdns,
+                },
+            },
+            "database": {
+                "bytes": size(&database) + size(std::path::Path::new(&wal)),
+                "schema": connection.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
+                "backup_count": backup_count,
+                "backups": backups.into_iter().take(BACKUPS_SHOWN)
+                    .map(|(ms, name, bytes)| json!({ "name": name, "ms": ms, "bytes": bytes }))
+                    .collect::<Vec<_>>(),
+                "daily_kept": crate::backup::KEEP,
+            },
+            "access": {
+                "dashboard": dashboard.to_string(),
+                "hosts": allowed_hosts(dashboard),
+                "remote": false,
+            },
+            "nodes": {
+                "paired": count("SELECT COUNT(*) FROM nodes WHERE node_id NOT IN (SELECT node_id FROM revoked_nodes)")?,
+                "revoked": count("SELECT COUNT(*) FROM revoked_nodes")?,
+                "pending": named("SELECT node_id, node_name FROM pairing_requests WHERE state = 1 ORDER BY node_name")?,
+                "build": named("SELECT p.node_id, n.node_name FROM build_permissions p LEFT JOIN nodes n USING (node_id) ORDER BY n.node_name")?,
+            },
+        }))
+    }
+
     fn sample(&self) -> Result<Sample> {
         let connection = crate::open_database(&self.data_dir)?;
         let now = crate::now_unix_ms()?;
         let nodes = self.nodes(&connection, now)?;
         let (jobs_running, jobs_queued) = Self::job_counts(&connection)?;
         let (mut busy, mut threads, mut used, mut total) = (0.0, 0.0, 0.0, 0.0);
+        let mut per_node = Vec::new();
         for node in nodes.iter().filter(|node| node.fresh) {
             let Some(hardware) = &node.hardware else {
                 continue;
+            };
+            let mut point = NodePoint {
+                id: node.id.clone(),
+                cpu_percent: None,
+                memory_percent: None,
             };
             if let (Some(percent), Some(count)) = (
                 hardware["cpu"]["utilization_percent"].as_f64(),
@@ -286,6 +421,7 @@ impl Dashboard {
             ) {
                 busy += percent * count;
                 threads += count;
+                point.cpu_percent = Some(percent);
             }
             if let (Some(node_used), Some(node_total)) = (
                 hardware["memory"]["used_bytes"].as_f64(),
@@ -293,7 +429,9 @@ impl Dashboard {
             ) {
                 used += node_used;
                 total += node_total;
+                point.memory_percent = (node_total > 0.0).then(|| node_used / node_total * 100.0);
             }
+            per_node.push(point);
         }
         Ok(Sample {
             ms: now,
@@ -302,6 +440,7 @@ impl Dashboard {
             units_in_flight: nodes.iter().map(|node| node.units_in_flight).sum(),
             cpu_percent: (threads > 0.0).then(|| busy / threads),
             memory_percent: (total > 0.0).then(|| used / total * 100.0),
+            per_node,
         })
     }
 
@@ -325,6 +464,7 @@ impl Dashboard {
         self: Arc<Self>,
         request: Request<Incoming>,
         hosts: &[String],
+        address: SocketAddr,
     ) -> Response<Full<Bytes>> {
         // Against DNS rebinding: a page from elsewhere that resolves its own
         // name to this machine still sends its own name.
@@ -363,12 +503,38 @@ impl Dashboard {
             "/base.css" => reply(StatusCode::OK, "text/css; charset=utf-8", BASE_CSS),
             "/vt323.woff2" => reply(StatusCode::OK, "font/woff2", FONT),
             "/vt323-OFL.txt" => reply(StatusCode::OK, "text/plain; charset=utf-8", FONT_LICENSE),
-            "/api/v1/overview" => {
+            path if path.starts_with("/api/v1/nodes/") => {
+                let id = &path["/api/v1/nodes/".len()..];
+                // Node IDs are UUIDs: anything else is not one.
+                if id.is_empty()
+                    || id.len() > 64
+                    || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                {
+                    return reply(
+                        StatusCode::NOT_FOUND,
+                        "text/plain; charset=utf-8",
+                        "not found\n",
+                    );
+                }
+                reply(
+                    StatusCode::OK,
+                    "application/json",
+                    self.node_history(id).to_string(),
+                )
+            }
+            path @ ("/api/v1/overview" | "/api/v1/settings") => {
                 let dashboard = Arc::clone(&self);
-                match tokio::task::spawn_blocking(move || dashboard.overview()).await {
-                    Ok(Ok(overview)) => {
-                        reply(StatusCode::OK, "application/json", overview.to_string())
+                let settings = path.ends_with("settings");
+                match tokio::task::spawn_blocking(move || {
+                    if settings {
+                        dashboard.settings(address)
+                    } else {
+                        dashboard.overview()
                     }
+                })
+                .await
+                {
+                    Ok(Ok(answer)) => reply(StatusCode::OK, "application/json", answer.to_string()),
                     Ok(Err(error)) => reply(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "application/json",
@@ -447,7 +613,8 @@ pub fn check_bind(address: SocketAddr) -> Result<()> {
 
 /// Serves the dashboard until the listener fails.
 pub async fn serve(listener: TcpListener, dashboard: Arc<Dashboard>) -> Result<()> {
-    let hosts = Arc::new(allowed_hosts(listener.local_addr()?));
+    let address = listener.local_addr()?;
+    let hosts = Arc::new(allowed_hosts(address));
     tokio::spawn(sample_forever(Arc::downgrade(&dashboard)));
     loop {
         let (stream, _) = match listener.accept().await {
@@ -463,7 +630,7 @@ pub async fn serve(listener: TcpListener, dashboard: Arc<Dashboard>) -> Result<(
         tokio::spawn(async move {
             let service = hyper::service::service_fn(move |request| {
                 let (dashboard, hosts) = (Arc::clone(&dashboard), Arc::clone(&hosts));
-                async move { Ok::<_, Infallible>(dashboard.respond(request, &hosts).await) }
+                async move { Ok::<_, Infallible>(dashboard.respond(request, &hosts, address).await) }
             });
             let _ = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())
@@ -526,6 +693,12 @@ mod tests {
             dir.path().to_owned(),
             Arc::new(UnitHub::default()),
             Arc::new(SharedCache::open(dir.path())),
+            Setup {
+                fingerprint: "AB:CD".into(),
+                ports: vec![("node", "127.0.0.1:50051".parse().expect("address"))],
+                mdns: None,
+                announcing: false,
+            },
         )
         .expect("dashboard");
         let listener = bind("127.0.0.1:0".parse().expect("address")).expect("bind");
@@ -555,6 +728,26 @@ mod tests {
         assert_eq!(node["fresh"], false);
         assert!(body["cache"]["entries"].is_null(), "{body}");
 
+        let answer = request(address, &format!("GET /api/v1/settings HTTP/1.1\r\n{host}")).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        let settings: Value =
+            serde_json::from_str(answer.split("\r\n\r\n").nth(1).expect("body")).expect("json");
+        assert_eq!(settings["master"]["fingerprint"], "AB:CD");
+        assert_eq!(settings["master"]["mdns"]["enabled"], false);
+        assert_eq!(settings["access"]["dashboard"], address.to_string());
+        assert_eq!(settings["access"]["remote"], false);
+        assert_eq!(settings["nodes"]["paired"], 1);
+        assert_eq!(settings["database"]["backup_count"], 0);
+
+        let answer = request(address, &format!("GET /api/v1/nodes/w1 HTTP/1.1\r\n{host}")).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        let bad = request(
+            address,
+            &format!("GET /api/v1/nodes/..%2F HTTP/1.1\r\n{host}"),
+        )
+        .await;
+        assert!(bad.starts_with("HTTP/1.1 404"), "{bad}");
+
         let page = request(address, &format!("GET / HTTP/1.1\r\n{host}")).await;
         assert!(
             page.starts_with("HTTP/1.1 200") && page.contains("<script src=\"app.js\""),
@@ -576,6 +769,47 @@ mod tests {
         )
         .await;
         assert!(post.starts_with("HTTP/1.1 405"), "{post}");
+    }
+
+    #[test]
+    fn a_machine_chart_has_gaps_where_it_sent_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let page = Dashboard::new(
+            dir.path().to_owned(),
+            Arc::new(UnitHub::default()),
+            Arc::new(SharedCache::open(dir.path())),
+            Setup {
+                fingerprint: String::new(),
+                ports: Vec::new(),
+                mdns: None,
+                announcing: false,
+            },
+        )
+        .expect("dashboard");
+        let sample = |ms, per_node| Sample {
+            ms,
+            jobs_running: 0,
+            jobs_queued: 0,
+            units_in_flight: 0,
+            cpu_percent: None,
+            memory_percent: None,
+            per_node,
+        };
+        page.history.lock().expect("history").extend([
+            sample(
+                1,
+                vec![NodePoint {
+                    id: "a".into(),
+                    cpu_percent: Some(40.0),
+                    memory_percent: Some(50.0),
+                }],
+            ),
+            sample(2, Vec::new()),
+        ]);
+        let chart = page.node_history("a");
+        assert_eq!(chart["history"][0]["cpu_percent"], 40.0);
+        assert!(chart["history"][1]["cpu_percent"].is_null(), "{chart}");
+        assert!(page.node_history("b")["history"][0]["memory_percent"].is_null());
     }
 
     #[test]

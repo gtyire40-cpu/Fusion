@@ -232,6 +232,14 @@ fn kills_and_cuts_lose_no_job() {
 /// sends again what the Master could not store.
 #[test]
 fn a_full_disk_on_the_master_corrupts_and_loses_nothing() {
+    if std::process::Command::new("prlimit")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipped: needs prlimit (util-linux)");
+        return;
+    }
     const BIG_LINES: usize = 2000;
     let line = |i: usize| format!("line-{i}-{}", "x".repeat(100));
     let data_dir = tempfile::tempdir().expect("tempdir");
@@ -319,9 +327,10 @@ fn a_full_disk_on_the_master_corrupts_and_loses_nothing() {
         let (output, system) = fusion_output(data_dir.path(), &["job", "logs", job]);
         assert!(
             output == expected,
-            "job {job}: {} bytes of {}\n{system}",
+            "job {job}: {} bytes of {}\n{system}\nMaster errors:\n{}",
             output.len(),
-            expected.len()
+            expected.len(),
+            std::fs::read_to_string(&errors).unwrap_or_default()
         );
         assert!(!system.contains("were lost"), "{system}");
     }

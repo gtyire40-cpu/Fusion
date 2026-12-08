@@ -982,6 +982,7 @@ async fn run_job(
     // Jobs stream their output; a compiler's messages come with the result.
     let mut readers = Vec::new();
     let mut captured = Vec::new();
+    let (ended_tx, ended) = tokio::sync::watch::channel(false);
     for (stream, reader) in [
         (
             OutputStream::Stdout,
@@ -1008,6 +1009,7 @@ async fn run_job(
                 reader,
                 events.clone(),
                 output.clone(),
+                ended.clone(),
             )));
         }
     }
@@ -1042,14 +1044,11 @@ async fn run_job(
     // Remove any processes the job left behind, in its group and cgroup.
     drop(group);
     cgroup.kill_all();
+    // Readers stop reading 2 s after the end, but never drop a chunk they
+    // already read: sending waits for the Master, like the final event does.
+    let _ = ended_tx.send(true);
     for reader in readers {
-        let abort = reader.abort_handle();
-        if tokio::time::timeout(Duration::from_secs(2), reader)
-            .await
-            .is_err()
-        {
-            abort.abort();
-        }
+        let _ = reader.await;
     }
     let run_millis = u64::try_from(started.elapsed().as_millis())
         .unwrap_or(u64::MAX)
@@ -1203,11 +1202,22 @@ async fn forward_output(
     mut reader: impl AsyncRead + Unpin,
     events: mpsc::Sender<WorkerJobEvent>,
     output: Option<SharedOutput>,
+    mut ended: tokio::sync::watch::Receiver<bool>,
 ) {
     let index = usize::from(stream == OutputStream::Stderr);
     let mut buffer = vec![0_u8; OUTPUT_CHUNK_BYTES];
+    // Processes that escaped the job may keep the pipe open forever.
+    let deadline = async {
+        let _ = ended.wait_for(|ended| *ended).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    };
+    tokio::pin!(deadline);
     loop {
-        match reader.read(&mut buffer).await {
+        let read = tokio::select! {
+            read = reader.read(&mut buffer) => read,
+            () = &mut deadline => break,
+        };
+        match read {
             Ok(0) | Err(_) => break,
             Ok(read) => {
                 send(

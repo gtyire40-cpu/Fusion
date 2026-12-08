@@ -30,7 +30,8 @@ elif command -v zypper >/dev/null 2>&1; then
     zypper --non-interactive install gcc gcc-c++ make cmake curl git shadow util-linux \
         gzip tar bubblewrap
 elif command -v apk >/dev/null 2>&1; then
-    apk add --no-cache gcc g++ make cmake curl git musl-dev linux-headers perl bubblewrap
+    apk add --no-cache gcc g++ make cmake curl git musl-dev linux-headers perl bubblewrap \
+        util-linux-misc
 else
     echo "unknown distribution: no supported package manager" >&2
     exit 1

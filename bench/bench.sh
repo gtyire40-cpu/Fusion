@@ -8,7 +8,8 @@
 #   1. without Fusion:                 make clean; make -jLOCAL_JOBS
 #   2. Fusion, this machine, empty cache
 #   3. Fusion, this machine, full cache (after make clean)
-#   4. Fusion distributed, empty cache, if a Master (or a Worker allowed
+#   4. Fusion distributed, empty caches (also the Master's: each run gets
+#      a new define in a common header), if a Master (or a Worker allowed
 #      to launch builds) runs on this machine. One more run with
 #      FUSION_TIMINGS=1 shows where the time of the units went (E1).
 # Prints the machine (CPU, memory, compiler, distribution) with the results.
@@ -57,6 +58,7 @@ git)
     fusion_build=$plain_build
     fusion_clean=$plain_clean
     fusion_check=$plain_check
+    header=git-compat-util.h
     ;;
 aws-lc)
     src=$work/aws-lc-1.41.1
@@ -73,6 +75,7 @@ aws-lc)
     fusion_build='cmake --build with-fusion -j "$J" >/dev/null'
     fusion_clean="cmake --build with-fusion --target clean >/dev/null 2>&1 || true"
     fusion_check="test -f with-fusion/crypto/libcrypto.a"
+    header=include/openssl/base.h
     ;;
 *)
     say "unknown project $project (git or aws-lc)"
@@ -80,6 +83,11 @@ aws-lc)
     ;;
 esac
 cd "$src"
+# The Master's shared cache outlives the runs: a define with a new value in
+# a header every unit includes makes each distributed run compile anew.
+# The clone gets the header back at the end.
+fresh() { printf '#define FUSION_BENCH_RUN %s\n' "$(date +%s%N)" >>"$header"; }
+trap 'git checkout --quiet -- "$header" 2>/dev/null || true' EXIT
 
 # One run of "$@" after a clean: prints "seconds cpu_seconds".
 timed() {
@@ -131,10 +139,11 @@ measure "Fusion here, full cache" ":" \
 # Distributed only if this machine's Master (or Worker) answers.
 if "$fusion" build -- true 2>&1 | grep -q "distributes\|sends the build"; then
     J=$jobs
-    measure "Fusion distributed, empty cache" "rm -rf '$cache'" \
+    measure "Fusion distributed, empty cache" "rm -rf '$cache'; fresh" \
         env FUSION_CACHE_DIR="$cache" "$fusion" build -- sh -c "$fusion_build"
     say "Where the time went in one more distributed run (E1):"
     rm -rf "$cache"
+    fresh
     eval "$clean"
     FUSION_CACHE_DIR="$cache" FUSION_TIMINGS=1 "$fusion" build -- sh -c "$fusion_build" 2>&1 >/dev/null |
         sed -n '/compilations:/,$p' >&2

@@ -149,6 +149,9 @@ message JobSupport {
   // shares among the jobs it places there.
   uint32 cpu_millicores = 2;
   uint64 memory_max_bytes = 3;
+  // Phase 5d: it can freeze one job (cgroups): the Master may freeze its
+  // jobs for higher-priority ones. False in Workers from before.
+  bool can_freeze = 4;
 }
 
 message JobTypeInfo {
@@ -388,6 +391,8 @@ message MasterJobCommand {
   oneof command {
     JobSubmit submit = 1;
     JobCancel cancel = 2;
+    // Phase 5d: only sent to Workers whose JobSupport says can_freeze.
+    JobFreeze freeze = 3;
   }
 }
 
@@ -427,6 +432,14 @@ message JobLimits {
 message JobCancel {
   string job_id = 1;
   string reason = 2;
+}
+
+// Phase 5d (P2): freeze a running job without losing its state, to make
+// room for a higher-priority one, or thaw it. Its timeout does not count
+// while frozen.
+message JobFreeze {
+  string job_id = 1;
+  bool frozen = 2;
 }
 
 message WorkerJobEvent {
@@ -480,6 +493,10 @@ message JobProgress {
   string job_id = 1;
   OutputStream stream = 2;
   bytes data = 3;
+  // R6: bytes of this stream (of this attempt) before this chunk. A Worker
+  // sends the output it kept again after a reconnection, and the Master
+  // stores only what it lacks. Absent from Workers from before.
+  optional uint64 offset = 4;
 }
 
 message JobComplete {
@@ -493,6 +510,10 @@ message JobComplete {
   uint64 run_millis = 6;
   // Units with a tree only.
   TreeResult tree = 7;
+  // Phase 5d (E2): what the job really used, from its cgroup (0: unknown,
+  // as without cgroups or from Workers from before).
+  uint64 cpu_usec = 8;
+  uint64 memory_peak_bytes = 9;
 }
 
 enum JobFailureKind {
@@ -513,4 +534,7 @@ message JobFailed {
   int64 finished_unix_ms = 5;
   // Compilation units only: the compiler messages.
   bytes diagnostics = 6;
+  // As in JobComplete.
+  uint64 cpu_usec = 7;
+  uint64 memory_peak_bytes = 8;
 }

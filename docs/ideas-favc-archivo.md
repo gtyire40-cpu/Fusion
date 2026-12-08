@@ -1,6 +1,6 @@
 # Archivo de ideas FAVC
 
-Las 22 ideas que se revisaron el 08-12-2026 antes de resumirlas en [Fusion Pulso](ideas-favc.md). Se guardan solo como referencia para el futuro: **no son un plan** y puede que ninguna llegue a entrar. Cada una tiene la idea tal como se propuso, lo que ya existía en Fusion ese día (comprobado en el código) y una valoración. Las referencias al código y a los números de línea pueden quedar desfasadas.
+Las 22 ideas que se revisaron el 08-12-2026 antes de resumirlas en [Fusion Pulso](fusion-pulso.md). Se guardan solo como referencia para el futuro: **no son un plan** y puede que ninguna llegue a entrar. Cada una tiene la idea tal como se propuso, lo que ya existía en Fusion ese día (comprobado en el código) y una valoración. Las referencias al código y a los números de línea pueden quedar desfasadas.
 
 ## 1. Cada nodo se optimiza a sí mismo y colabora con lo que le sobra (08-12-2026)
 

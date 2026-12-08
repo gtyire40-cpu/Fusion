@@ -10,8 +10,8 @@ Este documento trata los **trabajos** (`fusion job`). Las unidades de compilaci�
 |---|---|---|
 | **5a** | Elegir Worker: `job submit` sin `--node`; filtrado por tipo, requisitos y presupuesto; puntuación; registro de la decisión; volver a elegir al reintentar | Implementada y probada en el ASUS y el X280 (07-12-2026) |
 | **5b** | Cola con prioridades (P1) y reintentos por tipo de fallo, con tipos repetibles o no (R1, R2) | Implementada y probada en el ASUS y el X280 (07-12-2026) |
-| **5c** | Modo drenar (D3), pausar cuando el usuario necesita su equipo y prioridad baja de CPU para los trabajos | Implementada; probada en el ASUS (08-12-2026), faltan el T410 y el X280 |
-| **5d** | Expropiación (P2), métricas (E2) y pruebas de caos (R6) | Pendiente |
+| **5c** | Modo drenar (D3), pausar cuando el usuario necesita su equipo y prioridad baja de CPU para los trabajos | Implementada y probada en el ASUS y el X280 (08-12-2026); falta el T410 |
+| **5d** | Expropiación (P2), métricas (E2) y pruebas de caos (R6) | Implementada y probada en el ASUS y el X280 (08-12-2026): P2, E2 y R6; falta el T410 |
 
 ## 5a: elegir Worker
 
@@ -120,3 +120,75 @@ En el Master, en el despachador que cada 500 ms envía a los Workers conectados 
 - Extremo a extremo (`phase5_assign`): un trabajo espera mientras su Worker está drenado o pausado y termina al volver.
 - Con cgroups reales (`phase3b_limits`, ignorado por defecto): el scope tiene `cpu.weight` 20; al pausar, el trabajo queda congelado 6 s sin avanzar y con `--timeout 5` no caduca; al reanudar, termina.
 - En el ASUS (08-12-2026), con un Master de prueba y un Worker que cuenta como otro equipo, un build de 48 unidades: normal, 29 al Worker; drenado, 0; de vuelta, 33; pausado, 0, sin que el Worker rechace ninguna; reanudado, 47.
+- En los equipos (08-12-2026, ASUS como Master y Worker, X280 por Wi-Fi):
+  - el Worker del X280 corre con `cpu.weight` 20;
+  - drenado el X280, un trabajo sin `--node` fue al ASUS y `job show` dijo por qué no al X280; uno con `--node` esperó ("Waiting: … is drained") y terminó al quitar el drenado;
+  - pausado el X280 con un `ticker` en marcha y `--timeout 20`: 10 s congelado sin avanzar (6 de 15 líneas), un trabajo nuevo con `--node` esperó, y al reanudar los dos terminaron (el `ticker`, con sus 15 líneas en 28,7 s, sin caducar);
+  - builds de 48 unidades lanzados desde el X280: normal, 48 al ASUS; con el Worker del ASUS drenado, 0; de vuelta, 36; pausado, 0, sin ningún rechazo; reanudado, 48.
+  - **Fallo encontrado y corregido:** un trabajo con `--node` a un Worker pausado se enviaba igualmente (y quedaba congelado). Ahora espera como con uno drenado; test con la base de datos y en `phase5_assign`, comprobado que falla sin el arreglo.
+
+## 5d: expropiación, métricas y caos
+
+### Expropiación (P2)
+
+- Si un trabajo sin `--node` no cabe en ningún Worker, el Master busca uno donde **congelar trabajos de menor prioridad** le haga sitio: los de prioridad más baja primero y, entre iguales, los más nuevos. Elige el Worker que necesita congelar menos trabajos (a igualdad, por nombre).
+- Congelar es `cgroup.freeze` en el cgroup del trabajo: no pierde nada y su tiempo máximo no cuenta mientras está congelado. Solo se hace en Workers que lo anuncian al registrarse (campo nuevo `JobSupport.can_freeze`, verdadero con cgroups). Un Worker anterior o sin cgroups nunca recibe la orden (mensaje nuevo `JobFreeze`, sin cambiar la versión del protocolo).
+- **Solo libera CPU:** un trabajo congelado sigue ocupando su memoria. Si lo que falta es memoria, no se congela nada y el trabajo espera.
+- Un trabajo congelado **sigue contando como ocupado** para los trabajos de su prioridad o menor: nadie que no esté por encima puede quitarle el sitio. Los de prioridad mayor sí pueden usarlo (sin congelar a nadie más).
+- **Descongelar:** en cada vuelta del despachador (cada 500 ms), antes de colocar trabajos nuevos, se descongelan los que vuelven a caber, de mayor a menor prioridad; si uno no cabe, los de detrás esperan, para no adelantarlo.
+- El Master guarda lo que quiere y lo que ya envió (columnas `freeze_wanted` y `freeze_sent`, como con la cancelación), así que la orden se envía una vez. Al reintentar un trabajo, empieza sin congelar.
+- **Se ve:** `fusion job show` dice "running (frozen for a higher-priority job)"; el urgente dice en `Placement` a quién congeló; el registro del trabajo congelado (`fusion job logs`) tiene "frozen to make room for higher-priority job …" y "thawed: there is room for it again". Cancelar un trabajo congelado lo descongela primero, para que reciba la señal.
+
+### Lo que P2 no hace todavía
+
+- En un Worker que no puede congelar, cancelar y reencolar los trabajos repetibles para hacer sitio.
+- Las unidades de compilación no congelan trabajos, ni al revés (tienen sus propias plazas).
+- Un trabajo enviado con `--node` no congela a nadie: espera como hasta ahora.
+- Si el Worker no logra congelar (por ejemplo, porque falla al escribir en el cgroup), solo lo apunta en su registro, y los dos trabajos se reparten la CPU.
+
+### Pruebas de P2
+
+- Con trabajos simulados (`assign.rs`): se congela lo mínimo y nunca un trabajo de igual o mayor prioridad; gana el Worker que necesita congelar menos; con la memoria llena o en un Worker que no puede congelar, no se congela nada; uno congelado no se descongela mientras corre el urgente, y después se descongelan de mayor a menor prioridad sin adelantarse.
+- Con la base de datos (`jobs.rs`): ciclo completo con las órdenes enviadas una sola vez; un trabajo de la misma prioridad que el congelado no le quita el sitio. Se comprobó que los tests fallan si no se descongela o si se congela cualquier prioridad.
+- Con cgroups reales (`phase3b_limits`, ignorado por defecto): el trabajo bajo queda congelado (`frozen 1`), el alto termina, y el bajo termina bien aunque tardó más que su `--timeout 5`.
+- En los equipos (08-12-2026, ASUS como Master, Worker del ASUS drenado, X280 por Wi-Fi): un `ticker` de prioridad baja (`--timeout 20`) en el X280, y a los 3 s uno de prioridad alta con `--cpus 1`. El bajo quedó congelado (`frozen 1` en su cgroup del X280), el alto se ejecutó (15,2 s), y el bajo se descongeló y terminó con sus 15 líneas en 30,6 s, sin caducar.
+
+### Métricas (E2)
+
+- **Uso real:** al terminar cada trabajo, el Worker lee de su cgroup el tiempo de CPU (`usage_usec` de `cpu.stat`) y el pico de memoria (`memory.peak`) y los envía con el evento final (campos nuevos de `JobComplete` y `JobFailed`; 0 = no se sabe, como sin cgroups o con un Worker anterior). El Master los guarda (`used_cpu_usec`, `used_memory_peak_bytes`) y `fusion job show` dice "Used: CPU 4.270 s (1.01 CPUs on average), memory peak 3.2 MiB".
+- **`fusion job stats [--minutes 60]`:** cuántos trabajos terminaron en ese tiempo y cómo, trabajos por minuto, cuántos corren y esperan ahora, el tiempo en la cola (desde que se envió hasta que arrancó, reintentos incluidos: mediana, percentil 95 y máximo) y, por Worker, la CPU que usaron sus trabajos frente a la reservada para ellos (media ponderada por duración) y el mayor pico de memoria.
+- **Límites:** el tiempo congelado o pausado cuenta como tiempo en marcha, así que baja el porcentaje de uso; las unidades de compilación no entran (no se guardan como trabajos); el dashboard es la Fase 6.
+
+### Pruebas de E2
+
+- Con la base de datos: el uso se guarda, y un 0 queda como "no se sabe". Percentiles por rango más cercano.
+- Extremo a extremo (`phase5_assign`): `job stats` cuenta los trabajos terminados, la cola y dice que el uso real no se sabe con Workers sin cgroups. Con cgroups reales (`phase3b_limits`): `job show` tiene "Used:" y `job stats` la CPU reservada.
+- En los equipos (08-12-2026): tres `primos` con `--cpus 1` en el X280 usaron 1,00–1,01 CPUs (4,3–6,9 s de CPU, pico de 3,2–3,5 MiB); dos `sleep 2` en el ASUS, 0,001 s de CPU. `job stats`: 5 terminados, 1,25 por minuto, cola de 0,4 s de mediana, X280 al 100 % de lo reservado y ASUS al 0 %.
+
+### Pruebas de caos (R6)
+
+**Qué se comprueba** (`crates/fusion-cli/tests/phase5_chaos.rs`, en la suite normal, unos 15 s):
+
+- `kills_and_cuts_lose_no_job`: un Master y dos Workers con 24 trabajos que imprimen 40 líneas numeradas. Mientras corren, se mata con SIGKILL un Worker y vuelve; se mata con SIGKILL el Master y vuelve; se corta en silencio la red de otro Worker y, cortada, se mata, y vuelve. Al final: todos `completed`, sin pasar de sus intentos, la salida de cada uno es exactamente una ejecución entera (ni trozos ni duplicados), no queda ningún proceso de un trabajo y `PRAGMA integrity_check` da `ok` con los 24 trabajos.
+- `a_full_disk_on_the_master_corrupts_and_loses_nothing`: el Master corre con un límite de tamaño de fichero (`prlimit --fsize`), así que sus escrituras fallan como con el disco lleno; seis trabajos sacan 1,4 MB de salida en total. La base de datos sigue íntegra; al quitar el límite, con el Master en marcha, los seis terminan con su salida entera, sin huecos.
+
+**Fallos que encontró, ya corregidos:**
+
+1. **Salida perdida si el Master caía:** lo que el Worker estaba enviando cuando el Master murió se perdía, y el trabajo terminaba `completed` con la salida a medias. Ahora cada trozo lleva su posición (`JobProgress.offset`), el Worker guarda la salida de sus trabajos (hasta 1 MiB por salida) y, al reconectar, la envía otra vez antes de los eventos finales; el Master solo guarda lo que le falta, y apunta en el registro si falta un trozo. Como un Master anterior guardaría el reenvío dos veces, solo se hace con el protocolo 6 (`OUTPUT_OFFSETS`, negociado: con nodos anteriores, todo como antes).
+2. **Salida mezclada en los reintentos:** la salida de un intento cortado se juntaba con la del siguiente. Ahora cada trozo guarda su intento (columna `job_logs.attempt`) y `fusion job logs` muestra el último; `--all-attempts`, todos.
+3. **Eventos perdidos con el disco lleno:** el Master descartaba el evento que no podía guardar (un trabajo podía quedarse `running` para siempre). Ahora, si el fallo es de almacenamiento, cierra el canal de ese Worker, que vuelve a enviarlo todo al reconectarse cada 5 s hasta que haya sitio. Lo mismo si falla al retomar los trabajos de un Worker que vuelve.
+4. **Rechazos perdidos:** el Worker no guardaba un rechazo para reenviarlo; si se perdía, el trabajo acababa `interrupted` en vez de `rejected`. Ahora lo guarda como un evento final.
+
+Cada arreglo tiene un test que falla sin él (comprobado quitándolo): sin el reenvío falla 3 de 3 veces; sin cerrar el canal, los trabajos se quedan `running`.
+
+**En los equipos** (08-12-2026, ASUS como Master, Worker del ASUS drenado, X280 por Wi-Fi; `target/ab/r6-hw.sh` y `r6-disk.sh`):
+
+- seis `ticker` con `--retries 5` en el X280: `kill -9` del Worker del X280 a los 4 s y vuelta; `kill -9` del Master 8 s después y vuelta. Los seis terminaron en el segundo intento, cada uno con sus 15 líneas exactas.
+- disco lleno en el Master (copia de la base de datos antes): seis `echo` de 160 KB al X280. El Master cerró el canal ("Could not store a job event … closing its job channel"), la base de datos siguió íntegra y, al quitar el límite sin reiniciar, los seis terminaron en el primer intento con sus 160 040 bytes, sin huecos. La primera vez, con argumentos de más de 4 KB, aparecieron los fallos 3 (al retomar) y 4.
+
+**Lo que no cubre:**
+
+- El corte de red en los equipos ya se probó antes (T410, 29-11-2026; corte silencioso en `phase4e_disconnections`); por cable, la semana del 14-12.
+- Un Worker que muere y no vuelve conserva sus trabajos 150 s antes de que se reintenten (para no repetir trabajo si vuelve); la prueba no espera tanto.
+- Disco lleno en el Worker: lo que escribe es el directorio de cada trabajo; un trabajo que no puede escribir falla y se reintenta según `--retry-on`.
+- Más de 1 MiB de salida por salida perdida en un corte: se avisa en el registro ("bytes … were lost"), no se recupera.

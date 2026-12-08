@@ -88,6 +88,10 @@ pub fn local_only_reason(unit: &Compilation) -> Option<&'static str> {
         "-fdebug-macro" => Some("macro debug information"),
         "-fdirectives-only" | "-fpreprocessed" => Some("already preprocessed"),
         "-traditional" | "-traditional-cpp" => Some("traditional preprocessing"),
+        // The compiler picks the CPU it runs on: another node would build
+        // for its own (AVX-512 objects crash on a CPU without it).
+        // -mtune=native only reorders instructions: safe anywhere.
+        "-march=native" | "-mcpu=native" => Some("code for this machine's CPU (-march=native)"),
         _ => None,
     })
 }
@@ -573,5 +577,13 @@ mod tests {
         assert!(local_only_reason(&unit("-ggdb3 -c a.c")).is_some());
         assert!(local_only_reason(&unit("-g -c a.c")).is_none());
         assert!(local_only_reason(&unit("-O2 -c a.c")).is_none());
+    }
+
+    #[test]
+    fn code_for_this_cpu_stays_local() {
+        assert!(local_only_reason(&unit("-O3 -march=native -c a.c")).is_some());
+        assert!(local_only_reason(&unit("-O2 -mcpu=native -c a.c")).is_some());
+        assert!(local_only_reason(&unit("-O2 -march=x86-64-v3 -c a.c")).is_none());
+        assert!(local_only_reason(&unit("-O2 -mtune=native -c a.c")).is_none());
     }
 }

@@ -36,6 +36,21 @@ pub(crate) struct Candidate {
     pub used_memory_bytes: u64,
     /// Why it takes no new work now (drained or paused, Phase 5c).
     pub held: Option<String>,
+    /// Its running jobs, newest first (Phase 5d).
+    pub running: Vec<Running>,
+}
+
+/// A running job, as preemption sees it (Phase 5d).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Running {
+    pub job_id: String,
+    pub priority: i64,
+    /// What it takes of the budget (see [`taken`]).
+    pub millicores: u64,
+    /// The Master froze it for a higher-priority job. It still counts as
+    /// taken in `used_millicores`: it holds its memory, and keeps its room
+    /// against jobs that are not above it.
+    pub frozen: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -100,6 +115,87 @@ pub(crate) fn choose(job: &Wanted, workers: &[Candidate]) -> Choice {
         why.push_str(&format!("; not chosen: {}", not.join("; ")));
     }
     Choice::Chosen(chosen.node_id.clone(), why)
+}
+
+/// Phase 5d (P2): for a job of `priority` that waits because the budgets
+/// are taken, the Worker that takes it after freezing the fewest running
+/// jobs of lower priority (lowest first, then newest), and those jobs.
+/// Only CPU is freed: a frozen job keeps its memory. Jobs already frozen
+/// below `priority` lend their room too (an empty list then).
+pub(crate) fn preempt(
+    job: &Wanted,
+    priority: i64,
+    workers: &[Candidate],
+) -> Option<(String, Vec<String>)> {
+    let mut best: Option<(&Candidate, Vec<String>)> = None;
+    for worker in workers {
+        if !worker.jobs.as_ref().is_some_and(|jobs| jobs.can_freeze) {
+            continue;
+        }
+        let below = |running: &&Running| running.priority < priority;
+        let mut trial = worker.clone();
+        for running in worker.running.iter().filter(below).filter(|r| r.frozen) {
+            trial.used_millicores = trial.used_millicores.saturating_sub(running.millicores);
+        }
+        let mut victims = worker
+            .running
+            .iter()
+            .filter(below)
+            .filter(|running| !running.frozen)
+            .collect::<Vec<_>>();
+        // Stable: newest first within a priority, as `running` comes.
+        victims.sort_by_key(|running| running.priority);
+        let mut victims = victims.into_iter();
+        let mut frozen = Vec::new();
+        let found = loop {
+            match check(job, &trial) {
+                Ok(Some(_)) => break true,
+                Err(_) => break false,
+                Ok(None) => match victims.next() {
+                    Some(running) => {
+                        trial.used_millicores =
+                            trial.used_millicores.saturating_sub(running.millicores);
+                        frozen.push(running.job_id.clone());
+                    }
+                    None => break false,
+                },
+            }
+        };
+        let better = best.as_ref().is_none_or(|(other, other_frozen)| {
+            (frozen.len(), &worker.name) < (other_frozen.len(), &other.name)
+        });
+        if found && better {
+            best = Some((worker, frozen));
+        }
+    }
+    best.map(|(worker, frozen)| (worker.node_id.clone(), frozen))
+}
+
+/// Phase 5d (P2): the frozen jobs of a Worker that fit again in its budget,
+/// highest priority first; one that does not fit stops the rest, so it is
+/// not overtaken.
+pub(crate) fn thaw(worker: &Candidate) -> Vec<String> {
+    let Some(support) = &worker.jobs else {
+        return Vec::new();
+    };
+    let mut frozen = worker
+        .running
+        .iter()
+        .filter(|running| running.frozen)
+        .collect::<Vec<_>>();
+    let frozen_cpu: u64 = frozen.iter().map(|running| running.millicores).sum();
+    let mut free = u64::from(support.cpu_millicores)
+        .saturating_sub(worker.used_millicores.saturating_sub(frozen_cpu));
+    frozen.sort_by_key(|running| std::cmp::Reverse(running.priority));
+    let mut thawed = Vec::new();
+    for running in frozen {
+        if running.millicores > free {
+            break;
+        }
+        free -= running.millicores;
+        thawed.push(running.job_id.clone());
+    }
+    thawed
 }
 
 /// `Err`: it can never take the job as things are. `Ok(None)`: not now,
@@ -243,6 +339,7 @@ mod tests {
                     .collect(),
                 cpu_millicores: cpus * 1000,
                 memory_max_bytes: gib * GIB,
+                can_freeze: true,
             }),
             hardware: Some(HardwareSnapshot {
                 cpu: fusion_discovery::CpuCapabilities {
@@ -259,6 +356,93 @@ mod tests {
             used_millicores: used.0 * 1000,
             used_memory_bytes: used.1 * GIB,
             held: None,
+            running: Vec::new(),
+        }
+    }
+
+    /// A running job of `priority` taking `cpus`, newest last in the list.
+    fn running(id: &str, priority: i64, cpus: u64, frozen: bool) -> Running {
+        Running {
+            job_id: id.to_owned(),
+            priority,
+            millicores: cpus * 1000,
+            frozen,
+        }
+    }
+
+    #[test]
+    fn an_urgent_job_freezes_the_fewest_lower_priority_jobs_and_they_thaw_later() {
+        let urgent = Wanted {
+            cpu_millicores: Some(2000),
+            memory_max_bytes: Some(GIB),
+            ..job("echo")
+        };
+        // 4 CPUs, all taken: a low (1 CPU), a normal (2) and a high (1) job.
+        let mut full = worker("full", &[("echo", 0)], 4, 8, (4, 3));
+        full.running = vec![
+            running("low", -1, 1, false),
+            running("normal", 0, 2, false),
+            running("high", 1, 1, false),
+        ];
+        assert!(matches!(choose(&urgent, &[full.clone()]), Choice::Wait(_)));
+        // High priority: freezing the low job is not enough, so the normal
+        // one too (lowest first); never the high one.
+        let (node, frozen) = preempt(&urgent, 1, &[full.clone()]).expect("no preemption");
+        assert_eq!(
+            (node.as_str(), frozen),
+            ("id-full", vec!["low".to_owned(), "normal".to_owned()])
+        );
+        // Normal priority may only freeze the low job: not enough room.
+        assert_eq!(preempt(&urgent, 0, &[full.clone()]), None);
+        // The Worker that needs fewer frozen jobs wins.
+        let mut lighter = worker("lighter", &[("echo", 0)], 4, 8, (4, 3));
+        lighter.running = vec![running("big-low", -1, 3, false), running("x", 1, 1, false)];
+        let (node, frozen) = preempt(&urgent, 1, &[full.clone(), lighter]).expect("none");
+        assert_eq!(
+            (node.as_str(), frozen),
+            ("id-lighter", vec!["big-low".to_owned()])
+        );
+        // Memory is not freed by freezing; a Worker that cannot freeze is skipped.
+        let mut no_memory = full.clone();
+        no_memory.used_memory_bytes = 8 * GIB;
+        assert_eq!(preempt(&urgent, 1, &[no_memory]), None);
+        let mut old = full.clone();
+        old.jobs.as_mut().unwrap().can_freeze = false;
+        assert_eq!(preempt(&urgent, 1, &[old]), None);
+
+        // After the freeze, the urgent job runs: the frozen ones stay frozen.
+        let mut after = full.clone();
+        after.running[0].frozen = true;
+        after.running[1].frozen = true;
+        after.running.push(running("urgent", 1, 2, false));
+        after.used_millicores = 6000;
+        assert!(thaw(&after).is_empty());
+        // Nothing waiting may use their room unless above them...
+        assert!(matches!(
+            choose(&job_cpus(1), &[after.clone()]),
+            Choice::Wait(_)
+        ));
+        assert_eq!(
+            preempt(&job_cpus(1), 1, &[after.clone()]),
+            Some(("id-full".to_owned(), Vec::new())),
+            "a high job uses the room of frozen lower ones"
+        );
+        assert_eq!(preempt(&job_cpus(1), -1, &[after.clone()]), None);
+        // ...and when the urgent job ends, both thaw, normal first.
+        after.running.pop();
+        after.used_millicores = 4000;
+        assert_eq!(thaw(&after), vec!["normal".to_owned(), "low".to_owned()]);
+        // Room for the low one only (another 2-CPU job came): the normal
+        // one is not overtaken.
+        after.used_millicores = 6000;
+        assert!(thaw(&after).is_empty());
+    }
+
+    fn job_cpus(cpus: u32) -> Wanted {
+        Wanted {
+            cpu_millicores: Some(cpus * 1000),
+            memory_max_bytes: Some(GIB),
+            ..job("echo")
         }
     }
 

@@ -40,10 +40,10 @@ pub const TREES_ENV: &str = "FUSION_TREES";
 pub const AHEAD_OF_ENV: &str = "FUSION_AHEAD_OF";
 
 /// If this process was started through one of the compiler names of the
-/// masquerade directory (`cc`, `gcc`…), the compiler call to run.
+/// masquerade directory (`cc`, `gcc`, `gcc-12`…), the compiler call to run.
 pub fn masquerade_call(mut args: Vec<OsString>) -> Option<Vec<OsString>> {
     let name = Path::new(args.first()?).file_name()?.to_str()?.to_owned();
-    if !compiler::MASQUERADE_NAMES.contains(&name.as_str()) {
+    if !compiler::is_compiler_name(&name) {
         return None;
     }
     args[0] = OsString::from(name);

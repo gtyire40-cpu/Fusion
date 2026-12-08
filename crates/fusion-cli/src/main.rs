@@ -202,6 +202,16 @@ enum JobCommand {
         #[arg(long)]
         data_dir: Option<std::path::PathBuf>,
     },
+    /// How jobs did lately: how many ended and how, jobs per minute, time
+    /// in the queue, and per Worker the CPU they really used against what
+    /// was reserved.
+    Stats {
+        /// The last this many minutes.
+        #[arg(long, default_value_t = 60)]
+        minutes: u32,
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
     /// Show details of a job.
     Show {
         /// Job ID or a unique prefix.
@@ -216,6 +226,9 @@ enum JobCommand {
         /// Keep printing output until the job ends.
         #[arg(long, short)]
         follow: bool,
+        /// Also the output of earlier attempts (by default, the last one).
+        #[arg(long)]
+        all_attempts: bool,
         #[arg(long)]
         data_dir: Option<std::path::PathBuf>,
     },
@@ -608,11 +621,15 @@ async fn run_job_command(command: JobCommand) -> Result<()> {
             jobs::list_jobs(&resolve_data_dir(data_dir)?, limit)
         }
         JobCommand::Show { job, data_dir } => jobs::show_job(&resolve_data_dir(data_dir)?, &job),
+        JobCommand::Stats { minutes, data_dir } => {
+            jobs::job_stats(&resolve_data_dir(data_dir)?, minutes)
+        }
         JobCommand::Logs {
             job,
             follow,
+            all_attempts,
             data_dir,
-        } => jobs::job_logs(&resolve_data_dir(data_dir)?, &job, follow).await,
+        } => jobs::job_logs(&resolve_data_dir(data_dir)?, &job, follow, all_attempts).await,
         JobCommand::Cancel { job, data_dir } => {
             jobs::cancel_job(&resolve_data_dir(data_dir)?, &job)
         }

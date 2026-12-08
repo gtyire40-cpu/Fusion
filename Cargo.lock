@@ -513,6 +513,7 @@ dependencies = [
  "fusion-network",
  "fusion-resources",
  "fusion-worker",
+ "rusqlite",
  "serde_json",
  "tempfile",
  "tokio",

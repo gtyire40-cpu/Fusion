@@ -173,8 +173,18 @@ pub fn start_master(
     data_dir: &Path,
     ports: [u16; 4],
 ) -> (ChildGuard, BufReader<std::process::ChildStdout>, String) {
+    start_master_with(Command::new(BINARY), data_dir, ports)
+}
+
+/// [`start_master`] through `command` (the Fusion binary, or a launcher
+/// of it, with its arguments so far).
+pub fn start_master_with(
+    mut command: Command,
+    data_dir: &Path,
+    ports: [u16; 4],
+) -> (ChildGuard, BufReader<std::process::ChildStdout>, String) {
     let mut master = ChildGuard(
-        Command::new(BINARY)
+        command
             .args([
                 // No --advertise-host: the certificate's stable name and
                 // local addresses must be enough for Workers.
@@ -295,6 +305,36 @@ pub fn start_worker_on(
         name,
         extra_args,
         machine,
+        true,
+    )
+}
+
+/// Starts again a Worker paired before (same data dir and machine): no
+/// approval this time.
+pub fn restart_worker_on(
+    data_dir: &Path,
+    worker_dir: &Path,
+    ports: [u16; 4],
+    fingerprint: &str,
+    name: &str,
+    extra_args: &[&str],
+    machine: &str,
+) -> (
+    ChildGuard,
+    BufReader<std::process::ChildStdout>,
+    String,
+    String,
+) {
+    start_worker_in(
+        Command::new(BINARY),
+        data_dir,
+        worker_dir,
+        ports,
+        fingerprint,
+        name,
+        extra_args,
+        machine,
+        false,
     )
 }
 
@@ -335,6 +375,7 @@ pub fn start_small_worker(
         name,
         extra_args,
         &machine,
+        true,
     )
 }
 
@@ -348,6 +389,7 @@ fn start_worker_in(
     name: &str,
     extra_args: &[&str],
     machine: &str,
+    approve: bool,
 ) -> (
     ChildGuard,
     BufReader<std::process::ChildStdout>,
@@ -391,7 +433,9 @@ fn start_worker_in(
         .1
         .trim()
         .to_owned();
-    fusion(data_dir, &["master", "approve", &node_id]);
+    if approve {
+        fusion(data_dir, &["master", "approve", &node_id]);
+    }
     startup.push_str(&read_until_collect(&mut lines, "Job channel open."));
     (worker, lines, node_id, startup)
 }

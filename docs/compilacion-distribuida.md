@@ -1,6 +1,6 @@
 # Fase 4: compilación distribuida — diseño y algoritmos
 
-Estado (07-12-2026): **todas las partes (4a–4g) implementadas y probadas de forma automática**, también en seis distribuciones; protocolo 5. En los equipos, por Wi-Fi, Git lanzado desde el X280 tarda 24,2 s repartido frente a 97,5 s sin Fusion ([resultados](resultados-compilacion.md)). Nada se da por cerrado hasta probarlo por cable y con el T410.
+Estado (07-12-2026): **todas las partes (4a–4g) implementadas y probadas de forma automática**, también en seis distribuciones; protocolo 5 (el 6, de la Fase 5d, solo cambia la salida de los trabajos). En los equipos, por Wi-Fi, Git lanzado desde el X280 tarda 24,2 s repartido frente a 97,5 s sin Fusion ([resultados](resultados-compilacion.md)). Nada se da por cerrado hasta probarlo por cable y con el T410.
 
 Objetivo de la fase (ver [ROADMAP](../ROADMAP.md#fase-4-compilación-distribuida)): demostrar con un caso real que Fusion acelera una tarea, o documentar con datos por qué no y qué cambiar.
 
@@ -55,7 +55,7 @@ Por eso Fusion combina cuatro mecanismos: **caché**, **reparto**, **compilació
                                                        └──────────────┘
 ```
 
-- **`fusion build -- <comando>`** ejecuta el build con un directorio de "disfraz" al principio del `PATH`: enlaces llamados `cc`, `gcc`, `g++`, `c++`, `clang` y `clang++` que apuntan a Fusion. Así funciona aunque el Makefile fije `CC = gcc`, como hace Git. Para CMake, que guarda la ruta absoluta del compilador, se usa su lanzador: `-DCMAKE_C_COMPILER_LAUNCHER="fusion;cc"`.
+- **`fusion build -- <comando>`** ejecuta el build con un directorio de "disfraz" al principio del `PATH`: enlaces llamados `cc`, `gcc`, `g++`, `c++`, `clang` y `clang++` que apuntan a Fusion, más los compiladores del `PATH` con versión o plataforma en el nombre (`gcc-12`, `x86_64-linux-gnu-gcc-13`; no sus herramientas, como `gcc-ar`). Así funciona aunque el Makefile fije `CC = gcc`, como hace Git. Para CMake, que guarda la ruta absoluta del compilador, se usa su lanzador: `-DCMAKE_C_COMPILER_LAUNCHER="fusion;cc"`.
 - **`fusion cc <compilador> <opciones>`** se ejecuta una vez por invocación del compilador. Decide qué hacer (sección 3.1), consulta la caché y, desde la parte 4c, pide al Master dónde compilar.
 - **Cualquier nodo emparejado puede lanzar builds**, no solo el Master: un Worker usa su certificado para pedirlo. Así el equipo lento puede pedir ayuda sin intercambiar papeles. Por seguridad, el Master lo permite nodo a nodo (sección 7).
 - **El Master** es el único dueño de los huecos de los Workers: con varios builds a la vez, nadie reparte dos veces el mismo hueco.
@@ -301,8 +301,10 @@ Gracias a D1, los nodos que hablan la versión 2 siguen funcionando y nunca reci
   - el código máquina y la información de depuración son los mismos que al compilar el fuente;
   - con `-g`, la única diferencia es que GCC anota `-fdirectives-only` entre las opciones usadas (ninguna con `-gno-record-gcc-switches`);
   - en un build repartido, todas las unidades, también las locales, usan este mismo método, así que el resultado no depende de dónde se compile;
-  - las unidades con macros en la depuración (`-g3`) se compilan siempre en local.
+  - las unidades con macros en la depuración (`-g3`) se compilan siempre en local;
+  - también las que piden código para la CPU del equipo (`-march=native`, `-mcpu=native`): otro nodo compilaría para la suya. Comprobado el 08-12-2026: sin esta regla, un build en el X280 recibía del ASUS objetos con instrucciones AVX-512 (24 de 25, también desde la caché del Master) y el programa se caía con `Illegal instruction`; con ella, las 25 unidades se compilan en el X280 y el programa funciona. `-mtune=native` no cambia qué instrucciones se usan y se sigue repartiendo.
 - **Comprobado en Pop!_OS 24.04:** el GCC 13.3 del sistema (15 ficheros, 74 MB, 31 MB comprimidos) se ejecuta en bubblewrap con solo su paquete como sistema de ficheros y da **objetos idénticos byte a byte** a los de una compilación local de la misma unidad, también con `-g`.
+- **Con GCC 12 o anterior y `-g`** (comprobado el 08-12-2026 con gcc-12 del X280 compilando en el ASUS): el código es idéntico, pero la información de depuración no, porque esas versiones anotan en `DW_AT_producer` las opciones de la compilación, incluida `-fdirectives-only`, que la unidad repartida necesita. GCC 13 ya no la anota.
 
 ---
 
@@ -362,7 +364,9 @@ Cada parte termina con tests automáticos, documentación y una validación en e
 - **En los equipos que haya**, sin depender de un modelo concreto. El script imprime la CPU y la memoria de cada nodo junto a los resultados.
 - Los resultados se publican tal cual en `docs/`, sean buenos o malos.
 
-*Implementado en `bench/bench.sh` (06-12-2026): situaciones 1 y 2 con y sin caché, y repartido si hay Master; el desglose E1, con `FUSION_TIMINGS=1`. La repetición del historial real (situación 3) aún no está en el script. Resultados en [resultados-compilacion.md](resultados-compilacion.md).*
+*Implementado en `bench/bench.sh` (06-12-2026): situaciones 1 y 2 con y sin caché, y repartido si hay Master; el desglose E1, con `FUSION_TIMINGS=1`. La repetición del historial real (situación 3) aún no está en el script. Resultados en [resultados-compilacion.md](resultados-compilacion.md). Desde el 08-12-2026 cada ejecución repartida añade un `#define` con un valor nuevo a una cabecera común (y la restaura al final): antes, desde la segunda ejecución, las unidades salían de la caché compartida del Master y la mediana no medía compilaciones. Los resultados publicados no se vieron afectados, porque esa caché se vació a mano en cada ronda.*
+
+*`bench/net-battery.sh` (08-12-2026), para comparar Wi-Fi y cable: desde el equipo del Master, ejecuta en el otro equipo el enlace (ruta, ping, datos de la Wi-Fi), `bench.sh git`, builds repartidos con el Worker del Master ocupado a mitad (alternando con builds tranquilos, con medianas), los bytes por la interfaz y, si se pide, un cambio de punto de acceso a mitad de un build; mientras tanto guarda cada segundo las estadísticas de la radio de los dos equipos.*
 
 ---
 

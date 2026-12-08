@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use crate::{
     LOG_ENV, MASQUERADE_ENV, MASTER_ENV, ahead,
     cache::Cache,
-    compiler::MASQUERADE_NAMES,
+    compiler::{self, MASQUERADE_NAMES},
     history::{self, History},
 };
 
@@ -242,20 +242,32 @@ pub async fn run(
         .prefix("fusion-build-")
         .tempdir()
         .context("creating a temporary directory")?;
-    for name in MASQUERADE_NAMES {
+    let dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
+    // Also the compilers with a version or a target in their name that
+    // PATH has (`gcc-12`, `x86_64-linux-gnu-gcc`): `make CC=gcc-12`.
+    let mut names: std::collections::BTreeSet<String> = MASQUERADE_NAMES
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    for dir in &dirs {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if compiler::is_compiler_name(name) {
+                    names.insert(name.to_owned());
+                }
+            }
+        }
+    }
+    for name in &names {
         std::os::unix::fs::symlink(&exe, masquerade.path().join(name))
             .with_context(|| format!("creating the {name} link"))?;
     }
     let log = masquerade.path().join("compilations.log");
     fs::write(&log, b"").context("creating the build log")?;
-    let path = std::env::join_paths(
-        std::iter::once(masquerade.path().to_path_buf()).chain(
-            std::env::var_os("PATH")
-                .map(|path| std::env::split_paths(&path).collect::<Vec<PathBuf>>())
-                .unwrap_or_default(),
-        ),
-    )
-    .context("building PATH")?;
+    let path = std::env::join_paths(std::iter::once(masquerade.path().to_path_buf()).chain(dirs))
+        .context("building PATH")?;
 
     // What the last builds here compiled: the expensive units the build
     // will ask for again start now (distributed builds only: the other

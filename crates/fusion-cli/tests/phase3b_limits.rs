@@ -255,6 +255,100 @@ fn a_paused_worker_freezes_its_jobs() {
     assert_eq!(ticks(data_dir.path()), 30);
 }
 
+/// Phase 5d (P2): a high-priority job that does not fit freezes a running
+/// low-priority one, which goes on (its timeout waiting) once it ends.
+#[test]
+#[ignore = "needs real cgroups v2 delegation (run from a normal terminal)"]
+fn an_urgent_job_freezes_a_lower_priority_one() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let worker_dir = tempfile::tempdir().expect("tempdir");
+    // About 3 s of work, one line every 0.1 s.
+    std::fs::write(
+        worker_dir.path().join("job-types.json"),
+        r#"{ "ticker": { "program": "/bin/sh", "fixed_args": ["-c",
+            "echo \"cgroup=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)\"; i=0; while [ $i -lt 30 ]; do echo tick; i=$((i+1)); sleep 0.1; done"] } }"#,
+    )
+    .expect("job types");
+    let ports = common::free_ports();
+    let (_master, _master_out, fingerprint) = start_master(data_dir.path(), ports);
+    let (_worker, _worker_lines, _, startup) = start_worker(
+        data_dir.path(),
+        worker_dir.path(),
+        ports,
+        &fingerprint,
+        &["--max-job-cpus", "2", "--max-job-memory", "1G"],
+    );
+    assert!(
+        startup.contains("Resource limits: cgroups v2 at"),
+        "{startup}"
+    );
+
+    // No --cpus: it takes the whole CPU budget.
+    let low = submit(
+        data_dir.path(),
+        &[
+            "--priority",
+            "low",
+            "--memory",
+            "256M",
+            "--timeout",
+            "5",
+            "ticker",
+        ],
+    );
+    let cgroup = wait_for(Duration::from_secs(20), || {
+        logs(data_dir.path(), &low)
+            .lines()
+            .find_map(|line| line.strip_prefix("cgroup="))
+            .map(|path| std::path::PathBuf::from(path.trim()))
+    })
+    .expect("the job reports its cgroup");
+    let output = fusion(
+        data_dir.path(),
+        &[
+            "job",
+            "submit",
+            "--priority",
+            "high",
+            "--cpus",
+            "1",
+            "--memory",
+            "256M",
+            "ticker",
+        ],
+    );
+    let high = output.split_whitespace().nth(1).expect("job ID").to_owned();
+    wait_for(Duration::from_secs(5), || {
+        std::fs::read_to_string(cgroup.join("cgroup.events"))
+            .ok()
+            .filter(|events| events.contains("frozen 1"))
+    })
+    .expect("the low job was not frozen");
+    let show = fusion(data_dir.path(), &["job", "show", &low]);
+    assert!(show.contains("frozen for a higher-priority job"), "{show}");
+    let show = wait_for_state(data_dir.path(), &high, "completed");
+    assert!(
+        show.contains("after freezing 1 lower-priority job(s)"),
+        "{show}"
+    );
+    // Thawed: it ends well although it took longer than its 5 s timeout.
+    let show = wait_for_state(data_dir.path(), &low, "completed");
+    println!("{show}");
+    // E2: what it really used, from its cgroup.
+    assert!(show.contains("Used: CPU "), "{show}");
+    assert!(show.contains("memory peak "), "{show}");
+    let stats = fusion(data_dir.path(), &["job", "stats"]);
+    println!("{stats}");
+    assert!(stats.contains("2 completed"), "{stats}");
+    assert!(stats.contains("CPUs reserved"), "{stats}");
+    let (logs, system) = common::fusion_output(data_dir.path(), &["job", "logs", &low]);
+    assert_eq!(logs.matches("tick").count(), 30, "{logs}");
+    assert!(
+        system.contains("frozen to make room") && system.contains("thawed"),
+        "{system}"
+    );
+}
+
 /// Polls `check` until it returns `Some` or `timeout` passes.
 fn wait_for<T>(timeout: Duration, mut check: impl FnMut() -> Option<T>) -> Option<T> {
     let deadline = std::time::Instant::now() + timeout;

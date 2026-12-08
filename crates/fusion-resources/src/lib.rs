@@ -241,6 +241,18 @@ impl CgroupManager {
         )
     }
 
+    /// Freezes (or thaws) one job (Phase 5d). A job frozen here stays
+    /// frozen when the whole Worker resumes from a pause.
+    pub fn set_job_frozen(&self, job_id: &str, frozen: bool) -> Result<()> {
+        if job_id.is_empty() || job_id.contains('/') || job_id.starts_with('.') {
+            bail!("invalid job cgroup name");
+        }
+        write(
+            &self.jobs_dir.join(job_id).join("cgroup.freeze"),
+            if frozen { "1" } else { "0" },
+        )
+    }
+
     pub fn create_job(&self, job_id: &str, limits: &Limits) -> Result<JobCgroup> {
         if job_id.is_empty() || job_id.contains('/') || job_id.starts_with('.') {
             bail!("invalid job cgroup name");
@@ -328,6 +340,15 @@ impl JobCgroup {
     }
 
     /// Peak memory use, when the kernel reports it (Linux 5.19+).
+    /// CPU time its processes used (`usage_usec` of `cpu.stat`).
+    pub fn cpu_usec(&self) -> Option<u64> {
+        fs::read_to_string(self.path.join("cpu.stat"))
+            .ok()?
+            .lines()
+            .find_map(|line| line.strip_prefix("usage_usec "))
+            .and_then(|value| value.trim().parse().ok())
+    }
+
     pub fn memory_peak(&self) -> Option<u64> {
         fs::read_to_string(self.path.join("memory.peak"))
             .ok()

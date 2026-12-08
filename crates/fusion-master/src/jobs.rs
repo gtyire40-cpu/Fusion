@@ -19,7 +19,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use fusion_network::protocol;
 use fusion_proto::v1::{
-    JobCancel, JobFailureKind, JobLimits, JobRequirements, JobSubmit, MasterJobCommand,
+    JobCancel, JobFailureKind, JobFreeze, JobLimits, JobRequirements, JobSubmit, MasterJobCommand,
     OutputStream, WorkerJobEvent, job_service_server::JobService, master_job_command::Command,
     worker_job_event::Event,
 };
@@ -134,6 +134,13 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
         // 1: its job type said, on the Worker that ran it, that running it
         // twice is not safe; it is then never retried by itself.
         ("not_idempotent", "INTEGER"),
+        // Phase 5d (P2): 1 while the Master wants it frozen for a
+        // higher-priority job, and the last value it sent the Worker.
+        ("freeze_wanted", "INTEGER"),
+        ("freeze_sent", "INTEGER"),
+        // Phase 5d (E2): what it really used, from its cgroup (NULL: unknown).
+        ("used_cpu_usec", "INTEGER"),
+        ("used_memory_peak_bytes", "INTEGER"),
     ] {
         if !columns.iter().any(|existing| existing == column) {
             connection.execute(
@@ -141,6 +148,16 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
                 [],
             )?;
         }
+    }
+    // R6: the attempt each output chunk belongs to (NULL: from before).
+    let logs_have_attempt = connection
+        .prepare("PRAGMA table_info(job_logs)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .iter()
+        .any(|column| column == "attempt");
+    if !logs_have_attempt {
+        connection.execute("ALTER TABLE job_logs ADD COLUMN attempt INTEGER", [])?;
     }
     Ok(())
 }
@@ -312,6 +329,125 @@ pub fn list_jobs(data_dir: &Path, limit: u32) -> Result<()> {
     Ok(())
 }
 
+/// E2: how jobs did in the last `minutes`: how many ended and how, jobs
+/// per minute, time in the queue, and per Worker what they really used
+/// against what was reserved for them.
+pub fn job_stats(data_dir: &Path, minutes: u32) -> Result<()> {
+    let connection = open_database(data_dir)?;
+    let since = now_unix_ms()? - i64::from(minutes) * 60_000;
+    println!("Jobs in the last {minutes} min:");
+    let ended = connection
+        .prepare(
+            "SELECT state, COUNT(*) FROM jobs WHERE finished_ms >= ?1
+             GROUP BY state ORDER BY COUNT(*) DESC, state",
+        )?
+        .query_map([since], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let total: i64 = ended.iter().map(|(_, count)| count).sum();
+    let how = ended
+        .iter()
+        .map(|(state, count)| format!("{count} {state}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    println!(
+        "  Ended: {total}{}; {:.2} per minute",
+        if how.is_empty() {
+            String::new()
+        } else {
+            format!(" ({how})")
+        },
+        total as f64 / f64::from(minutes.max(1))
+    );
+    let (queued, active): (i64, i64) = connection.query_row(
+        &format!(
+            "SELECT COUNT(*) FILTER (WHERE state = 'queued'),
+                    COUNT(*) FILTER (WHERE state IN {ACTIVE_STATES}) FROM jobs"
+        ),
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    println!("  Now: {active} running, {queued} queued");
+    // From submission to start (retries and their waits included).
+    let mut waits = connection
+        .prepare("SELECT started_ms - created_ms FROM jobs WHERE started_ms >= ?1")?
+        .query_map([since], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if waits.is_empty() {
+        println!("  Time in the queue: no job started");
+    } else {
+        waits.sort_unstable();
+        let seconds = |ms: i64| format!("{:.1} s", ms.max(0) as f64 / 1000.0);
+        println!(
+            "  Time in the queue: median {}, 95th percentile {}, longest {} ({} started)",
+            seconds(percentile(&waits, 50)),
+            seconds(percentile(&waits, 95)),
+            seconds(*waits.last().unwrap_or(&0)),
+            waits.len()
+        );
+    }
+    let workers = connection
+        .prepare(
+            "SELECT COALESCE(nodes.node_name, jobs.node_id), COUNT(*),
+                    SUM(finished_ms - started_ms),
+                    SUM(CASE WHEN used_cpu_usec IS NOT NULL THEN finished_ms - started_ms END),
+                    SUM(used_cpu_usec),
+                    SUM(CASE WHEN used_cpu_usec IS NOT NULL
+                             THEN eff_cpu_millicores * (finished_ms - started_ms) END),
+                    MAX(used_memory_peak_bytes)
+             FROM jobs LEFT JOIN nodes ON nodes.node_id = jobs.node_id
+             WHERE finished_ms >= ?1 AND started_ms IS NOT NULL AND finished_ms > started_ms
+             GROUP BY jobs.node_id ORDER BY 1",
+        )?
+        .query_map([since], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+                row.get::<_, Option<i64>>(6)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !workers.is_empty() {
+        println!("By Worker (jobs that ran and ended):");
+    }
+    for (name, jobs, run_ms, measured_ms, cpu_usec, reserved, peak) in workers {
+        let mut line = format!(
+            "  {name}: {jobs} job(s), {:.1} s running",
+            run_ms as f64 / 1000.0
+        );
+        match (measured_ms, cpu_usec, reserved) {
+            (Some(ms), Some(usec), Some(reserved)) if ms > 0 && reserved > 0 => {
+                let used = usec as f64 / 1000.0 / ms as f64;
+                let reserved = reserved as f64 / 1000.0 / ms as f64;
+                line.push_str(&format!(
+                    "; used {used:.2} of the {reserved:.2} CPUs reserved ({:.0} %)",
+                    100.0 * used / reserved
+                ));
+            }
+            _ => line.push_str("; real use unknown (no cgroups, or an older Worker)"),
+        }
+        if let Some(peak) = peak {
+            line.push_str(&format!(
+                "; largest memory peak {}",
+                format_bytes(peak.max(0) as u64)
+            ));
+        }
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// The `p`-th percentile of sorted `values` (nearest rank).
+fn percentile(values: &[i64], p: usize) -> i64 {
+    let rank = (values.len() * p).div_ceil(100).max(1);
+    values[rank.min(values.len()) - 1]
+}
+
 pub fn show_job(data_dir: &Path, job: &str) -> Result<()> {
     let connection = open_database(data_dir)?;
     let job_id = resolve_job_id(&connection, job)?;
@@ -359,10 +495,33 @@ pub fn show_job(data_dir: &Path, job: &str) -> Result<()> {
     if let Some(placement) = &row.16 {
         println!("Placement: {placement}");
     }
+    if row.5 == "queued" && row.0 != UNCHOSEN {
+        let held = connection
+            .query_row(
+                "SELECT drained, paused FROM nodes WHERE node_id = ?1",
+                [&row.0],
+                |held| Ok(crate::hold_reason(held.get(0)?, held.get(1)?)),
+            )
+            .optional()?
+            .flatten();
+        if let Some(why) = held {
+            println!("Waiting: {} is {why}", row.1);
+        }
+    }
     println!("Type: {}  Args: {args:?}", row.2);
+    let frozen: bool = connection.query_row(
+        "SELECT COALESCE(freeze_wanted, 0) FROM jobs WHERE job_id = ?1",
+        [&job_id],
+        |frozen| frozen.get(0),
+    )?;
     println!(
-        "State: {}{}",
+        "State: {}{}{}",
         row.5,
+        if frozen && row.5 == "running" {
+            " (frozen for a higher-priority job)"
+        } else {
+            ""
+        },
         if row.8 { " (cancel requested)" } else { "" }
     );
     println!(
@@ -402,6 +561,29 @@ pub fn show_job(data_dir: &Path, job: &str) -> Result<()> {
     }
     if let (Some(started), Some(finished)) = (row.12, row.13) {
         println!("Duration: {:.2} s", (finished - started) as f64 / 1000.0);
+    }
+    let (cpu_usec, peak): (Option<i64>, Option<i64>) = connection.query_row(
+        "SELECT used_cpu_usec, used_memory_peak_bytes FROM jobs WHERE job_id = ?1",
+        [&job_id],
+        |used| Ok((used.get(0)?, used.get(1)?)),
+    )?;
+    if cpu_usec.is_some() || peak.is_some() {
+        let cpu = cpu_usec.map_or_else(
+            || "CPU unknown".to_owned(),
+            |usec| match (row.12, row.13) {
+                (Some(started), Some(finished)) if finished > started => format!(
+                    "CPU {:.3} s ({:.2} CPUs on average)",
+                    usec as f64 / 1e6,
+                    usec as f64 / 1000.0 / (finished - started) as f64
+                ),
+                _ => format!("CPU {:.3} s", usec as f64 / 1e6),
+            },
+        );
+        let memory = peak.map_or_else(
+            || "memory peak unknown".to_owned(),
+            |peak| format!("memory peak {}", format_bytes(peak.max(0) as u64)),
+        );
+        println!("Used: {cpu}, {memory}");
     }
     println!("Output stored: {} bytes", row.14);
     print_job_requirements(&connection, &job_id)?;
@@ -587,10 +769,22 @@ pub fn retry_job(data_dir: &Path, job: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn job_logs(data_dir: &Path, job: &str, follow: bool) -> Result<()> {
+/// Prints a job's output: of its last attempt only, unless `all_attempts`
+/// (an attempt that was cut left part of its output). Lines of Fusion
+/// itself (`[fusion] …`) are all printed.
+pub async fn job_logs(data_dir: &Path, job: &str, follow: bool, all_attempts: bool) -> Result<()> {
     let connection = open_database(data_dir)?;
     let job_id = resolve_job_id(&connection, job)?;
     let mut last_seq = 0_i64;
+    let earlier: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM job_logs WHERE job_id = ?1 AND stream != 'system'
+             AND attempt < (SELECT attempts FROM jobs WHERE job_id = ?1))",
+        [&job_id],
+        |row| row.get(0),
+    )?;
+    if earlier && !all_attempts {
+        eprintln!("[fusion] output of earlier attempts not shown (--all-attempts shows it)");
+    }
     let stdout = std::io::stdout();
     let stderr = std::io::stderr();
     loop {
@@ -603,9 +797,12 @@ pub async fn job_logs(data_dir: &Path, job: &str, follow: bool) -> Result<()> {
         )?;
         {
             let mut statement = connection.prepare_cached(
-                "SELECT seq, stream, data FROM job_logs WHERE job_id = ?1 AND seq > ?2 ORDER BY seq",
+                "SELECT seq, stream, data FROM job_logs WHERE job_id = ?1 AND seq > ?2
+                   AND (?3 OR stream = 'system' OR attempt IS NULL
+                        OR attempt >= (SELECT attempts FROM jobs WHERE job_id = ?1))
+                 ORDER BY seq",
             )?;
-            let mut rows = statement.query(params![job_id, last_seq])?;
+            let mut rows = statement.query(params![job_id, last_seq, all_attempts])?;
             while let Some(row) = rows.next()? {
                 last_seq = row.get(0)?;
                 let stream: String = row.get(1)?;
@@ -841,6 +1038,19 @@ impl JobService for JobApi {
                                         .await;
                                 }
                             }
+                            Err(error) if storage_failed(&error) => {
+                                // R6: as with an event below: it tries again.
+                                eprintln!(
+                                    "Could not take back the jobs of {node_name} ({error:#}); \
+                                     closing its job channel: it tries again when it reconnects."
+                                );
+                                let _ = own_commands
+                                    .send(Err(Status::unavailable(
+                                        "the Master could not take back the jobs; reconnect",
+                                    )))
+                                    .await;
+                                break;
+                            }
                             Err(error) => {
                                 eprintln!("Could not take back the jobs of {node_name}: {error:#}");
                             }
@@ -855,6 +1065,22 @@ impl JobService for JobApi {
                             continue;
                         }
                         if let Err(error) = record_event(&connection, &node_id, &session, event) {
+                            // R6: the disk is full (or failing). A Worker that
+                            // keeps its jobs sends what it kept again when it
+                            // reconnects, so close its channel instead of
+                            // losing the event.
+                            if resumable && storage_failed(&error) {
+                                eprintln!(
+                                    "Could not store a job event from {node_name} ({error:#}); \
+                                     closing its job channel: it sends it again when it reconnects."
+                                );
+                                let _ = own_commands
+                                    .send(Err(Status::unavailable(
+                                        "the Master could not store a job event; reconnect",
+                                    )))
+                                    .await;
+                                break;
+                            }
                             eprintln!("Ignoring job event from {node_name}: {error:#}");
                         }
                     }
@@ -865,6 +1091,9 @@ impl JobService for JobApi {
                     }
                 }
             }
+            // The Worker's channel ends with this side's senders.
+            drop(own_commands);
+            drop(events);
             workers.remove_session(&node_id, &session);
             hub.session_closed(&node_id, &session);
             println!("Job channel closed for {node_name} ({node_id}).");
@@ -913,9 +1142,11 @@ pub async fn run_dispatcher(
             Ok(held) => hub.set_held(held),
             Err(error) => eprintln!("Reading drained and paused nodes failed: {error:#}"),
         }
-        if let Err(error) = assign_waiting(&connection, &connected, |node_id| {
-            hub.features(node_id).and_then(|features| features.jobs)
-        }) {
+        let support = |node_id: &str| hub.features(node_id).and_then(|features| features.jobs);
+        if let Err(error) = thaw_frozen(&connection, &connected, support) {
+            eprintln!("Thawing frozen jobs failed: {error:#}");
+        }
+        if let Err(error) = assign_waiting(&connection, &connected, support) {
             eprintln!("Choosing Workers for jobs failed: {error:#}");
         }
         for (node_id, session, sender) in workers.snapshot() {
@@ -967,12 +1198,12 @@ fn assign_waiting(
     connected: &[String],
     support: impl Fn(&str) -> Option<fusion_proto::v1::JobSupport>,
 ) -> Result<()> {
-    use crate::assign::{Candidate, Choice, Wanted, choose, taken};
+    use crate::assign::{Choice, Wanted, choose, preempt, taken};
     let waiting = connection
         .prepare_cached(
             "SELECT job_id, job_type, timeout_secs, COALESCE(timeout_default, 0), cpu_millicores,
                     memory_max_bytes, req_min_cpus, req_min_memory_bytes, req_architectures,
-                    placement
+                    placement, COALESCE(priority, 0)
              FROM jobs WHERE node_id = '' AND state = 'queued' AND cancel_requested = 0
                   AND COALESCE(not_before_ms, 0) <= ?1
              ORDER BY COALESCE(priority, 0) DESC, created_ms LIMIT 64",
@@ -1007,12 +1238,86 @@ fn assign_waiting(
                 row.get::<_, String>(0)?,
                 wanted,
                 row.get::<_, Option<String>>(9)?,
+                row.get::<_, i64>(10)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if waiting.is_empty() {
         return Ok(());
     }
+    let mut candidates = load_candidates(connection, connected, support)?;
+    for (job_id, wanted, placement, priority) in waiting {
+        let choice = match choose(&wanted, &candidates) {
+            Choice::Wait(why) => match preempt(&wanted, priority, &candidates) {
+                Some((node_id, victims)) => {
+                    freeze_for(connection, &job_id, &victims, &mut candidates)?;
+                    let name = candidates
+                        .iter()
+                        .find(|c| c.node_id == node_id)
+                        .map_or("", |c| c.name.as_str());
+                    Choice::Chosen(
+                        node_id.clone(),
+                        if victims.is_empty() {
+                            format!(
+                                "chosen by the Master: {name}, in the room of lower-priority jobs it froze before"
+                            )
+                        } else {
+                            format!(
+                                "chosen by the Master: {name}, after freezing {} lower-priority job(s) there ({})",
+                                victims.len(),
+                                victims
+                                    .iter()
+                                    .map(|id| id.get(..8).unwrap_or(id))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        },
+                    )
+                }
+                None => Choice::Wait(why),
+            },
+            chosen => chosen,
+        };
+        match choice {
+            Choice::Chosen(node_id, why) => {
+                connection.execute(
+                    "UPDATE jobs SET node_id = ?2, placement = ?3
+                     WHERE job_id = ?1 AND node_id = '' AND state = 'queued'",
+                    params![job_id, node_id, why],
+                )?;
+                // Taken from now on, for the jobs after it.
+                if let Some(worker) = candidates.iter_mut().find(|c| c.node_id == node_id) {
+                    if let Some(budget) = &worker.jobs {
+                        worker.used_millicores += taken(
+                            wanted.cpu_millicores.map(u64::from),
+                            u64::from(budget.cpu_millicores),
+                        );
+                        worker.used_memory_bytes +=
+                            taken(wanted.memory_max_bytes, budget.memory_max_bytes);
+                    }
+                }
+            }
+            Choice::Wait(why) if placement.as_deref() != Some(why.as_str()) => {
+                connection.execute(
+                    "UPDATE jobs SET placement = ?2
+                     WHERE job_id = ?1 AND node_id = '' AND state = 'queued'",
+                    params![job_id, why],
+                )?;
+            }
+            Choice::Wait(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// The connected Workers as [`crate::assign`] sees them: their budget,
+/// what their jobs take and their running jobs.
+fn load_candidates(
+    connection: &Connection,
+    connected: &[String],
+    support: impl Fn(&str) -> Option<fusion_proto::v1::JobSupport>,
+) -> Result<Vec<crate::assign::Candidate>> {
+    use crate::assign::{Candidate, Running, taken};
     let mut candidates = Vec::new();
     for node_id in connected {
         if is_revoked(connection, node_id)? {
@@ -1045,7 +1350,27 @@ fn assign_waiting(
                 );
             }
         }
+        let running = connection
+            .prepare_cached(
+                "SELECT job_id, COALESCE(priority, 0), cpu_millicores, COALESCE(freeze_wanted, 0)
+                 FROM jobs WHERE node_id = ?1 AND state = 'running' AND cancel_requested = 0
+                 ORDER BY started_ms DESC",
+            )?
+            .query_map([node_id], |row| {
+                Ok(Running {
+                    job_id: row.get(0)?,
+                    priority: row.get(1)?,
+                    millicores: taken(
+                        row.get::<_, Option<u32>>(2)?.map(u64::from),
+                        jobs.as_ref()
+                            .map_or(0, |budget| u64::from(budget.cpu_millicores)),
+                    ),
+                    frozen: row.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         candidates.push(Candidate {
+            running,
             node_id: node_id.clone(),
             name,
             jobs,
@@ -1055,34 +1380,61 @@ fn assign_waiting(
             held: crate::hold_reason(drained, paused).map(str::to_owned),
         });
     }
-    for (job_id, wanted, placement) in waiting {
-        match choose(&wanted, &candidates) {
-            Choice::Chosen(node_id, why) => {
-                connection.execute(
-                    "UPDATE jobs SET node_id = ?2, placement = ?3
-                     WHERE job_id = ?1 AND node_id = '' AND state = 'queued'",
-                    params![job_id, node_id, why],
-                )?;
-                // Taken from now on, for the jobs after it.
-                if let Some(worker) = candidates.iter_mut().find(|c| c.node_id == node_id) {
-                    if let Some(budget) = &worker.jobs {
-                        worker.used_millicores += taken(
-                            wanted.cpu_millicores.map(u64::from),
-                            u64::from(budget.cpu_millicores),
-                        );
-                        worker.used_memory_bytes +=
-                            taken(wanted.memory_max_bytes, budget.memory_max_bytes);
-                    }
-                }
+    Ok(candidates)
+}
+
+/// Phase 5d (P2): marks `victims` to be frozen for `job_id` (the next
+/// dispatch sends it), here and in `candidates`.
+fn freeze_for(
+    connection: &Connection,
+    job_id: &str,
+    victims: &[String],
+    candidates: &mut [crate::assign::Candidate],
+) -> Result<()> {
+    for victim in victims {
+        connection.execute(
+            "UPDATE jobs SET freeze_wanted = 1 WHERE job_id = ?1",
+            [victim],
+        )?;
+        append_system_log(
+            connection,
+            victim,
+            &format!("frozen to make room for higher-priority job {job_id}"),
+        )?;
+        for worker in candidates.iter_mut() {
+            if let Some(running) = worker.running.iter_mut().find(|r| &r.job_id == victim) {
+                // Still counted as taken, as on the next load: only jobs
+                // above its priority may use its room.
+                running.frozen = true;
             }
-            Choice::Wait(why) if placement.as_deref() != Some(why.as_str()) => {
-                connection.execute(
-                    "UPDATE jobs SET placement = ?2
-                     WHERE job_id = ?1 AND node_id = '' AND state = 'queued'",
-                    params![job_id, why],
-                )?;
-            }
-            Choice::Wait(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Phase 5d (P2): thaws the frozen jobs that fit again in their Worker's
+/// budget. Runs before placing waiting jobs, which count frozen jobs as
+/// taken, so only a higher-priority job can take their room meanwhile.
+fn thaw_frozen(
+    connection: &Connection,
+    connected: &[String],
+    support: impl Fn(&str) -> Option<fusion_proto::v1::JobSupport>,
+) -> Result<()> {
+    let any: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM jobs WHERE freeze_wanted = 1 AND state = 'running')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !any {
+        return Ok(());
+    }
+    for worker in load_candidates(connection, connected, support)? {
+        for job_id in crate::assign::thaw(&worker) {
+            connection.execute(
+                "UPDATE jobs SET freeze_wanted = 0 WHERE job_id = ?1",
+                [&job_id],
+            )?;
+            append_system_log(connection, &job_id, "thawed: there is room for it again")?;
         }
     }
     Ok(())
@@ -1145,7 +1497,8 @@ fn collect_commands(
                 COALESCE(timeout_default, 0)
          FROM jobs WHERE node_id = ?1 AND state = 'queued' AND cancel_requested = 0
               AND COALESCE(not_before_ms, 0) <= ?2
-              AND NOT EXISTS (SELECT 1 FROM nodes WHERE nodes.node_id = ?1 AND drained = 1)
+              AND NOT EXISTS (SELECT 1 FROM nodes WHERE nodes.node_id = ?1
+                              AND (drained = 1 OR paused = 1))
          ORDER BY COALESCE(priority, 0) DESC, created_ms LIMIT 16",
     )?;
     let jobs = queued
@@ -1192,7 +1545,7 @@ fn collect_commands(
     {
         let changed = connection.execute(
             "UPDATE jobs SET state = 'dispatched', dispatch_session = ?2, attempts = attempts + 1,
-                    cancel_sent = 0
+                    cancel_sent = 0, freeze_wanted = 0, freeze_sent = 0
              WHERE job_id = ?1 AND state = 'queued' AND cancel_requested = 0",
             params![job_id, session],
         )?;
@@ -1234,6 +1587,26 @@ fn collect_commands(
                 job_id,
                 reason: "cancelled by the user".to_owned(),
             })),
+        });
+    }
+
+    let mut freezes = connection.prepare_cached(
+        "SELECT job_id, COALESCE(freeze_wanted, 0) FROM jobs
+         WHERE dispatch_session = ?1 AND state = 'running' AND cancel_requested = 0
+           AND COALESCE(freeze_wanted, 0) != COALESCE(freeze_sent, 0)",
+    )?;
+    let changes = freezes
+        .query_map([session], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (job_id, frozen) in changes {
+        connection.execute(
+            "UPDATE jobs SET freeze_sent = ?2 WHERE job_id = ?1",
+            params![job_id, frozen],
+        )?;
+        commands.push(MasterJobCommand {
+            command: Some(Command::Freeze(JobFreeze { job_id, frozen })),
         });
     }
     Ok(commands)
@@ -1349,10 +1722,38 @@ fn record_event(
                 Ok(OutputStream::Stderr) => "stderr",
                 _ => bail!("unknown output stream"),
             };
-            let size = progress.data.len() as i64;
             if log_bytes >= MAX_LOG_BYTES_PER_JOB {
                 return Ok(());
             }
+            let mut data = progress.data;
+            // R6: output sent again after a reconnection: only what is
+            // missing from this attempt is stored.
+            if let Some(offset) = progress.offset {
+                let have: i64 = connection.query_row(
+                    "SELECT COALESCE(SUM(length(data)), 0) FROM job_logs
+                     WHERE job_id = ?1 AND stream = ?2
+                       AND attempt = (SELECT attempts FROM jobs WHERE job_id = ?1)",
+                    params![job_id, stream],
+                    |row| row.get(0),
+                )?;
+                let have = u64::try_from(have).unwrap_or(0);
+                let end = offset.saturating_add(data.len() as u64);
+                if end <= have {
+                    return Ok(());
+                }
+                match offset.cmp(&have) {
+                    std::cmp::Ordering::Less => {
+                        data.drain(..usize::try_from(have - offset).unwrap_or(data.len()));
+                    }
+                    std::cmp::Ordering::Greater => append_system_log(
+                        connection,
+                        &job_id,
+                        &format!("{} bytes of {stream} were lost", offset - have),
+                    )?,
+                    std::cmp::Ordering::Equal => {}
+                }
+            }
+            let size = data.len() as i64;
             if log_bytes + size > MAX_LOG_BYTES_PER_JOB {
                 append_system_log(
                     connection,
@@ -1366,8 +1767,9 @@ fn record_event(
                 return Ok(());
             }
             connection.execute(
-                "INSERT INTO job_logs (job_id, stream, data, received_ms) VALUES (?1, ?2, ?3, ?4)",
-                params![job_id, stream, progress.data, now],
+                "INSERT INTO job_logs (job_id, stream, data, received_ms, attempt)
+                 VALUES (?1, ?2, ?3, ?4, (SELECT attempts FROM jobs WHERE job_id = ?1))",
+                params![job_id, stream, data, now],
             )?;
             connection.execute(
                 "UPDATE jobs SET log_bytes = log_bytes + ?2 WHERE job_id = ?1",
@@ -1375,9 +1777,21 @@ fn record_event(
             )?;
         }
         Event::Complete(complete) => {
+            record_usage(
+                connection,
+                &job_id,
+                complete.cpu_usec,
+                complete.memory_peak_bytes,
+            )?;
             finish("completed", Some(complete.exit_code), "")?;
         }
         Event::Failed(failed) => {
+            record_usage(
+                connection,
+                &job_id,
+                failed.cpu_usec,
+                failed.memory_peak_bytes,
+            )?;
             let (state, cause) = match JobFailureKind::try_from(failed.kind) {
                 Ok(JobFailureKind::Timeout) => ("timed_out", Some("timeout")),
                 Ok(JobFailureKind::Cancelled) => ("cancelled", None),
@@ -1399,6 +1813,36 @@ fn record_event(
         // Rejected above.
         Event::Resume(_) => {}
     }
+    Ok(())
+}
+
+/// R6: the database could not be written (full or failing disk), as
+/// opposed to an event that is wrong.
+fn storage_failed(error: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode;
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(failure, _)) if matches!(
+                failure.code,
+                ErrorCode::DiskFull
+                    | ErrorCode::SystemIoFailure
+                    | ErrorCode::DatabaseBusy
+                    | ErrorCode::DatabaseLocked
+                    | ErrorCode::ReadOnly
+                    | ErrorCode::CannotOpen
+            )
+        )
+    })
+}
+
+/// E2: what a job really used (0 from the Worker: unknown, kept NULL).
+fn record_usage(connection: &Connection, job_id: &str, cpu_usec: u64, peak: u64) -> Result<()> {
+    let known = |value: u64| (value > 0).then(|| i64::try_from(value).unwrap_or(i64::MAX));
+    connection.execute(
+        "UPDATE jobs SET used_cpu_usec = ?2, used_memory_peak_bytes = ?3 WHERE job_id = ?1",
+        params![job_id, known(cpu_usec), known(peak)],
+    )?;
     Ok(())
 }
 
@@ -1677,7 +2121,8 @@ fn requeue(connection: &Connection, job_id: &str, cause: &str, reason: &str) -> 
 
 fn append_system_log(connection: &Connection, job_id: &str, message: &str) -> Result<()> {
     connection.execute(
-        "INSERT INTO job_logs (job_id, stream, data, received_ms) VALUES (?1, 'system', ?2, ?3)",
+        "INSERT INTO job_logs (job_id, stream, data, received_ms, attempt)
+         VALUES (?1, 'system', ?2, ?3, (SELECT attempts FROM jobs WHERE job_id = ?1))",
         params![job_id, message.as_bytes(), now_unix_ms()?],
     )?;
     Ok(())
@@ -1851,6 +2296,7 @@ mod tests {
                 job_id: job_id.clone(),
                 stream: OutputStream::Stdout as i32,
                 data: b"hi\n".to_vec(),
+                offset: None,
             })),
         )?;
         record_event(
@@ -1911,6 +2357,7 @@ mod tests {
             }],
             cpu_millicores: 4000,
             memory_max_bytes: 4 << 30,
+            can_freeze: true,
         }
     }
 
@@ -1968,6 +2415,175 @@ mod tests {
         collect_commands(&connection, "node-a", "s2")?;
         interrupt_session(&connection, "s2", false)?;
         assert_eq!(node_of(&connection, &pinned), ("node-a".to_owned(), None));
+        Ok(())
+    }
+
+    fn freezes(commands: &[MasterJobCommand]) -> Vec<(String, bool)> {
+        commands
+            .iter()
+            .filter_map(|command| match &command.command {
+                Some(Command::Freeze(freeze)) => Some((freeze.job_id.clone(), freeze.frozen)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_urgent_job_freezes_a_lower_one_which_thaws_when_it_ends() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let start = |job_id: &str| {
+            record_event(
+                &connection,
+                "node-a",
+                "s1",
+                event(Event::Start(JobStart {
+                    job_id: job_id.to_owned(),
+                    ..JobStart::default()
+                })),
+            )
+        };
+        let connected = ["node-a".to_owned()];
+        let support = |_: &str| Some(budget());
+        let low = submit_job(
+            dir.path(),
+            SubmitOptions {
+                node: None,
+                priority: -1,
+                ..options(0)
+            },
+        )?;
+        assign_waiting(&connection, &connected, support)?;
+        collect_commands(&connection, "node-a", "s1")?;
+        start(&low)?;
+        // A high job that fits nowhere: the low one (the whole budget) is
+        // frozen and the high one goes to its Worker.
+        let high = submit_job(
+            dir.path(),
+            SubmitOptions {
+                node: None,
+                priority: 1,
+                cpu_millicores: Some(2000),
+                memory_max_bytes: Some(1 << 30),
+                ..options(0)
+            },
+        )?;
+        // Memory is not freed by freezing: the low job holds the whole
+        // budget's memory, so first give it a limit.
+        connection.execute(
+            "UPDATE jobs SET memory_max_bytes = ?2 WHERE job_id = ?1",
+            params![low, 1i64 << 30],
+        )?;
+        thaw_frozen(&connection, &connected, support)?;
+        assign_waiting(&connection, &connected, support)?;
+        let (node, why) = node_of(&connection, &high);
+        assert_eq!(node, "node-a");
+        assert!(
+            why.unwrap_or_default()
+                .contains("after freezing 1 lower-priority job(s)"),
+            "placement"
+        );
+        let commands = collect_commands(&connection, "node-a", "s1")?;
+        assert_eq!(dispatched(&commands).len(), 1);
+        assert_eq!(freezes(&commands), vec![(low.clone(), true)]);
+        assert!(system_log(&connection, &low).contains("frozen to make room"));
+        // Sent once; it stays frozen while the high job runs.
+        start(&high)?;
+        thaw_frozen(&connection, &connected, support)?;
+        assert!(freezes(&collect_commands(&connection, "node-a", "s1")?).is_empty());
+        // A job of its own priority may not take its room meanwhile.
+        let normal = submit_job(
+            dir.path(),
+            SubmitOptions {
+                node: None,
+                priority: -1,
+                cpu_millicores: Some(1000),
+                memory_max_bytes: Some(1 << 30),
+                ..options(0)
+            },
+        )?;
+        assign_waiting(&connection, &connected, support)?;
+        assert_eq!(node_of(&connection, &normal).0, "");
+        // The high job ends: the low one thaws before the other is placed.
+        record_event(&connection, "node-a", "s1", complete(&high))?;
+        thaw_frozen(&connection, &connected, support)?;
+        assign_waiting(&connection, &connected, support)?;
+        assert_eq!(node_of(&connection, &normal).0, "");
+        let commands = collect_commands(&connection, "node-a", "s1")?;
+        assert_eq!(freezes(&commands), vec![(low.clone(), false)]);
+        assert!(system_log(&connection, &low).contains("thawed"));
+        Ok(())
+    }
+
+    #[test]
+    fn output_sent_again_is_stored_once_and_by_attempt() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let job_id = submit(dir.path(), 1)?;
+        collect_commands(&connection, "node-a", "s1")?;
+        let chunk = |data: &[u8], offset: Option<u64>| {
+            event(Event::Progress(JobProgress {
+                job_id: job_id.clone(),
+                stream: OutputStream::Stdout as i32,
+                data: data.to_vec(),
+                offset,
+            }))
+        };
+        let stored = || -> Result<Vec<(Vec<u8>, Option<i64>)>> {
+            Ok(connection
+                .prepare("SELECT data, attempt FROM job_logs WHERE job_id = ?1 AND stream = 'stdout' ORDER BY seq")?
+                .query_map([&job_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        };
+        record_event(&connection, "node-a", "s1", chunk(b"abc", Some(0)))?;
+        // After a reconnection the Worker sends it all again, and more.
+        record_event(&connection, "node-a", "s1", chunk(b"abcdef", Some(0)))?;
+        record_event(&connection, "node-a", "s1", chunk(b"def", Some(3)))?;
+        // A gap is stored, and said.
+        record_event(&connection, "node-a", "s1", chunk(b"xy", Some(10)))?;
+        let data: Vec<u8> = stored()?.into_iter().flat_map(|(data, _)| data).collect();
+        assert_eq!(data, b"abcdefxy");
+        assert!(stored()?.iter().all(|(_, attempt)| *attempt == Some(1)));
+        assert!(system_log(&connection, &job_id).contains("4 bytes of stdout were lost"));
+        // Without offsets (older Workers), everything is stored.
+        record_event(&connection, "node-a", "s1", chunk(b"xy", None))?;
+        assert_eq!(stored()?.len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn percentiles_take_the_nearest_rank() {
+        let values = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        assert_eq!(percentile(&values, 50), 5);
+        assert_eq!(percentile(&values, 95), 10);
+        assert_eq!(percentile(&[7], 95), 7);
+    }
+
+    #[test]
+    fn real_use_is_stored_and_unknown_stays_empty() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let used = |job_id: &str| -> Result<(Option<i64>, Option<i64>)> {
+            Ok(connection.query_row(
+                "SELECT used_cpu_usec, used_memory_peak_bytes FROM jobs WHERE job_id = ?1",
+                [job_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        };
+        let measured = submit(dir.path(), 0)?;
+        let unknown = submit(dir.path(), 0)?;
+        collect_commands(&connection, "node-a", "s1")?;
+        record_event(
+            &connection,
+            "node-a",
+            "s1",
+            event(Event::Complete(JobComplete {
+                job_id: measured.clone(),
+                cpu_usec: 1_500_000,
+                memory_peak_bytes: 4096,
+                ..JobComplete::default()
+            })),
+        )?;
+        record_event(&connection, "node-a", "s1", complete(&unknown))?;
+        assert_eq!(used(&measured)?, (Some(1_500_000), Some(4096)));
+        assert_eq!(used(&unknown)?, (None, None));
         Ok(())
     }
 
@@ -2451,7 +3067,7 @@ mod tests {
     }
 
     #[test]
-    fn a_drained_node_gets_no_new_jobs_and_held_nodes_say_why() -> Result<()> {
+    fn a_drained_or_paused_node_gets_no_new_jobs_and_held_nodes_say_why() -> Result<()> {
         let (dir, connection) = setup()?;
         let job_id = submit(dir.path(), 0)?;
         crate::set_drained(dir.path(), "worker-a", true)?;
@@ -2462,11 +3078,15 @@ mod tests {
         assert!(held["node-a"].starts_with("drained"), "{held:?}");
         assert_eq!(held["node-b"], "paused by its owner");
         crate::set_drained(dir.path(), "worker-a", false)?;
+        assert!(!held_nodes(&connection)?.contains_key("node-a"));
+        // A job for that node (--node) waits while its owner has it paused.
+        connection.execute("UPDATE nodes SET paused = 1 WHERE node_id = 'node-a'", [])?;
+        assert!(dispatched(&collect_commands(&connection, "node-a", "s1")?).is_empty());
+        connection.execute("UPDATE nodes SET paused = 0 WHERE node_id = 'node-a'", [])?;
         assert_eq!(
             dispatched(&collect_commands(&connection, "node-a", "s1")?).len(),
             1
         );
-        assert!(!held_nodes(&connection)?.contains_key("node-a"));
         Ok(())
     }
 

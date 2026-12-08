@@ -52,6 +52,23 @@ const STAGE_TIMEOUT: Duration = Duration::from_secs(110);
 /// grace period plus the time it takes to notice a dead connection.
 const KEEP_FINISHED: Duration = Duration::from_secs(180);
 const MAX_KEPT_FINISHED: usize = 1024;
+/// Output of each stream of a job kept to send again after a reconnection.
+// shortcut: output past this is not kept, so a cut then can still lose
+// some of it; keep more (or spill to disk) if long outputs need it.
+const KEEP_OUTPUT_BYTES: usize = 1 << 20;
+/// Largest output chunk the Master accepts.
+const MAX_PROGRESS_CHUNK: usize = 64 * 1024;
+
+/// What a job printed, kept for the Master (R6).
+#[derive(Default)]
+struct JobOutput {
+    /// Stdout, stderr (at most [`KEEP_OUTPUT_BYTES`] each).
+    kept: [Vec<u8>; 2],
+    /// All bytes sent of each, kept or not.
+    sent: [u64; 2],
+}
+
+type SharedOutput = Arc<Mutex<JobOutput>>;
 
 /// How the Worker contains the jobs it runs.
 #[derive(Clone, Debug)]
@@ -89,6 +106,8 @@ pub struct Executor {
     finished: Arc<Mutex<HashMap<String, (Instant, WorkerJobEvent)>>>,
     /// Paused by its owner (Phase 5c): jobs frozen, their timeouts stopped.
     paused: watch::Sender<bool>,
+    /// Output of running and recently finished jobs (R6).
+    outputs: HashMap<String, SharedOutput>,
 }
 
 struct RunningJob {
@@ -97,6 +116,10 @@ struct RunningJob {
     /// A compilation unit: its result is only useful to whoever waits for
     /// it now, so it is never kept through a disconnection.
     unit: bool,
+    /// Frozen by the Master for a higher-priority job (Phase 5d).
+    frozen: bool,
+    /// Paused or frozen: its timeout does not count.
+    held: watch::Sender<bool>,
 }
 
 struct PreparedJob {
@@ -111,8 +134,11 @@ struct PreparedJob {
     controllers: Controllers,
     /// The job type's declared version (D2).
     version: Option<String>,
-    /// Whether the Worker is paused: the timeout only counts while not.
+    /// Whether the Worker is paused or the job frozen: the timeout only
+    /// counts while not.
     paused: watch::Receiver<bool>,
+    /// Where its output is kept (not for units).
+    output: Option<SharedOutput>,
 }
 
 impl Executor {
@@ -131,6 +157,7 @@ impl Executor {
             compile: None,
             finished: Arc::default(),
             paused: watch::channel(false).0,
+            outputs: HashMap::new(),
         }
     }
 
@@ -151,6 +178,9 @@ impl Executor {
             self.stop_units("the Worker was paused by its owner").await;
         }
         self.paused.send_replace(paused);
+        for job in self.running.values() {
+            job.held.send_replace(paused || job.frozen);
+        }
         let jobs = self.running_jobs();
         let frozen = match &self.policy.cgroups {
             Some(cgroups) => cgroups
@@ -213,6 +243,7 @@ impl Executor {
             .filter_map(|event| match event.event? {
                 Event::Complete(complete) => Some(complete.job_id),
                 Event::Failed(failed) => Some(failed.job_id),
+                Event::Accept(accept) if !accept.accepted => Some(accept.job_id),
                 _ => None,
             })
         {
@@ -225,6 +256,55 @@ impl Executor {
 
     /// Final events of jobs that finished recently, to send again after a
     /// reconnection (the Master ignores those it already has).
+    /// R6: the output kept of `job_ids`, to send again after a reconnection
+    /// (before their final events), with its offsets.
+    pub fn kept_output(&mut self, job_ids: &[String]) -> Vec<WorkerJobEvent> {
+        self.forget_old_output();
+        let mut events = Vec::new();
+        for job_id in job_ids {
+            let Some(output) = self.outputs.get(job_id) else {
+                continue;
+            };
+            let output = output.lock().expect("output lock");
+            for (stream, kept) in [OutputStream::Stdout, OutputStream::Stderr]
+                .into_iter()
+                .zip(&output.kept)
+            {
+                for (index, chunk) in kept.chunks(MAX_PROGRESS_CHUNK).enumerate() {
+                    events.push(WorkerJobEvent {
+                        event: Some(Event::Progress(JobProgress {
+                            job_id: job_id.clone(),
+                            stream: stream as i32,
+                            data: chunk.to_vec(),
+                            offset: Some((index * MAX_PROGRESS_CHUNK) as u64),
+                        })),
+                    });
+                }
+            }
+        }
+        events
+    }
+
+    /// Keeps the output of running jobs and of those whose final event is
+    /// still kept.
+    fn forget_old_output(&mut self) {
+        let finished = self.finished_events();
+        let kept = |job_id: &String| {
+            finished.iter().any(|event| match &event.event {
+                Some(Event::Complete(done)) => &done.job_id == job_id,
+                Some(Event::Failed(failed)) => &failed.job_id == job_id,
+                _ => false,
+            })
+        };
+        let running = &self.running;
+        self.outputs.retain(|job_id, _| {
+            running
+                .get(job_id)
+                .is_some_and(|job| !job.handle.is_finished())
+                || kept(job_id)
+        });
+    }
+
     pub fn finished_events(&self) -> Vec<WorkerJobEvent> {
         let mut finished = self.finished.lock().expect("finished lock");
         finished.retain(|_, (when, _)| when.elapsed() < KEEP_FINISHED);
@@ -288,8 +368,12 @@ impl Executor {
     pub async fn handle(&mut self, command: MasterJobCommand) {
         self.running.retain(|_, job| !job.handle.is_finished());
         match command.command {
-            Some(Command::Submit(submit)) => self.submit(submit).await,
+            Some(Command::Submit(submit)) => {
+                self.forget_old_output();
+                self.submit(submit).await;
+            }
             Some(Command::Cancel(cancel)) => self.cancel(cancel),
+            Some(Command::Freeze(freeze)) => self.freeze(&freeze.job_id, freeze.frozen),
             None => {}
         }
     }
@@ -404,24 +488,33 @@ impl Executor {
             controllers,
             version: resolved.version,
             paused: self.paused.subscribe(),
+            output: None,
         })
     }
 
     async fn submit(&mut self, submit: JobSubmit) {
         let job_id = submit.job_id.clone();
-        let prepared = match self.prepare(&submit) {
+        let mut prepared = match self.prepare(&submit) {
             Ok(prepared) => prepared,
             Err(reason) => {
                 say!("Rejected job {job_id}: {reason}");
-                send(
-                    &self.events,
-                    Event::Accept(JobAccept {
-                        job_id,
-                        accepted: false,
-                        reason,
-                    }),
-                )
-                .await;
+                let rejected = Event::Accept(JobAccept {
+                    job_id: job_id.clone(),
+                    accepted: false,
+                    reason,
+                });
+                // R6: kept like a final event, in case the Master misses it.
+                if submit.compile.is_none() {
+                    let mut finished = self.finished.lock().expect("finished lock");
+                    finished.retain(|_, (when, _)| when.elapsed() < KEEP_FINISHED);
+                    if finished.len() < MAX_KEPT_FINISHED {
+                        let event = WorkerJobEvent {
+                            event: Some(rejected.clone()),
+                        };
+                        finished.insert(job_id, (Instant::now(), event));
+                    }
+                }
+                send(&self.events, rejected).await;
                 return;
             }
         };
@@ -447,6 +540,13 @@ impl Executor {
                 prepared.args,
                 describe_limits(&prepared.limits, prepared.controllers),
             ),
+        }
+        let (held, receiver) = watch::channel(*self.paused.borrow());
+        prepared.paused = receiver;
+        if prepared.compile.is_none() {
+            let output = SharedOutput::default();
+            self.outputs.insert(job_id.clone(), Arc::clone(&output));
+            prepared.output = Some(output);
         }
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let events = self.events.clone();
@@ -481,11 +581,47 @@ impl Executor {
                 cancel: Some(cancel_tx),
                 handle,
                 unit,
+                frozen: false,
+                held,
             },
         );
     }
 
+    /// Phase 5d: freezes or thaws one job for the Master. Units are never
+    /// frozen (the Master does not ask).
+    fn freeze(&mut self, job_id: &str, frozen: bool) {
+        let Some(job) = self.running.get_mut(job_id).filter(|job| !job.unit) else {
+            return;
+        };
+        let result = match &self.policy.cgroups {
+            Some(cgroups) => cgroups
+                .set_job_frozen(job_id, frozen)
+                .map_err(|error| format!("{error:#}")),
+            None => Err("this Worker runs jobs without cgroups".to_owned()),
+        };
+        match result {
+            Ok(()) => {
+                job.frozen = frozen;
+                job.held.send_replace(*self.paused.borrow() || frozen);
+                if frozen {
+                    say!("Froze job {job_id} for a higher-priority job.");
+                } else {
+                    say!("Thawed job {job_id}.");
+                }
+            }
+            Err(why) => say_err!("Could not freeze or thaw job {job_id}: {why}"),
+        }
+    }
+
     fn cancel(&mut self, cancel: JobCancel) {
+        if self
+            .running
+            .get(&cancel.job_id)
+            .is_some_and(|job| job.frozen)
+        {
+            // A frozen job cannot react to SIGTERM.
+            self.freeze(&cancel.job_id, false);
+        }
         if let Some(job) = self.running.get_mut(&cancel.job_id) {
             if let Some(sender) = job.cancel.take() {
                 say!("Cancelling job {}.", cancel.job_id);
@@ -665,6 +801,7 @@ async fn run_job(
         controllers,
         version,
         paused,
+        output,
     } = prepared;
     let enforced = cgroup.is_some();
     let reported = enforced_limits(&limits, controllers);
@@ -816,6 +953,7 @@ async fn run_job(
                 stream,
                 reader,
                 events.clone(),
+                output.clone(),
             )));
         }
     }
@@ -870,6 +1008,7 @@ async fn run_job(
     }
     let oom_killed = cgroup.0.as_ref().is_some_and(JobCgroup::oom_killed);
     let peak = cgroup.0.as_ref().and_then(JobCgroup::memory_peak);
+    let cpu_usec = cgroup.0.as_ref().and_then(JobCgroup::cpu_usec);
     if let Some(peak) = peak {
         say!("Job {job_id} memory peak: {}", format_bytes(peak));
     }
@@ -911,6 +1050,7 @@ async fn run_job(
                     diagnostics: std::mem::take(&mut diagnostics),
                     run_millis,
                     tree,
+                    ..JobComplete::default()
                 }),
                 Err(message) => failed(job_id, JobFailureKind::Error, message, None),
             },
@@ -941,13 +1081,26 @@ async fn run_job(
         },
     };
     // The compiler's messages explain a failed unit.
-    match event {
+    let mut event = match event {
         Event::Failed(mut failure) if compile.is_some() => {
             failure.diagnostics = diagnostics;
             Event::Failed(failure)
         }
         other => other,
+    };
+    // E2: what it really used.
+    match &mut event {
+        Event::Complete(done) => {
+            done.cpu_usec = cpu_usec.unwrap_or(0);
+            done.memory_peak_bytes = peak.unwrap_or(0);
+        }
+        Event::Failed(failure) => {
+            failure.cpu_usec = cpu_usec.unwrap_or(0);
+            failure.memory_peak_bytes = peak.unwrap_or(0);
+        }
+        _ => {}
     }
+    event
 }
 
 /// Sleeps for `total`, not counting the time spent paused.
@@ -995,7 +1148,9 @@ async fn forward_output(
     stream: OutputStream,
     mut reader: impl AsyncRead + Unpin,
     events: mpsc::Sender<WorkerJobEvent>,
+    output: Option<SharedOutput>,
 ) {
+    let index = usize::from(stream == OutputStream::Stderr);
     let mut buffer = vec![0_u8; OUTPUT_CHUNK_BYTES];
     loop {
         match reader.read(&mut buffer).await {
@@ -1007,6 +1162,15 @@ async fn forward_output(
                         job_id: job_id.clone(),
                         stream: stream as i32,
                         data: buffer[..read].to_vec(),
+                        offset: output.as_ref().map(|output| {
+                            let mut output = output.lock().expect("output lock");
+                            let offset = output.sent[index];
+                            output.sent[index] += read as u64;
+                            let kept = &mut output.kept[index];
+                            let room = KEEP_OUTPUT_BYTES.saturating_sub(kept.len());
+                            kept.extend_from_slice(&buffer[..read.min(room)]);
+                            offset
+                        }),
                     }),
                 )
                 .await;
@@ -1022,7 +1186,7 @@ fn failed(job_id: &str, kind: JobFailureKind, message: String, exit_code: Option
         message,
         exit_code,
         finished_unix_ms: now_unix_ms(),
-        diagnostics: Vec::new(),
+        ..JobFailed::default()
     })
 }
 
@@ -1325,22 +1489,31 @@ mod tests {
             .collect();
         assert_eq!(output, b"hola fusion\n");
         assert!(matches!(terminal, Event::Complete(complete) if complete.exit_code == 0));
+        // R6: its output is kept to send again after a reconnection.
+        let kept = executor.kept_output(std::slice::from_ref(&job_id));
+        assert!(matches!(
+            &kept[..],
+            [WorkerJobEvent { event: Some(Event::Progress(progress)) }]
+                if progress.data == b"hola fusion\n" && progress.offset == Some(0)
+        ));
     }
 
     #[tokio::test]
     async fn unregistered_job_is_rejected() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (mut executor, mut events) = executor(dir.path(), JobRegistry::defaults());
+        let job_id = uuid::Uuid::new_v4().to_string();
         executor
-            .handle(submit(
-                &uuid::Uuid::new_v4().to_string(),
-                "sh",
-                &["-c", "id"],
-                10,
-            ))
+            .handle(submit(&job_id, "sh", &["-c", "id"], 10))
             .await;
         let event = events.recv().await.expect("event").event.expect("set");
         assert!(matches!(event, Event::Accept(accept) if !accept.accepted));
+        // R6: kept, so a Master that missed it hears it after reconnecting.
+        assert_eq!(executor.resumable(), vec![job_id]);
+        assert!(executor.finished_events().iter().any(|kept| matches!(
+            &kept.event,
+            Some(Event::Accept(accept)) if !accept.accepted
+        )));
     }
 
     #[tokio::test]

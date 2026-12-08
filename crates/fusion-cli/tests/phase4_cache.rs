@@ -276,6 +276,50 @@ fn other_compiler_calls_run_untouched() {
     assert!(project.path("util.o").exists());
 }
 
+/// `make CC=gcc-12`: a compiler with a version in its name, found in PATH,
+/// goes through Fusion too (it used to compile without it, silently).
+#[test]
+fn a_compiler_with_a_version_in_its_name_goes_through_fusion() {
+    let Some(project) = Project::new() else {
+        return;
+    };
+    let real = Command::new("sh")
+        .args(["-c", "command -v cc"])
+        .output()
+        .expect("command -v cc");
+    let real = text(&real.stdout).trim().to_owned();
+    let bin = project._dir.path().join("bin");
+    fs::create_dir(&bin).expect("bin dir");
+    std::os::unix::fs::symlink(&real, bin.join("gcc-77")).expect("gcc-77 link");
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let build = || {
+        let output = project
+            .command(BINARY)
+            .env("PATH", &path)
+            .args(["build", "--local", "--", "make", "-s", "-j4", "CC=gcc-77"])
+            .output()
+            .expect("fusion build");
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        text(&output.stderr)
+    };
+    let first = build();
+    assert!(
+        first.contains("3 compilations: 0 from the cache, 3 compiled"),
+        "{first}"
+    );
+    assert_eq!(project.run_app(), "42\n");
+    project.make("clean");
+    let second = build();
+    assert!(
+        second.contains("3 compilations: 3 from the cache"),
+        "{second}"
+    );
+}
+
 #[test]
 fn the_cache_can_be_inspected_and_cleared() {
     let Some(project) = Project::new() else {

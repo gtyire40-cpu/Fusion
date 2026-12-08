@@ -175,8 +175,36 @@ fn the_master_chooses_a_worker_that_runs_the_job_and_has_room() {
     let show = fusion(data_dir.path(), &["job", "show", &waiting]);
     assert!(show.contains("State: queued"), "{show}");
     assert!(show.contains("e2e-a: paused by its owner"), "{show}");
+    // Also a job sent to it by name (--node) waits, and says why.
+    let named = fusion(
+        data_dir.path(),
+        &["job", "submit", "--node", "e2e-a", "only-a"],
+    );
+    let named = named.split_whitespace().nth(1).expect("job ID").to_owned();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let show = fusion(data_dir.path(), &["job", "show", &named]);
+    assert!(show.contains("State: queued"), "{show}");
+    assert!(
+        show.contains("Waiting: e2e-a is paused by its owner"),
+        "{show}"
+    );
     fusion(dir_a.path(), &["worker", "resume"]);
     wait_for_state(data_dir.path(), &waiting, "completed");
+    wait_for_state(data_dir.path(), &named, "completed");
+
+    // 5d (E2): the jobs that ended, the queue and the Workers. Without
+    // cgroups, their real use is unknown.
+    let stats = fusion(data_dir.path(), &["job", "stats"]);
+    assert!(stats.contains("Now: 0 running, 0 queued"), "{stats}");
+    assert!(
+        stats.contains("completed") && stats.contains("per minute"),
+        "{stats}"
+    );
+    assert!(stats.contains("Time in the queue: median"), "{stats}");
+    assert!(
+        stats.contains("e2e-b: ") && stats.contains("real use unknown"),
+        "{stats}"
+    );
 }
 
 /// Polls `done` for up to 20 s.

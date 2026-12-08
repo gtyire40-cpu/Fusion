@@ -49,7 +49,7 @@ Además, un objeto que devuelve un Worker no se comprueba: se confía en él por
 
 **Ganancia:** corrección; 0 % de velocidad.
 
-**Cómo se prueba:** un test que compruebe que esas unidades se compilan en local. El fallo real (un binario que se cae en el T410) no se puede reproducir sin otra CPU: en el ASUS y en el laboratorio Docker la CPU es la misma.
+**Hecho el 08-12-2026 (punto 1):** `-march=native` y `-mcpu=native` se compilan solo en local (test `code_for_this_cpu_stays_local`). Reproducido antes en los equipos, porque el Ryzen del ASUS tiene AVX-512 y el i3 del X280 no: un build en el X280 recibió 24 objetos con AVX-512 compilados en el ASUS (en un segundo intento, desde la caché del Master) y el programa se cayó con `Illegal instruction`. Con el arreglo, las 25 unidades se compilan en el X280, ningún objeto lleva AVX-512 y el programa funciona. El punto 2 (verificar una muestra de objetos) sigue pendiente.
 
 ## 2. Mover
 
@@ -72,7 +72,7 @@ Además, un objeto que devuelve un Worker no se comprueba: se confía en él por
 
 **Ganancia:** 0–20 % con muchas unidades pequeñas por Wi-Fi.
 
-**Cómo se prueba:** en la batería de pruebas con cable, el mismo build por cable y por Wi-Fi, con el desglose de cada unidad.
+**Cómo se prueba:** con `bench/net-battery.sh`, el mismo build por Wi-Fi y por cable, con el desglose de cada unidad. La referencia por Wi-Fi se tomó el 08-12-2026 (ver Medidas).
 
 ## 3. Sentir
 
@@ -117,17 +117,40 @@ Con eso, el Worker bajaría sus huecos o se pausaría solo, y volvería poco a p
 
 **Cómo se prueba:** ocupar el X280 a mitad de un build y comparar con y sin el cambio.
 
+## Medidas
+
+### Referencia por Wi-Fi (08-12-2026)
+
+`bench/net-battery.sh wifi`, `RUNS=3`, con el ASUS como Master y Worker y el X280 lanzando el build (Git 2.47.1, 518 unidades, `-j20`). Wi-Fi de 2,4 GHz, señal −70 dBm, ping de 4,5–68 ms (14 ms de media).
+
+| Caso (desde el X280) | Tiempo (mediana) | CPU del X280 |
+|---|---|---|
+| Sin Fusion (`-j4`) | 79,5 s | 312,5 s |
+| Fusion solo en el X280, caché vacía | 95,5 s | 375,3 s |
+| Fusion solo en el X280, caché llena | 6,2 s | 19,3 s |
+| Fusion repartido, cachés vacías | 28,8 s | 90,2 s |
+
+**Dónde se va el tiempo de cada unidad** (mediana, repartido): preprocesar y calcular la huella en el X280, 286 ms; esperar la respuesta del Master, 240 ms, de los que 98 ms son compilar en el ASUS y 121 ms transferencia y cola. Cada build repartido mueve unos 10 MB de subida y 16 MB de bajada.
+
+**Worker frenado a mitad de build** (todas las CPUs del ASUS ocupadas del segundo 5 al 20, como si su dueño lo usara; tres builds de cada, alternados): tranquilo, 26,2 s de mediana (25,6–26,9); ocupado, **34,6 s** (31,8–35,0), un 32 % más. Con el ASUS ocupado, el X280 solo compiló 0–2 unidades: casi todo siguió yendo al Worker frenado. Es el caso de la parte 4 (Decidir). Pero el X280 ya pasa el 80 % del build con sus 4 hilos ocupados preprocesando (90 s de CPU en 28 s), así que mandarle unidades no ganaría todo ese 32 %.
+
+**Radio:** las retransmisiones del X280 subieron de 3.763 a 4.017 durante la batería; la ocupación del canal no está en ninguno de los dos equipos.
+
+**Falta:** lo mismo por cable (semana del 14-12-2026), para separar lo que es red de lo que es Fusion.
+
 ## Fuera por ahora
 
 - **Guardar el progreso de un trabajo** para seguirlo en otro equipo (checkpointing), **ejecución por etapas** y **coplanificación** de tareas que se comunican. Aportarían con trabajos largos o que intercambian datos (la computación colaborativa prevista tras la Fase 5), pero hoy no hay ningún caso real. Si llegan, la forma sencilla es partir cada trabajo en muchos más trozos que Workers, y que el tipo de trabajo guarde su progreso en un directorio que Fusion entrega al siguiente intento.
 - **Comunicación directa entre Workers** y **caché entre Workers:** al compilar, ningún Worker necesita el resultado de otro. Solo se plantearía si las pruebas con cable muestran que el Master es el cuello de botella.
-- **Métricas de la radio Wi-Fi** (ocupación del canal, retransmisiones) para avisar antes de la congestión: en el ASUS se leen sin privilegios, pero su controlador (`mt7921e`) da siempre 0 en ocupación. Se registrarán durante las pruebas con cable para ver si avisan antes que la medida por unidad.
+- **Métricas de la radio Wi-Fi** (ocupación del canal, retransmisiones) para avisar antes de la congestión: se leen sin privilegios, pero la ocupación no está en ninguno de los dos equipos probados: el controlador del ASUS (`mt7921e`) da siempre 0 y el del X280 (`iwlwifi`) no da ningún dato de canal. Las retransmisiones sí están en los dos (en el X280 pasaron de 32 a 3.714 durante una batería); `bench/net-battery.sh` las registra para ver si avisan antes que la medida por unidad.
 - **Otra política de caché** (expulsar según coste o frecuencia en vez de por antigüedad): solo si unos registros de uso real muestran que la caché se llena y echa cosas útiles.
 - **Empaquetar trabajos y reservar Worker para los prioritarios:** va con la expropiación de la Fase 5d.
 
 ## Orden
 
-1. Test y arreglo de `-march=native` (no depende de nada).
+1. ~~Test y arreglo de `-march=native`~~. Hecho el 08-12-2026.
 2. Medir la latencia por unidad por cable y por Wi-Fi (batería de pruebas con cable).
 3. Medir qué pasa al ocupar el X280 a mitad de un build (misma batería).
 4. Con esos datos, decidir si se hacen las partes 2, 3 y 4.
+
+**¿Regresión desde el 07-12?** El build repartido tardó 28,8 s en la batería y el 07-12 se publicaron 24,2 s. A/B el mismo día, con el mismo Master, alternando el cliente del X280 (`fusion-p5b` del 07-12 y el de hoy, cuatro builds de cada uno, cachés nuevas): **p5b 25,0 s de mediana (21,7–25,9) y hoy 24,9 s (23,2–26,0)**. No hay regresión: la diferencia viene de la Wi-Fi y del momento.

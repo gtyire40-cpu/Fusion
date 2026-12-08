@@ -1109,6 +1109,7 @@ async fn join(options: JoinOptions) -> Result<()> {
         types: registry.announced(),
         cpu_millicores: options.policy.budget.cpu_millicores,
         memory_max_bytes: options.policy.budget.memory_max_bytes,
+        can_freeze: options.policy.cgroups.is_some(),
     };
     let policy = Arc::new(options.policy);
     let (event_tx, event_rx) = mpsc::channel(256);
@@ -1345,6 +1346,7 @@ impl Session {
                 node_channel,
                 compile,
                 resumable,
+                negotiated >= protocol::OUTPUT_OFFSETS,
                 master_addr,
             )
             .await;
@@ -1387,6 +1389,7 @@ impl Session {
         node_channel: Channel,
         compile: Option<Arc<compile::CompileContext>>,
         resumable: bool,
+        resend_output: bool,
         master_addr: SocketAddr,
     ) -> Result<()> {
         // From here a grace period still running belongs to the past.
@@ -1395,7 +1398,16 @@ impl Session {
             let mut executor = self.executor.lock().await;
             executor.set_compile(compile);
             if resumable {
-                Some((executor.resumable(), executor.finished_events()))
+                let ids = executor.resumable();
+                // R6: what the Master may have missed of their output
+                // goes before their final events.
+                let mut events = if resend_output {
+                    executor.kept_output(&ids)
+                } else {
+                    Vec::new()
+                };
+                events.extend(executor.finished_events());
+                Some((ids, events))
             } else {
                 // An older Master interrupted them itself.
                 let left = executor.running_jobs();

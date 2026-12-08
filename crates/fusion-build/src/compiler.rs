@@ -18,6 +18,29 @@ use crate::cache::{Cache, write_atomically};
 /// the compiler by name go through Fusion.
 pub const MASQUERADE_NAMES: &[&str] = &["cc", "c++", "gcc", "g++", "clang", "clang++"];
 
+/// Whether `name` is a compiler `fusion build` intercepts: one of
+/// [`MASQUERADE_NAMES`], also with a version or a target in front
+/// (`gcc-12`, `clang++-18`, `x86_64-linux-gnu-gcc-13`), but not the tools
+/// named after them (`gcc-ar`, `clang-format-18`).
+pub fn is_compiler_name(name: &str) -> bool {
+    let unversioned = match name.rsplit_once('-') {
+        Some((rest, version))
+            if !version.is_empty()
+                && version.starts_with(|c: char| c.is_ascii_digit())
+                && version.chars().all(|c| c.is_ascii_digit() || c == '.') =>
+        {
+            rest
+        }
+        _ => name,
+    };
+    MASQUERADE_NAMES.iter().any(|base| {
+        unversioned == *base
+            || unversioned
+                .strip_suffix(base)
+                .is_some_and(|target| target.len() > 1 && target.ends_with('-'))
+    })
+}
+
 fn this_executable() -> Option<PathBuf> {
     std::env::current_exe()
         .ok()
@@ -169,6 +192,39 @@ pub fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn versioned_and_cross_compilers_are_compilers_but_their_tools_are_not() {
+        for name in [
+            "cc",
+            "g++",
+            "clang++",
+            "gcc-12",
+            "clang-18",
+            "clang++-18",
+            "x86_64-linux-gnu-gcc",
+            "x86_64-linux-gnu-gcc-13",
+            "aarch64-linux-gnu-g++-12",
+            "x86_64-pc-linux-gnu-gcc-13.2.1",
+        ] {
+            assert!(is_compiler_name(name), "{name}");
+        }
+        for name in [
+            "gcc-ar",
+            "gcc-nm-12",
+            "x86_64-linux-gnu-gcc-ranlib-13",
+            "clang-format",
+            "clang-format-18",
+            "c++filt",
+            "gcc-",
+            "-gcc",
+            "ccache",
+            "distcc",
+            "make",
+        ] {
+            assert!(!is_compiler_name(name), "{name}");
+        }
+    }
     use super::*;
 
     #[test]

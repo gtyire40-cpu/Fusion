@@ -540,6 +540,19 @@ fn list_pending(data_dir: &Path) -> Result<()> {
 }
 
 fn approve(data_dir: &Path, node_id: &str) -> Result<()> {
+    approve_request(data_dir, node_id)?;
+    println!(
+        "{}",
+        t!(
+            "Approved worker {node_id}. It can now connect to the Master.",
+            "Worker {node_id} aprobado. Ya puede conectarse al Master."
+        )
+    );
+    Ok(())
+}
+
+/// Signs a pending Worker's certificate: it may connect from now on.
+pub(crate) fn approve_request(data_dir: &Path, node_id: &str) -> Result<()> {
     let connection = open_database(data_dir)?;
     let csr: Option<String> = connection
         .query_row(
@@ -572,32 +585,12 @@ fn approve(data_dir: &Path, node_id: &str) -> Result<()> {
             )
         );
     }
-    println!(
-        "{}",
-        t!(
-            "Approved worker {node_id}. It can now connect to the Master.",
-            "Worker {node_id} aprobado. Ya puede conectarse al Master."
-        )
-    );
     Ok(())
 }
 
 fn revoke(data_dir: &Path, node: &str) -> Result<()> {
-    let connection = open_database(data_dir)?;
-    // Registered Workers by ID or name; approved ones that never connected
-    // by ID.
-    let (node_id, node_name) = match jobs::resolve_node(&connection, node) {
-        Ok(found) => found,
-        Err(error) => connection
-            .query_row(
-                "SELECT node_id, node_name FROM pairing_requests WHERE node_id = ?1 AND state = 2",
-                [node],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )
-            .optional()?
-            .ok_or(error)?,
-    };
-    if is_revoked(&connection, &node_id)? {
+    let (node_id, node_name, cancelled) = revoke_known(data_dir, node)?;
+    let Some(cancelled) = cancelled else {
         println!(
             "{}",
             t!(
@@ -606,8 +599,7 @@ fn revoke(data_dir: &Path, node: &str) -> Result<()> {
             )
         );
         return Ok(());
-    }
-    let cancelled = revoke_node(&connection, &node_id, &node_name, now_unix_ms()?)?;
+    };
     println!(
         "{}",
         t!(
@@ -630,6 +622,30 @@ fn revoke(data_dir: &Path, node: &str) -> Result<()> {
         )
     );
     Ok(())
+}
+
+/// Revokes a Worker by ID or name: its ID, its name and how many jobs were
+/// cancelled, or `None` when it was revoked already.
+pub(crate) fn revoke_known(data_dir: &Path, node: &str) -> Result<(String, String, Option<usize>)> {
+    let connection = open_database(data_dir)?;
+    // Registered Workers by ID or name; approved ones that never connected
+    // by ID.
+    let (node_id, node_name) = match jobs::resolve_node(&connection, node) {
+        Ok(found) => found,
+        Err(error) => connection
+            .query_row(
+                "SELECT node_id, node_name FROM pairing_requests WHERE node_id = ?1 AND state = 2",
+                [node],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?
+            .ok_or(error)?,
+    };
+    if is_revoked(&connection, &node_id)? {
+        return Ok((node_id, node_name, None));
+    }
+    let cancelled = revoke_node(&connection, &node_id, &node_name, now_unix_ms()?)?;
+    Ok((node_id, node_name, Some(cancelled)))
 }
 
 /// Finds a node to forget: registered ones by ID or name, otherwise any
@@ -660,7 +676,7 @@ fn resolve_known_node(connection: &Connection, node: &str) -> Result<(String, St
 
 /// What `forget` removed.
 #[derive(Debug, PartialEq, Eq)]
-struct Forgotten {
+pub(crate) struct Forgotten {
     node_id: String,
     node_name: String,
     node_record: bool,
@@ -697,7 +713,7 @@ impl std::fmt::Display for Forgotten {
 /// Deletes a revoked node's records. Refuses nodes that are not revoked,
 /// so an authorised Worker is never removed by mistake. The revocation
 /// itself is kept, so the old identity stays refused.
-fn forget(data_dir: &Path, node: &str) -> Result<Forgotten> {
+pub(crate) fn forget(data_dir: &Path, node: &str) -> Result<Forgotten> {
     let connection = open_database(data_dir)?;
     let (node_id, node_name) = resolve_known_node(&connection, node)?;
     if !is_revoked(&connection, &node_id)? {
@@ -717,6 +733,7 @@ fn forget(data_dir: &Path, node: &str) -> Result<Forgotten> {
         "DELETE FROM build_permissions WHERE node_id = ?1",
         [&node_id],
     )?;
+    transaction.execute("DELETE FROM node_notes WHERE node_id = ?1", [&node_id])?;
     let pairing_request = transaction.execute(
         "DELETE FROM pairing_requests WHERE node_id = ?1",
         [&node_id],
@@ -805,6 +822,16 @@ impl RateLimiter {
 }
 
 fn reject(data_dir: &Path, node_id: &str) -> Result<()> {
+    reject_request(data_dir, node_id)?;
+    println!(
+        "{}",
+        t!("Rejected worker {node_id}.", "Worker {node_id} rechazado.")
+    );
+    Ok(())
+}
+
+/// Turns a pending Worker down.
+pub(crate) fn reject_request(data_dir: &Path, node_id: &str) -> Result<()> {
     let connection = open_database(data_dir)?;
     let changed = connection.execute(
         "UPDATE pairing_requests SET state = 3 WHERE node_id = ?1 AND state = 1",
@@ -819,10 +846,6 @@ fn reject(data_dir: &Path, node_id: &str) -> Result<()> {
             )
         );
     }
-    println!(
-        "{}",
-        t!("Rejected worker {node_id}.", "Worker {node_id} rechazado.")
-    );
     Ok(())
 }
 
@@ -1435,8 +1458,8 @@ impl NodeService for NodeApi {
             .map_err(|error| Status::internal(format!("reading system clock: {error}")))?;
         connection
             .execute(
-                "INSERT INTO nodes (node_id, node_name, protocol_version, last_seen_ms) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(node_id) DO UPDATE SET node_name = excluded.node_name, protocol_version = excluded.protocol_version, last_seen_ms = excluded.last_seen_ms",
-                params![register.node_id, register.node_name, negotiated.to_string(), last_seen],
+                "INSERT INTO nodes (node_id, node_name, protocol_version, last_seen_ms, software_version) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(node_id) DO UPDATE SET node_name = excluded.node_name, protocol_version = excluded.protocol_version, last_seen_ms = excluded.last_seen_ms, software_version = excluded.software_version",
+                params![register.node_id, register.node_name, negotiated.to_string(), last_seen, register.software_version],
             )
             .map_err(|error| Status::internal(format!("registering worker: {error}")))?;
 
@@ -1829,6 +1852,7 @@ fn initialize_database(data_dir: &Path) -> Result<()> {
     jobs::ensure_schema(&connection)?;
     build::ensure_schema(&connection)?;
     code_pairing::ensure_schema(&connection)?;
+    dashboard::admin::ensure_schema(&connection)?;
     mark_schema(&connection)?;
     Ok(())
 }
@@ -1864,6 +1888,7 @@ fn open_database(data_dir: &Path) -> Result<Connection> {
     jobs::ensure_schema(&connection)?;
     build::ensure_schema(&connection)?;
     code_pairing::ensure_schema(&connection)?;
+    dashboard::admin::ensure_schema(&connection)?;
     mark_schema(&connection)?;
     Ok(connection)
 }
@@ -1886,6 +1911,10 @@ fn ensure_node_capability_columns(connection: &Connection) -> Result<()> {
             [],
         )?;
     }
+    // Phase 6: the Fusion version the Worker said when it registered.
+    if !columns.iter().any(|column| column == "software_version") {
+        connection.execute("ALTER TABLE nodes ADD COLUMN software_version TEXT", [])?;
+    }
     // Phase 5c: drained by the Master (`fusion nodes drain`) and paused by
     // its owner (`fusion worker pause`, told in each heartbeat).
     for column in ["drained", "paused"] {
@@ -1897,6 +1926,30 @@ fn ensure_node_capability_columns(connection: &Connection) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Drains a node or lets it work again: its ID, its name and the jobs it
+/// still runs.
+pub(crate) fn drain_node(
+    data_dir: &Path,
+    node: &str,
+    drained: bool,
+) -> Result<(String, String, i64)> {
+    let connection = open_database(data_dir)?;
+    let (node_id, node_name) = jobs::resolve_node(&connection, node)?;
+    connection.execute(
+        "UPDATE nodes SET drained = ?2 WHERE node_id = ?1",
+        params![node_id, drained],
+    )?;
+    let running: i64 = connection.query_row(
+        &format!(
+            "SELECT COUNT(*) FROM jobs WHERE node_id = ?1 AND state IN {}",
+            jobs::ACTIVE_STATES
+        ),
+        [&node_id],
+        |row| row.get(0),
+    )?;
+    Ok((node_id, node_name, running))
 }
 
 /// Phase 5c: why a node takes no new jobs or units, if it does not.
@@ -1911,21 +1964,8 @@ pub(crate) fn hold_reason(drained: bool, paused: bool) -> Option<&'static str> {
 /// Phase 5c (D3): stops sending new jobs and units to a node, which
 /// finishes what it has; or lets it take them again.
 pub fn set_drained(data_dir: &Path, node: &str, drained: bool) -> Result<()> {
-    let connection = open_database(data_dir)?;
-    let (node_id, node_name) = jobs::resolve_node(&connection, node)?;
-    connection.execute(
-        "UPDATE nodes SET drained = ?2 WHERE node_id = ?1",
-        params![node_id, drained],
-    )?;
+    let (node_id, node_name, running) = drain_node(data_dir, node, drained)?;
     if drained {
-        let running: i64 = connection.query_row(
-            &format!(
-                "SELECT COUNT(*) FROM jobs WHERE node_id = ?1 AND state IN {}",
-                jobs::ACTIVE_STATES
-            ),
-            [&node_id],
-            |row| row.get(0),
-        )?;
         println!(
             "{}",
             t!(

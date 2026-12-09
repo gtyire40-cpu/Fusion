@@ -108,6 +108,20 @@ pub struct UnitHub {
     /// Phase 6 dashboard: what all of Fusion uses on each Worker, from its
     /// last heartbeat that said it.
     usage: Mutex<HashMap<String, FusionUsage>>,
+    /// Phase 6 dashboard: units each node that launches builds asked for
+    /// since the Master started ("" is the Master's own machine).
+    launches: Mutex<HashMap<String, LaunchCounts>>,
+    /// Phase 6 dashboard: a budget asked for each Worker, sent with its
+    /// next commands (only the latest counts).
+    budget_requests: Mutex<HashMap<String, fusion_proto::v1::JobBudget>>,
+}
+
+/// The units one node that launches builds asked this Master to place.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
+pub struct LaunchCounts {
+    pub asked: u64,
+    /// Answered from the Master's shared cache.
+    pub from_cache: u64,
 }
 
 /// What Fusion itself (the Worker, its jobs and units) uses on a machine.
@@ -353,8 +367,52 @@ impl UnitHub {
             .insert(node_id.to_owned(), usage);
     }
 
+    pub(crate) fn request_budget(&self, node_id: &str, budget: fusion_proto::v1::JobBudget) {
+        self.budget_requests
+            .lock()
+            .expect("budget lock")
+            .insert(node_id.to_owned(), budget);
+    }
+
+    pub(crate) fn take_budget_request(&self, node_id: &str) -> Option<fusion_proto::v1::JobBudget> {
+        self.budget_requests
+            .lock()
+            .expect("budget lock")
+            .remove(node_id)
+    }
+
     pub(crate) fn fusion_usage(&self, node_id: &str) -> Option<FusionUsage> {
         self.usage.lock().expect("usage lock").get(node_id).copied()
+    }
+
+    /// A unit asked by `launcher` ("" for this machine), and whether the
+    /// shared cache answered it.
+    pub(crate) fn record_launch(&self, launcher: &str, from_cache: bool) {
+        let mut launches = self.launches.lock().expect("launches lock");
+        let counts = launches.entry(launcher.to_owned()).or_default();
+        if from_cache {
+            counts.from_cache += 1;
+        } else {
+            counts.asked += 1;
+        }
+    }
+
+    pub(crate) fn launch_counts(&self) -> HashMap<String, LaunchCounts> {
+        self.launches.lock().expect("launches lock").clone()
+    }
+
+    /// A node's calibrations: (compiler package, seconds), fastest first.
+    pub(crate) fn calibrations_of(&self, node_id: &str) -> Vec<(String, f64)> {
+        let mut found: Vec<(String, f64)> = self
+            .calibrations
+            .lock()
+            .expect("calibrations lock")
+            .iter()
+            .filter(|((node, _), _)| node == node_id)
+            .map(|((_, package), seconds)| (package.clone(), *seconds))
+            .collect();
+        found.sort_by(|a, b| a.1.total_cmp(&b.1));
+        found
     }
 
     pub(crate) fn unit_counts(&self) -> HashMap<String, UnitCounts> {
@@ -750,6 +808,38 @@ pub(crate) fn may_build(
 /// `fusion nodes allow-build <node>` and `deny-build`: lets a paired node
 /// launch builds that the Master distributes, or stops it.
 pub fn set_build_permission(data_dir: &Path, node: &str, allowed: bool) -> Result<()> {
+    let (node_id, node_name, changed) = change_build_permission(data_dir, node, allowed)?;
+    if allowed {
+        println!(
+            "{node_name} ({node_id}) may launch builds: `fusion build` there uses this Master."
+        );
+        println!(
+            "Its share runs on that machine; the rest goes to the Workers that accept \
+             compilation units. Undo with `fusion nodes deny-build {node_name}`."
+        );
+    } else if !changed {
+        println!(
+            "{}",
+            fusion_i18n::t!(
+                "{node_name} ({node_id}) was not allowed to launch builds.",
+                "{node_name} ({node_id}) no tenía permiso para lanzar builds."
+            )
+        );
+    } else {
+        println!(
+            "{node_name} ({node_id}) may no longer launch builds (its units in flight finish)."
+        );
+    }
+    Ok(())
+}
+
+/// Grants or takes away a node's leave to launch builds: its ID, its name
+/// and whether anything changed.
+pub(crate) fn change_build_permission(
+    data_dir: &Path,
+    node: &str,
+    allowed: bool,
+) -> Result<(String, String, bool)> {
     let connection = open_database(data_dir)?;
     let (node_id, node_name) = crate::jobs::resolve_node(&connection, node)?;
     if allowed {
@@ -762,37 +852,18 @@ pub fn set_build_permission(data_dir: &Path, node: &str, allowed: bool) -> Resul
                 )
             );
         }
-        connection.execute(
+        let added = connection.execute(
             "INSERT OR IGNORE INTO build_permissions (node_id, granted_ms) VALUES (?1, ?2)",
             rusqlite::params![node_id, crate::now_unix_ms()?],
         )?;
-        println!(
-            "{node_name} ({node_id}) may launch builds: `fusion build` there uses this Master."
-        );
-        println!(
-            "Its share runs on that machine; the rest goes to the Workers that accept \
-             compilation units. Undo with `fusion nodes deny-build {node_name}`."
-        );
+        Ok((node_id, node_name, added > 0))
     } else {
         let removed = connection.execute(
             "DELETE FROM build_permissions WHERE node_id = ?1",
             [&node_id],
         )?;
-        if removed == 0 {
-            println!(
-                "{}",
-                fusion_i18n::t!(
-                    "{node_name} ({node_id}) was not allowed to launch builds.",
-                    "{node_name} ({node_id}) no tenía permiso para lanzar builds."
-                )
-            );
-        } else {
-            println!(
-                "{node_name} ({node_id}) may no longer launch builds (its units in flight finish)."
-            );
-        }
+        Ok((node_id, node_name, removed > 0))
     }
-    Ok(())
 }
 
 /// Builds launched from other nodes, relayed by their Worker over mTLS.

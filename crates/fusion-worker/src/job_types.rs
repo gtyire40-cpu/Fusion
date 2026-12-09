@@ -59,12 +59,34 @@ impl JobRegistry {
     /// harmless defaults when the file does not exist.
     pub fn load(data_dir: &Path) -> Result<Self> {
         let path = data_dir.join(JOB_TYPES_FILE);
-        match fs::read_to_string(&path) {
+        let mut registry = match fs::read_to_string(&path) {
             Ok(contents) => Self::from_json(&contents)
-                .with_context(|| format!("invalid job type registry {}", path.display())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::defaults()),
-            Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+                .with_context(|| format!("invalid job type registry {}", path.display()))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::defaults(),
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading {}", path.display()));
+            }
+        };
+        // Phase 6: the dashboard's benchmark is Fusion's own test, always
+        // there unless job-types.json names that type itself.
+        if let Ok(program) = std::env::current_exe() {
+            registry.add_benchmark(program);
         }
+        Ok(registry)
+    }
+
+    /// The `benchmark` type: this same binary with the hidden argument.
+    fn add_benchmark(&mut self, program: PathBuf) {
+        self.types
+            .entry(crate::benchmark::BENCHMARK_TYPE.to_owned())
+            .or_insert(JobTypeSpec {
+                program,
+                fixed_args: vec![crate::benchmark::BENCHMARK_ARG.to_owned()],
+                allow_args: false,
+                max_timeout_secs: Some(120),
+                version: Some(crate::benchmark::BENCHMARK_VERSION.to_string()),
+                idempotent: Some(true),
+            });
     }
 
     pub fn defaults() -> Self {
@@ -276,6 +298,34 @@ mod tests {
         assert!(
             JobRegistry::from_json(r#"{ "x": { "program": "/bin/echo", "shell": true } }"#)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn every_worker_has_the_benchmark_unless_it_names_that_type_itself() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = JobRegistry::load(dir.path()).expect("defaults");
+        let test = registry
+            .resolve("benchmark", &[], 60, false)
+            .expect("benchmark");
+        assert_eq!(test.args, [crate::benchmark::BENCHMARK_ARG]);
+        // The Master may not add arguments to it.
+        assert!(
+            registry
+                .resolve("benchmark", &["x".into()], 60, false)
+                .is_err()
+        );
+        std::fs::write(
+            dir.path().join(JOB_TYPES_FILE),
+            r#"{ "benchmark": { "program": "/bin/true" } }"#,
+        )
+        .expect("file");
+        let own = JobRegistry::load(dir.path()).expect("own");
+        assert_eq!(
+            own.resolve("benchmark", &[], 60, false)
+                .expect("own")
+                .program,
+            PathBuf::from("/bin/true")
         );
     }
 }

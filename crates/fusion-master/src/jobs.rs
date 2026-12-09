@@ -190,6 +190,45 @@ pub struct SubmitOptions {
 }
 
 pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
+    let chosen = options.node.is_some();
+    let (job_id, node_name) = queue_job(data_dir, options)?;
+    if chosen {
+        println!(
+            "{}",
+            t!(
+                "Job {job_id} queued on {node_name}.",
+                "Trabajo {job_id} en cola en {node_name}."
+            )
+        );
+    } else {
+        println!(
+            "{}",
+            t!(
+                "Job {job_id} queued; the Master chooses its Worker.",
+                "Trabajo {job_id} en cola; el Master elige su Worker."
+            )
+        );
+        println!(
+            "{}",
+            t!(
+                "See where and why with: fusion job show {job_id}",
+                "Dónde y por qué: fusion job show {job_id}"
+            )
+        );
+    }
+    println!(
+        "{}",
+        t!(
+            "Follow it with: fusion job logs {job_id} --follow",
+            "Para seguirlo: fusion job logs {job_id} --follow"
+        )
+    );
+    Ok(job_id)
+}
+
+/// Checks and queues a job: its ID and the name of its Worker (empty
+/// when the Master chooses).
+pub(crate) fn queue_job(data_dir: &Path, options: SubmitOptions) -> Result<(String, String)> {
     if options.job_type.is_empty() || options.job_type.len() > 64 {
         bail!(
             "{}",
@@ -331,38 +370,7 @@ pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
             retry_on.join(","),
         ],
     )?;
-    if options.node.is_some() {
-        println!(
-            "{}",
-            t!(
-                "Job {job_id} queued on {node_name}.",
-                "Trabajo {job_id} en cola en {node_name}."
-            )
-        );
-    } else {
-        println!(
-            "{}",
-            t!(
-                "Job {job_id} queued; the Master chooses its Worker.",
-                "Trabajo {job_id} en cola; el Master elige su Worker."
-            )
-        );
-        println!(
-            "{}",
-            t!(
-                "See where and why with: fusion job show {job_id}",
-                "Dónde y por qué: fusion job show {job_id}"
-            )
-        );
-    }
-    println!(
-        "{}",
-        t!(
-            "Follow it with: fusion job logs {job_id} --follow",
-            "Para seguirlo: fusion job logs {job_id} --follow"
-        )
-    );
-    Ok(job_id)
+    Ok((job_id, node_name))
 }
 
 pub fn list_jobs(data_dir: &Path, limit: u32) -> Result<()> {
@@ -964,6 +972,30 @@ fn print_job_versions(connection: &Connection, job_id: &str) -> Result<()> {
 }
 
 pub fn cancel_job(data_dir: &Path, job: &str) -> Result<()> {
+    let (job_id, before_start) = cancel(data_dir, job)?;
+    if before_start {
+        println!(
+            "{}",
+            t!(
+                "Job {job_id} cancelled before it started.",
+                "Trabajo {job_id} cancelado antes de empezar."
+            )
+        );
+    } else {
+        println!(
+            "{}",
+            t!(
+                "Cancellation requested for job {job_id}. The Master will stop it on the Worker.",
+                "Cancelación pedida para el trabajo {job_id}. El Master lo parará en el Worker."
+            )
+        );
+    }
+    Ok(())
+}
+
+/// Cancels a job: its ID, and whether it had not started yet (otherwise
+/// the Master stops it on its Worker).
+pub(crate) fn cancel(data_dir: &Path, job: &str) -> Result<(String, bool)> {
     let connection = open_database(data_dir)?;
     let job_id = resolve_job_id(&connection, job)?;
     let now = now_unix_ms()?;
@@ -974,14 +1006,7 @@ pub fn cancel_job(data_dir: &Path, job: &str) -> Result<()> {
         params![job_id, now],
     )?;
     if queued == 1 {
-        println!(
-            "{}",
-            t!(
-                "Job {job_id} cancelled before it started.",
-                "Trabajo {job_id} cancelado antes de empezar."
-            )
-        );
-        return Ok(());
+        return Ok((job_id, true));
     }
     let active = connection.execute(
         &format!(
@@ -990,14 +1015,7 @@ pub fn cancel_job(data_dir: &Path, job: &str) -> Result<()> {
         [&job_id],
     )?;
     if active == 1 {
-        println!(
-            "{}",
-            t!(
-                "Cancellation requested for job {job_id}. The Master will stop it on the Worker.",
-                "Cancelación pedida para el trabajo {job_id}. El Master lo parará en el Worker."
-            )
-        );
-        return Ok(());
+        return Ok((job_id, false));
     }
     let state: String = connection.query_row(
         "SELECT state FROM jobs WHERE job_id = ?1",
@@ -1013,6 +1031,26 @@ pub fn cancel_job(data_dir: &Path, job: &str) -> Result<()> {
 /// R2: the user queues again a job that ended without completing (one
 /// more attempt, chosen again if the Master chose its Worker).
 pub fn retry_job(data_dir: &Path, job: &str) -> Result<()> {
+    let job_id = retry(data_dir, job)?;
+    println!(
+        "{}",
+        t!(
+            "Job {job_id} queued again.",
+            "Trabajo {job_id} otra vez en cola."
+        )
+    );
+    println!(
+        "{}",
+        t!(
+            "Follow it with: fusion job logs {job_id} --follow",
+            "Para seguirlo: fusion job logs {job_id} --follow"
+        )
+    );
+    Ok(())
+}
+
+/// Queues again a job that ended without completing; its ID.
+pub(crate) fn retry(data_dir: &Path, job: &str) -> Result<String> {
     let connection = open_database(data_dir)?;
     let job_id = resolve_job_id(&connection, job)?;
     let changed = connection.execute(
@@ -1042,21 +1080,7 @@ pub fn retry_job(data_dir: &Path, job: &str) -> Result<()> {
         &job_id,
         "queued again by the user (fusion job retry)",
     )?;
-    println!(
-        "{}",
-        t!(
-            "Job {job_id} queued again.",
-            "Trabajo {job_id} otra vez en cola."
-        )
-    );
-    println!(
-        "{}",
-        t!(
-            "Follow it with: fusion job logs {job_id} --follow",
-            "Para seguirlo: fusion job logs {job_id} --follow"
-        )
-    );
-    Ok(())
+    Ok(job_id)
 }
 
 /// Prints a job's output: of its last attempt only, unless `all_attempts`
@@ -1567,7 +1591,7 @@ pub async fn run_dispatcher(
                 );
                 continue;
             }
-            let commands = match collect_commands(&connection, &node_id, &session) {
+            let mut commands = match collect_commands(&connection, &node_id, &session) {
                 Ok(commands) => commands,
                 Err(error) => {
                     eprintln!(
@@ -1593,6 +1617,11 @@ pub async fn run_dispatcher(
                         "Falló el envío de trabajos a {node_id}: {error:#}"
                     )
                 );
+            }
+            if let Some(budget) = hub.take_budget_request(&node_id) {
+                commands.push(MasterJobCommand {
+                    command: Some(Command::Budget(budget)),
+                });
             }
             for command in commands {
                 // On failure the session is closing; its end handler will
@@ -2786,6 +2815,7 @@ mod tests {
             cpu_millicores: 4000,
             memory_max_bytes: 4 << 30,
             can_freeze: true,
+            master_budget: false,
         }
     }
 

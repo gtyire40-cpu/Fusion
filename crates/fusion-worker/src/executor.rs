@@ -6,7 +6,7 @@
 //! cgroup also catches processes that left the process group.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     ffi::OsString,
     os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
@@ -71,6 +71,49 @@ struct JobOutput {
 
 type SharedOutput = Arc<Mutex<JobOutput>>;
 
+/// Jobs the Worker's panel lists (`fusion worker join --dashboard`).
+const JOURNAL_KEPT: usize = 20;
+/// The end of each stream the panel shows.
+const TAIL_BYTES: usize = 8 * 1024;
+
+/// A job this Worker ran lately, for its panel (not units).
+pub struct JournalEntry {
+    pub id: String,
+    pub job_type: String,
+    pub started_ms: i64,
+    pub ended_ms: Option<i64>,
+    /// "ok", "failed" or "rejected"; `None` while it runs.
+    pub outcome: Option<&'static str>,
+    pub message: String,
+    /// While it runs; then only its tail is kept.
+    output: Option<SharedOutput>,
+    tail: [String; 2],
+}
+
+impl JournalEntry {
+    /// The end of its stdout and stderr.
+    pub fn tail(&self) -> [String; 2] {
+        match &self.output {
+            Some(output) => tails(&output.lock().expect("output lock")),
+            None => self.tail.clone(),
+        }
+    }
+}
+
+fn tails(output: &JobOutput) -> [String; 2] {
+    output.kept.each_ref().map(|kept| {
+        String::from_utf8_lossy(&kept[kept.len().saturating_sub(TAIL_BYTES)..]).into_owned()
+    })
+}
+
+pub type Journal = Arc<Mutex<VecDeque<JournalEntry>>>;
+
+fn note(journal: &Journal, entry: JournalEntry) {
+    let mut journal = journal.lock().expect("journal lock");
+    journal.push_front(entry);
+    journal.truncate(JOURNAL_KEPT);
+}
+
 /// How the Worker contains the jobs it runs.
 #[derive(Clone, Debug)]
 pub struct ExecutionPolicy {
@@ -111,6 +154,8 @@ pub struct Executor {
     outputs: HashMap<String, SharedOutput>,
     /// Its budget for jobs now (`fusion worker budget` changes it).
     budget: watch::Sender<Budget>,
+    /// Recent jobs, for the Worker's panel.
+    journal: Journal,
 }
 
 struct RunningJob {
@@ -162,7 +207,13 @@ impl Executor {
             finished: Arc::default(),
             paused: watch::channel(false).0,
             outputs: HashMap::new(),
+            journal: Journal::default(),
         }
+    }
+
+    /// Its recent jobs, for the Worker's panel.
+    pub fn journal(&self) -> Journal {
+        Arc::clone(&self.journal)
     }
 
     /// Its budget for jobs, now and as it changes.
@@ -428,7 +479,8 @@ impl Executor {
             }
             Some(Command::Cancel(cancel)) => self.cancel(cancel),
             Some(Command::Freeze(freeze)) => self.freeze(&freeze.job_id, freeze.frozen),
-            None => {}
+            // The Session writes it to the budget file (it needs the data directory).
+            Some(Command::Budget(_)) | None => {}
         }
     }
 
@@ -561,10 +613,24 @@ impl Executor {
                 let rejected = Event::Accept(JobAccept {
                     job_id: job_id.clone(),
                     accepted: false,
-                    reason,
+                    reason: reason.clone(),
                 });
                 // R6: kept like a final event, in case the Master misses it.
                 if submit.compile.is_none() {
+                    let now = now_unix_ms();
+                    note(
+                        &self.journal,
+                        JournalEntry {
+                            id: job_id.clone(),
+                            job_type: submit.job_type.clone(),
+                            started_ms: now,
+                            ended_ms: Some(now),
+                            outcome: Some("rejected"),
+                            message: reason.clone(),
+                            output: None,
+                            tail: Default::default(),
+                        },
+                    );
                     let mut finished = self.finished.lock().expect("finished lock");
                     finished.retain(|_, (when, _)| when.elapsed() < KEEP_FINISHED);
                     if finished.len() < MAX_KEPT_FINISHED {
@@ -606,8 +672,22 @@ impl Executor {
         if prepared.compile.is_none() {
             let output = SharedOutput::default();
             self.outputs.insert(job_id.clone(), Arc::clone(&output));
+            note(
+                &self.journal,
+                JournalEntry {
+                    id: job_id.clone(),
+                    job_type: submit.job_type.clone(),
+                    started_ms: now_unix_ms(),
+                    ended_ms: None,
+                    outcome: None,
+                    message: String::new(),
+                    output: Some(Arc::clone(&output)),
+                    tail: Default::default(),
+                },
+            );
             prepared.output = Some(output);
         }
+        let journal = Arc::clone(&self.journal);
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let events = self.events.clone();
         let work_dir = self.work_root.join(&job_id);
@@ -636,6 +716,21 @@ impl Executor {
                     );
                 }
                 _ => {}
+            }
+            if let Some(entry) = journal
+                .lock()
+                .expect("journal lock")
+                .iter_mut()
+                .find(|entry| entry.id == task_job_id)
+            {
+                entry.ended_ms = Some(now_unix_ms());
+                (entry.outcome, entry.message) = match &event {
+                    Event::Failed(failed) => (Some("failed"), failed.message.clone()),
+                    _ => (Some("ok"), String::new()),
+                };
+                if let Some(output) = entry.output.take() {
+                    entry.tail = tails(&output.lock().expect("output lock"));
+                }
             }
             let event = WorkerJobEvent { event: Some(event) };
             if !unit {
@@ -1314,7 +1409,7 @@ async fn send(events: &mpsc::Sender<WorkerJobEvent>, event: Event) {
     let _ = events.send(WorkerJobEvent { event: Some(event) }).await;
 }
 
-fn now_unix_ms() -> i64 {
+pub(crate) fn now_unix_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)

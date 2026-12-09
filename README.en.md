@@ -108,6 +108,7 @@ Each phase leaves something working that can be shown, and is not closed until i
 | 3 | Remote execution with limits (cgroups v2) | Criterion met; requirements on the T410 and a cable cut are missing |
 | 3.5 | Zero-configuration discovery and pairing (mDNS, code with SPAKE2). Design: [docs/en/discovery-and-pairing.md](docs/en/discovery-and-pairing.md) | Criterion met; connecting only over `fe80::` is missing |
 | 4 | Distributed compilation. Design: [docs/en/distributed-compilation.md](docs/en/distributed-compilation.md) | In progress: everything implemented; Git launched from the X280 builds in 24.2 s distributed against 97.5 s without Fusion ([results](docs/en/compilation-results.md)). Cable tests and tests with the T410 are missing |
+| Alpha 1 | Collaborative computing: distributing the work of external applications (Blender, then Ray and MPI). Design: [docs/en/collaborative.md](docs/en/collaborative.md) | Design, pending review; starts after 4c |
 | 5 | Scheduler and Resource Manager: the Master chooses where to run and respects budgets. Design: [docs/en/scheduler.md](docs/en/scheduler.md) | In progress: 5a–5d done and tested on the ASUS and the X280 (choosing a Worker, priorities and retries, draining and pausing, preemption, metrics and changing the budget without a restart); the T410 is missing |
 | 6 | User experience: packages, systemd service, dashboard, profiles | Pending |
 | 7 | New job types: frame rendering, data, storage | Pending |
@@ -337,7 +338,7 @@ fusion master restore backups/manual-2026-12-06T10-20-30Z.sqlite3   # with the M
 
 ### Viewing a node's hardware
 
-After the Worker is paired, its capabilities are sent when it registers and updated every 10 seconds:
+After the Worker is paired, its capabilities are sent when it registers and updated every 3 seconds:
 
 ```bash
 cargo run -p fusion-cli -- nodes show <NODE_ID>
@@ -406,6 +407,8 @@ fusion worker budget --reset                # back to the start options
 ```
 
 If the running jobs already use more memory than the new limit, it is not changed (the kernel would kill them) and it says so. The change is saved in the `budget` file in the Worker's directory and also applies when the Worker starts again.
+
+If you start the Worker with `--allow-master-budget`, it can also be changed from the Master's dashboard, by dragging that machine's white mark. Without that option, only the machine's owner changes it.
 
 A job without `--memory`/`--cpus`/`--pids` gets the whole budget; one that asks for more than the budget is rejected (never silently reduced). `fusion job show <id>` shows the requested and the applied limits.
 
@@ -555,6 +558,14 @@ fusion master start --dashboard          # or --dashboard 127.0.0.1:50055
 ```
 
 Open that address in a browser on the Master's machine. The Overview screen shows the machines and their state, CPU and memory (what each machine has, Fusion's budget and the machine's real use), running and queued jobs, the cluster topology with each link's activity, and the compilation units each Worker has done. It updates every 2 s. It is read-only and, for now, listens only on this machine (`127.0.0.1` or `[::1]`); viewing it from another machine comes with the VPN (B1). Whatever Fusion does not measure shows as "no data", never as zero. Charts and counters are kept in memory from when the Master starts (up to 2 h). The other sections are designed in [docs/en/dashboard.md](docs/en/dashboard.md) and come later.
+
+Each Worker can also have its own panel, on the machine it runs on (it works on machines without a Master too):
+
+```bash
+fusion worker join … --dashboard          # Worker panel: http://127.0.0.1:50056/
+```
+
+It shows its state and its Master, pauses or resumes it, changes its budget, lists its recent jobs with their output, empties its local cache and shows how it was started. At the bottom of the sidebar, the **Panel** selector switches between the Master's dashboard ("Administration") and the Worker's when both run on the same machine. More in [docs/en/dashboard.md](docs/en/dashboard.md#510-worker-panel).
 
 ## 10. Contributing
 

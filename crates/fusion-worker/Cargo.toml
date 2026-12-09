@@ -27,6 +27,8 @@ uuid.workspace = true
 nix = { workspace = true, features = ["fs"] }
 tokio-stream.workspace = true
 hyper-util.workspace = true
+hyper.workspace = true
+http-body-util.workspace = true
 tower.workspace = true
 zstd.workspace = true
 

@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fusion Worker</title>
+<meta name="description" content="This machine's Fusion Worker: its state, pause, budget, jobs and cache.">
+<link rel="stylesheet" href="app.css">
+<script src="worker.js" defer></script>
+</head>
+<body data-estado="worker">
+<svg class="sprite" aria-hidden="true" focusable="false">
+  <symbol id="i-logo" viewBox="0 0 48 48"><path d="M24 3 43 14v20L24 45 5 34V14Z M24 3v0M5 14l19 11 19-11M24 25v20" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linejoin="round"/><path d="M24 12 35 18.5v11L24 36 13 29.5v-11Z M13 18.5 24 25l11-6.5M24 25v11" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linejoin="round"/></symbol>
+  <symbol id="i-server" viewBox="0 0 24 24"><path d="M3 2h18v6H3Zm0 7h18v6H3Zm0 7h18v6H3Z" fill="currentColor"/><path d="M6 4h8v2H6Zm0 7h8v2H6Zm0 7h8v2H6Z" fill="var(--icon-ink, #0b1220)" opacity=".6"/><path d="M17 4h2v2h-2Zm0 7h2v2h-2Zm0 7h2v2h-2Z" fill="var(--icon-ink, #0b1220)"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M4 2 22 12 4 22Z" fill="currentColor"/></symbol>
+  <symbol id="i-hourglass" viewBox="0 0 24 24"><path d="M4 1h16v3h-1.5c0 4-3 6-5 8 2 2 5 4 5 8H20v3H4v-3h1.5c0-4 3-6 5-8-2-2-5-4-5-8H4Z" fill="currentColor"/><path d="M8.5 6.5h7c-.6 1.6-2 3-3.5 4-1.5-1-2.9-2.4-3.5-4Zm3.5 10c-1.5 0-3.3 1.1-3.8 3h7.6c-.5-1.9-2.3-3-3.8-3Z" fill="var(--icon-ink, #0b1220)" opacity=".6"/></symbol>
+  <symbol id="i-scale" viewBox="0 0 24 24"><path d="M11 2h2v18h-2Z" fill="currentColor"/><path d="M6 22h12v-2.5H6Z" fill="currentColor"/><path d="M2 5h20v2H2Z" fill="currentColor"/><path d="M5 7 1.5 14M5 7l3.5 7M19 7l-3.5 7M19 7l3.5 7" stroke="currentColor" stroke-width="1.5" fill="none"/><path d="M1 14h8a4 4 0 0 1-8 0Zm14 0h8a4 4 0 0 1-8 0Z" fill="currentColor"/></symbol>
+  <symbol id="i-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9.5" ry="3.5" fill="currentColor"/><path d="M2.5 7.3v4.2c0 1.9 4.3 3.5 9.5 3.5s9.5-1.6 9.5-3.5V7.3c-1.6 1.6-5.3 2.7-9.5 2.7s-7.9-1.1-9.5-2.7Zm0 7v4.2c0 1.9 4.3 3.5 9.5 3.5s9.5-1.6 9.5-3.5v-4.2c-1.6 1.6-5.3 2.7-9.5 2.7s-7.9-1.1-9.5-2.7Z" fill="currentColor" opacity=".7"/></symbol>
+  <symbol id="i-terminal" viewBox="0 0 24 24"><path d="M1 3h22v18H1Z" fill="currentColor"/><path d="M1 3h22v3H1Z" fill="var(--icon-ink, #0b1220)" opacity=".35"/><path d="m4.5 9.5 4 3-4 3" fill="none" stroke="var(--icon-ink, #0b1220)" stroke-width="2.2"/><path d="M10.5 15h8v2h-8Z" fill="var(--icon-ink, #0b1220)"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.7" fill="none" stroke="currentColor" stroke-width="3"/><path d="M21 2v7h-7Z" fill="currentColor"/></symbol>
+  <symbol id="i-fold" viewBox="0 0 16 16"><path d="M3 7h10v2H3Z" fill="currentColor"/></symbol>
+  <symbol id="i-unfold" viewBox="0 0 16 16"><path d="M3 7h10v2H3Zm4-4h2v10H7Z" fill="currentColor"/></symbol>
+  <symbol id="i-penguin" viewBox="0 0 16 18" shape-rendering="crispEdges"><path d="M5 0h6v1h1v2h1v3h1v4h1v4h-1v1H2v-1H1v-4h1V6h1V3h1V1h1Z" fill="#1b1b1f"/><path d="M5 6h6v1h1v3h1v3h-1v1H4v-1H3v-3h1V7h1Z" fill="#f4f4f0"/><path d="M5 2h2v2H5Zm4 0h2v2H9Z" fill="#f4f4f0"/><path d="M6 3h1v1H6Zm3 0h1v1H9Z" fill="#1b1b1f"/><path d="M6 5h4v1H9v1H7V6H6Z" fill="#f5b800"/><path d="M1 15h5v2H0v-1h1Zm9 0h5v1h1v1h-6Z" fill="#f5b800"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M9 1h6v3H9Z" fill="currentColor"/><path d="M2.5 4h19v3h-19Z" fill="currentColor"/><path d="M4.5 8h15L18 23H6Z" fill="currentColor"/><path d="M8.5 11h1.8v9H8.5Zm5.2 0h1.8v9h-1.8Z" fill="var(--icon-ink, #0b1220)" opacity=".6"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m1.5 12.5 3.2-3.2 4.8 4.8L19.3 4.3l3.2 3.2L9.5 20.5Z" fill="currentColor"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><path d="M8 1h14v16H8Z" fill="currentColor" opacity=".55"/><path d="M2 7h14v16H2Z" fill="currentColor"/><path d="M5 11h8v2H5Zm0 4h8v2H5Zm0 4h5v2H5Z" fill="var(--icon-ink, #0b1220)" opacity=".6"/></symbol>
+  <symbol id="i-doc" viewBox="0 0 24 24"><path d="M4 1h11l5 5v17H4Z" fill="currentColor"/><path d="M7 8h10v2H7Zm0 4h10v2H7Zm0 4h10v2H7Z" fill="var(--icon-ink, #0b1220)"/></symbol>
+</svg>
+
+<a class="skip" href="#contenido" data-i18n="skip">Skip to content</a>
+<div class="app">
+  <header class="app-title">
+    <svg class="icon" aria-hidden="true"><use href="#i-logo"/></svg>
+    <span>Fusion: Distributed Computing Manager</span>
+  </header>
+  <div class="shell">
+    <aside class="side" aria-label="Fusion">
+      <a class="brand" href="#" aria-label="Fusion">
+        <svg class="brand-logo" aria-hidden="true"><use href="#i-logo"/></svg>
+        <span class="brand-name">Fusion</span>
+        <span class="brand-sub">Distributed Computing</span>
+      </a>
+      <div class="side-master">
+        <p><span data-i18n="worker">Worker</span>: <span id="wk-name">…</span></p>
+        <p id="wk-link" class="state"></p>
+        <p id="wk-clock" class="num"></p>
+      </div>
+      <nav aria-label="Sections">
+        <ul>
+          <li><a href="#" aria-current="page"><svg class="icon" aria-hidden="true"><use href="#i-server"/></svg><span data-i18n="nav_worker">This Worker</span></a></li>
+        </ul>
+      </nav>
+      <div class="side-pick field">
+        <label for="panel-pick" data-i18n="panel">Panel</label>
+        <select id="panel-pick">
+          <option value="master" data-i18n="panel_master">Administration</option>
+          <option value="worker" selected data-i18n="panel_worker">Worker</option>
+        </select>
+      </div>
+      <div class="side-foot">
+        <svg class="penguin" aria-hidden="true"><use href="#i-penguin"/></svg>
+        <p>Fusion<span id="version"></span><br>GPL-3.0</p>
+      </div>
+    </aside>
+
+    <main id="contenido" class="main">
+      <noscript><p class="notice">This page needs JavaScript. The same is in the CLI: <code>fusion worker pause</code>, <code>fusion worker budget</code>.</p></noscript>
+      <header class="page-bar">
+        <svg class="icon" aria-hidden="true"><use href="#i-server"/></svg>
+        <h1 data-i18n="nav_worker">This Worker</h1>
+        <p class="page-updated" id="updated"></p>
+        <button type="button" class="tool" id="refresh" aria-label="Refresh" data-i18n-label="refresh"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button>
+      </header>
+      <p class="notice" id="wk-error" hidden></p>
+      <div class="view view-worker grid">
+        <p class="mg-status" id="mg-status" role="status"></p>
+        <section class="win wk-state" aria-labelledby="t-wk-state">
+          <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-server"/></svg><h2 id="t-wk-state" data-i18n="state_title">State</h2><button type="button" class="fold" aria-controls="b-wk-state" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-wk-state">
+            <dl class="facts" id="wk-facts"></dl>
+            <div class="r-tools">
+              <button type="button" class="btn mg-btn" id="wk-pause"><svg class="icon" aria-hidden="true"><use href="#i-hourglass"/></svg><span data-i18n="pause">Pause</span></button>
+              <button type="button" class="btn mg-btn" id="wk-resume"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="resume">Resume</span></button>
+            </div>
+            <p class="legend muted" data-i18n="pause_about">Paused, its jobs are frozen without losing their work and the Master sends it nothing new. It stays paused after a restart, until you resume it.</p>
+          </div>
+        </section>
+        <section class="win wk-budget" aria-labelledby="t-wk-budget">
+          <header class="win-title"><svg class="icon c-mem" aria-hidden="true"><use href="#i-scale"/></svg><h2 id="t-wk-budget" data-i18n="budget_title">Budget for jobs</h2><button type="button" class="fold" aria-controls="b-wk-budget" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-wk-budget">
+            <div class="scroll-x"><table>
+              <thead><tr><th scope="col"></th><th scope="col" data-i18n="col_cpus">CPUs</th><th scope="col" data-i18n="col_memory">Memory</th><th scope="col" data-i18n="col_pids">Processes</th></tr></thead>
+              <tbody id="wk-budget"></tbody>
+            </table></div>
+            <div class="mg-form">
+              <div class="field"><label for="wk-cpus" data-i18n="col_cpus">CPUs</label><input id="wk-cpus" type="text" inputmode="decimal" autocomplete="off" maxlength="32" placeholder="2.5"></div>
+              <div class="field"><label for="wk-memory" data-i18n="col_memory">Memory</label><input id="wk-memory" type="text" autocomplete="off" maxlength="32" placeholder="4G"></div>
+              <div class="field"><label for="wk-pids" data-i18n="col_pids">Processes</label><input id="wk-pids" type="text" inputmode="numeric" autocomplete="off" maxlength="32" placeholder="512"></div>
+            </div>
+            <div class="r-tools">
+              <button type="button" class="btn mg-btn" id="wk-budget-set"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><span data-i18n="budget_set">Apply</span></button>
+              <button type="button" class="btn mg-btn" id="wk-budget-reset"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg><span data-i18n="budget_reset">Back to its options</span></button>
+            </div>
+            <p class="legend muted" id="wk-budget-about"></p>
+          </div>
+        </section>
+        <section class="win wk-jobs" aria-labelledby="t-wk-jobs">
+          <header class="win-title"><svg class="icon c-use" aria-hidden="true"><use href="#i-play"/></svg><h2 id="t-wk-jobs" data-i18n="jobs_title">Its recent jobs</h2><button type="button" class="fold" aria-controls="b-wk-jobs" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-wk-jobs">
+            <div class="scroll-x"><table class="mg-table">
+              <thead><tr><th scope="col" data-i18n="col_job">Job</th><th scope="col" data-i18n="col_type">Type</th><th scope="col" data-i18n="col_started">Started</th><th scope="col" data-i18n="col_took">Took</th><th scope="col" data-i18n="col_result">Result</th><th scope="col" data-i18n="col_output">Output</th></tr></thead>
+              <tbody id="wk-jobs"></tbody>
+            </table></div>
+            <p class="legend muted" data-i18n="jobs_about">The last 20 jobs since the Worker started, with the end of their output. Compilation units are not listed.</p>
+          </div>
+        </section>
+        <section class="win wk-cache" aria-labelledby="t-wk-cache">
+          <header class="win-title"><svg class="icon c-queue" aria-hidden="true"><use href="#i-database"/></svg><h2 id="t-wk-cache" data-i18n="cache_title">Local build cache</h2><button type="button" class="fold" aria-controls="b-wk-cache" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-wk-cache">
+            <dl class="facts" id="wk-cache"></dl>
+            <div class="r-tools">
+              <button type="button" class="btn mg-btn danger" id="wk-cache-clear"><svg class="icon" aria-hidden="true"><use href="#i-trash"/></svg><span data-i18n="cache_clear">Empty it</span></button>
+            </div>
+            <p class="legend muted" data-i18n="cache_about">What fusion build compiled on this machine. Emptying it only makes the next build slower.</p>
+          </div>
+        </section>
+        <section class="win wk-start" aria-labelledby="t-wk-start">
+          <header class="win-title"><svg class="icon c-muted" aria-hidden="true"><use href="#i-terminal"/></svg><h2 id="t-wk-start" data-i18n="start_title">How it was started</h2><button type="button" class="fold" aria-controls="b-wk-start" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-wk-start">
+            <pre id="wk-args"></pre>
+            <dl class="facts" id="wk-options"></dl>
+            <p class="legend muted" data-i18n="start_about">Start options change only with a restart, which is done in its terminal.</p>
+          </div>
+        </section>
+      </div>
+
+      <dialog class="mg-dialog" id="mg-dialog" aria-labelledby="mg-d-title">
+        <h2 id="mg-d-title"></h2>
+        <div class="mg-d-body" id="mg-d-body"></div>
+        <div class="mg-d-buttons">
+          <button type="button" class="btn" id="mg-d-cancel" data-i18n="cancel">Cancel</button>
+          <button type="button" class="btn" id="mg-d-ok"></button>
+        </div>
+      </dialog>
+    </main>
+  </div>
+</div>
+</body>
+</html>

@@ -52,11 +52,7 @@ pub struct Budget {
 impl Budget {
     /// Default budget: half of the RAM and all logical CPUs but one.
     pub fn detect_default() -> Result<Self> {
-        let meminfo = fs::read_to_string("/proc/meminfo").context("reading /proc/meminfo")?;
-        let total = parse_meminfo_total(&meminfo).context("MemTotal missing in /proc/meminfo")?;
-        let cpus = std::thread::available_parallelism()
-            .map(|count| count.get() as u32)
-            .unwrap_or(1);
+        let (total, cpus) = machine_size()?;
         Ok(Self {
             memory_max_bytes: total / 2,
             cpu_millicores: cpus.saturating_sub(1).max(1) * 1000,
@@ -503,6 +499,16 @@ fn create_dir(path: &Path) -> Result<()> {
 
 fn write(path: &Path, value: &str) -> Result<()> {
     fs::write(path, value).with_context(|| format!("writing {value:?} to {}", path.display()))
+}
+
+/// This machine's memory in bytes and its logical CPUs.
+pub fn machine_size() -> Result<(u64, u32)> {
+    let meminfo = fs::read_to_string("/proc/meminfo").context("reading /proc/meminfo")?;
+    let total = parse_meminfo_total(&meminfo).context("MemTotal missing in /proc/meminfo")?;
+    let cpus = std::thread::available_parallelism()
+        .map(|count| count.get() as u32)
+        .unwrap_or(1);
+    Ok((total, cpus))
 }
 
 fn parse_meminfo_total(meminfo: &str) -> Option<u64> {

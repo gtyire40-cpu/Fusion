@@ -340,6 +340,7 @@ mod tests {
                 cpu_millicores: cpus * 1000,
                 memory_max_bytes: gib * GIB,
                 can_freeze: true,
+                master_budget: false,
             }),
             hardware: Some(HardwareSnapshot {
                 cpu: fusion_discovery::CpuCapabilities {

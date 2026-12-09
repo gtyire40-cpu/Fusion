@@ -888,6 +888,11 @@ impl Planner {
             }
         };
         unit.toolchain_id = setup.toolchain_id.clone();
+        let launcher = match &client {
+            Client::Here => "",
+            Client::Node { id, .. } => id.as_str(),
+        };
+        self.api.hub.record_launch(launcher, false);
         // Compiled before, for this node or another: nothing to compile.
         let shared_key = {
             let unit = unit.clone();
@@ -905,6 +910,7 @@ impl Planner {
                     .flatten()
             };
             if let Some(result) = found {
+                self.api.hub.record_launch(launcher, true);
                 let _ = out
                     .send(Ok(PlaceReply {
                         kind: Some(place_reply::Kind::Result(result)),

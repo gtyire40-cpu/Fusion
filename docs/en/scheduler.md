@@ -20,7 +20,7 @@ This document covers **jobs** (`fusion job`). Phase 4's compilation units have t
 ### What the Master knows about each Worker
 
 - **When it registers** (new field `NodeRegister.jobs`, without changing the protocol version): the job types it accepts, with each one's maximum time, and its budget for jobs (CPU and memory). An earlier Worker does not send it: it is not chosen automatically, but `--node` still works with it.
-- **From telemetry** (every 10 s): architecture, logical threads and available memory.
+- **From telemetry** (every 3 s): architecture, logical threads and available memory.
 - **From the database:** the jobs it is running and what each one asked for.
 
 ### When the choice is made

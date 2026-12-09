@@ -8,7 +8,7 @@ The dashboard is Fusion's visual window. Opening it shows how the cluster is doi
 
 - **It is** a local web page served by the Master itself, with the same data the CLI already uses.
 - **It is not** a separate project: no database of its own, no copy of the Master's logic, no decisions.
-- **First version: read-only.** Pausing, draining or cancelling stay in the CLI; they come later through the same functions.
+- **It shows, and «Manage machines» manages.** The actions are changing a machine's Fusion budget by dragging its white mark (only on Workers that allow it), running the benchmarks and managing the machines (section 5.9). Each action calls the same function as the CLI. Cancelling jobs and remote pause stay in the CLI.
 - **Real data only.** Whatever Fusion does not measure is shown as "no data", never as zero or as made-up values.
 
 Style references (inspiration, not copies): the organisation of **Nomad** and **Proxmox** (nodes, jobs, allocations, everything from one panel), the live charts of **Netdata** and the order of **Linear** (hierarchy and structure), dressed in a retro style of its own (section 3).
@@ -32,13 +32,13 @@ The code goes in `crates/fusion-master/src/dashboard.rs` and the page files in `
 
 ### 2.2 Updates
 
-The page asks every 2 s for what is on screen (`/api/v1/overview` on Overview, `/api/v1/jobs` on Jobs…). Logs are fetched incrementally (`?after=<seq>`), like `fusion job logs --follow`. A hidden tab stops asking. Server-Sent Events come later if polling turns out to be costly (it will not with a few machines).
+The page asks every 2 s for what is on screen (`/api/v1/overview` on Overview, `/api/v1/jobs` on Jobs…). Logs are fetched whole each time (the newest, up to 64 KiB); asking only for what is new is pending. A hidden tab stops asking. Server-Sent Events come later if polling turns out to be costly (it will not with a few machines).
 
 ### 2.3 What the Master is missing (not much)
 
 | Data | Today | What is needed |
 |---|---|---|
-| CPU, memory, temperature and load of each machine | The Worker sends it every 10 s (older ones every 30 s); the Master keeps **only the latest** | An **in-memory** history: the last 2 h per machine (240 points). Lost when the Master restarts, and the page says so |
+| CPU, memory, temperature and load of each machine | The Worker sends it every 3 s (older ones every 10 or 30 s); the Master keeps **only the latest** | An **in-memory** history: the last 2 h per machine (240 points). Lost when the Master restarts, and the page says so |
 | Compilation units per machine | The Master places them but does not count them | In-memory counters per machine since the Master started: sent, ok, failed, handed back, total time |
 | Units in flight and learned speed | In the planner (`placement.rs`) | Just read them |
 | The Master's shared cache | In `shared-cache/` | Read entries and size (like `fusion cache stats`) |
@@ -61,6 +61,7 @@ GPU, disk, battery and owner idleness (IdleHint) are **not measured**. Sections 
 - **Sounds:** square-wave beeps made in the browser (Web Audio, no files): a click on press, another on fold, a chord when a job ends well, a low buzz when one fails, two notes when a machine connects or leaves, and a falling or rising run when the Master stops answering or comes back. In Settings: all, alerts only, or off. The browser plays nothing until the page is touched.
 - **Folding windows:** each window has a button to fold it; the browser remembers which are folded.
 - **Share bars:** the whole bar is the machine; the fill is what the machine uses: bright is what Fusion uses (Worker, jobs and units, measured in its cgroup and sent with every heartbeat), dim is the owner's other programs; the white mark is Fusion's budget. Below it reads "Of that, Fusion X, your programs Y". An older Worker, or one without cgroups, does not send it: the bar stays one colour and says "no data".
+- **Changing the budget:** on each machine's bars (Machines, its sheet and "Resource distribution") the white mark can be dragged, or moved with the arrow keys, if its Worker was started with `--allow-master-budget`. On release the Master sends it to the Worker, which writes it to its `budget` file (like `fusion worker budget`, so it stays after a restart) and applies it within a second; never above the machine nor below 0.01 CPU and 64 MiB, and not if the running jobs already use more memory. Without that leave the mark does not move and, with the pointer on it, says why. The marks of the Overview tiles are the sum of all and are only for looking.
 - Large figures are drawn in their data's colour (green when all is well, blue or cyan for resources).
 - Bars are solid over a grey track; card sparklines are stepped columns instead of curves.
 - A faint background grid in the topology and the charts.
@@ -93,15 +94,17 @@ GPU, disk, battery and owner idleness (IdleHint) are **not measured**. Sections 
 
 ## 4. Navigation
 
-A fixed sidebar on desktop, with the Master's name on top and its status (green dot and "2 s ago"). The two proposals merge into **seven sections**: resources are grouped, and so are builds, because they share data; each has inner tabs.
+A fixed sidebar on desktop, with the Master's name on top and its status (green dot and "2 s ago"). The two proposals merge into **nine sections**: resources are grouped, and so are builds, because they share data; each has inner tabs.
 
 1. **Overview**, the start screen
 2. **Nodes**
-3. **Resources** (tabs CPU · Memory · GPU · Disk)
-4. **Jobs** (tabs Running · Queue · History · Scheduler)
-5. **Builds & Cache** (tabs Builds · Cache)
-6. **Logs**
-7. **Settings**
+3. **Manage machines**
+4. **Resources** (tabs CPU · Memory · GPU · Disk)
+5. **Jobs** (tabs Running · Queue · History · Scheduler)
+6. **Builds & Cache** (tabs Builds · Cache)
+7. **Benchmarks**
+8. **Logs**
+9. **Settings**
 
 Each view has its own address (`#/nodes/<id>`, `#/jobs/<id>`), so a link can be bookmarked or shared and Back works.
 
@@ -126,13 +129,16 @@ The cluster at a glance. Layout of the chosen retro draft, top to bottom:
    - the Master at the top centre and the Workers around it, over a faint grid;
    - each machine is a framed icon with its name, its status dot and "CPU 62 %";
    - the links to the Master show real activity: green and thick with traffic, with a soft glow (as in the first draft); grey and thin when idle; dashed when the machine is disconnected; amber when it is paused;
-   - clicking a machine opens its page.
+   - clicking a machine opens its page;
+   - with the pointer on it (or the keyboard focus) a box shows its details: state, last heartbeat, CPU, memory, what Fusion uses, temperature, units and jobs, and whether it compiles units;
+   - the machines and the Master can be dragged (or moved with the arrow keys); the browser remembers where they were left;
+   - "Order" lays them out as paired, by name or by state, and "Put back in place" undoes the dragging.
 3. **Recent activity** (right): the latest real events with time, coloured dot and text (job finished, Worker connected or paused, unit failed), with a scrollbar.
 4. **Resource distribution** (bottom left): a table with one row per machine and two columns, CPU and memory, each with "budget / machine use" and its three-layer bar.
 5. **Cluster performance** (bottom right): CPU and memory of the whole cluster over the last 15 min (from the in-memory history).
 6. **Builds & cache** (below, full width; taken from the second draft): shared-cache hits as a ring, total units, units from the cache and compiled, and units per Worker as columns. All since the Master started, and the window says so.
 
-Source: `/api/v1/overview`, `/api/v1/history` and `/api/v1/builds`. **v1: yes.** Events come from jobs and from node state changes seen by the Master.
+Source: `/api/v1/overview`. **v1: yes.** Events come from jobs and from node state changes seen by the Master.
 
 ### 5.2 Nodes
 
@@ -174,27 +180,37 @@ Done (`/api/v1/jobs` and `/api/v1/jobs/{id}`).
 
 *Still to do:* the Master stores the "why it waits" text in English; the page shows it as is.
 
-### 5.5 Builds & Cache
+### 5.5 Builds & cache
 
-- **Builds** (a flow visual):
-  - on the left, the machines that launch builds;
-  - in the middle, the Master;
-  - on the right, the Workers that compile;
-  - the bands between them are as thick as the units that went through (since the Master started), and next to each Worker how many were ok, failed or handed back, and their mean time;
-  - below, the units in flight now and each machine's learned speed (with its calibration).
-- **Cache:**
-  - the Master's shared cache: entries, size and hits since start;
-  - each machine's local cache is not visible to the Master, and the page says so.
+Done, since the Master started (the counters live in its memory).
 
-Source: in-memory counters (2.3), planner, shared cache. **v1: yes, since the Master started.** A history of past builds does not exist (each build's report is written by the machine that launches it) and comes later.
+- **Where the units went:** on the left, the machines that launch builds (the Master itself included) with the units they asked for; in the centre, the Master; on the right, each Worker with the units it answered (compiled and failed) and the shared cache with the ones it answered. Bands are thicker the more units went through them. What is missing on the right was compiled on the machine that launched the build.
+- **Each Worker:** compiled, code errors, failed, mean time, in flight now and its calibration (the seconds of the test unit with the fastest compiler seen, and the package's short ID).
+- **Shared cache:** entries, size, answers since the start, when the entries were counted (once a minute) and units asked in total. Each machine's local cache is not seen by the Master, and the page says so.
 
-### 5.6 Logs
+Source: `/api/v1/overview` (`launchers`, and each machine's `units`, `calibrations` and `cache`). *Pending:* which Worker got which machine's units (counted separately today), the speed learned by the scheduler, and the history of past builds.
 
-- Job output (stdout and stderr) filtered by machine, job and stream, with a "follow" mode that updates itself.
-- **v1: job logs.**
-- Master and Worker logs need storing first. They come later; most likely read from the systemd journal, which arrives with the `.deb`.
+### 5.6 Benchmarks
 
-### 5.7 Settings
+Done.
+
+- **Run the test on every machine:** sends each connected Worker that has it (and is not running it already) a normal job of type `benchmark`. They are tests inside the Fusion binary itself, about 20 s, 2 s each: integers and floating point on one thread and on all (M op/s), memory copy in 64 MiB blocks (GB/s), memory latency following a random cycle of 16 MiB (ns; lower is better), SHA-256 and level-3 zstd compression on one thread (MB/s, loads like those of the build cache) and writing 128 MiB to the job's directory, synced to the disk (MB/s; reading is not measured because it would come from the system's cache). Version 2 added all but the first three; version 1 results lack them and the page says so. It runs inside the job's limits (Fusion's budget), so it measures what Fusion gets from the machine. Every Worker has it unless its `job-types.json` defines a `benchmark` type itself; older Workers do not, and the page says which.
+- **Each machine now:** where the test is on each machine, live: waiting and why (paused, drained, another job running, its turn), sent, running with the test it is on (for example "SHA-256 (7/9)") and a progress bar, finished (time and duration) or failed with the reason; also the disconnected ones and those without the test.
+- **Compare the machines:** the latest result of each, with a bar per measure (millions of operations per second and GB/s). It warns when debug and release results are mixed, since debug is several times slower.
+- **Every run:** the last 100, with time, machine, state, results and a link to its job. They are kept like any job, so a machine getting slower than before shows.
+
+Source: `/api/v1/benchmarks` (the `benchmark` jobs and the `FUSION_BENCHMARK {...}` line of their output) and `POST /api/v1/benchmarks`.
+
+### 5.7 Logs
+
+Done.
+
+- **Job output:** the newest output of all jobs (up to 64 KiB and 500 pieces; at most 2 KiB of each job, so a loud one does not hide the rest, with a note that the rest is on its sheet), grouped by job even when several write at once, with one header per job (link to its sheet, type, machine and the time of its last output); the one that wrote last goes at the end. Filters by machine, job and stream (normal, errors, Fusion's) and "Follow the end", which scrolls to the end on each refresh.
+- **Master and Worker logs:** not kept yet; the page says so. They will be read from the systemd journal once the `.deb` arrives.
+
+Source: `/api/v1/logs`. *Pending:* asking only for what is new (`?after=`) instead of everything each time, and filtering on the Master to see older jobs that no longer fit.
+
+### 5.8 Settings
 
 Done. Four windows:
 
@@ -203,7 +219,54 @@ Done. Four windows:
 - **Security and access:** where the dashboard listens, the host names it accepts, paired and revoked machines, pending requests (with the command to approve them) and machines allowed to launch builds.
 - **This page:** language (the Master's, Spanish or English), refresh rate (2, 5 or 10 s, or paused), 24 or 12 hour clock, sounds (all, alerts only or off) and a button to unfold every window. Stored in the browser (`localStorage`).
 
-**View only:** nothing on this screen changes the cluster. Changes (pairing, approving, budgets) come with remote access (B1), with CSRF protection and confirmation.
+**View only:** nothing on this screen changes the cluster; changes live in «Manage machines» (5.9).
+
+### 5.9 Manage machines
+
+Done. Six tabs (`#/admin/<tab>`, so Back and bookmarks work) and a line on top that says what the last action did; it clears itself after 15 s. The Pairing and Jobs tabs show how many requests are pending and how many jobs are unfinished.
+
+- **Machines:** the machines table and the revoked ones (below).
+- **Pairing:** code, pending requests, recent codes and **Masters on the network**, which listens 3 s for Masters announced by mDNS (as `fusion worker discover` does) and marks this one.
+- **Jobs:** **Queue a job** with what `fusion job submit` takes: type (those the connected Workers announce, with their time limit and whether repeating it is unsafe), machine or «let the Master choose», arguments (one per line, through no shell), time limit, priority, retries and their causes, and, folded, CPU and memory limits and minimum requirements. Beside it, running, queued and recent jobs (60) with **Cancel** (`fusion job cancel`) or **Retry** (`fusion job retry`) and a link to their sheet.
+- **Compiling & cache:** the Master's shared cache and the local cache of this machine's user (where, units, size; counted when the tab opens and at most every 30 s), each with **Empty it** (asks first); the compiler packages (`fusion toolchain list`) with **Remove**, and **Package it** for the compiler you type (`fusion toolchain pack`, gcc by default); and which machines may launch builds, with a button to take that away.
+- **Backups:** back up now, and every copy with date and size. **Restore…** does not restore from the page (the Master must be stopped): it shows the steps and the exact `fusion master restore` command, with its `--data-dir`, to copy.
+- **Log:** what was done from the page, filtered by tab and by machine.
+
+The windows:
+
+- **Add a machine:** creates a pairing code (valid 1, 5, 10, 30 or 60 minutes; an «I approve it afterwards» box makes the machine wait for approval). It shows the code large with a copy button, the countdown and the attempts left, and the commands for the new machine with copy buttons: `fusion worker join --code X` (finds the Master by mDNS, if it announces) and `fusion worker join <IP> --code X` with each address of this Master (without IPv6 link-local ones). When the code port is not the usual one it adds `--code-port`. A button cancels the code. It is the same as `fusion master pair`: one code at a time, one use, 3 attempts.
+- **Waiting for approval:** pending requests with their full ID (the one the Worker shows when it joins), with Approve and Reject (reject asks first).
+- **Paired machines:** one row per machine with its nickname and note, state (connected or seen … ago, paused, drained, jobs running), Fusion version against the Master's, and what it can do: compile and how many units at once (or why not), freeze jobs (cgroups), have its budget changed from the page, whether it has the benchmark and whether it may launch builds. Per machine: drain or let it work, allow or deny builds, test its speed (that machine only), nickname and note, and revoke. On top: drain every machine (asks first), let every machine work, and back up the database now (`panel-<time>.sqlite3` in the backups directory).
+- **Revoked:** each revoked machine with its date and a Forget button; forgotten ones read «forgotten, still refused».
+- **Recent codes:** the last 10, with when, until when they were valid and how they ended (used by whom, expired, out of attempts, replaced, cancelled).
+- **What was done from this page:** the last 60 actions (500 are kept) with time, icon and machine. The CLI does not write here.
+
+**Revoke and forget** open a dialog: the machine's real name (not its nickname) must be typed before the button works, and the «Make a backup of the database first» box comes ticked (`panel-revoke-…` or `panel-forget-…`). Revoking cannot be undone; forgetting deletes its jobs and their output, but the revocation stays so its identity is still refused.
+
+**Nickname and note:** the nickname (up to 64 characters) replaces the name across the page; the note (up to 500) is shown only here. They are kept in the Master's `node_notes` table and never sent to the Worker. Forgetting a machine deletes them.
+
+Source: `/api/v1/admin`, `/api/v1/admin/caches` and `POST /api/v1/admin/{action}`. Queueing, cancelling and retrying jobs call the same functions as the CLI, without writing to the Master's terminal.
+
+### 5.10 Worker panel
+
+Done. Each Worker can serve its own small panel, for the machine it runs on (also the ones without a Master):
+
+```bash
+fusion worker join … --dashboard              # at 127.0.0.1:50056
+fusion worker join … --dashboard=127.0.0.1:8080
+```
+
+Another address goes after `=`, so it is not mistaken for the Master's IP. Same fonts, colours and windows as the Master's dashboard, with five windows:
+
+- **State:** name, ID, which Master it is connected to and since when (or "not connected"), whether it is paused, and the version. **Pause** and **Resume** buttons (the same as `fusion worker pause|resume`: the Worker follows within a second and stays paused after a restart).
+- **Budget for jobs:** the current one, the one from its options (`--max-job-*`), what was set here and the machine's size, in CPUs, memory and processes. Change it by writing one or more values (`2.5`, `4G`, `512`) and **Apply**, or **Back to its options** (the same as `fusion worker budget`, with the same checks). It says whether the Master may change it too (`--allow-master-budget`).
+- **Its recent jobs:** the last 20 since it started (not compilation units), with type, time, duration, result and, with **Show**, the end of their output and errors (8 KiB of each). Kept in memory: lost when the Worker restarts.
+- **Local build cache:** where it is and how much it holds (counted every 30 s at most), with **Empty it** (asks first).
+- **How it was started:** the full command (without the pairing code, shown as `…`), the data folder and whether it accepts compilation units. Changing these needs a restart in its terminal.
+
+**Switching panels:** at the bottom of the sidebar of both pages, a **Panel** selector offers "Administration" (the Master's dashboard) and "Worker". Each page checks whether the other one runs on this machine, on its default port (50055 or 50056); if not, that option is disabled.
+
+Source: `/api/v1/worker`, `/api/v1/worker/cache` and `POST /api/v1/worker/{action}`, served by the Worker.
 
 ## 6. API
 
@@ -212,16 +275,29 @@ All `GET`, all JSON. Missing data is `null` (the page says "no data"), never `0`
 | Route | Content |
 |---|---|
 | `/api/v1/overview` | Cluster figures, machines with state and the three resource layers, activity in flight, latest events |
-| `/api/v1/nodes` | Machine list |
 | `/api/v1/nodes/{id}` | One machine’s 2 h chart (the rest of its sheet comes from `/api/v1/overview`) |
 | `/api/v1/history` | The last 2 h of each machine, one value per sample (`null` where it sent nothing): cores, memory, Fusion's use, budget, temperature and load |
-| `/api/v1/jobs?state=&type=&node=&limit=` | Jobs (running, queued, history) |
+| `/api/v1/jobs` | Jobs (running, queued, last 100) and the last half hour's metrics (what `fusion job stats` prints) |
 | `/api/v1/jobs/{id}` | Detail and attempts |
-| `/api/v1/jobs/{id}/logs?after=` | Incremental logs |
-| `/api/v1/stats?minutes=60` | E2 metrics (what `fusion job stats` prints) |
-| `/api/v1/builds` | Per-machine counters, units in flight, speeds and calibrations |
-| `/api/v1/cache` | Shared cache |
+| `/api/v1/logs` | The newest output of all jobs (up to 64 KiB), with job, type, machine, stream and time |
 | `/api/v1/settings` | Settings data |
+| `/api/v1/benchmarks` | The benchmark runs (last 100, with their result) and which connected machines have the test or are running it |
+| `/api/v1/admin` | Manage machines: the Master's version and addresses, the last 10 codes (only the active one's text), pending requests, machines with nickname, note, version and what they can do, revoked ones and the last 60 actions |
+| `/api/v1/admin/caches` | What the shared and the local cache hold (walks every entry: the page asks at most every 30 s) |
+| `POST /api/v1/admin/{action}` | `code` (`ttl_secs`, `approval`), `code-cancel`, `approve` and `reject` (`node`), `drain` and `build` (`node`, `on`), `drain-all` (`on`), `revoke` and `forget` (`node`, `confirm` with the exact name, `backup`), `note` (`node`, `alias`, `note`), `backup`, `benchmark` (`node`), `job-submit` (`type`, `node`, `args`, `timeout_secs`, `priority`, `retries`, `retry_on`, `cpu_millicores`, `memory_mib`, `min_cpus`, `min_memory_mib`), `job-cancel` and `job-retry` (`job`), `cache-clear` (`which`: `shared` or `local`), `toolchain-pack` (`compiler`), `toolchain-remove` (`id`) and `discover`. 200 with what was done; 400 with the error key (`e_confirm`, `e_alias`…) or the CLI's text |
+| `POST /api/v1/benchmarks` | Runs the test on each connected Worker that has it and is free (202 with the jobs created) |
+| `POST /api/v1/nodes/{id}/budget` | New budget `{"cpu_millicores", "memory_bytes"}` for a connected Worker that allows it (202; otherwise 403, 409 or 400 with the error key) |
+
+`/api/v1/panels` says whether this machine's Worker panel is running (`{"here": "master", "worker": url or null}`).
+
+The Worker panel serves its own:
+
+| Route | Content |
+|---|---|
+| `/api/v1/worker` | Name, ID, Master and since when, pause, budget (now, options, set, machine), last 20 jobs with the end of their output, start command |
+| `/api/v1/worker/cache` | What the local build cache holds |
+| `/api/v1/panels` | Whether the Master's dashboard runs on this machine |
+| `POST /api/v1/worker/{action}` | `pause`, `resume`, `budget` (`cpus`, `memory`, `pids`, as text), `budget-reset` and `cache-clear`. 200, or 400 with the error key or the CLI's text |
 
 The version number (`v1`) lets the API change without breaking an open page from an older version.
 
@@ -239,8 +315,10 @@ The version number (`v1`) lets the API change without breaking an open page from
   - `X-Frame-Options: DENY`;
   - `Referrer-Policy: no-referrer`;
   - `Cache-Control: no-store` on the API.
-- **`GET` only** in v1: there is nothing to change, so there is no CSRF to protect against. When actions come, they will use `POST` and a separate token.
-- **No secrets in the API:** no keys, no certificates, no pairing requests with their CSR.
+- **`GET`, and `POST` on three routes only** (the budget, running the benchmarks and Manage machines; the body at most 16 KiB). Against CSRF: it only accepts `Content-Type: application/json` (another site would need a preflight this server never answers) and, if the browser sends `Origin` or `Sec-Fetch-Site`, they must be this same page. Any user of this machine can call it; the token comes with remote access (B1).
+- **No secrets in the API:** no keys, no certificates, no pairing requests with their CSR. The exception is the active pairing code, which Manage machines shows on purpose (it lasts minutes and works once).
+- **Careful on a machine with several users:** until the token arrives (B1), any user of the Master's machine who opens `127.0.0.1:50055` can create codes, approve, drain or revoke. On a one-person laptop that does not matter; on a shared machine, do not turn on `--dashboard`.
+- **The Worker panel** follows the same rules (only `127.0.0.1` or `[::1]`, a `Host` allow-list, the same headers, `POST` only as same-origin JSON, a body of at most 4 KiB) and has the same risk on a shared machine: any user could pause it or change its budget.
 
 ## 8. Mobile
 
@@ -253,7 +331,7 @@ The version number (`v1`) lets the API change without breaking an open page from
 
 **First version (read-only, real data):**
 - `hyper` server in the Master, off by default, local, with the headers and the `Host` check;
-- the seven sections, with GPU, Disk and system logs as "no data";
+- the nine sections, with GPU, Disk and system logs as "no data";
 - 2 h in-memory history and in-memory unit counters;
 - English and Spanish;
 - mobile;
@@ -264,7 +342,7 @@ The version number (`v1`) lets the API change without breaking an open page from
 
 **Later, in likely order:**
 1. Remote access with a token and the VPN guide (B1).
-2. Actions: pause, drain, cancel, retry (the same functions as the CLI).
+2. A «Terminal commands» tab: those that can only run on each machine (`worker join`, `pause`, `resume`, `budget`, `build`…), with a form that gives the exact line to copy.
 3. Master and Worker logs (systemd journal, after the `.deb`).
 4. GPU, disk, battery and IdleHint in the telemetry (Fusion Pulso part 3, Phase 8 for GPU).
 5. Stored build history (each build sends its report to the Master).

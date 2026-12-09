@@ -16,8 +16,10 @@ macro_rules! say_err {
     }};
 }
 
+pub mod benchmark;
 pub mod build_relay;
 pub mod compile;
+pub mod dashboard;
 pub mod executor;
 pub mod job_types;
 pub mod limits;
@@ -52,8 +54,9 @@ use fusion_proto::v1::{
     NetworkInterface as ProtoNetworkInterface, NodeCapabilities as ProtoNodeCapabilities,
     NodeRegister, PairingRequest, PairingState, PairingStatusRequest, ResourceUpdate,
     ToolchainRequest, WorkerJobEvent, code_pairing_service_client::CodePairingServiceClient,
-    job_service_client::JobServiceClient, node_service_client::NodeServiceClient,
-    pairing_service_client::PairingServiceClient, worker_job_event::Event as JobEvent,
+    job_service_client::JobServiceClient, master_job_command::Command,
+    node_service_client::NodeServiceClient, pairing_service_client::PairingServiceClient,
+    worker_job_event::Event as JobEvent,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -122,6 +125,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 /// Announced addresses tried per Master and attempt.
 const MAX_ANNOUNCED_ADDRESSES: usize = 8;
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The least memory the Master may leave for this Worker's jobs.
+const MIN_MASTER_BUDGET_MEMORY: u64 = 64 * 1024 * 1024;
 /// Heartbeats missed in a row that end the connection. One slow answer is
 /// not a lost Master (the HTTP/2 keepalive detects a dead connection).
 const MAX_MISSED_HEARTBEATS: u32 = 3;
@@ -182,6 +187,17 @@ pub enum WorkerCommand {
         /// inside the job limits.
         #[arg(long)]
         compile_units: bool,
+        /// Let the Master change this machine's budget for jobs (the marks
+        /// of the dashboard), up to the machine's size. Without it, only
+        /// `fusion worker budget` here changes it.
+        #[arg(long)]
+        allow_master_budget: bool,
+        /// Serve this Worker's own panel, a web page on this machine with its
+        /// state, pause, budget, recent jobs and local cache. Without an
+        /// address it listens at 127.0.0.1:50056; another one goes after
+        /// `=` (--dashboard=127.0.0.1:8080).
+        #[arg(long, value_name = "ADDRESS", num_args = 0..=1, require_equals = true, default_missing_value = dashboard::DEFAULT_BIND)]
+        dashboard: Option<std::net::SocketAddr>,
         /// Testing only: announce other protocol versions ("MIN-MAX") or
         /// register like a Worker from before the version negotiation
         /// ("legacy").
@@ -252,6 +268,8 @@ struct JoinOptions {
     policy: ExecutionPolicy,
     protocol: WorkerProtocol,
     compile_units: bool,
+    allow_master_budget: bool,
+    dashboard: Option<std::net::SocketAddr>,
 }
 
 /// The protocol versions this Worker announces when it registers.
@@ -385,6 +403,8 @@ pub async fn run(command: WorkerCommand) -> Result<()> {
             allow_root,
             simulate_protocol,
             compile_units,
+            allow_master_budget,
+            dashboard,
             limits,
         } => {
             if nix::unistd::geteuid().is_root() && !allow_root {
@@ -416,6 +436,8 @@ pub async fn run(command: WorkerCommand) -> Result<()> {
                 policy,
                 protocol: simulate_protocol.unwrap_or(WorkerProtocol::Range(protocol::supported())),
                 compile_units,
+                allow_master_budget,
+                dashboard,
             })
             .await
         }
@@ -1237,7 +1259,7 @@ fn set_budget_file(
         }
         return Ok(());
     }
-    let mut set: Vec<(String, String)> = limits::read_budget_file(data_dir)
+    let set: Vec<(String, String)> = limits::read_budget_file(data_dir)
         .lines()
         .filter_map(|line| line.split_once('='))
         .map(|(key, value)| (key.trim().to_owned(), value.trim().to_owned()))
@@ -1263,22 +1285,7 @@ fn set_budget_file(
         }
         return Ok(());
     }
-    for (key, value) in changes {
-        if let Some(value) = value {
-            set.retain(|(existing, _)| existing != key);
-            set.push((key.to_owned(), value));
-        }
-    }
-    let mut text = String::new();
-    for (key, value) in &set {
-        text.push_str(&format!("{key}={value}\n"));
-    }
-    // Checked here, so a mistake is told now and not in the Worker's log.
-    limits::set_budget(fusion_resources::Budget::detect_default()?, &text)?;
-    fs::create_dir_all(data_dir).with_context(|| format!("creating {}", data_dir.display()))?;
-    let temporary = path.with_extension("tmp");
-    fs::write(&temporary, &text).with_context(|| format!("writing {}", temporary.display()))?;
-    fs::rename(&temporary, &path).with_context(|| format!("writing {}", path.display()))?;
+    write_budget_file(data_dir, set, changes)?;
     if running {
         say!(
             "{}",
@@ -1297,6 +1304,76 @@ fn set_budget_file(
         );
     }
     Ok(())
+}
+
+/// Writes `changes` over what the budget file already set (`set`), checked
+/// first, so a mistake is told now and not in the Worker's log.
+fn write_budget_file<const N: usize>(
+    data_dir: &Path,
+    mut set: Vec<(String, String)>,
+    changes: [(&str, Option<String>); N],
+) -> Result<()> {
+    for (key, value) in changes {
+        if let Some(value) = value {
+            set.retain(|(existing, _)| existing != key);
+            set.push((key.to_owned(), value));
+        }
+    }
+    let mut text = String::new();
+    for (key, value) in &set {
+        text.push_str(&format!("{key}={value}\n"));
+    }
+    limits::set_budget(fusion_resources::Budget::detect_default()?, &text)?;
+    fs::create_dir_all(data_dir).with_context(|| format!("creating {}", data_dir.display()))?;
+    let path = data_dir.join(limits::BUDGET_FILE);
+    let temporary = path.with_extension("tmp");
+    fs::write(&temporary, &text).with_context(|| format!("writing {}", temporary.display()))?;
+    fs::rename(&temporary, &path).with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
+/// A budget the Master sent (from the dashboard): written to the budget
+/// file like `fusion worker budget`, so it stays after a restart and the
+/// running Worker applies it within [`PAUSE_CHECK`]. Only with
+/// --allow-master-budget, and never above the machine.
+fn master_budget(data_dir: &Path, allowed: bool, budget: &JobBudget) -> Result<String> {
+    anyhow::ensure!(
+        allowed,
+        "{}",
+        t!(
+            "this Worker does not let the Master change its budget (start it with --allow-master-budget)",
+            "este Worker no deja que el Master cambie su presupuesto (arráncalo con --allow-master-budget)"
+        )
+    );
+    let (memory, cpus) = fusion_resources::machine_size()?;
+    anyhow::ensure!(
+        (10..=cpus.saturating_mul(1000)).contains(&budget.cpu_millicores)
+            && (MIN_MASTER_BUDGET_MEMORY..=memory).contains(&budget.memory_max_bytes),
+        "{}",
+        t!(
+            "budget outside this machine ({cpus} CPUs, {memory} bytes)",
+            "presupuesto fuera de este equipo ({cpus} CPU, {memory} bytes)"
+        )
+    );
+    let set = limits::read_budget_file(data_dir)
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(key, value)| (key.trim().to_owned(), value.trim().to_owned()))
+        .collect();
+    let cpus = format!("{}", f64::from(budget.cpu_millicores) / 1000.0);
+    write_budget_file(
+        data_dir,
+        set,
+        [
+            ("cpus", Some(cpus.clone())),
+            ("memory", Some(budget.memory_max_bytes.to_string())),
+        ],
+    )?;
+    let memory = fusion_resources::format_bytes(budget.memory_max_bytes);
+    Ok(t!(
+        "The Master asked for a budget of {cpus} CPUs and {memory}; it applies within a second.",
+        "El Master pidió un presupuesto de {cpus} CPU y {memory}; se aplica en un segundo."
+    ))
 }
 
 /// Follows the pause mark and the budget file for as long as the Worker
@@ -1384,6 +1461,8 @@ async fn join(options: JoinOptions) -> Result<()> {
     // One Worker per data directory: a second one would share the identity
     // and, starting, delete the directories of the first one's jobs.
     let _instance = hold_instance_lock(&options.data_dir)?;
+    // Bound now, so a port in use is told before pairing.
+    let panel_listener = options.dashboard.map(dashboard::bind).transpose()?;
     // A Worker that was already paired keeps trying until its Master is
     // reachable (for example after both machines restart); a new one stops
     // at the first error so a mistyped address is reported at once.
@@ -1461,12 +1540,14 @@ async fn join(options: JoinOptions) -> Result<()> {
         }
     }
     let mut compile_support = compile_support;
+    let session_compile_units = bwrap.is_some();
     compile_support.slots = unit_slots(&options.policy);
     let job_support = JobSupport {
         types: registry.announced(),
         cpu_millicores: options.policy.budget.cpu_millicores,
         memory_max_bytes: options.policy.budget.memory_max_bytes,
         can_freeze: options.policy.cgroups.is_some(),
+        master_budget: options.allow_master_budget,
     };
     let policy = Arc::new(options.policy);
     let (event_tx, event_rx) = mpsc::channel(256);
@@ -1502,7 +1583,39 @@ async fn join(options: JoinOptions) -> Result<()> {
         Arc::clone(&executor),
         options.base_budget,
     )));
+    let link = dashboard::Link::default();
+    let _panel = match panel_listener {
+        Some(listener) => {
+            let address = listener.local_addr()?;
+            let panel = dashboard::Panel {
+                node_id: node_id.clone(),
+                node_name: node_name.clone(),
+                data_dir: options.data_dir.clone(),
+                args: dashboard::shown_args(std::env::args()),
+                link: Arc::clone(&link),
+                paused: paused.clone(),
+                budget: budget.clone(),
+                base: options.base_budget,
+                allow_master_budget: options.allow_master_budget,
+                compile_units: session_compile_units,
+                journal: executor.lock().await.journal(),
+            };
+            say!(
+                "{}",
+                t!(
+                    "Worker panel: http://{address}/",
+                    "Panel del Worker: http://{address}/"
+                )
+            );
+            Some(AbortOnDrop(tokio::spawn(dashboard::serve(
+                listener,
+                Arc::new(panel),
+            ))))
+        }
+        None => None,
+    };
     let mut session = Session {
+        link,
         relay,
         executor,
         paused,
@@ -1539,6 +1652,7 @@ async fn join(options: JoinOptions) -> Result<()> {
             }
             Err(error) => error,
         };
+        *session.link.lock().expect("link lock") = None;
         if (!connected_once && !previously_paired) || is_permanent_error(&error) {
             session
                 .stop_jobs("the Master no longer accepts this Worker")
@@ -1600,6 +1714,8 @@ impl Drop for AbortOnDrop {
 }
 
 struct Session {
+    /// Whether it reaches its Master now, for its panel.
+    link: dashboard::Link,
     /// Relays builds launched on this machine to the Master.
     relay: build_relay::Relay,
     /// Runs the jobs; outlives each connection, so jobs can survive a
@@ -1703,6 +1819,8 @@ impl Session {
             }
         }
         *connected_once = true;
+        *self.link.lock().expect("link lock") =
+            Some((master_addr.to_string(), executor::now_unix_ms()));
 
         let initial_snapshot = self
             .probe
@@ -2065,7 +2183,7 @@ impl Session {
         let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         heartbeat.tick().await;
-        let mut telemetry = tokio::time::interval(Duration::from_secs(10));
+        let mut telemetry = tokio::time::interval(Duration::from_secs(3));
         telemetry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         telemetry.tick().await;
         let mut master_latency_ms = None;
@@ -2092,6 +2210,12 @@ impl Session {
                 }
                 command = commands.message() => {
                     match command.context("receiving commands from the Master")? {
+                        Some(MasterJobCommand { command: Some(Command::Budget(budget)) }) => {
+                            match master_budget(&self.data_dir, self.jobs.master_budget, &budget) {
+                                Ok(told) => say!("{told}"),
+                                Err(error) => say_err!("{}", t!("Budget from the Master refused: {error:#}", "Presupuesto del Master rechazado: {error:#}")),
+                            }
+                        }
                         Some(command) => executor.lock().await.handle(command).await,
                         None => bail!("{}", fusion_i18n::t!("the Master closed the job channel", "el Master cerró el canal de trabajos")),
                     }
@@ -2605,6 +2729,31 @@ mod tests {
     use std::net::IpAddr;
 
     const NODE: &str = "1a9e3fd7-39cf-4fc6-93c0-862326fa1a6c";
+
+    #[test]
+    fn a_budget_from_the_master_needs_leave_and_fits_the_machine() {
+        use super::{JobBudget, limits, master_budget};
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join(limits::BUDGET_FILE), "pids=50\n").expect("file");
+        let budget = |cpu_millicores, memory_max_bytes| JobBudget {
+            cpu_millicores,
+            memory_max_bytes,
+        };
+        let asked = budget(1500, 512 << 20);
+        // Without --allow-master-budget nothing changes.
+        assert!(master_budget(dir.path(), false, &asked).is_err());
+        assert_eq!(limits::read_budget_file(dir.path()), "pids=50\n");
+        // Never above the machine, nor almost nothing.
+        assert!(master_budget(dir.path(), true, &budget(u32::MAX, 512 << 20)).is_err());
+        assert!(master_budget(dir.path(), true, &budget(1500, u64::MAX)).is_err());
+        assert!(master_budget(dir.path(), true, &budget(1500, 1 << 20)).is_err());
+        // Written like `fusion worker budget`, keeping what was set.
+        master_budget(dir.path(), true, &asked).expect("budget");
+        assert_eq!(
+            limits::read_budget_file(dir.path()),
+            "pids=50\ncpus=1.5\nmemory=536870912\n"
+        );
+    }
 
     #[test]
     fn version_mismatches_stop_the_worker_and_other_errors_do_not() {

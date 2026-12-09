@@ -108,6 +108,7 @@ Cada fase deja algo funcionando y demostrable, y no se cierra sin cumplir su cri
 | 3 | Ejecución remota con límites (cgroups v2) | Criterio cumplido; faltan los requisitos en el T410 y el corte de un cable |
 | 3.5 | Descubrimiento y emparejamiento sin configuración (mDNS, código con SPAKE2). Diseño: [docs/descubrimiento-y-emparejamiento.md](docs/descubrimiento-y-emparejamiento.md) | Criterio cumplido; falta la conexión solo por `fe80::` |
 | 4 | Compilación distribuida. Diseño: [docs/compilacion-distribuida.md](docs/compilacion-distribuida.md) | En curso: todo implementado; con Git lanzado desde el X280, 24,2 s repartido frente a 97,5 s sin Fusion ([resultados](docs/resultados-compilacion.md)). Faltan las pruebas por cable y con el T410 |
+| Alfa 1 | Computación colaborativa: repartir el trabajo de aplicaciones externas (Blender, después Ray y MPI). Diseño: [docs/colaborativo.md](docs/colaborativo.md) | Diseño, pendiente de revisar; empieza tras la 4c |
 | 5 | Scheduler y Resource Manager: el Master elige dónde ejecutar y respeta presupuestos. Diseño: [docs/planificador.md](docs/planificador.md) | En curso: 5a–5d hechas y probadas en el ASUS y el X280 (elegir Worker, prioridades y reintentos, drenar y pausar, expropiación, métricas y presupuesto sin reiniciar); falta el T410 |
 | 6 | Experiencia de uso: paquetes, servicio systemd, dashboard, perfiles | Pendiente |
 | 7 | Nuevos tipos de trabajo: render por fotogramas, datos, almacenamiento | Pendiente |
@@ -336,7 +337,7 @@ fusion master restore backups/manual-2026-12-06T10-20-30Z.sqlite3   # con el Mas
 
 ### Consultar hardware de un nodo
 
-Después de emparejar el Worker, sus capacidades se envían al registrarse y se actualizan cada 10 segundos:
+Después de emparejar el Worker, sus capacidades se envían al registrarse y se actualizan cada 3 segundos:
 
 ```bash
 cargo run -p fusion-cli -- nodes show <NODE_ID>
@@ -405,6 +406,8 @@ fusion worker budget --reset                # vuelve a lo del arranque
 ```
 
 Si los trabajos en marcha ya usan más memoria que el nuevo límite, no se cambia (el kernel los mataría) y lo dice. El cambio se guarda en el archivo `budget` de la carpeta del Worker y se aplica también al volver a arrancar.
+
+Si arrancas el Worker con `--allow-master-budget`, también se puede cambiar desde la dashboard del Master, arrastrando la marca blanca de ese equipo. Sin esa opción, solo el dueño del equipo lo cambia.
 
 Un trabajo sin `--memory`/`--cpus`/`--pids` recibe el presupuesto completo; uno que pide más que el presupuesto se rechaza (nunca se reduce en silencio). `fusion job show <id>` muestra los límites pedidos y los aplicados.
 
@@ -554,6 +557,14 @@ fusion master start --dashboard          # o --dashboard 127.0.0.1:50055
 ```
 
 Abre esa dirección en el navegador del equipo del Master. La pantalla Resumen muestra los equipos y su estado, la CPU y la memoria (lo que tiene cada equipo, el presupuesto de Fusion y el uso real del equipo), los trabajos en marcha y en cola, la topología del clúster con la actividad de cada enlace y las unidades de compilación que ha hecho cada Worker. Se actualiza cada 2 s. Es solo de lectura y, por ahora, solo escucha en este equipo (`127.0.0.1` o `[::1]`); verla desde otro equipo llegará con la VPN (B1). Lo que Fusion no mide sale como «sin datos», nunca como cero. Las gráficas y los contadores se guardan en memoria desde que arranca el Master (hasta 2 h). Las demás secciones están diseñadas en [docs/dashboard.md](docs/dashboard.md) y llegarán después.
+
+Cada Worker puede tener también su propio panel, en el equipo donde corre (sirve también en equipos sin Master):
+
+```bash
+fusion worker join … --dashboard          # Panel del Worker: http://127.0.0.1:50056/
+```
+
+Enseña su estado y su Master, lo pausa o reanuda, cambia su presupuesto, lista sus últimos trabajos con su salida, vacía su caché local y dice cómo se arrancó. Abajo en la barra lateral, el selector **Panel** cambia entre la dashboard del Master («Administración») y la del Worker cuando las dos están en el mismo equipo. Más en [docs/dashboard.md](docs/dashboard.md#510-panel-del-worker).
 
 ## 10. Contribuir
 

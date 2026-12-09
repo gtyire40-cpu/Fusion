@@ -1,9 +1,9 @@
-//! Phase 6: the dashboard, a read-only web page served by the Master
-//! (design in docs/dashboard.md). It reads what the CLI reads (the
-//! database and the Master's state in memory) and decides nothing.
+//! Phase 6: the dashboard, a web page served by the Master (design in
+//! docs/dashboard.md). It reads what the CLI reads (the database and the
+//! Master's state in memory), and its few actions call what the CLI calls.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     convert::Infallible,
     net::SocketAddr,
     path::PathBuf,
@@ -19,12 +19,14 @@ use hyper::{
     header::{self, HeaderValue},
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
 use crate::{build::UnitHub, shared_cache::SharedCache};
+
+pub(crate) mod admin;
 
 /// Where `--dashboard` listens without an address.
 pub const DEFAULT_BIND: &str = "127.0.0.1:50055";
@@ -38,6 +40,10 @@ const HISTORY_SAMPLES: usize = 240;
 const STALE_TELEMETRY_MS: i64 = 95_000;
 /// Heartbeats come every 5 s: an older word on Fusion's use is not now.
 const STALE_USAGE_MS: i64 = 20_000;
+/// Where a Worker's own panel listens by default (`fusion worker join
+/// --dashboard`), for the page's switch between the two.
+// shortcut: only the default port is looked at; pass it in if someone moves it.
+const WORKER_PANEL_PORT: u16 = 50056;
 /// Listing the shared cache reads every entry: once a minute.
 const CACHE_USAGE_EVERY: u64 = 2;
 
@@ -57,7 +63,8 @@ pub struct Dashboard {
     name: String,
     started_ms: i64,
     history: Mutex<VecDeque<Sample>>,
-    cache_usage: Mutex<Option<(u64, u64)>>,
+    /// Entries, bytes and when they were counted.
+    cache_usage: Mutex<Option<(u64, u64, i64)>>,
     setup: Setup,
 }
 
@@ -79,6 +86,10 @@ const JOB_HISTORY: u32 = 100;
 const JOB_WINDOW_MS: i64 = 30 * 60_000;
 /// A job's output shown on its page: the end of it.
 const LOG_TAIL_BYTES: usize = 64 * 1024;
+/// At most this many output pieces on the Logs screen.
+const LOG_CHUNKS: i64 = 500;
+/// At most this much of one job there, so a loud job does not hide the rest.
+const LOG_JOB_BYTES: usize = 2 * 1024;
 
 /// The columns of a job row, as [`job_row`] reads them.
 const JOB_COLUMNS: &str = "jobs.job_id, jobs.job_type, jobs.node_id, nodes.node_name, jobs.state,
@@ -174,6 +185,8 @@ struct NodePoint {
 struct NodeView {
     id: String,
     name: String,
+    /// The nickname given on the Manage screen, if any.
+    alias: Option<String>,
     /// online, offline or revoked.
     state: &'static str,
     paused: bool,
@@ -187,6 +200,8 @@ struct NodeView {
     fresh: bool,
     /// Its budget for jobs, while it is connected and announces one.
     budget: Option<Budget>,
+    /// Its owner lets the Master change that budget (the page's marks).
+    budget_editable: bool,
     /// Whether it takes compilation units, while it is connected.
     compile: Option<Compile>,
     jobs_running: u64,
@@ -195,6 +210,15 @@ struct NodeView {
     /// What all of Fusion uses there now (Worker, jobs, units), while it
     /// is connected and its Worker tells it; `None` otherwise.
     fusion: Option<crate::build::FusionUsage>,
+    /// Seconds it took for the calibration unit, per compiler package,
+    /// since the Master started (fastest first).
+    calibrations: Vec<Calibration>,
+}
+
+#[derive(Debug, Serialize)]
+struct Calibration {
+    toolchain: String,
+    seconds: f64,
 }
 
 #[derive(Debug, Serialize)]
@@ -239,7 +263,8 @@ impl Dashboard {
                     EXISTS (SELECT 1 FROM revoked_nodes WHERE revoked_nodes.node_id = nodes.node_id),
                     drained, paused, capabilities_json, capabilities_updated_ms,
                     (SELECT COUNT(*) FROM jobs WHERE jobs.node_id = nodes.node_id
-                     AND jobs.state IN {})
+                     AND jobs.state IN {}),
+                    (SELECT alias FROM node_notes WHERE node_notes.node_id = nodes.node_id)
              FROM nodes ORDER BY node_name, node_id",
             crate::jobs::ACTIVE_STATES
         ))?;
@@ -257,6 +282,7 @@ impl Dashboard {
                 row.get::<_, Option<String>>(7)?,
                 row.get::<_, Option<i64>>(8)?,
                 row.get::<_, i64>(9)?,
+                row.get::<_, Option<String>>(10)?,
             ))
         })?;
         let mut nodes = Vec::new();
@@ -272,10 +298,12 @@ impl Dashboard {
                 hardware,
                 hardware_ms,
                 running,
+                alias,
             ) = row?;
             let online = !revoked && now.saturating_sub(last_seen_ms) <= crate::OFFLINE_AFTER_MS;
             let features = online.then(|| self.hub.features(&id)).flatten();
             nodes.push(NodeView {
+                alias: alias.filter(|alias| !alias.is_empty()),
                 state: if revoked {
                     "revoked"
                 } else if online {
@@ -297,6 +325,10 @@ impl Dashboard {
                         memory_bytes: jobs.memory_max_bytes,
                     })
                 }),
+                budget_editable: features
+                    .as_ref()
+                    .and_then(|features| features.jobs.as_ref())
+                    .is_some_and(|jobs| jobs.master_budget),
                 compile: features.as_ref().map(|features| Compile {
                     available: features.compile.available,
                     slots: features.compile.slots,
@@ -308,6 +340,12 @@ impl Dashboard {
                     .then(|| self.hub.fusion_usage(&id))
                     .flatten()
                     .filter(|usage| now.saturating_sub(usage.ms) <= STALE_USAGE_MS),
+                calibrations: self
+                    .hub
+                    .calibrations_of(&id)
+                    .into_iter()
+                    .map(|(toolchain, seconds)| Calibration { toolchain, seconds })
+                    .collect(),
                 id,
                 name,
             });
@@ -348,6 +386,58 @@ impl Dashboard {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The Logs screen: the newest output of all jobs, up to the size shown
+    /// for one job, oldest first.
+    // shortcut: the whole tail every time; incremental (`?after=seq`) if it gets heavy.
+    fn logs(&self) -> Result<Value> {
+        let connection = crate::open_database(&self.data_dir)?;
+        let mut statement = connection.prepare(
+            "SELECT job_logs.seq, job_logs.job_id, jobs.job_type, jobs.node_id, nodes.node_name,
+                    job_logs.stream, job_logs.attempt, job_logs.received_ms, job_logs.data
+             FROM job_logs LEFT JOIN jobs USING (job_id) LEFT JOIN nodes ON nodes.node_id = jobs.node_id
+             ORDER BY job_logs.seq DESC LIMIT ?1",
+        )?;
+        let mut rows = statement.query([LOG_CHUNKS])?;
+        let (mut logs, mut shown) = (Vec::<Value>::new(), 0);
+        // Per job: bytes shown and its oldest piece shown so far.
+        let mut jobs: HashMap<String, (usize, usize)> = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let job_id: String = row.get(1)?;
+            let (job_shown, oldest) = jobs.get(&job_id).copied().unwrap_or((0, usize::MAX));
+            let room = (LOG_TAIL_BYTES - shown).min(LOG_JOB_BYTES - job_shown);
+            let full: Vec<u8> = row.get(8)?;
+            if room == 0 {
+                // Its earlier output is left for its own sheet: said once,
+                // on its oldest piece shown.
+                if let Some(piece) = logs.get_mut(oldest) {
+                    piece["cut"] = json!(true);
+                }
+                continue;
+            }
+            // The chunk that does not fit whole gives its end.
+            let data = &full[full.len().saturating_sub(room)..];
+            shown += data.len();
+            jobs.insert(job_id.clone(), (job_shown + data.len(), logs.len()));
+            logs.push(json!({
+                "cut": data.len() < full.len(),
+                "seq": row.get::<_, i64>(0)?,
+                "job_id": job_id,
+                "job_type": row.get::<_, Option<String>>(2)?,
+                "node_id": row.get::<_, Option<String>>(3)?,
+                "node_name": row.get::<_, Option<String>>(4)?,
+                "stream": row.get::<_, String>(5)?,
+                "attempt": row.get::<_, Option<i64>>(6)?,
+                "ms": row.get::<_, i64>(7)?,
+                "text": String::from_utf8_lossy(data),
+            }));
+            if shown == LOG_TAIL_BYTES {
+                break;
+            }
+        }
+        logs.reverse();
+        Ok(json!({ "logs": logs, "shown_bytes": shown, "max_bytes": LOG_TAIL_BYTES }))
+    }
+
     /// Everything the Overview screen shows.
     fn overview(&self) -> Result<Value> {
         let connection = crate::open_database(&self.data_dir)?;
@@ -375,11 +465,16 @@ impl Dashboard {
             "jobs": { "running": running, "queued": queued },
             "cache": {
                 "hits": self.cache.hits(),
-                "entries": usage.map(|(entries, _)| entries),
-                "bytes": usage.map(|(_, bytes)| bytes),
+                "entries": usage.map(|(entries, _, _)| entries),
+                "bytes": usage.map(|(_, bytes, _)| bytes),
+                "measured_ms": usage.map(|(_, _, ms)| ms),
             },
             "history": history,
             "events": Self::events(&connection)?,
+            // "" is the Master's own machine.
+            "launchers": self.hub.launch_counts().into_iter()
+                .map(|(id, counts)| json!({ "id": id, "asked": counts.asked, "from_cache": counts.from_cache }))
+                .collect::<Vec<_>>(),
         }))
     }
 
@@ -627,25 +722,7 @@ impl Dashboard {
         let size = |path: &std::path::Path| std::fs::metadata(path).map_or(0, |meta| meta.len());
         let mut wal = database.clone().into_os_string();
         wal.push("-wal");
-        let mut backups: Vec<(i64, String, u64)> =
-            std::fs::read_dir(crate::backup::backups_dir(&self.data_dir))
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|entry| {
-                    let name = entry.file_name().into_string().ok()?;
-                    let meta = entry.metadata().ok()?;
-                    let ms = meta
-                        .modified()
-                        .ok()?
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .ok()?
-                        .as_millis();
-                    (meta.is_file() && name.ends_with(".sqlite3"))
-                        .then(|| (i64::try_from(ms).unwrap_or(i64::MAX), name, meta.len()))
-                })
-                .collect();
-        backups.sort_by(|a, b| b.0.cmp(&a.0));
+        let backups = backups(&self.data_dir);
         let backup_count = backups.len();
         let named = |sql: &str| -> Result<Vec<Value>> {
             let mut statement = connection.prepare(sql)?;
@@ -773,7 +850,9 @@ impl Dashboard {
             Err(error) => eprintln!("Dashboard: could not sample the cluster: {error:#}"),
         }
         if round % CACHE_USAGE_EVERY == 0 {
-            *self.cache_usage.lock().expect("cache usage lock") = self.cache.stats();
+            let counted = self.cache.stats().zip(crate::now_unix_ms().ok());
+            *self.cache_usage.lock().expect("cache usage lock") =
+                counted.map(|((entries, bytes), ms)| (entries, bytes, ms));
         }
     }
 
@@ -801,6 +880,14 @@ impl Dashboard {
                 "unknown host\n",
             );
         }
+        let path = request.uri().path();
+        if request.method() == Method::POST
+            && (path == "/api/v1/benchmarks"
+                || path.starts_with("/api/v1/admin/")
+                || path.starts_with("/api/v1/nodes/") && path.ends_with("/budget"))
+        {
+            return self.post(request, hosts).await;
+        }
         if request.method() != Method::GET && request.method() != Method::HEAD {
             let mut response = reply(
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -809,7 +896,7 @@ impl Dashboard {
             );
             response
                 .headers_mut()
-                .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+                .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD, POST"));
             return response;
         }
         match request.uri().path() {
@@ -849,6 +936,23 @@ impl Dashboard {
                     ),
                 }
             }
+            "/api/v1/panels" => {
+                let address = SocketAddr::from(([127, 0, 0, 1], WORKER_PANEL_PORT));
+                let worker = matches!(
+                    tokio::time::timeout(
+                        Duration::from_millis(300),
+                        tokio::net::TcpStream::connect(address)
+                    )
+                    .await,
+                    Ok(Ok(_))
+                )
+                .then(|| format!("http://{address}/"));
+                reply(
+                    StatusCode::OK,
+                    "application/json",
+                    json!({ "here": "master", "worker": worker }).to_string(),
+                )
+            }
             "/api/v1/history" => reply(
                 StatusCode::OK,
                 "application/json",
@@ -869,12 +973,22 @@ impl Dashboard {
                     self.node_history(id).to_string(),
                 )
             }
-            path @ ("/api/v1/overview" | "/api/v1/settings" | "/api/v1/jobs") => {
+            path @ ("/api/v1/overview"
+            | "/api/v1/settings"
+            | "/api/v1/jobs"
+            | "/api/v1/logs"
+            | "/api/v1/benchmarks"
+            | "/api/v1/admin"
+            | "/api/v1/admin/caches") => {
                 let dashboard = Arc::clone(&self);
                 let path = path.to_owned();
                 match tokio::task::spawn_blocking(move || match path.as_str() {
                     "/api/v1/settings" => dashboard.settings(address),
                     "/api/v1/jobs" => dashboard.jobs(),
+                    "/api/v1/logs" => dashboard.logs(),
+                    "/api/v1/benchmarks" => dashboard.benchmarks(),
+                    "/api/v1/admin" => dashboard.admin(),
+                    "/api/v1/admin/caches" => dashboard.caches(),
                     _ => dashboard.overview(),
                 })
                 .await
@@ -899,6 +1013,319 @@ impl Dashboard {
             ),
         }
     }
+}
+
+impl Dashboard {
+    /// The page's actions: `POST /api/v1/benchmarks` (the test on every
+    /// connected Worker), and `POST /api/v1/nodes/<id>/budget` with
+    /// `{"cpu_millicores", "memory_bytes"}`, for a connected Worker whose
+    /// owner allows it. Against other sites (CSRF): JSON only, so a
+    /// cross-site request needs a preflight this server never answers, and
+    /// the Origin, when sent, must be this page.
+    async fn post(
+        self: &Arc<Self>,
+        request: Request<Incoming>,
+        hosts: &[String],
+    ) -> Response<Full<Bytes>> {
+        let fail = |status, key: &str| {
+            reply(
+                status,
+                "application/json",
+                json!({ "error": key }).to_string(),
+            )
+        };
+        let headers = request.headers();
+        let json_body = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("application/json"));
+        let same_origin = headers
+            .get(header::ORIGIN)
+            .and_then(|value| value.to_str().ok())
+            .is_none_or(|origin| {
+                hosts
+                    .iter()
+                    .any(|host| origin.eq_ignore_ascii_case(&format!("http://{host}")))
+            })
+            && headers
+                .get("sec-fetch-site")
+                .and_then(|value| value.to_str().ok())
+                .is_none_or(|site| site == "same-origin");
+        if !json_body || !same_origin {
+            return fail(StatusCode::FORBIDDEN, "e_origin");
+        }
+        if request.uri().path() == "/api/v1/benchmarks" {
+            let dashboard = Arc::clone(self);
+            return match tokio::task::spawn_blocking(move || dashboard.start_benchmarks(None)).await
+            {
+                Ok(Ok(answer)) => {
+                    reply(StatusCode::ACCEPTED, "application/json", answer.to_string())
+                }
+                Ok(Err(error)) => reply(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "application/json",
+                    json!({ "error": format!("{error:#}") }).to_string(),
+                ),
+                Err(_) => fail(StatusCode::INTERNAL_SERVER_ERROR, "e_budget"),
+            };
+        }
+        if let Some(action) = request.uri().path().strip_prefix("/api/v1/admin/") {
+            let action = action.to_owned();
+            let body = match http_body_util::BodyExt::collect(http_body_util::Limited::new(
+                request.into_body(),
+                16 * 1024,
+            ))
+            .await
+            {
+                Ok(body) => body.to_bytes(),
+                Err(_) => return fail(StatusCode::BAD_REQUEST, "e_request"),
+            };
+            let Ok(asked) = serde_json::from_slice::<admin::Asked>(&body) else {
+                return fail(StatusCode::BAD_REQUEST, "e_request");
+            };
+            let dashboard = Arc::clone(self);
+            return match tokio::task::spawn_blocking(move || dashboard.admin_act(&action, &asked))
+                .await
+            {
+                Ok(Ok(answer)) => reply(StatusCode::OK, "application/json", answer.to_string()),
+                // Keys the page translates (e_confirm…), or the CLI's own text.
+                Ok(Err(error)) => reply(
+                    StatusCode::BAD_REQUEST,
+                    "application/json",
+                    json!({ "error": format!("{error:#}") }).to_string(),
+                ),
+                Err(_) => fail(StatusCode::INTERNAL_SERVER_ERROR, "e_request"),
+            };
+        }
+        let Some(id) = request
+            .uri()
+            .path()
+            .strip_prefix("/api/v1/nodes/")
+            .and_then(|rest| rest.strip_suffix("/budget"))
+            .filter(|id| is_id(id))
+            .map(str::to_owned)
+        else {
+            return fail(StatusCode::NOT_FOUND, "e_not_found");
+        };
+        let body = match http_body_util::BodyExt::collect(http_body_util::Limited::new(
+            request.into_body(),
+            1024,
+        ))
+        .await
+        {
+            Ok(body) => body.to_bytes(),
+            Err(_) => return fail(StatusCode::BAD_REQUEST, "e_budget"),
+        };
+        #[derive(serde::Deserialize)]
+        struct Asked {
+            cpu_millicores: u32,
+            memory_bytes: u64,
+        }
+        let Ok(asked) = serde_json::from_slice::<Asked>(&body) else {
+            return fail(StatusCode::BAD_REQUEST, "e_budget");
+        };
+        let Some(jobs) = self.hub.features(&id).and_then(|features| features.jobs) else {
+            return fail(StatusCode::CONFLICT, "e_offline");
+        };
+        if !jobs.master_budget {
+            return fail(StatusCode::FORBIDDEN, "e_not_allowed");
+        }
+        // The Worker checks it against the machine too; here the obvious.
+        if asked.cpu_millicores < 10 || asked.memory_bytes < 64 * 1024 * 1024 {
+            return fail(StatusCode::BAD_REQUEST, "e_budget");
+        }
+        self.hub.request_budget(
+            &id,
+            fusion_proto::v1::JobBudget {
+                cpu_millicores: asked.cpu_millicores,
+                memory_max_bytes: asked.memory_bytes,
+            },
+        );
+        reply(
+            StatusCode::ACCEPTED,
+            "application/json",
+            json!({ "ok": true }).to_string(),
+        )
+    }
+}
+
+/// The copies of the database: when, name and size, newest first.
+fn backups(data_dir: &std::path::Path) -> Vec<(i64, String, u64)> {
+    let mut backups: Vec<(i64, String, u64)> =
+        std::fs::read_dir(crate::backup::backups_dir(data_dir))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let meta = entry.metadata().ok()?;
+                let ms = meta
+                    .modified()
+                    .ok()?
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?
+                    .as_millis();
+                (meta.is_file() && name.ends_with(".sqlite3"))
+                    .then(|| (i64::try_from(ms).unwrap_or(i64::MAX), name, meta.len()))
+            })
+            .collect();
+    backups.sort_by(|a, b| b.0.cmp(&a.0));
+    backups
+}
+
+/// Benchmark runs shown on the page, newest first.
+const BENCHMARK_RUNS: i64 = 100;
+/// The Worker's test job type and the line it prints its result on (as in
+/// `fusion_worker::benchmark`, which the Master does not depend on).
+const BENCHMARK_TYPE: &str = "benchmark";
+const BENCHMARK_PREFIX: &str = "FUSION_BENCHMARK ";
+
+impl Dashboard {
+    /// The connected Workers that have the test, and whether one is waiting
+    /// or running there now.
+    fn benchmark_machines(&self, connection: &Connection, now: i64) -> Result<Vec<Value>> {
+        let mut busy = connection.prepare(&format!(
+            "SELECT COUNT(*) FROM jobs WHERE node_id = ?1 AND job_type = ?2
+               AND (state = 'queued' OR state IN {})",
+            crate::jobs::ACTIVE_STATES
+        ))?;
+        let mut machines = Vec::new();
+        for node in self.nodes(connection, now)? {
+            if node.state == "revoked" {
+                continue;
+            }
+            let has_test = node.state == "online"
+                && self
+                    .hub
+                    .features(&node.id)
+                    .and_then(|features| features.jobs)
+                    .is_some_and(|jobs| jobs.types.iter().any(|info| info.name == BENCHMARK_TYPE));
+            let waiting: i64 =
+                busy.query_row(params![node.id, BENCHMARK_TYPE], |row| row.get(0))?;
+            machines.push(json!({
+                "id": node.id,
+                "name": node.name,
+                "state": node.state,
+                "has_test": has_test,
+                "testing": waiting > 0,
+            }));
+        }
+        Ok(machines)
+    }
+
+    /// `GET /api/v1/benchmarks`: the runs, with the result each one printed.
+    fn benchmarks(&self) -> Result<Value> {
+        let connection = crate::open_database(&self.data_dir)?;
+        let now = crate::now_unix_ms()?;
+        let mut statement = connection.prepare(
+            "SELECT jobs.job_id, jobs.node_id, nodes.node_name, jobs.state, jobs.created_ms,
+                    jobs.finished_ms, jobs.message, jobs.started_ms
+             FROM jobs LEFT JOIN nodes ON nodes.node_id = jobs.node_id
+             WHERE jobs.job_type = ?1 ORDER BY jobs.created_ms DESC LIMIT ?2",
+        )?;
+        let rows = statement
+            .query_map(params![BENCHMARK_TYPE, BENCHMARK_RUNS], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<i64>>(7)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut output = connection.prepare(
+            "SELECT data FROM job_logs WHERE job_id = ?1 AND stream = 'stdout' ORDER BY seq",
+        )?;
+        let mut runs = Vec::new();
+        for (id, node_id, node_name, state, created_ms, finished_ms, message, started_ms) in rows {
+            let ended = finished_ms.is_some();
+            // What it printed: the result when it ended well, the step it is on while it runs.
+            let text = if state == "completed" || !ended {
+                let bytes: Vec<u8> = output
+                    .query_map([&id], |row| row.get::<_, Vec<u8>>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+                    .concat();
+                String::from_utf8_lossy(&bytes).into_owned()
+            } else {
+                String::new()
+            };
+            let result = if state == "completed" {
+                benchmark_result(&text)
+            } else {
+                None
+            };
+            let step = (!ended)
+                .then(|| {
+                    text.lines()
+                        .rev()
+                        .find(|line| line.ends_with('…'))
+                        .map(str::trim)
+                })
+                .flatten();
+            runs.push(json!({
+                "id": id, "node_id": node_id, "node_name": node_name, "state": state,
+                "created_ms": created_ms, "started_ms": started_ms, "finished_ms": finished_ms,
+                "message": message, "step": step, "result": result,
+            }));
+        }
+        Ok(json!({
+            "runs": runs,
+            "machines": self.benchmark_machines(&connection, now)?,
+        }))
+    }
+
+    /// `POST /api/v1/benchmarks`: one test on each connected Worker that has
+    /// it and is not testing already (or only on `only`).
+    fn start_benchmarks(&self, only: Option<&str>) -> Result<Value> {
+        let connection = crate::open_database(&self.data_dir)?;
+        let now = crate::now_unix_ms()?;
+        let mut started = Vec::new();
+        for machine in self.benchmark_machines(&connection, now)? {
+            if machine["has_test"] != true
+                || machine["testing"] == true
+                || only.is_some_and(|only| machine["id"] != only)
+            {
+                continue;
+            }
+            let id = machine["id"].as_str().unwrap_or_default().to_owned();
+            started.push(
+                crate::jobs::queue_job(
+                    &self.data_dir,
+                    crate::jobs::SubmitOptions {
+                        node: Some(id),
+                        job_type: BENCHMARK_TYPE.to_owned(),
+                        args: Vec::new(),
+                        timeout_secs: Some(120),
+                        retries: 0,
+                        retry_on: Vec::new(),
+                        priority: 0,
+                        memory_max_bytes: None,
+                        cpu_millicores: None,
+                        pids_max: None,
+                        min_cpus: None,
+                        min_memory_bytes: None,
+                        architectures: Vec::new(),
+                    },
+                )?
+                .0,
+            );
+        }
+        Ok(json!({ "started": started }))
+    }
+}
+
+/// The result line a benchmark job printed, if it finished well.
+fn benchmark_result(output: &str) -> Option<Value> {
+    output
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix(BENCHMARK_PREFIX))
+        .and_then(|text| serde_json::from_str(text).ok())
+        .filter(Value::is_object)
 }
 
 fn reply(
@@ -1014,6 +1441,7 @@ pub fn bind(address: SocketAddr) -> Result<TcpListener> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fusion_proto::v1::JobSupport;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     async fn request(address: SocketAddr, text: &str) -> String {
@@ -1024,6 +1452,15 @@ mod tests {
         let mut answer = Vec::new();
         stream.read_to_end(&mut answer).await.expect("read");
         String::from_utf8_lossy(&answer).into_owned()
+    }
+
+    #[test]
+    fn a_benchmark_result_is_its_last_result_line() {
+        let output = "CPU, 1 thread…\nFUSION_BENCHMARK {\"single_mops\":1}\nFUSION_BENCHMARK {\"single_mops\":2}\n";
+        assert_eq!(benchmark_result(output), Some(json!({ "single_mops": 2 })));
+        assert_eq!(benchmark_result("FUSION_BENCHMARK not json\n"), None);
+        assert_eq!(benchmark_result("FUSION_BENCHMARK 3\n"), None);
+        assert_eq!(benchmark_result(""), None);
     }
 
     #[tokio::test]
@@ -1060,9 +1497,13 @@ mod tests {
                 },
             );
         }
+        hub.record_launch("", false);
+        hub.record_launch("", false);
+        hub.record_launch("", true);
+        hub.record_calibration("w2", "tc", 2.5);
         let page = Dashboard::new(
             dir.path().to_owned(),
-            hub,
+            Arc::clone(&hub),
             Arc::new(SharedCache::open(dir.path())),
             Setup {
                 fingerprint: "AB:CD".into(),
@@ -1098,6 +1539,14 @@ mod tests {
                 .clone()
         };
         let busy = named("busy");
+        assert_eq!(
+            busy["calibrations"],
+            json!([{ "toolchain": "tc", "seconds": 2.5 }])
+        );
+        assert_eq!(
+            body["launchers"],
+            json!([{ "id": "", "asked": 2, "from_cache": 1 }])
+        );
         assert_eq!(busy["fusion"]["memory_bytes"], 100 << 20, "{busy}");
         assert_eq!(busy["fusion"]["cpu_millicores"], 250, "{busy}");
         let node = &named("quiet");
@@ -1165,6 +1614,13 @@ mod tests {
         )
         .await;
         assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+        let answer = request(address, &format!("GET /api/v1/logs HTTP/1.1\r\n{host}")).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        let logs: Value =
+            serde_json::from_str(answer.split("\r\n\r\n").nth(1).expect("body")).expect("json");
+        assert_eq!(logs["logs"][0]["text"], "done");
+        assert_eq!(logs["logs"][0]["job_type"], "sleep");
+        assert_eq!(logs["logs"][0]["node_name"], "quiet");
 
         let answer = request(address, &format!("GET /api/v1/nodes/w1 HTTP/1.1\r\n{host}")).await;
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
@@ -1189,13 +1645,271 @@ mod tests {
         .await;
         assert!(foreign.starts_with("HTTP/1.1 403"), "{foreign}");
 
-        // Read-only.
+        // Read-only, but for the budget of a Worker that allows it.
         let post = request(
             address,
             &format!("POST /api/v1/overview HTTP/1.1\r\nContent-Length: 0\r\n{host}"),
         )
         .await;
         assert!(post.starts_with("HTTP/1.1 405"), "{post}");
+        let budget = |extra: &'static str| {
+            let body = r#"{"cpu_millicores":2500,"memory_bytes":2147483648}"#;
+            format!(
+                "POST /api/v1/nodes/w2/budget HTTP/1.1\r\n{extra}Content-Length: {}\r\n{host}{body}",
+                body.len()
+            )
+        };
+        let json = "Content-Type: application/json\r\n";
+        let asked = |status: &str, answer: String| {
+            assert!(
+                answer.starts_with(&format!("HTTP/1.1 {status}")),
+                "{answer}"
+            );
+            answer
+        };
+        // A form from another site, or a page elsewhere: refused.
+        asked(
+            "403",
+            request(address, &budget("Content-Type: text/plain\r\n")).await,
+        );
+        asked(
+            "403",
+            request(
+                address,
+                &budget("Content-Type: application/json\r\nOrigin: http://evil.example\r\n"),
+            )
+            .await,
+        );
+        asked(
+            "403",
+            request(
+                address,
+                &budget("Content-Type: application/json\r\nSec-Fetch-Site: cross-site\r\n"),
+            )
+            .await,
+        );
+        // Not connected, then connected without its owner's leave.
+        asked("409", request(address, &budget(json)).await);
+        let support = |master_budget| JobSupport {
+            master_budget,
+            ..JobSupport::default()
+        };
+        hub.set_node("w2", 6, None, Some(support(false)));
+        let refused = asked("403", request(address, &budget(json)).await);
+        assert!(refused.contains("e_not_allowed"), "{refused}");
+        assert!(hub.take_budget_request("w2").is_none());
+        hub.set_node("w2", 6, None, Some(support(true)));
+        asked(
+            "202",
+            request(
+                address,
+                &budget("Content-Type: application/json\r\nOrigin: http://127.0.0.1:PORT\r\n")
+                    .replace("PORT", &address.port().to_string()),
+            )
+            .await,
+        );
+        let sent = hub.take_budget_request("w2").expect("budget asked");
+        assert_eq!(
+            (sent.cpu_millicores, sent.memory_max_bytes),
+            (2500, 2 << 30)
+        );
+
+        // Manage machines: the same guard, then each action does what the CLI does.
+        let admin = |action: &str, extra: &str, body: &str| {
+            format!(
+                "POST /api/v1/admin/{action} HTTP/1.1\r\n{extra}Content-Length: {}\r\n{host}{body}",
+                body.len()
+            )
+        };
+        asked(
+            "403",
+            request(
+                address,
+                &admin(
+                    "code",
+                    "Content-Type: application/json\r\nOrigin: http://evil.example\r\n",
+                    "{}",
+                ),
+            )
+            .await,
+        );
+        asked(
+            "400",
+            request(address, &admin("code", json, r#"{"ttl_secs":5}"#)).await,
+        );
+        asked(
+            "400",
+            request(address, &admin("code", json, r#"{"what":1}"#)).await,
+        );
+        asked(
+            "200",
+            request(address, &admin("code", json, r#"{"ttl_secs":600}"#)).await,
+        );
+        asked(
+            "200",
+            request(
+                address,
+                &admin(
+                    "note",
+                    json,
+                    r#"{"node":"w1","alias":"T410","note":"desk"}"#,
+                ),
+            )
+            .await,
+        );
+        let refused = asked(
+            "400",
+            request(
+                address,
+                &admin("note", json, r#"{"node":"w1","alias":"a\u001b[31m"}"#),
+            )
+            .await,
+        );
+        assert!(refused.contains("e_alias"), "{refused}");
+        let overview = request(address, &format!("GET /api/v1/overview HTTP/1.1\r\n{host}")).await;
+        assert!(overview.contains(r#""alias":"T410""#), "{overview}");
+        // Revoke and forget need the machine's own name typed.
+        let refused = asked(
+            "400",
+            request(
+                address,
+                &admin("revoke", json, r#"{"node":"w1","confirm":"T410"}"#),
+            )
+            .await,
+        );
+        assert!(refused.contains("e_confirm"), "{refused}");
+        let connection = crate::open_database(dir.path()).expect("open");
+        assert!(!crate::is_revoked(&connection, "w1").expect("revoked?"));
+        asked(
+            "200",
+            request(
+                address,
+                &admin("revoke", json, r#"{"node":"w1","confirm":"quiet"}"#),
+            )
+            .await,
+        );
+        assert!(crate::is_revoked(&connection, "w1").expect("revoked?"));
+        let forgot = asked(
+            "200",
+            request(
+                address,
+                &admin(
+                    "forget",
+                    json,
+                    r#"{"node":"w1","confirm":"quiet","backup":true}"#,
+                ),
+            )
+            .await,
+        );
+        assert!(forgot.contains("panel-forget-"), "{forgot}");
+        let left: i64 = connection
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM nodes WHERE node_id = 'w1')
+                      + (SELECT COUNT(*) FROM node_notes WHERE node_id = 'w1')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(left, 0);
+        // Jobs: queue, cancel before it starts, queue again; and the rest.
+        let queued = asked(
+            "200",
+            request(
+                address,
+                &admin(
+                    "job-submit",
+                    json,
+                    r#"{"type":"echo","node":"w2","args":["hola","a b"],"priority":1}"#,
+                ),
+            )
+            .await,
+        );
+        let job = queued
+            .split(r#""job":""#)
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("job id")
+            .to_owned();
+        let args: String = connection
+            .query_row(
+                "SELECT args_json FROM jobs WHERE job_id = ?1",
+                [&job],
+                |row| row.get(0),
+            )
+            .expect("job");
+        assert_eq!(args, r#"["hola","a b"]"#);
+        asked(
+            "200",
+            request(
+                address,
+                &admin("job-cancel", json, &format!(r#"{{"job":"{job}"}}"#)),
+            )
+            .await,
+        );
+        asked(
+            "200",
+            request(
+                address,
+                &admin("job-retry", json, &format!(r#"{{"job":"{job}"}}"#)),
+            )
+            .await,
+        );
+        let state: String = connection
+            .query_row("SELECT state FROM jobs WHERE job_id = ?1", [&job], |row| {
+                row.get(0)
+            })
+            .expect("job");
+        assert_eq!(state, "queued");
+        let many = format!(
+            r#"{{"type":"echo","args":[{}]}}"#,
+            vec![r#""x""#; 65].join(",")
+        );
+        let refused = asked(
+            "400",
+            request(address, &admin("job-submit", json, &many)).await,
+        );
+        assert!(refused.contains("e_args"), "{refused}");
+        asked(
+            "200",
+            request(
+                address,
+                &admin("cache-clear", json, r#"{"which":"shared"}"#),
+            )
+            .await,
+        );
+        asked(
+            "400",
+            request(address, &admin("cache-clear", json, r#"{"which":"other"}"#)).await,
+        );
+        asked(
+            "400",
+            request(
+                address,
+                &admin("toolchain-remove", json, r#"{"id":"../x"}"#),
+            )
+            .await,
+        );
+        let caches = request(
+            address,
+            &format!("GET /api/v1/admin/caches HTTP/1.1\r\n{host}"),
+        )
+        .await;
+        assert!(
+            caches.starts_with("HTTP/1.1 200") && caches.contains(r#""shared""#),
+            "{caches}"
+        );
+
+        let state = request(address, &format!("GET /api/v1/admin HTTP/1.1\r\n{host}")).await;
+        for wanted in [
+            r#""state":"active""#,
+            r#""action":"forget""#,
+            r#""action":"revoke""#,
+            r#""forgotten":true"#,
+        ] {
+            assert!(state.contains(wanted), "{wanted}: {state}");
+        }
+        let overview = request(address, &format!("GET /api/v1/overview HTTP/1.1\r\n{host}")).await;
+        assert!(overview.contains(r#""budget_editable":true"#), "{overview}");
     }
 
     #[test]
@@ -1284,6 +1998,41 @@ mod tests {
         .expect("dashboard");
         let job = page.job("j").expect("read").expect("job");
         assert_eq!(job["log_shown"], LOG_TAIL_BYTES);
+        // On the Logs screen a loud job keeps only its end, and a quiet
+        // one before it still shows.
+        connection
+            .execute_batch(
+                "INSERT INTO jobs (job_id, node_id, job_type, args_json, timeout_secs, state, created_ms)
+                 VALUES ('k', '', 'echo', '[]', 60, 'completed', 0);
+                 INSERT INTO job_logs (job_id, stream, data, received_ms) VALUES ('k', 'stdout', CAST('hi' AS BLOB), 0);
+                 UPDATE job_logs SET seq = 0 WHERE job_id = 'k';",
+            )
+            .expect("quiet job");
+        let all = page.logs().expect("logs");
+        let logs = all["logs"].as_array().expect("logs");
+        assert_eq!(logs.len(), 2, "{all}");
+        assert_eq!(logs[0]["text"], "hi");
+        assert_eq!(logs[1]["cut"], true);
+        assert!(logs[1]["text"].as_str().expect("text").ends_with("END"));
+        assert_eq!(all["shown_bytes"], LOG_JOB_BYTES + 2);
+        // A big piece then a small one: the note goes once, on the oldest shown.
+        connection
+            .execute_batch(
+                "INSERT INTO jobs (job_id, node_id, job_type, args_json, timeout_secs, state, created_ms)
+                 VALUES ('m', '', 'echo', '[]', 60, 'completed', 9);
+                 INSERT INTO job_logs (job_id, stream, data, received_ms)
+                 VALUES ('m', 'stdout', zeroblob(10000), 9), ('m', 'stdout', CAST('end' AS BLOB), 9);",
+            )
+            .expect("big then small");
+        let all = page.logs().expect("logs");
+        let cuts: Vec<&Value> = all["logs"]
+            .as_array()
+            .expect("logs")
+            .iter()
+            .filter(|piece| piece["job_id"] == "m")
+            .map(|piece| &piece["cut"])
+            .collect();
+        assert_eq!(cuts, [&json!(true), &json!(false)], "{all}");
         let logs = job["logs"].as_array().expect("logs");
         assert_eq!(logs.len(), 1, "the older chunk does not fit");
         assert!(logs[0]["text"].as_str().expect("text").ends_with("END"));

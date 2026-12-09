@@ -72,6 +72,11 @@ impl SharedCache {
         Ok(fusion_build::compiler::hex(&hash.finalize()))
     }
 
+    /// Deletes every stored unit (the dashboard's button).
+    pub fn clear(&self) -> Result<(), String> {
+        self.cache.clear().map_err(|error| format!("{error:#}"))
+    }
+
     pub fn hits(&self) -> u64 {
         self.hits.load(Ordering::Relaxed)
     }

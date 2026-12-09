@@ -152,6 +152,9 @@ message JobSupport {
   // Phase 5d: it can freeze one job (cgroups): the Master may freeze its
   // jobs for higher-priority ones. False in Workers from before.
   bool can_freeze = 4;
+  // Phase 6: its owner lets the Master change its budget (the dashboard's
+  // marks; `worker join --allow-master-budget`). False in Workers from before.
+  bool master_budget = 5;
 }
 
 message JobTypeInfo {
@@ -413,6 +416,9 @@ message MasterJobCommand {
     JobCancel cancel = 2;
     // Phase 5d: only sent to Workers whose JobSupport says can_freeze.
     JobFreeze freeze = 3;
+    // Phase 6: a new budget for its jobs, from the dashboard. Only sent to
+    // Workers whose JobSupport says master_budget; older ones ignore it.
+    JobBudget budget = 4;
   }
 }
 

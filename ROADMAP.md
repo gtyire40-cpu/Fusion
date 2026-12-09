@@ -15,6 +15,7 @@ Este documento desglosa cada fase en tareas concretas. Se completa una fase ante
 | 3 | Ejecución remota con límites | Se ejecutan, limitan y cancelan trabajos remotos |
 | 3.5 | Descubrimiento y emparejamiento sin configuración | Los nodos se encuentran solos y se emparejan con un código corto |
 | 4 | Compilación distribuida | Primer caso de uso real, medido |
+| Alfa 1 | Computación colaborativa | Fusion reparte el trabajo de aplicaciones externas (Blender, después Ray y MPI) |
 | 5 | Scheduler y Resource Manager | Reparto automático y presupuestos |
 | 6 | Experiencia de uso | Paquetes, dashboard, perfiles |
 | 7 | Nuevos tipos de trabajo | Renderizado, datos y almacenamiento |
@@ -244,6 +245,38 @@ Diseño, algoritmos, mediciones y plan por partes (4a–4g) en [docs/compilacion
 
 ---
 
+## Alfa 1: Computación colaborativa
+
+**Objetivo:** que Fusion reparta el trabajo de aplicaciones que no son suyas, sin reescribirlas: las arranca, les da sus archivos y recoge lo que producen, con la identidad, el planificador, los límites y la pausa que ya tiene.
+
+Diseño y plan de pruebas en [docs/colaborativo.md](docs/colaborativo.md).
+
+**Estado (09-12-2026): diseño, pendiente de revisar.** Nada implementado. Empieza cuando se cierre la 4c. La parte 1a se puede adelantar en el laboratorio de Docker; ninguna parte se cierra sin probarla en los equipos. No se empieza la implementación sin revisar antes el diseño.
+
+**Lo que no es:** no acelera un programa cualquiera (un juego o el navegador no se pueden repartir sin cambiarlos), no es un runtime universal ni otro Ray, y no mueve programas que Fusion no haya arrancado.
+
+**Tareas**
+- [ ] Revisar el diseño y decidir las preguntas abiertas (sección 7 del documento).
+- [ ] **1a** Artefactos, lotes y Blender.
+  - [ ] Almacén de artefactos por contenido en el Master (sha256 y zstd), manifiestos, caché en cada Worker, transferencia por trozos reanudable, rutas seguras, límites de tamaño, resultados declarados por el tipo de trabajo y limpieza. Una sola vez, para todas las integraciones; a partir de lo que ya mueve las unidades de compilación.
+  - [ ] Lotes: un trabajo grande partido en trabajos normales, con su recogida de resultados, sin trozos repetidos y con los reintentos que ya existen.
+  - [ ] Adaptador Blender: tipo `blender-render` que activa el dueño del Worker, `--disable-autoexec` obligatorio, bubblewrap sin red, solo CPU; dependencias del `.blend` en el manifiesto; versión de Blender, motor y dependencias comprobados antes de asignar.
+  - [ ] Pruebas en el laboratorio de Docker (sección 5.1 del documento): cortes durante una transferencia, Worker parado a mitad, archivo corrupto, caché reutilizada, resultado repetido, límites, rutas maliciosas y dependencias que faltan.
+  - [ ] Validar en los equipos (sección 5.2): un proyecto real de Blender repartido entre al menos dos equipos físicos; un Worker cortado a mitad, sin fotogramas perdidos ni repetidos; comparación de píxeles en el mismo equipo y con tolerancia entre equipos distintos; tiempo frente a un solo equipo.
+- [ ] **1b** Servicios (procesos que siguen encendidos, con pausa y drenado), red entre Workers protegida (VPN de B1 o certificados de Fusion) y adaptador Ray. *Se diseña en detalle cuando 1a esté probada en los equipos.*
+- [ ] **1c** Grupos (N equipos reservados a la vez, todos o ninguno) y adaptador MPI. *Después de 1b.*
+
+**Entregable:** `fusion render` reparte un proyecto de Blender entre varios Workers y recupera los fotogramas de un equipo que falla.
+
+**Criterio de finalización de 1a:** un proyecto real de Blender se reparte entre al menos dos equipos físicos y cumple el plan de pruebas de la sección 5.2.
+
+**Riesgos y decisiones**
+- Un `.blend` puede llevar scripts: el sha256 asegura que llegó entero, no que sea seguro. La protección es `--disable-autoexec` más el aislamiento, nunca uno solo.
+- Las imágenes de procesadores distintos pueden no ser idénticas byte a byte: se comparan con tolerancia, y solo los archivos transferidos se comprueban con sha256 exacto.
+- 1b y 1c no se adelantan: primero se demuestra 1a con hardware real.
+
+---
+
 ## Fase 5: Scheduler y Resource Manager
 
 **Objetivo:** que el Master decida automáticamente y que los usuarios fijen presupuestos.
@@ -297,11 +330,11 @@ Diseño, algoritmos, mediciones y plan por partes (4a–4g) en [docs/compilacion
 
 **Tareas**
 - [ ] Diseñar una interfaz clara para registrar tipos de trabajo (plugins o adaptadores).
-- [ ] Renderizado por fotogramas (Blender): reparto de rangos de fotogramas y recolección.
+- [ ] ~~Renderizado por fotogramas (Blender): reparto de rangos de fotogramas y recolección.~~ → adelantado a Alfa 1 (1a).
 - [ ] Procesamiento de datos y compresión por bloques.
 - [ ] Storage Manager: directorios autorizados por nodo, transferencias con el protocolo de Fusion.
 - [ ] Evaluar NFS o SSHFS como alternativa de compartición.
-- [ ] Transferencia de datos de entrada y salida con comprobación de integridad.
+- [ ] ~~Transferencia de datos de entrada y salida con comprobación de integridad.~~ → adelantado a Alfa 1 (1a, artefactos).
 - [ ] Documentar cómo crear un tipo de trabajo nuevo.
 
 **Entregable:** al menos dos tipos de trabajo además de la compilación.

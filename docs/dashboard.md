@@ -8,7 +8,7 @@ La dashboard es la ventana visual de Fusion: al abrirla se entiende cómo está 
 
 - **Es** una página web local que sirve el propio Master, con los mismos datos que ya usa la CLI.
 - **No es** un proyecto aparte: no tiene base de datos propia, no repite la lógica del Master y no decide nada.
-- **Primera versión: solo lectura.** Pausar, drenar o cancelar siguen en la CLI; vendrán después usando las mismas funciones.
+- **Mira y, desde «Administrar equipos», gestiona.** Las acciones son cambiar el presupuesto de Fusion de un equipo arrastrando su marca blanca (solo en los Workers que lo permiten), lanzar las pruebas de rendimiento y administrar los equipos (sección 5.9). Cada acción llama a la misma función que la CLI. Cancelar trabajos y la pausa remota siguen en la CLI.
 - **Solo datos reales.** Lo que Fusion no mide se muestra como "sin datos", nunca como cero ni con valores inventados.
 
 Referencias de estilo (inspiración, no copia): la organización de **Nomad** y **Proxmox** (nodos, trabajos, asignaciones, todo desde un panel), las gráficas en directo de **Netdata** y el acabado de **Linear** (jerarquía y orden), vestidas con un estilo retro propio (sección 3).
@@ -32,13 +32,13 @@ El código va en `crates/fusion-master/src/dashboard.rs` y los ficheros de la p�
 
 ### 2.2 Actualización
 
-La página pregunta cada 2 s por lo que se ve en pantalla (`/api/v1/overview` en Resumen, `/api/v1/jobs` en Trabajos…). Los registros se piden de forma incremental (`?after=<seq>`), como `fusion job logs --follow`. Si la pestaña está oculta deja de preguntar. *Server-Sent Events* queda para más adelante, si el sondeo resulta caro (no lo será con pocos equipos).
+La página pregunta cada 2 s por lo que se ve en pantalla (`/api/v1/overview` en Resumen, `/api/v1/jobs` en Trabajos…). Los registros se piden enteros cada vez (lo último, hasta 64 KiB); pedir solo lo nuevo queda pendiente. Si la pestaña está oculta deja de preguntar. *Server-Sent Events* queda para más adelante, si el sondeo resulta caro (no lo será con pocos equipos).
 
 ### 2.3 Lo que falta en el Master (y es poco)
 
 | Dato | Hoy | Qué hace falta |
 |---|---|---|
-| CPU, memoria, temperatura y carga de cada equipo | El Worker lo manda cada 10 s (los antiguos, cada 30 s); el Master guarda **solo el último** | Un histórico **en memoria**: las últimas 2 h por equipo (240 puntos). Se pierde al reiniciar el Master, y la página lo dice |
+| CPU, memoria, temperatura y carga de cada equipo | El Worker lo manda cada 3 s (los antiguos, cada 10 o 30 s); el Master guarda **solo el último** | Un histórico **en memoria**: las últimas 2 h por equipo (240 puntos). Se pierde al reiniciar el Master, y la página lo dice |
 | Unidades de compilación por equipo | El Master las reparte pero no las cuenta | Contadores en memoria por equipo desde que arrancó el Master: enviadas, bien, fallidas, devueltas, tiempo total |
 | Unidades en vuelo y velocidad aprendida | En el planificador (`placement.rs`) | Solo leerlas |
 | Caché compartida del Master | En `shared-cache/` | Leer entradas y tamaño (como `fusion cache stats`) |
@@ -61,6 +61,7 @@ GPU, disco, batería e inactividad del dueño (IdleHint) **no se miden**. Las se
 - **Sonidos:** pitidos de onda cuadrada hechos en el navegador (Web Audio, sin archivos): un clic al pulsar, otro al plegar, un acorde cuando acaba bien un trabajo, un zumbido grave si falla, dos notas cuando un equipo se conecta o se va, y una bajada o subida si el Master deja de responder o vuelve. En Ajustes: todos, solo avisos o apagados. El navegador no suena hasta que se toca la página.
 - **Ventanas plegables:** cada ventana tiene un botón para plegarla; el navegador recuerda cuáles están plegadas.
 - **Barras de reparto:** la barra entera es el equipo; el relleno es lo que usa el equipo: brillante lo que usa Fusion (Worker, trabajos y unidades, medido en su cgroup y enviado en cada latido), apagado los otros programas del dueño; la marca blanca es el presupuesto de Fusion. Debajo se dice "De ello, Fusion X, tus programas Y". Un Worker antiguo o sin cgroups no manda ese dato: la barra queda de un solo color y pone "sin dato".
+- **Cambiar el presupuesto:** en las barras de cada equipo (Equipos, su ficha y «Reparto de recursos») la marca blanca se arrastra, o se mueve con las flechas, si su Worker se arrancó con `--allow-master-budget`. Al soltarla, el Master se la manda al Worker, que la escribe en su archivo `budget` (como `fusion worker budget`, así que sigue tras reiniciar) y la aplica en un segundo; nunca por encima del equipo ni por debajo de 0,01 CPU y 64 MiB, y no si los trabajos en marcha ya usan más memoria. Sin ese permiso la marca no se mueve y, con el ratón encima, explica por qué. Las marcas de las tarjetas del Resumen son la suma de todos y solo se miran.
 - Las cifras grandes van en el color de su dato (verde si todo va bien, azul o cian para recursos).
 - Las barras son macizas, con un fondo gris de pista; las minigráficas de las tarjetas, columnas en escalón en lugar de curvas.
 - Una rejilla tenue de fondo en la topología y en las gráficas.
@@ -93,15 +94,17 @@ GPU, disco, batería e inactividad del dueño (IdleHint) **no se miden**. Las se
 
 ## 4. Navegación
 
-Barra lateral fija en escritorio, con el nombre del Master arriba y su estado (puntito verde y "hace 2 s"). Las dos propuestas se juntan en **siete secciones**: las de recursos y las de builds se agrupan porque comparten datos, y cada una tiene pestañas internas.
+Barra lateral fija en escritorio, con el nombre del Master arriba y su estado (puntito verde y "hace 2 s"). Las dos propuestas se juntan en **nueve secciones**: las de recursos y las de builds se agrupan porque comparten datos, y cada una tiene pestañas internas.
 
 1. **Resumen** (Overview), la pantalla inicial
 2. **Equipos** (Nodes)
-3. **Recursos** (pestañas CPU · Memoria · GPU · Disco)
-4. **Trabajos** (pestañas En marcha · Cola · Historial · Planificador)
-5. **Builds y caché** (pestañas Builds · Caché)
-6. **Registros** (Logs)
-7. **Ajustes** (Settings)
+3. **Administrar equipos** (Manage machines)
+4. **Recursos** (pestañas CPU · Memoria · GPU · Disco)
+5. **Trabajos** (pestañas En marcha · Cola · Historial · Planificador)
+6. **Builds y caché** (pestañas Builds · Caché)
+7. **Pruebas de rendimiento** (Benchmarks)
+8. **Registros** (Logs)
+9. **Ajustes** (Settings)
 
 Cada vista tiene su dirección (`#/nodes/<id>`, `#/jobs/<id>`), así que se puede guardar o compartir un enlace y el botón Atrás funciona.
 
@@ -126,13 +129,16 @@ Se entiende el clúster de un vistazo. Distribución del borrador retro elegido,
    - el Master arriba en el centro y los Workers alrededor, sobre una rejilla tenue;
    - cada equipo, un icono enmarcado con su nombre, su punto de estado y «CPU 62 %»;
    - los enlaces al Master muestran la actividad real: verdes y gruesos con tráfico, con un resplandor suave (como en el primer borrador); grises y finos si están parados; discontinuos si el equipo está desconectado; ámbar si está en pausa;
-   - al pulsar un equipo se abre su ficha.
+   - al pulsar un equipo se abre su ficha;
+   - con el ratón encima (o con el foco del teclado) sale un recuadro con sus detalles: estado, último latido, CPU, memoria, lo que usa Fusion, temperatura, unidades y trabajos, y si compila unidades;
+   - los equipos y el Master se pueden arrastrar (o mover con las flechas del teclado); el navegador recuerda dónde quedaron;
+   - «Orden» los coloca según se emparejaron, por nombre o por estado, y «Volver a colocar» deshace lo arrastrado.
 3. **Actividad reciente** (derecha): los últimos sucesos reales con hora, punto de color y texto (trabajo terminado, Worker conectado o en pausa, unidad fallida), con barra de desplazamiento.
 4. **Reparto de recursos** (abajo a la izquierda): una tabla con una fila por equipo y dos columnas, CPU y memoria, cada una con «presupuesto / uso del equipo» y su barra de tres capas.
 5. **Rendimiento del clúster** (abajo a la derecha): CPU y memoria de todo el clúster en los últimos 15 min (del histórico en memoria).
 6. **Builds y caché** (debajo, ancho completo; tomada del segundo borrador): aciertos de la caché compartida en un anillo, unidades totales, desde la caché y compiladas, y unidades por Worker en columnas. Todo desde que arrancó el Master, y la ventana lo dice.
 
-Fuente: `/api/v1/overview`, `/api/v1/history` y `/api/v1/builds`. **v1: sí.** Los sucesos salen de los trabajos y de los cambios de estado de los nodos que ve el Master.
+Fuente: `/api/v1/overview`. **v1: sí.** Los sucesos salen de los trabajos y de los cambios de estado de los nodos que ve el Master.
 
 ### 5.2 Equipos
 
@@ -176,25 +182,35 @@ Hecho (`/api/v1/jobs` y `/api/v1/jobs/{id}`).
 
 ### 5.5 Builds y caché
 
-- **Builds** (visualización de flujo):
-  - a la izquierda, los equipos que lanzan builds;
-  - en el centro, el Master;
-  - a la derecha, los Workers que compilan;
-  - las bandas entre ellos tienen el grosor de las unidades que pasaron (desde que arrancó el Master), y al lado de cada Worker, cuántas fueron bien, fallaron o se devolvieron, y su tiempo medio;
-  - debajo, las unidades en vuelo ahora y la velocidad aprendida de cada equipo (con su calibración).
-- **Caché:**
-  - la caché compartida del Master: entradas, tamaño y aciertos desde el arranque;
-  - la caché local de cada equipo no la ve el Master: se dice así.
+Hecho, desde que arrancó el Master (los contadores viven en su memoria).
 
-Fuente: contadores en memoria (2.3), planificador, caché compartida. **v1: sí, desde que arrancó el Master.** El historial de builds pasados no existe (el informe de cada build lo escribe el equipo que lo lanza) y queda para más adelante.
+- **A dónde fueron las unidades:** a la izquierda, los equipos que lanzan builds (el propio Master incluido) con las unidades que pidieron; en el centro, el Master; a la derecha, cada Worker con las unidades que contestó (compiladas y fallidas) y la caché compartida con las que contestó ella. Las bandas son más gruesas cuantas más unidades pasaron. Lo que falta a la derecha se compiló en el equipo que lanzó la build.
+- **Cada Worker:** compiladas, errores de código, fallidas, tiempo medio, en vuelo ahora y su calibración (los segundos de la unidad de prueba con el compilador más rápido visto, y el ID corto del paquete).
+- **Caché compartida:** entradas, tamaño, respuestas desde el arranque, cuándo se contaron las entradas (una vez por minuto) y unidades pedidas en total. La caché local de cada equipo no la ve el Master, y se dice.
 
-### 5.6 Registros
+Fuente: `/api/v1/overview` (`launchers`, `units`, `calibrations` y `cache` de cada equipo). *Pendiente:* qué Worker recibió las unidades de qué equipo (hoy se cuentan por separado), la velocidad aprendida por el planificador y el historial de builds pasados.
 
-- La salida de los trabajos (stdout y stderr) con filtro por equipo, trabajo y flujo, y modo "seguir" que se actualiza solo.
-- **v1: registros de trabajos.**
-- Los del Master y los Workers necesitan que se guarden antes. Quedan para más adelante; probablemente se leerán del journal de systemd, que llega con el `.deb`.
+### 5.6 Pruebas de rendimiento
 
-### 5.7 Ajustes
+Hecho.
+
+- **Lanzar la prueba en todos los equipos:** manda a cada Worker conectado que la tenga (y no la esté haciendo ya) un trabajo normal del tipo `benchmark`. Son pruebas del propio binario de Fusion, unos 20 s, 2 s cada una: enteros y coma flotante en un hilo y en todos (M op/s), copia de memoria en bloques de 64 MiB (GB/s), latencia de memoria siguiendo un ciclo aleatorio de 16 MiB (ns; menos es mejor), SHA-256 y compresión zstd de nivel 3 en un hilo (MB/s, cargas parecidas a las de la caché de builds) y escritura de 128 MiB en la carpeta del trabajo, sincronizada con el disco (MB/s; la lectura no se mide porque saldría de la caché del sistema). La versión 2 añadió todas menos las tres primeras; los resultados de la versión 1 no las tienen y la página lo dice. Corre dentro de los límites del trabajo (el presupuesto de Fusion), así que mide lo que Fusion saca del equipo. Todo Worker la tiene salvo que su `job-types.json` defina él mismo un tipo `benchmark`; los Workers antiguos no, y la página dice cuáles.
+- **Cada equipo ahora:** en qué está la prueba en cada equipo, al momento: esperando y por qué (en pausa, drenado, otro trabajo en marcha, su turno), enviada, ejecutándose con la prueba en que va (por ejemplo «SHA-256 (7/9)») y una barra de avance, terminada (hora y duración) o fallida con el motivo; también los desconectados y los que no tienen la prueba.
+- **Comparar los equipos:** el último resultado de cada uno, con una barra por medida (millones de operaciones por segundo y GB/s). Avisa si se mezclan resultados de binarios debug y release, porque el debug es varias veces más lento.
+- **Todas las pruebas:** las últimas 100, con hora, equipo, estado, resultados y enlace a su trabajo. Se guardan como cualquier trabajo, así que se ve si un equipo va más lento que antes.
+
+Fuente: `/api/v1/benchmarks` (los trabajos `benchmark` y la línea `FUSION_BENCHMARK {...}` de su salida) y `POST /api/v1/benchmarks`.
+
+### 5.7 Registros
+
+Hecho.
+
+- **Salida de los trabajos:** lo último de la salida de todos los trabajos (hasta 64 KiB y 500 trozos; como mucho 2 KiB de cada trabajo, para que uno que escribe mucho no tape a los demás, con un aviso de que el resto está en su ficha), agrupada por trabajo aunque varios escriban a la vez, con una cabecera por trabajo (enlace a su ficha, tipo, equipo y hora de su última salida); el que escribió último queda al final. Filtros por equipo, trabajo y flujo (normal, errores, de Fusion) y "Seguir el final", que baja solo al final en cada actualización.
+- **Registros del Master y los Workers:** todavía no se guardan; la página lo dice. Se leerán del journal de systemd cuando llegue el `.deb`.
+
+Fuente: `/api/v1/logs`. *Pendiente:* pedir solo lo nuevo (`?after=`) en vez de todo cada vez, y filtrar en el Master para ver trabajos antiguos que ya no caben.
+
+### 5.8 Ajustes
 
 Hecho. Cuatro ventanas:
 
@@ -203,7 +219,54 @@ Hecho. Cuatro ventanas:
 - **Seguridad y acceso:** dónde escucha la dashboard, los nombres que acepta, equipos emparejados y revocados, peticiones pendientes (con el comando para aprobarlas) y equipos que pueden lanzar builds.
 - **Esta página:** idioma (el del Master, español o inglés), cada cuánto se actualiza (2, 5 o 10 s, o en pausa), reloj de 24 o 12 horas, sonidos (todos, solo avisos o apagados) y un botón para desplegar todas las ventanas. Se guarda en el navegador (`localStorage`).
 
-**Solo mirar:** nada de esta pantalla cambia el clúster. Los cambios (emparejar, aprobar, presupuestos) llegarán con el acceso remoto (B1), con protección CSRF y confirmación.
+**Solo mirar:** nada de esta pantalla cambia el clúster; los cambios están en «Administrar equipos» (5.9).
+
+### 5.9 Administrar equipos
+
+Hecho. Seis pestañas (`#/admin/<pestaña>`, así que Atrás y los marcadores funcionan) y una línea arriba que dice qué hizo la última acción; se borra sola a los 15 s. Las pestañas Emparejar y Trabajos llevan el número de peticiones pendientes y de trabajos sin terminar.
+
+- **Equipos:** la tabla de equipos y los revocados (abajo).
+- **Emparejar:** código, peticiones pendientes, códigos recientes y **Masters en la red**, que escucha 3 s los Masters anunciados por mDNS (como `fusion worker discover`) y marca este.
+- **Trabajos:** **Poner un trabajo en cola** con lo mismo que `fusion job submit`: tipo (los que anuncian los Workers conectados, con su tiempo máximo y si no es seguro repetirlo), equipo o «que elija el Master», argumentos (uno por línea, sin pasar por ninguna shell), tiempo máximo, prioridad, reintentos y sus causas, y, plegados, límites de CPU y memoria y requisitos mínimos. Al lado, los trabajos en marcha, en cola y recientes (60) con **Cancelar** (`fusion job cancel`) o **Reintentar** (`fusion job retry`) y enlace a su ficha.
+- **Compilación y caché:** la caché compartida del Master y la caché local del usuario de este equipo (dónde, unidades, tamaño; se cuentan al abrir la pestaña y cada 30 s como mucho), cada una con **Vaciarla** (pregunta antes); los paquetes de compilador (`fusion toolchain list`) con **Quitar**, y **Empaquetarlo** para el compilador que escribas (`fusion toolchain pack`, gcc por defecto); y qué equipos pueden lanzar builds, con botón para quitarles el permiso.
+- **Copias:** hacer copia ahora y todas las copias con fecha y tamaño. **Restaurar…** no restaura desde la página (el Master tiene que estar parado): enseña los pasos y el comando `fusion master restore` exacto, con su `--data-dir`, para copiarlo.
+- **Registro:** lo que se ha hecho desde la página, filtrable por pestaña y por equipo.
+
+Las ventanas:
+
+- **Añadir un equipo:** crea un código de emparejamiento (vale 1, 5, 10, 30 o 60 minutos; casilla «Lo apruebo yo después» para que el equipo espere aprobación). Lo enseña en grande con botón de copiar, la cuenta atrás y los intentos que quedan, y los comandos para el equipo nuevo con botón de copiar: `fusion worker join --code X` (encuentra al Master por mDNS, si anuncia) y `fusion worker join <IP> --code X` con cada dirección de este Master (sin las de enlace local IPv6). Si el puerto de códigos no es el de siempre, añade `--code-port`. Botón para cancelar el código. Es lo mismo que `fusion master pair`: un código a la vez, un uso, 3 intentos.
+- **Esperando aprobación:** las peticiones pendientes con su ID completo (el que el Worker enseña al unirse), con Aprobar y Rechazar (rechazar pregunta antes).
+- **Equipos emparejados:** una fila por equipo con su apodo y nota, estado (conectado o visto hace…, en pausa, drenado, trabajos en marcha), versión de Fusion comparada con la del Master, y qué puede hacer: compilar y cuántas unidades a la vez (o por qué no), congelar trabajos (cgroups), cambiar su presupuesto desde la página, si tiene la prueba de rendimiento y si puede lanzar builds. Acciones por equipo: drenar o dejar trabajar, permitir o quitar builds, probar su rendimiento (solo ese equipo), apodo y nota, y revocar. Arriba: drenar todos (pregunta antes), dejar trabajar a todos y hacer una copia de la base de datos ahora (`panel-<hora>.sqlite3` en la carpeta de copias).
+- **Revocados:** cada equipo revocado con la fecha y el botón Olvidar; los ya olvidados dicen «olvidado, sigue rechazado».
+- **Códigos recientes:** los últimos 10, con hora, hasta cuándo valían y cómo acabaron (usado por quién, caducado, sin intentos, reemplazado, cancelado).
+- **Lo que se ha hecho desde esta página:** las últimas 60 acciones (se guardan 500) con hora, icono y equipo. La CLI no escribe aquí.
+
+**Revocar y olvidar** abren un diálogo: hay que escribir el nombre real del equipo (no el apodo) para que el botón funcione, y la casilla «Hacer antes una copia de la base de datos» viene marcada (`panel-revoke-…` o `panel-forget-…`). Revocar no se puede deshacer; olvidar borra sus trabajos y su salida, pero la revocación se queda para que su identidad siga rechazada.
+
+**Apodo y nota:** el apodo (hasta 64 caracteres) sustituye al nombre en toda la página; la nota (hasta 500) solo se ve aquí. Se guardan en la tabla `node_notes` del Master; no se mandan al Worker. Olvidar un equipo los borra.
+
+Fuente: `/api/v1/admin`, `/api/v1/admin/caches` y `POST /api/v1/admin/{acción}`. Lanzar, cancelar y reintentar trabajos llaman a las mismas funciones que la CLI, sin escribir nada en la terminal del Master.
+
+### 5.10 Panel del Worker
+
+Hecho. Cada Worker puede servir su propio panel pequeño, para el equipo donde corre (también los que no tienen Master):
+
+```bash
+fusion worker join … --dashboard              # en 127.0.0.1:50056
+fusion worker join … --dashboard=127.0.0.1:8080
+```
+
+Con otra dirección va tras `=`, para no confundirla con la IP del Master. Las mismas fuentes, colores y ventanas que la dashboard del Master, con cinco ventanas:
+
+- **Estado:** nombre, ID, a qué Master está conectado y desde cuándo (o «sin conexión»), si está en pausa y la versión. Botones **Pausar** y **Reanudar** (lo mismo que `fusion worker pause|resume`: el Worker lo sigue en un segundo y sigue en pausa tras reiniciar).
+- **Presupuesto para trabajos:** el de ahora, el de sus opciones (`--max-job-*`), lo fijado aquí y el tamaño del equipo, en CPU, memoria y procesos. Se cambia escribiendo uno o varios valores (`2.5`, `4G`, `512`) y **Aplicar**, o **Volver a sus opciones** (lo mismo que `fusion worker budget`, con la misma comprobación). Dice si el Master también puede cambiarlo (`--allow-master-budget`).
+- **Sus últimos trabajos:** los 20 últimos desde que arrancó (no las unidades de compilación), con tipo, hora, duración, resultado y, con **Ver**, el final de su salida y sus errores (8 KiB de cada uno). Se guardan en memoria: al reiniciar el Worker se pierden.
+- **Caché local de compilación:** dónde está y cuánto guarda (se cuenta cada 30 s como mucho), con **Vaciarla** (pregunta antes).
+- **Cómo se arrancó:** el comando completo (sin el código de emparejamiento, que sale como `…`), la carpeta de datos y si acepta unidades de compilación. Cambiar estas opciones exige reiniciarlo en su terminal.
+
+**Cambiar de panel:** abajo en la barra lateral de las dos páginas hay un selector **Panel** con «Administración» (la dashboard del Master) y «Worker». Cada página mira si la otra está en marcha en este equipo, en su puerto por defecto (50055 o 50056); si no, esa opción sale desactivada.
+
+Fuente: `/api/v1/worker`, `/api/v1/worker/cache` y `POST /api/v1/worker/{acción}`, servidos por el Worker.
 
 ## 6. API
 
@@ -212,16 +275,29 @@ Todas son `GET` y devuelven JSON. Un dato que no existe va como `null` (la pági
 | Ruta | Contenido |
 |---|---|
 | `/api/v1/overview` | Cifras del conjunto, equipos con estado y las tres capas de recursos, actividad en vuelo, últimos sucesos |
-| `/api/v1/nodes` | Lista de equipos |
 | `/api/v1/nodes/{id}` | Gráfica de 2 h de un equipo (lo demás de la ficha sale de `/api/v1/overview`) |
 | `/api/v1/history` | Las últimas 2 h de cada equipo, un valor por muestra (`null` si no mandó nada): núcleos, memoria, lo que usa Fusion, presupuesto, temperatura y carga |
-| `/api/v1/jobs?state=&type=&node=&limit=` | Trabajos (en marcha, cola, historial) |
+| `/api/v1/jobs` | Trabajos (en marcha, cola, últimos 100) y métricas de la última media hora (lo de `fusion job stats`) |
 | `/api/v1/jobs/{id}` | Detalle e intentos |
-| `/api/v1/jobs/{id}/logs?after=` | Registros incrementales |
-| `/api/v1/stats?minutes=60` | Métricas E2 (lo de `fusion job stats`) |
-| `/api/v1/builds` | Contadores por equipo, unidades en vuelo, velocidades y calibraciones |
-| `/api/v1/cache` | Caché compartida |
+| `/api/v1/logs` | Lo último de la salida de todos los trabajos (hasta 64 KiB), con trabajo, tipo, equipo, flujo y hora |
 | `/api/v1/settings` | Datos de Ajustes |
+| `/api/v1/benchmarks` | Las pruebas de rendimiento (últimas 100, con su resultado) y qué equipos conectados la tienen o la están haciendo |
+| `POST /api/v1/benchmarks` | Lanza la prueba en cada Worker conectado que la tiene y está libre (202 con los trabajos creados) |
+| `/api/v1/admin` | Datos de Administrar equipos: versión y direcciones del Master, últimos 10 códigos (el texto solo del activo), peticiones pendientes, equipos con apodo, nota, versión y qué pueden hacer, revocados y las últimas 60 acciones |
+| `/api/v1/admin/caches` | Qué guardan la caché compartida y la local (recorre cada entrada: la página la pide como mucho cada 30 s) |
+| `POST /api/v1/admin/{acción}` | `code` (`ttl_secs`, `approval`), `code-cancel`, `approve` y `reject` (`node`), `drain` y `build` (`node`, `on`), `drain-all` (`on`), `revoke` y `forget` (`node`, `confirm` con el nombre exacto, `backup`), `note` (`node`, `alias`, `note`), `backup`, `benchmark` (`node`), `job-submit` (`type`, `node`, `args`, `timeout_secs`, `priority`, `retries`, `retry_on`, `cpu_millicores`, `memory_mib`, `min_cpus`, `min_memory_mib`), `job-cancel` y `job-retry` (`job`), `cache-clear` (`which`: `shared` o `local`), `toolchain-pack` (`compiler`), `toolchain-remove` (`id`) y `discover`. 200 con lo hecho; 400 con la clave del error (`e_confirm`, `e_alias`…) o el texto de la CLI |
+| `POST /api/v1/nodes/{id}/budget` | Nuevo presupuesto `{"cpu_millicores", "memory_bytes"}` para un Worker conectado que lo permite (202; si no, 403, 409 o 400 con la clave del error) |
+
+`/api/v1/panels` dice si el panel del Worker de este equipo está en marcha (`{"here": "master", "worker": url o null}`).
+
+El panel del Worker sirve las suyas:
+
+| Ruta | Contenido |
+|---|---|
+| `/api/v1/worker` | Nombre, ID, Master y desde cuándo, pausa, presupuesto (ahora, opciones, fijado, equipo), últimos 20 trabajos con el final de su salida, comando de arranque |
+| `/api/v1/worker/cache` | Qué guarda la caché local de compilación |
+| `/api/v1/panels` | Si la dashboard del Master está en marcha en este equipo |
+| `POST /api/v1/worker/{acción}` | `pause`, `resume`, `budget` (`cpus`, `memory`, `pids`, como texto), `budget-reset` y `cache-clear`. 200, o 400 con la clave del error o el texto de la CLI |
 
 El número de versión (`v1`) deja cambiar la API sin romper una página abierta de una versión anterior.
 
@@ -239,8 +315,10 @@ El número de versión (`v1`) deja cambiar la API sin romper una página abierta
   - `X-Frame-Options: DENY`;
   - `Referrer-Policy: no-referrer`;
   - `Cache-Control: no-store` en la API.
-- **Solo `GET`** en la v1: no hay nada que cambiar, así que no hay CSRF que proteger. Cuando lleguen las acciones, irán con `POST` y un token aparte.
-- **Sin secretos en la API:** ni claves, ni certificados, ni peticiones de emparejamiento con su CSR.
+- **`GET`, y `POST` solo en tres rutas** (el presupuesto, lanzar las pruebas y Administrar equipos; el cuerpo, como mucho 16 KiB). Contra CSRF: solo acepta `Content-Type: application/json` (otra web necesitaría una comprobación previa que este servidor nunca contesta) y, si el navegador manda `Origin` o `Sec-Fetch-Site`, tienen que ser esta misma página. Cualquier usuario de este equipo puede llamarlo; el token llega con el acceso remoto (B1).
+- **Sin secretos en la API:** ni claves, ni certificados, ni peticiones de emparejamiento con su CSR. La excepción es el código de emparejamiento activo, que Administrar equipos enseña a propósito (dura minutos y se usa una vez).
+- **Ojo en un equipo con varios usuarios:** mientras no llegue el token (B1), cualquier usuario del equipo del Master que abra `127.0.0.1:50055` puede crear códigos, aprobar, drenar o revocar. En un portátil de una sola persona da igual; en un equipo compartido, no enciendas `--dashboard`.
+- **El panel del Worker** sigue las mismas reglas (solo `127.0.0.1` o `[::1]`, lista de `Host`, mismas cabeceras, `POST` solo JSON del mismo origen, cuerpo de 4 KiB como mucho) y en un equipo compartido tiene el mismo riesgo: cualquier usuario podría pausarlo o cambiar su presupuesto, como con `fusion worker pause|budget` si pudiera escribir en su carpeta de datos.
 
 ## 8. Móvil
 
@@ -253,7 +331,7 @@ El número de versión (`v1`) deja cambiar la API sin romper una página abierta
 
 **Primera versión (solo lectura, datos reales):**
 - servidor `hyper` en el Master, apagado por defecto, local, cabeceras y comprobación de `Host`;
-- las siete secciones, con GPU, Disco y registros del sistema como "sin datos";
+- las nueve secciones, con GPU, Disco y registros del sistema como "sin datos";
 - histórico de 2 h en memoria y contadores de unidades en memoria;
 - inglés y español;
 - móvil;
@@ -264,7 +342,7 @@ El número de versión (`v1`) deja cambiar la API sin romper una página abierta
 
 **Más adelante, por orden probable:**
 1. Acceso remoto con token y guía VPN (B1).
-2. Acciones: pausar, drenar, cancelar, reintentar (las mismas funciones que la CLI).
+2. Pestaña «Comandos de terminal»: los que solo se pueden hacer en cada equipo (`worker join`, `pause`, `resume`, `budget`, `build`…), con un formulario que da la línea exacta para copiar.
 3. Registros del Master y los Workers (journal de systemd, tras el `.deb`).
 4. GPU, disco, batería e IdleHint en la telemetría (Fusion Pulso parte 3, Fase 8 para GPU).
 5. Historial de builds guardado (cada build manda su informe al Master).

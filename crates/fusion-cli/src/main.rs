@@ -315,6 +315,7 @@ fn main() -> Result<()> {
     }
     // Must run before the async runtime starts: it may exec a job program.
     fusion_worker::maybe_run_job_exec_shim();
+    fusion_worker::benchmark::maybe_run_benchmark();
     run()
 }
 

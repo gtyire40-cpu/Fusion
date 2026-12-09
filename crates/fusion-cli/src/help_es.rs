@@ -66,6 +66,12 @@ fn es(en: &str) -> Option<&'static str> {
         "Serve the dashboard, a read-only web page with the state of the cluster, at this address of this machine (default 127.0.0.1:50055)" => {
             "Servir la dashboard, una página web de solo lectura con el estado del clúster, en esta dirección de este equipo (por defecto 127.0.0.1:50055)"
         }
+        "Let the Master change this machine's budget for jobs (the marks of the dashboard), up to the machine's size. Without it, only `fusion worker budget` here changes it" => {
+            "Dejar que el Master cambie el presupuesto de este equipo para trabajos (las marcas de la dashboard), hasta el tamaño del equipo. Sin esto, solo lo cambia `fusion worker budget` aquí"
+        }
+        "Serve this Worker's own panel, a web page on this machine with its state, pause, budget, recent jobs and local cache. Without an address it listens at 127.0.0.1:50056; another one goes after `=` (--dashboard=127.0.0.1:8080)" => {
+            "Servir el panel propio de este Worker, una página web en este equipo con su estado, pausa, presupuesto, últimos trabajos y caché local. Sin dirección escucha en 127.0.0.1:50056; otra va tras `=` (--dashboard=127.0.0.1:8080)"
+        }
         "Allow running as root (not recommended: jobs would run as root)" => {
             "Permitir ejecutarlo como root (no recomendado: los trabajos correrían como root)"
         }

@@ -2,7 +2,7 @@
 
 *English: [en/collaborative.md](en/collaborative.md)*
 
-**Estado (11-12-2026): 1a terminada.** Los pasos 1 a 4 de la sección 8 están hechos, con pruebas automáticas que cubren los casos de 5.1, y la 5.2 pasó en el ASUS y el T410 con Blender de verdad (resultados en la sección 5.2; repartir entre esos dos fue más lento que el ASUS solo). Empieza cuando se cierre la 4c (ver [ROADMAP](../ROADMAP.md#alfa-1-computación-colaborativa)). La parte 1a se puede adelantar en el laboratorio de Docker, pero ninguna parte se da por hecha sin probarla en los equipos.
+**Estado (11-12-2026): 1a terminada.** Los pasos 1 a 4 de la sección 8 están hechos, con pruebas automáticas que cubren los casos de 5.1, y la 5.2 pasó en el ASUS y el T410 con Blender de verdad (resultados en la sección 5.2: entre equipos muy distintos ya no es más lento que el más rápido solo, y entre dos parecidos, el T410 y el X280, fue 1,68 veces más rápido). Empieza cuando se cierre la 4c (ver [ROADMAP](../ROADMAP.md#alfa-1-computación-colaborativa)). La parte 1a se puede adelantar en el laboratorio de Docker, pero ninguna parte se da por hecha sin probarla en los equipos.
 
 ## 1. Qué es
 
@@ -199,7 +199,16 @@ Por qué: el T410 y el X280 renderizan un fotograma de esta escena unas 12 veces
 
 Hubo dos cambios más: el Master reparte el siguiente trozo en cuanto acaba uno, en vez de esperar a su siguiente vuelta de medio segundo (se perdían unos 0,5 s por trozo), y `fusion render` mira cada 0,5 s si el lote acabó, en vez de cada 2 s. Con eso, lo que añade Fusion bajó de 9 s a 3,4 s en 24 fotogramas (Blender solo, 47,1 s).
 
-Todas las tandas, 24 de 24 fotogramas, y los del ASUS idénticos al render local. Ahora repartir ya no es más lento que el ASUS solo con Fusion, pero tampoco más rápido: con equipos 12 veces más lentos, el máximo teórico de los tres juntos es un 12 % (unos 45 s). Queda por medir con dos equipos parecidos.
+Todas las tandas, 24 de 24 fotogramas, y los del ASUS idénticos al render local. Ahora repartir ya no es más lento que el ASUS solo con Fusion, pero tampoco más rápido: con equipos 12 veces más lentos, el máximo teórico de los tres juntos es un 12 % (unos 45 s).
+
+**Con dos equipos parecidos (11-12-2026): repartir sí acelera.** El T410 y el X280 tardan parecido (38,0 y 27,8 s por fotograma dentro de Fusion). Con el ASUS drenado y `--per 1`:
+
+| Cómo | Tiempo |
+|---|---|
+| El X280 solo (el más rápido de los dos), con Fusion | 681,8 s |
+| T410 + X280 | 406,5 s (X280 14 fotogramas, T410 10; sin copias) |
+
+**1,68 veces más rápido**, el 95 % de lo máximo posible con esos dos equipos (385 s, sumando lo que rinde cada uno). Los 24 fotogramas, ninguno repetido; frente al render local del ASUS, PSNR de 81 dB o más.
 
 ## 6. Partes 1b y 1c, a grandes rasgos
 

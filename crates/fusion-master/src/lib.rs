@@ -1448,7 +1448,7 @@ impl NodeService for NodeApi {
         file.seek(std::io::SeekFrom::Start(offset))
             .await
             .map_err(|error| Status::internal(error.to_string()))?;
-        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        let (sender, receiver) = tokio::sync::mpsc::channel(QUEUED_CHUNKS);
         let data_dir = self.data_dir.clone();
         tokio::spawn(async move {
             let mut first = true;
@@ -1480,8 +1480,7 @@ impl NodeService for NodeApi {
             }
             // Phase 5: the speed to this Worker, from big files only (small
             // ones measure the round trip, not the link).
-            if sent >= MEASURED_DOWNLOAD_BYTES {
-                let speed = sent as f64 / started.elapsed().as_secs_f64().max(0.001);
+            if let Some(speed) = download_speed(sent, started.elapsed().as_secs_f64()) {
                 if let Err(error) = record_download_speed(&data_dir, &node_id, speed) {
                     eprintln!("Could not record the download speed of {node_id}: {error:#}");
                 }
@@ -1983,7 +1982,21 @@ fn mark_schema(connection: &Connection) -> Result<()> {
 }
 
 /// The smallest file sent to a Worker whose transfer measures its speed.
-const MEASURED_DOWNLOAD_BYTES: u64 = 4 << 20;
+const MEASURED_DOWNLOAD_BYTES: u64 = 16 << 20;
+
+/// Chunks of a file waiting to go out: queued at once, before the Worker
+/// has them.
+const QUEUED_CHUNKS: usize = 4;
+
+/// The speed to a Worker from `sent` bytes queued in `seconds`. The last
+/// chunks were only queued, not received, when the time stopped: they do
+/// not count. `None` for a file too small to tell.
+// shortcut: HTTP/2's own window is not discounted either; it is small next
+// to 16 MiB.
+fn download_speed(sent: u64, seconds: f64) -> Option<f64> {
+    let queued = (QUEUED_CHUNKS * fusion_build::artifact::CHUNK_BYTES) as u64;
+    (sent >= MEASURED_DOWNLOAD_BYTES).then(|| (sent - queued) as f64 / seconds.max(0.001))
+}
 
 /// Smooths each new measure with the last one (a busy moment counts half).
 fn record_download_speed(data_dir: &Path, node_id: &str, speed: f64) -> Result<()> {
@@ -2222,6 +2235,15 @@ pub(crate) fn now_unix_ms() -> Result<i64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_download_speed_leaves_out_what_was_only_queued() {
+        const MIB: u64 = 1 << 20;
+        // 4-8 MiB fit in the queue at once: they measure nothing.
+        assert_eq!(super::download_speed(8 * MIB, 0.001), None);
+        // 64 MiB in 2 s: the last 4 MiB were still on their way.
+        assert_eq!(super::download_speed(64 * MIB, 2.0), Some((30 * MIB) as f64));
+    }
+
     use super::*;
 
     #[test]

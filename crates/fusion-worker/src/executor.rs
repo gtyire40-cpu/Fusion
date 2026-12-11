@@ -42,7 +42,8 @@ use crate::{
 
 /// Time a job gets to exit after SIGTERM before the group is killed.
 const TERMINATE_GRACE: Duration = Duration::from_secs(5);
-const OUTPUT_CHUNK_BYTES: usize = 16 * 1024;
+// The most the Master takes in one event: fewer events for a chatty job (E1).
+const OUTPUT_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT_JOBS: usize = 64;
 /// Longest a compilation unit may take.
 const MAX_UNIT_TIMEOUT_SECS: u64 = 3600;
@@ -1501,7 +1502,18 @@ async fn forward_output(
         };
         match read {
             Ok(0) | Err(_) => break,
-            Ok(read) => {
+            Ok(mut read) => {
+                // What is already in the pipe goes in the same event (a
+                // program writing 4 KiB at a time made 2048 events for
+                // 8 MiB); nothing waits for more.
+                while read < buffer.len() {
+                    match tokio::time::timeout(Duration::ZERO, reader.read(&mut buffer[read..]))
+                        .await
+                    {
+                        Ok(Ok(more)) if more > 0 => read += more,
+                        _ => break,
+                    }
+                }
                 send(
                     &events,
                     Event::Progress(JobProgress {

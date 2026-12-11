@@ -178,6 +178,17 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
         "CREATE INDEX IF NOT EXISTS jobs_by_batch ON jobs (batch_id) WHERE batch_id IS NOT NULL",
         [],
     )?;
+    // The dispatcher looks for slow batch pieces and their copies twice a
+    // second: without these it would read every piece ever queued.
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS jobs_running_pieces ON jobs (state)
+         WHERE batch_id IS NOT NULL AND state = 'running'",
+        [],
+    )?;
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS jobs_by_copy ON jobs (copy_of) WHERE copy_of IS NOT NULL",
+        [],
+    )?;
     // R6: the attempt each output chunk belongs to (NULL: from before).
     let logs_have_attempt = connection
         .prepare("PRAGMA table_info(job_logs)")?
@@ -2048,7 +2059,7 @@ fn assign_waiting(
             "SELECT job_id, job_type, timeout_secs, COALESCE(timeout_default, 0), cpu_millicores,
                     memory_max_bytes, req_min_cpus, req_min_memory_bytes, req_architectures,
                     placement, COALESCE(priority, 0), inputs_json,
-                    req_type_version, batch_id,
+                    req_type_version, batch_id, copy_of IS NOT NULL,
                     (SELECT original.node_id FROM jobs AS original
                      WHERE original.job_id = jobs.copy_of AND original.state IN ('dispatched', 'running'))
              FROM jobs WHERE node_id = '' AND state = 'queued' AND cancel_requested = 0
@@ -2087,7 +2098,7 @@ fn assign_waiting(
                     })
                     .unwrap_or_default(),
                 avoid: row
-                    .get::<_, Option<String>>(14)?
+                    .get::<_, Option<String>>(15)?
                     .map(|node| (node, "it already runs this piece (this is its copy)".to_owned()))
                     .into_iter()
                     .collect(),
@@ -2098,6 +2109,7 @@ fn assign_waiting(
                 row.get::<_, Option<String>>(9)?,
                 row.get::<_, i64>(10)?,
                 row.get::<_, Option<String>>(13)?,
+                row.get::<_, bool>(14)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2107,7 +2119,7 @@ fn assign_waiting(
     let mut candidates = load_candidates(connection, connected, support)?;
     // Per batch: each Worker's seconds per piece, and the pieces not given yet.
     let mut paces: HashMap<String, (Vec<(String, f64)>, u64)> = HashMap::new();
-    for (job_id, mut wanted, placement, priority, batch_id) in waiting {
+    for (job_id, mut wanted, placement, priority, batch_id, copy) in waiting {
         if let Some(batch_id) = &batch_id {
             if !paces.contains_key(batch_id) {
                 let pace = batch_pace(connection, batch_id, &candidates)?;
@@ -2124,6 +2136,8 @@ fn assign_waiting(
             }
         }
         let choice = match choose(&wanted, &candidates) {
+            // A copy is only a spare run: it never freezes or stops others.
+            Choice::Wait(why) if copy => Choice::Wait(why),
             Choice::Wait(why) => match preempt(&wanted, priority, &candidates) {
                 Some(room) if room.stop => {
                     stop_for(connection, &job_id, &room.victims, &mut candidates)?;
@@ -2204,7 +2218,9 @@ fn assign_waiting(
 
 /// A batch's pace: each usable Worker's seconds per piece in it (the mean
 /// of its completed pieces, or at least how long its piece has run, or ran
-/// before it ended otherwise), and its pieces not given to a Worker yet.
+/// before it was cancelled), and its pieces not given to a Worker yet. A
+/// piece that failed says nothing: a Worker whose program breaks at once
+/// must not look like the fastest.
 fn batch_pace(
     connection: &Connection,
     batch_id: &str,
@@ -2216,8 +2232,7 @@ fn batch_pace(
             "SELECT node_id,
                     AVG(CASE WHEN state = 'completed' THEN finished_ms - started_ms END),
                     MAX(CASE WHEN state = 'running' THEN ?2 - started_ms
-                             WHEN state NOT IN ('completed', 'queued', 'dispatched')
-                             THEN finished_ms - started_ms END)
+                             WHEN state = 'cancelled' THEN finished_ms - started_ms END)
              FROM jobs WHERE batch_id = ?1 AND node_id != '' AND started_ms IS NOT NULL
              GROUP BY node_id",
         )?
@@ -2251,7 +2266,8 @@ fn batch_pace(
 /// A batch piece that runs much longer than the batch's others (twice
 /// their mean) once nothing of its batch waits: a copy is queued, for
 /// another Worker, and the first of the two to complete counts. So one
-/// slow or vanished Worker does not hold the whole batch back.
+/// slow or vanished Worker does not hold the whole batch back. Never for a
+/// piece sent with --node (placement NULL): it stays where it was sent.
 fn copy_slow_pieces(connection: &Connection) -> Result<()> {
     let now = now_unix_ms()?;
     let slow = connection
@@ -2262,6 +2278,7 @@ fn copy_slow_pieces(connection: &Connection) -> Result<()> {
              FROM jobs AS piece
              WHERE piece.batch_id IS NOT NULL AND piece.copy_of IS NULL
                AND piece.state = 'running' AND piece.cancel_requested = 0
+               AND piece.placement IS NOT NULL
                AND COALESCE(piece.not_idempotent, 0) = 0
                AND NOT EXISTS (SELECT 1 FROM jobs AS twin WHERE twin.copy_of = piece.job_id)
                AND NOT EXISTS (SELECT 1 FROM jobs AS other
@@ -2765,7 +2782,28 @@ fn collect_commands_for(
 
 /// Applies an event reported by a Worker. Events are only accepted for jobs
 /// that were dispatched to that Worker over the same session.
+/// One event, stored all or nothing in one commit: a job's output arrives
+/// in many small events, and a commit per statement made 8 MiB of output
+/// take 3 s (E1).
 fn record_event(
+    connection: &Connection,
+    node_id: &str,
+    session: &str,
+    event: WorkerJobEvent,
+) -> Result<()> {
+    // IMMEDIATE: it writes, so it waits its turn (busy_timeout) at the
+    // start; a read transaction that then writes fails at once if another
+    // connection wrote meanwhile.
+    connection.execute_batch("BEGIN IMMEDIATE")?;
+    let result = record_event_in(connection, node_id, session, event)
+        .and_then(|()| Ok(connection.execute_batch("COMMIT")?));
+    if result.is_err() && !connection.is_autocommit() {
+        let _ = connection.execute_batch("ROLLBACK");
+    }
+    result
+}
+
+fn record_event_in(
     connection: &Connection,
     node_id: &str,
     session: &str,
@@ -4678,6 +4716,90 @@ mod tests {
         // A late result from the slow run changes nothing.
         record_event(&connection, "node-b", "sb", complete(&slow))?;
         assert_eq!(crate::batch::piece_rows(&connection, &batch_id)?[1].job_id(), copy);
+        Ok(())
+    }
+
+    #[test]
+    fn copies_never_preempt_skip_pinned_pieces_and_failures_do_not_look_fast() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let both = ["node-a".to_owned(), "node-b".to_owned()];
+        let all = |_: &str| Some(budget());
+        let batch = |range, node: Option<&str>, priority| {
+            crate::batch::submit_batch(
+                dir.path(),
+                SubmitOptions {
+                    node: node.map(str::to_owned),
+                    args: vec!["{first}".to_owned()],
+                    priority,
+                    // Small enough that freezing could make room for it.
+                    cpu_millicores: Some(1000),
+                    memory_max_bytes: Some(1 << 30),
+                    ..options(0)
+                },
+                range,
+                1,
+            )
+        };
+        // A high-priority batch: node-b's piece is slow, node-a then takes
+        // a low-priority job. The copy waits; it does not freeze that job.
+        let urgent = batch((1, 2), None, 1)?;
+        assign_waiting(&connection, &both, all)?;
+        run_on(&connection, "node-a", "sa", 2_000)?;
+        run_on(&connection, "node-b", "sb", 60_000)?;
+        let first = job_at(&connection, &urgent, 1, false);
+        record_event(&connection, "node-a", "sa", complete(&first))?;
+        let low = submit_job(
+            dir.path(),
+            SubmitOptions {
+                node: None,
+                priority: -1,
+                cpu_millicores: Some(4000),
+                memory_max_bytes: Some(1 << 30),
+                ..options(0)
+            },
+        )?;
+        assign_waiting(&connection, &["node-a".to_owned()], all)?;
+        run_on(&connection, "node-a", "sa", 0)?;
+        copy_slow_pieces(&connection)?;
+        let copy = job_at(&connection, &urgent, 2, true);
+        assign_waiting(&connection, &both, all)?;
+        assert_eq!(node_of(&connection, &copy).0, "");
+        let frozen: i64 = connection.query_row(
+            "SELECT COALESCE(freeze_wanted, 0) FROM jobs WHERE job_id = ?1",
+            [&low],
+            |row| row.get(0),
+        )?;
+        assert_eq!(frozen, 0);
+        // A batch sent with --node stays there: no copy elsewhere.
+        let pinned = batch((1, 2), Some("worker-b"), 0)?;
+        run_on(&connection, "node-b", "sb2", 60_000)?;
+        connection.execute(
+            "UPDATE jobs SET started_ms = started_ms + 58000 WHERE batch_id = ?1 AND batch_first = 1",
+            [&pinned],
+        )?;
+        let pinned_first = job_at(&connection, &pinned, 1, false);
+        record_event(&connection, "node-b", "sb2", complete(&pinned_first))?;
+        copy_slow_pieces(&connection)?;
+        assert_eq!(pieces_of(&connection, &pinned).len(), 2);
+        // A Worker whose piece failed after 1 s is not taken as fast.
+        let failing = batch((1, 3), None, 0)?;
+        let candidates = load_candidates(&connection, &both, all)?;
+        connection.execute(
+            "UPDATE jobs SET node_id = 'node-b', started_ms = ?2 - 1000, finished_ms = ?2,
+                    state = 'failed', placement = 'x'
+             WHERE batch_id = ?1 AND batch_first = 1",
+            params![failing, now_unix_ms()?],
+        )?;
+        connection.execute(
+            "UPDATE jobs SET node_id = 'node-a', started_ms = ?2 - 10000, finished_ms = ?2,
+                    state = 'completed', placement = 'x'
+             WHERE batch_id = ?1 AND batch_first = 2",
+            params![failing, now_unix_ms()?],
+        )?;
+        let (seconds, left) = batch_pace(&connection, &failing, &candidates)?;
+        assert_eq!(left, 1);
+        assert_eq!(seconds.len(), 1, "{seconds:?}");
+        assert_eq!(seconds[0].0, "node-a");
         Ok(())
     }
 }

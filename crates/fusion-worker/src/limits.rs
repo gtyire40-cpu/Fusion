@@ -252,8 +252,20 @@ pub fn budget(options: &LimitOptions) -> Result<Budget> {
     if let Some(cpus) = &options.max_job_cpus {
         budget.cpu_millicores = parse_cpus(cpus).context("--max-job-cpus")?;
     } else if let Some(list) = &options.cpu_affinity {
-        // The owner keeps the other CPUs: these are all for Fusion.
-        let count = u32::try_from(parse_cpu_list(list)?.len()).unwrap_or(u32::MAX);
+        // The owner keeps the other CPUs: these are all for Fusion. Only
+        // those this machine has online count (2-7 on 4 CPUs is 2 of them).
+        let mut cpus = parse_cpu_list(list)?;
+        if let Some(online) = fs::read_to_string("/sys/devices/system/cpu/online")
+            .ok()
+            .and_then(|text| parse_cpu_list(text.trim()).ok())
+        {
+            cpus.retain(|cpu| online.contains(cpu));
+        }
+        anyhow::ensure!(
+            !cpus.is_empty(),
+            "--cpu-affinity {list:?}: none of those CPUs is online on this machine"
+        );
+        let count = u32::try_from(cpus.len()).unwrap_or(u32::MAX);
         budget.cpu_millicores = count.saturating_mul(1000);
     }
     if let Some(pids) = options.max_job_pids {
@@ -421,6 +433,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(budget(&options).unwrap().cpu_millicores, 2000);
+        // A CPU this machine does not have does not count.
+        let missing = |list: &str| LimitOptions {
+            cpu_affinity: Some(list.to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(budget(&missing("0,1000")).unwrap().cpu_millicores, 1000);
+        assert!(budget(&missing("1000-1001")).is_err());
         let options = LimitOptions {
             max_job_cpus: Some("1.5".to_owned()),
             ..options

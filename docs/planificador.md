@@ -41,9 +41,9 @@ En el Master, en el despachador que cada 500 ms envía a los Workers conectados 
    - no cumplen los requisitos (`--architectures`, `--min-cpus`, `--min-memory` con la memoria disponible de la última telemetría). El Worker los vuelve a comprobar al recibirlo, con datos del momento.
 3. **Presupuesto:** cada trabajo en marcha ocupa lo que pidió (`--cpus`, `--memory`) o, si no pidió nada, todo el presupuesto del Worker, que es su límite real. Un Worker sin CPU o memoria libre para el trabajo no se elige: el trabajo espera. Así ningún Worker supera su presupuesto con los trabajos que reparte el Master. Para que quepan varios a la vez en un Worker, hay que pedir `--cpus` y `--memory`.
 3b. **Memoria del dueño** (11-12-2026): el presupuesto es una parte de la RAM, use lo que use el dueño. Por eso se le deja una reserva (el 5 % de la RAM, al menos 512 MiB). Un trabajo con `--memory` solo va a un Worker donde ese límite cabe en la memoria libre de la última telemetría, menos la reserva y lo prometido a trabajos que aún no arrancaron; si no, espera ("only N of memory is free there now"). Uno sin `--memory` lo arranca el Worker con lo libre en ese momento como límite (no con todo el presupuesto), así que si se pasa muere el trabajo y no los programas del dueño. Los trabajos ya en marcha pueden crecer hasta su límite: eso no se vigila.
-4. **Puntuación:** entre los que quedan, el de más CPU libre en proporción a su presupuesto; a igualdad, el de más memoria disponible, y después por nombre (para que sea reproducible). **Antes que todo eso, si el trabajo lleva ficheros** (11-12-2026): el Worker donde llegan antes, en segundos enteros (la latencia al Master más su tamaño a la velocidad medida), si esa velocidad se conoce para todos los posibles. El Master la mide al enviar a cada Worker un fichero de 4 MiB o más (media con la medida anterior, columna `nodes.download_bps`). `fusion job show` lo dice: "its files arrive there in about N s".
+4. **Puntuación:** entre los que quedan, el de más CPU libre en proporción a su presupuesto; a igualdad, el de más memoria disponible, y después por nombre (para que sea reproducible). **Antes que todo eso, si el trabajo lleva ficheros** (11-12-2026): el Worker donde llegan antes, en segundos enteros (la latencia al Master más su tamaño a la velocidad medida), si esa velocidad se conoce para todos los posibles. El Master la mide al enviar a cada Worker un fichero de 16 MiB o más, sin contar los últimos 4 MiB, que al parar el reloj aún estaban en cola (media con la medida anterior, columna `nodes.download_bps`). `fusion job show` lo dice: "its files arrive there in about N s".
 4b. **Lotes con Workers de distinta velocidad** (11-12-2026). Para cada lote, el Master calcula cuánto tarda cada Worker en un trozo *de ese lote*: la media de sus trozos acabados o, si aún no acabó ninguno, al menos lo que lleva el que tiene en marcha. No le da un trozo a un Worker que lo acabaría después de que los más rápidos acaben todos los que quedan ("a piece of this batch takes it about N s; the faster Workers should end the M piece(s) left in about K s"). Un Worker sin medida sí recibe trozos: así se mide. Se mide por lote, y no por tipo ni por la calibración de compilar, porque cada escena tarda distinto.
-   **Copia del trozo lento:** cuando no queda ningún trozo del lote en cola y uno lleva en marcha más del doble de la media de los trozos acabados del lote, el Master pone en cola una copia que no puede ir al mismo Worker. Cuenta la primera de las dos que acaba. La otra se cancela ("not needed: another run of this piece completed first") y no gasta reintentos. Así un Worker lento, o uno que se cayó y aún está en su espera de 150 s, no retrasa el lote. `fusion batch show` lo marca con "(su copia, acabó antes)". No se copian los trabajos de tipos no repetibles (`"idempotent": false`), y cada trozo tiene como mucho una copia.
+   **Copia del trozo lento:** cuando no queda ningún trozo del lote en cola y uno lleva en marcha más del doble de la media de los trozos acabados del lote, el Master pone en cola una copia que no puede ir al mismo Worker. Cuenta la primera de las dos que acaba. La otra se cancela ("not needed: another run of this piece completed first") y no gasta reintentos. Así un Worker lento, o uno que se cayó y aún está en su espera de 150 s, no retrasa el lote. `fusion batch show` lo marca con "(su copia, acabó antes)". No se copian los trabajos de tipos no repetibles (`"idempotent": false`) ni los lotes enviados con `--node`; cada trozo tiene como mucho una copia, y una copia nunca congela ni para otros trabajos para hacerse sitio. Un trozo que falló no cuenta para la medida: un Worker cuyo programa falla al segundo no debe parecer el más rápido.
 5. **Registro:** el trabajo guarda por qué se eligió ese Worker y por qué no los demás, o por qué espera. `fusion job show` lo muestra.
 
 ### Lo que no hace todavía
@@ -214,6 +214,28 @@ Cada arreglo tiene un test que falla sin él (comprobado quitándolo): sin el re
 - Un Worker que muere y no vuelve conserva sus trabajos 150 s antes de que se reintenten (para no repetir trabajo si vuelve); la prueba no espera tanto.
 - Disco lleno en el Worker: lo que escribe es el directorio de cada trabajo; un trabajo que no puede escribir falla y se reintenta según `--retry-on`.
 - Más de 1 MiB de salida por salida perdida en un corte: se avisa en el registro ("bytes … were lost"), no se recupera.
+
+## Sobrecoste de Fusion (E1, 11-12-2026)
+
+Lo que cuesta Fusion en sí, sin contar el trabajo. Se mide con `bench/overhead.sh` en el ASUS, con el Master y su Worker en la misma máquina y los demás Workers drenados: 60 s en reposo, 200 trabajos cortos (`echo`) seguidos y 10 trabajos que escriben 8 MiB de salida cada uno.
+
+| Medida | Resultado | Objetivo |
+|---|---|---|
+| CPU en reposo | Master 0,4-0,5 %, Worker 0,1 % | Master < 1 %, Worker < 0,5 % |
+| Memoria (RSS) | Master 21-35 MiB, Worker 15-47 MiB | < 64 MiB cada uno |
+| Trabajo corto, de punta a punta | 10-11 ms (200 en 2,0-2,3 s) | < 50 ms |
+| CPU por trabajo corto | Master 2-3 ms, Worker 2 ms | < 5 ms cada uno |
+| Espera de un trabajo recién enviado con la cola vacía | 0,4-0,5 s | < 0,6 s (una vuelta del repartidor) |
+| Salida enviada al Master | 8 MiB en 0,3 s (unos 25 MB/s); Master 61 ms de CPU | > 10 MB/s; < 10 ms de CPU por MB |
+
+**Lo que se corrigió al medir.** Al principio, un trabajo que escribía 8 MiB tardaba 3,1 s, cuando el programa solo tarda menos de 0,1 s, y el Master gastaba 602 ms de CPU. El programa escribe de 4 KiB en 4 KiB y el Worker enviaba cada lectura como un evento (unos 900 por trabajo); el Master guardaba cada uno con dos commits en disco. Ahora:
+
+- el Worker junta en un evento lo que ya hay en la tubería, hasta 64 KiB, sin esperar a más (128 eventos para 8 MiB);
+- el Master guarda cada evento en un solo commit, con `BEGIN IMMEDIATE`. La primera versión usaba una transacción normal: empieza leyendo, y si otra conexión escribe antes de que ella escriba, SQLite contesta "database is locked" sin esperar. El Master cerraba entonces el canal del Worker y se perdía salida. Se vio en la medida, antes de darlo por bueno.
+
+Resultado: de 3,1 a 0,3 s por trabajo, y de 602 a 61 ms de CPU del Master.
+
+**Lo que no se mide aquí:** la red. Con un Worker remoto se suma su latencia al Master; el desglose de las unidades de compilación por Wi-Fi y por cable está en la 4f (`FUSION_TIMINGS=1`).
 
 ## Con el T410 (11-12-2026)
 

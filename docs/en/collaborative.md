@@ -2,7 +2,7 @@
 
 *Español: [../colaborativo.md](../colaborativo.md)*
 
-**Status (11-12-2026): 1a done.** Steps 1 to 4 of section 8 are done, with automated tests covering the cases of 5.1, and 5.2 passed on the ASUS and the T410 with real Blender (results in section 5.2; distributing between those two was slower than the ASUS alone). It starts once 4c is closed (see the ROADMAP, in Spanish). Part 1a can be started early in the Docker lab, but no part counts as done until it is tested on the real machines.
+**Status (11-12-2026): 1a done.** Steps 1 to 4 of section 8 are done, with automated tests covering the cases of 5.1, and 5.2 passed on the ASUS and the T410 with real Blender (results in section 5.2: across very different machines it is no longer slower than the fastest alone, and across two similar ones, the T410 and the X280, it was 1.68 times faster). It starts once 4c is closed (see the ROADMAP, in Spanish). Part 1a can be started early in the Docker lab, but no part counts as done until it is tested on the real machines.
 
 ## 1. What it is
 
@@ -197,7 +197,16 @@ Why: the T410 and the X280 render a frame of this scene about 12 times slower th
 
 Two more changes: the Master hands out the next piece as soon as one ends, instead of at its next half-second round (about 0.5 s was lost per piece), and `fusion render` checks every 0.5 s whether the batch ended, instead of every 2 s. With that, what Fusion adds fell from 9 s to 3.4 s over 24 frames (Blender alone, 47.1 s).
 
-Every run, 24 of 24 frames, and the ASUS's identical to the local render. Distributing is no longer slower than the ASUS alone through Fusion, but not faster either: with machines 12 times slower, the most the three together could gain is 12 % (about 45 s). Still to measure with two similar machines.
+Every run, 24 of 24 frames, and the ASUS's identical to the local render. Distributing is no longer slower than the ASUS alone through Fusion, but not faster either: with machines 12 times slower, the most the three together could gain is 12 % (about 45 s).
+
+**With two similar machines (2026-12-11): distributing does speed it up.** The T410 and the X280 take a similar time (38.0 and 27.8 s per frame inside Fusion). With the ASUS drained and `--per 1`:
+
+| How | Time |
+|---|---|
+| The X280 alone (the faster of the two), through Fusion | 681.8 s |
+| T410 + X280 | 406.5 s (X280 14 frames, T410 10; no copies) |
+
+**1.68 times faster**, 95 % of the most possible with those two machines (385 s, adding what each one does). All 24 frames, none repeated; against the ASUS's local render, PSNR 81 dB or more.
 
 ## 6. Parts 1b and 1c, in outline
 

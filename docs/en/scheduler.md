@@ -41,9 +41,9 @@ On the Master, in the dispatcher that sends connected Workers their jobs every 5
    - do not meet the requirements (`--architectures`, `--min-cpus`, `--min-memory` against the available memory of the last telemetry). The Worker checks them again when it receives the job, with current data.
 3. **Budget:** each running job takes what it asked for (`--cpus`, `--memory`) or, if it asked for nothing, the Worker's whole budget, which is its real limit. A Worker without free CPU or memory for the job is not chosen: the job waits. So no Worker goes over its budget with the jobs the Master places. For several jobs to fit on a Worker at once, ask for `--cpus` and `--memory`.
 3b. **The owner's memory** (2026-12-11): the budget is a share of the RAM, whatever the owner uses. So the owner keeps a reserve (5 % of the RAM, at least 512 MiB). A job with `--memory` only goes to a Worker where that limit fits in the memory free in its last telemetry, less the reserve and what was promised to jobs not started yet; otherwise it waits ("only N of memory is free there now"). One without `--memory` is started by the Worker with what is free at that moment as its limit (not the whole budget), so if it goes over, the job dies and not the owner's programs. Jobs already running may grow up to their limit: that is not watched.
-4. **Score:** among those left, the one with the most free CPU relative to its budget; on a tie, the one with the most available memory, and then by name (so it is reproducible). **Before all that, if the job has files** (2026-12-11): the Worker where they arrive sooner, in whole seconds (the round trip to the Master plus their size at the measured speed), if that speed is known for all the possible ones. The Master measures it when it sends each Worker a file of 4 MiB or more (averaged with the previous measure, column `nodes.download_bps`). `fusion job show` says it: "its files arrive there in about N s".
+4. **Score:** among those left, the one with the most free CPU relative to its budget; on a tie, the one with the most available memory, and then by name (so it is reproducible). **Before all that, if the job has files** (2026-12-11): the Worker where they arrive sooner, in whole seconds (the round trip to the Master plus their size at the measured speed), if that speed is known for all the possible ones. The Master measures it when it sends each Worker a file of 16 MiB or more, leaving out the last 4 MiB, still queued when the clock stops (averaged with the previous measure, column `nodes.download_bps`). `fusion job show` says it: "its files arrive there in about N s".
 4b. **Batches on Workers of different speed** (11-12-2026). For each batch, the Master works out how long each Worker takes for a piece *of that batch*: the mean of its completed pieces or, if none has completed yet, at least how long the running one has taken. It does not give a piece to a Worker that would end it after the faster ones end all the pieces left ("a piece of this batch takes it about N s; the faster Workers should end the M piece(s) left in about K s"). A Worker with no measure does get pieces: that is how it is measured. It is measured per batch, not per type or with the compile calibration, because each scene takes a different time.
-   **Copy of the slow piece:** when no piece of the batch is left in the queue and one has been running for more than twice the mean of the batch's completed pieces, the Master queues a copy that cannot go to the same Worker. The first of the two to complete counts. The other is cancelled ("not needed: another run of this piece completed first") and uses no retry. So a slow Worker, or one that dropped and is still in its 150 s grace, does not hold the batch back. `fusion batch show` marks it "(its copy, done first)". Jobs of non-idempotent types (`"idempotent": false`) are never copied, and each piece has at most one copy.
+   **Copy of the slow piece:** when no piece of the batch is left in the queue and one has been running for more than twice the mean of the batch's completed pieces, the Master queues a copy that cannot go to the same Worker. The first of the two to complete counts. The other is cancelled ("not needed: another run of this piece completed first") and uses no retry. So a slow Worker, or one that dropped and is still in its 150 s grace, does not hold the batch back. `fusion batch show` marks it "(its copy, done first)". Jobs of non-idempotent types (`"idempotent": false`) and batches sent with `--node` are never copied; each piece has at most one copy, and a copy never freezes or stops other jobs to make room. A piece that failed does not count for the measure: a Worker whose program fails at once must not look like the fastest.
 5. **Record:** the job keeps why that Worker was chosen and why not the others, or why it waits. `fusion job show` shows it.
 
 ### What it does not do yet
@@ -214,6 +214,28 @@ Each fix has a test that fails without it (checked by removing it): without the 
 - A Worker that dies and does not come back keeps its jobs for 150 s before they are retried (so as not to repeat work if it comes back); the test does not wait that long.
 - Full disk on the Worker: what it writes is each job's directory; a job that cannot write fails and is retried according to `--retry-on`.
 - More than 1 MiB of output per stream lost in a cut: it is noted in the log ("bytes … were lost"), not recovered.
+
+## Fusion's overhead (E1, 2026-12-11)
+
+What Fusion itself costs, not counting the work. Measured with `bench/overhead.sh` on the ASUS, with the Master and its Worker on the same machine and the other Workers drained: 60 s idle, 200 short jobs (`echo`) in a row and 10 jobs that print 8 MiB each.
+
+| Measure | Result | Target |
+|---|---|---|
+| CPU at rest | Master 0.4-0.5 %, Worker 0.1 % | Master < 1 %, Worker < 0.5 % |
+| Memory (RSS) | Master 21-35 MiB, Worker 15-47 MiB | < 64 MiB each |
+| A short job, end to end | 10-11 ms (200 in 2.0-2.3 s) | < 50 ms |
+| CPU per short job | Master 2-3 ms, Worker 2 ms | < 5 ms each |
+| Wait of a job just sent with the queue empty | 0.4-0.5 s | < 0.6 s (one dispatcher round) |
+| Output sent to the Master | 8 MiB in 0.3 s (about 25 MB/s); Master 61 ms of CPU | > 10 MB/s; < 10 ms of CPU per MB |
+
+**What was fixed while measuring.** At first a job printing 8 MiB took 3.1 s, while the program itself takes under 0.1 s, and the Master spent 602 ms of CPU. The program writes 4 KiB at a time and the Worker sent each read as an event (about 900 per job); the Master stored each one with two commits to disk. Now:
+
+- the Worker puts in one event what is already in the pipe, up to 64 KiB, without waiting for more (128 events for 8 MiB);
+- the Master stores each event in a single commit, with `BEGIN IMMEDIATE`. The first version used a plain transaction: it starts by reading, and if another connection writes before it does, SQLite answers "database is locked" without waiting. The Master then closed the Worker's channel and output was lost. It showed in the measurement, before it was taken as good.
+
+Result: from 3.1 to 0.3 s per job, and from 602 to 61 ms of Master CPU.
+
+**Not measured here:** the network. With a remote Worker its latency to the Master adds up; the breakdown of compilation units over Wi-Fi and cable is in 4f (`FUSION_TIMINGS=1`).
 
 ## With the T410 (2026-12-11)
 

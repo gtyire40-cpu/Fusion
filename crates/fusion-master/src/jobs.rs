@@ -1817,10 +1817,8 @@ impl JobService for JobApi {
                         {
                             continue;
                         }
-                        let ended = matches!(
-                            event.event,
-                            Some(Event::Complete(_) | Event::Failed(_))
-                        );
+                        let ended =
+                            matches!(event.event, Some(Event::Complete(_) | Event::Failed(_)));
                         let recorded = record_event(&connection, &node_id, &session, event);
                         if ended {
                             JOB_ENDED.notify_one();
@@ -2337,15 +2335,13 @@ fn cancel_twins(connection: &Connection, job_id: &str) -> Result<()> {
     let now = now_unix_ms()?;
     let short = job_id.get(..8).unwrap_or(job_id);
     let twins = connection
-        .prepare_cached(
-            &format!(
-                "SELECT twin.job_id FROM jobs AS done JOIN jobs AS twin
+        .prepare_cached(&format!(
+            "SELECT twin.job_id FROM jobs AS done JOIN jobs AS twin
                    ON twin.batch_id = done.batch_id AND twin.batch_first = done.batch_first
                   AND twin.job_id != done.job_id
                  WHERE done.job_id = ?1 AND twin.cancel_requested = 0
                    AND (twin.state = 'queued' OR twin.state IN {ACTIVE_STATES})"
-            ),
-        )?
+        ))?
         .query_map([job_id], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for twin in twins {
@@ -2736,7 +2732,11 @@ fn collect_commands_for(
     ))?;
     let job_ids = cancels
         .query_map([session], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?, row.get::<_, bool>(2)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, bool>(1)?,
+                row.get::<_, bool>(2)?,
+            ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (job_id, preempted, twin_done) in job_ids {
@@ -3951,7 +3951,12 @@ mod tests {
         );
         // It stops: queued again without using an attempt, and the high job
         // goes first.
-        record_event(&connection, "node-a", "s1", fail(&low, JobFailureKind::Cancelled))?;
+        record_event(
+            &connection,
+            "node-a",
+            "s1",
+            fail(&low, JobFailureKind::Cancelled),
+        )?;
         let (state, attempts, max_attempts): (String, i64, i64) = connection.query_row(
             "SELECT state, attempts, max_attempts FROM jobs WHERE job_id = ?1",
             [&low],
@@ -3977,11 +3982,17 @@ mod tests {
             [&other],
         )?;
         cancel(dir.path(), &other)?;
-        record_event(&connection, "node-a", "s1", fail(&other, JobFailureKind::Cancelled))?;
-        let state: String =
-            connection.query_row("SELECT state FROM jobs WHERE job_id = ?1", [&other], |row| {
-                row.get(0)
-            })?;
+        record_event(
+            &connection,
+            "node-a",
+            "s1",
+            fail(&other, JobFailureKind::Cancelled),
+        )?;
+        let state: String = connection.query_row(
+            "SELECT state FROM jobs WHERE job_id = ?1",
+            [&other],
+            |row| row.get(0),
+        )?;
         assert_eq!(state, "cancelled");
         Ok(())
     }
@@ -4674,7 +4685,10 @@ mod tests {
         let (node, why) = node_of(&connection, &fourth);
         assert_eq!(node, "");
         let why = why.unwrap_or_default();
-        assert!(why.contains("worker-b: a piece of this batch takes it about 60 s"), "{why}");
+        assert!(
+            why.contains("worker-b: a piece of this batch takes it about 60 s"),
+            "{why}"
+        );
         // Nothing is copied while pieces wait.
         copy_slow_pieces(&connection)?;
         assert_eq!(pieces_of(&connection, &batch_id).len(), 4);
@@ -4694,7 +4708,10 @@ mod tests {
         assign_waiting(&connection, &["node-b".to_owned()], all)?;
         let (node, why) = node_of(&connection, &copy);
         assert_eq!(node, "");
-        assert!(why.unwrap_or_default().contains("it already runs this piece"));
+        assert!(
+            why.unwrap_or_default()
+                .contains("it already runs this piece")
+        );
         assign_waiting(&connection, &both, all)?;
         assert_eq!(node_of(&connection, &copy).0, "node-a");
         run_on(&connection, "node-a", "sa", 2_000)?;
@@ -4706,7 +4723,12 @@ mod tests {
                 if c.reason.contains("another run of this piece completed first")),
             "{cancel:?}"
         );
-        record_event(&connection, "node-b", "sb", fail(&slow, JobFailureKind::Cancelled))?;
+        record_event(
+            &connection,
+            "node-b",
+            "sb",
+            fail(&slow, JobFailureKind::Cancelled),
+        )?;
         assert_eq!(state(&connection, &slow), "cancelled");
         assert!(system_log(&connection, &slow).contains("completed this piece first"));
         let pieces = crate::batch::piece_rows(&connection, &batch_id)?;
@@ -4715,7 +4737,10 @@ mod tests {
         assert_eq!(pieces[1].job_id(), copy);
         // A late result from the slow run changes nothing.
         record_event(&connection, "node-b", "sb", complete(&slow))?;
-        assert_eq!(crate::batch::piece_rows(&connection, &batch_id)?[1].job_id(), copy);
+        assert_eq!(
+            crate::batch::piece_rows(&connection, &batch_id)?[1].job_id(),
+            copy
+        );
         Ok(())
     }
 

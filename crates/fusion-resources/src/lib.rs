@@ -609,8 +609,14 @@ mod tests {
     #[test]
     fn jobs_leave_the_owner_a_reserve() {
         const GIB: u64 = 1 << 30;
-        assert_eq!(super::room_for_jobs(3 * GIB, 6 * GIB), 3 * GIB - (512 << 20));
-        assert_eq!(super::room_for_jobs(10 * GIB, 64 * GIB), 10 * GIB - 64 * GIB / 20);
+        assert_eq!(
+            super::room_for_jobs(3 * GIB, 6 * GIB),
+            3 * GIB - (512 << 20)
+        );
+        assert_eq!(
+            super::room_for_jobs(10 * GIB, 64 * GIB),
+            10 * GIB - 64 * GIB / 20
+        );
         assert_eq!(super::room_for_jobs(GIB / 4, 6 * GIB), 0);
     }
 

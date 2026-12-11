@@ -11,8 +11,10 @@
 # #[ignore]) when the container does not provide them. The compilation
 # sandbox (bubblewrap) needs user namespaces, which Docker's default
 # seccomp profile blocks; run the container with
-# --security-opt seccomp=unconfined --security-opt apparmor=unconfined and
-# FUSION_REQUIRE_SANDBOX=1 to make those tests fail instead of skipping.
+# --security-opt seccomp=unconfined --security-opt apparmor=unconfined
+# --security-opt systempaths=unconfined (the job sandbox mounts its own
+# /proc) and FUSION_REQUIRE_SANDBOX=1 to make those tests fail instead of
+# skipping.
 set -eu
 
 RUST_VERSION="${RUST_VERSION:-1.85.0}"

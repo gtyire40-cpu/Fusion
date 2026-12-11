@@ -21,6 +21,30 @@ const HIDDEN: &[&str] = &[
     "/home", "/root", "/run", "/tmp", "/var", "/mnt", "/media", "/srv",
 ];
 
+/// The bubblewrap that runs job sandboxes here, if it can: the namespaces
+/// and mounts of [`sandbox_args`], /proc included, which some systems (a
+/// Docker container) refuse even where compilation units' sandbox works.
+/// Without it a Worker would offer sandboxed types whose jobs all fail.
+pub fn probe() -> Result<PathBuf, String> {
+    let bwrap = fusion_build::remote::probe_sandbox()?;
+    let output = std::process::Command::new(&bwrap)
+        .args(["--unshare-all", "--die-with-parent", "--new-session"])
+        .args(["--ro-bind", "/", "/", "--tmpfs", "/tmp"])
+        .args(["--dev", "/dev", "--proc", "/proc", "/bin/true"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .output()
+        .map_err(|error| format!("running bubblewrap: {error}"))?;
+    if output.status.success() {
+        Ok(bwrap)
+    } else {
+        Err(format!(
+            "bubblewrap cannot create a job sandbox on this system: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
 /// The bubblewrap arguments, up to and including `--`, to run `program`
 /// (already resolved) for the job in `work_dir`, which is inside the
 /// Worker's data folder.

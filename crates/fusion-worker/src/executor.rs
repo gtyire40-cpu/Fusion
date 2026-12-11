@@ -595,7 +595,8 @@ impl Executor {
             && submit.compile.is_none()
             && self.policy.cgroups.is_some()
         {
-            if let (Ok(host), Ok((total, _))) = (HostFacts::read(), fusion_resources::machine_size())
+            if let (Ok(host), Ok((total, _))) =
+                (HostFacts::read(), fusion_resources::machine_size())
             {
                 let room = fusion_resources::room_for_jobs(host.available_memory_bytes, total);
                 if room < fusion_resources::MIN_JOB_MEMORY_BYTES {

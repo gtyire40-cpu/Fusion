@@ -6,7 +6,7 @@ mod common;
 
 use std::{path::Path, process::Command};
 
-use common::{BINARY, fusion, start_master, start_worker, submit, wait_for_state};
+use common::{BINARY, fusion, fusion_output, start_master, start_worker, submit, wait_for_state};
 
 fn sha256(path: &Path) -> String {
     let output = Command::new("sha256sum")
@@ -178,10 +178,25 @@ fn remove_cached(cached: &Path) {
     std::fs::remove_file(cached).expect("remove cached copy");
 }
 
+/// The command lines that contain `marker`, from /proc (some distribution
+/// containers have no pgrep).
+fn processes_with(marker: &str) -> Vec<String> {
+    std::fs::read_dir("/proc")
+        .expect("/proc")
+        .filter_map(|entry| std::fs::read(entry.ok()?.path().join("cmdline")).ok())
+        .map(|bytes| String::from_utf8_lossy(&bytes).replace('\0', " "))
+        .filter(|line| line.contains(marker))
+        .collect()
+}
+
 #[test]
 fn any_program_can_run_in_the_sandbox() {
-    if fusion_build::remote::probe_sandbox().is_err() {
-        eprintln!("skipped: bubblewrap cannot create a sandbox here");
+    if let Err(reason) = fusion_worker::sandbox::probe() {
+        assert!(
+            std::env::var_os("FUSION_REQUIRE_SANDBOX").is_none(),
+            "FUSION_REQUIRE_SANDBOX is set but: {reason}"
+        );
+        eprintln!("skipped: {reason}");
         return;
     }
     let data_dir = tempfile::tempdir().expect("tempdir");
@@ -229,30 +244,21 @@ fn any_program_can_run_in_the_sandbox() {
     // Past its timeout, the program inside the sandbox dies too, not only
     // bubblewrap (it runs in another session).
     let sleeper = submit(data_dir.path(), &["--timeout", "5", "boxed-sleep"]);
-    let running = |marker: &str| {
-        !Command::new("pgrep")
-            .args(["-f", marker])
-            .output()
-            .expect("pgrep")
-            .stdout
-            .is_empty()
-    };
+    let running = |marker: &str| !processes_with(marker).is_empty();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
     while !running(&marker) {
-        assert!(std::time::Instant::now() < deadline, "never started");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never started:\n{}\n{}",
+            fusion(data_dir.path(), &["job", "show", &sleeper]),
+            fusion_output(data_dir.path(), &["job", "logs", &sleeper]).1
+        );
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     wait_for_state(data_dir.path(), &sleeper, "timed_out");
     std::thread::sleep(std::time::Duration::from_secs(1));
-    let left = Command::new("pgrep")
-        .args(["-f", &marker])
-        .output()
-        .expect("pgrep");
-    assert!(
-        left.stdout.is_empty(),
-        "still running: {}",
-        String::from_utf8_lossy(&left.stdout)
-    );
+    let left = processes_with(&marker);
+    assert!(left.is_empty(), "still running: {left:?}");
     let job = submit(
         data_dir.path(),
         &["--file", a.to_str().expect("UTF-8"), "boxed"],

@@ -170,7 +170,10 @@ pub(crate) struct PieceRow {
 
 /// One row per piece. A piece with a copy counts once: the run that
 /// completed first, else the one still active, else the first run.
-pub(crate) fn piece_rows(connection: &rusqlite::Connection, batch_id: &str) -> Result<Vec<PieceRow>> {
+pub(crate) fn piece_rows(
+    connection: &rusqlite::Connection,
+    batch_id: &str,
+) -> Result<Vec<PieceRow>> {
     let mut statement = connection.prepare(
         "SELECT jobs.job_id, batch_first, batch_last, state,
                 CASE WHEN jobs.node_id = '' THEN '' ELSE COALESCE(nodes.node_name, jobs.node_id) END,

@@ -44,8 +44,12 @@ done
 
 #[test]
 fn a_render_is_checked_shared_and_collected_and_runs_sandboxed() {
-    if fusion_build::remote::probe_sandbox().is_err() {
-        eprintln!("skipped: bubblewrap cannot create a sandbox here");
+    if let Err(reason) = fusion_worker::sandbox::probe() {
+        assert!(
+            std::env::var_os("FUSION_REQUIRE_SANDBOX").is_none(),
+            "FUSION_REQUIRE_SANDBOX is set but: {reason}"
+        );
+        eprintln!("skipped: {reason}");
         return;
     }
     let data_dir = tempfile::tempdir().expect("tempdir");

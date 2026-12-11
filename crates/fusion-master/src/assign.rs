@@ -226,9 +226,11 @@ pub(crate) fn preempt(job: &Wanted, priority: i64, workers: &[Candidate]) -> Opt
             }
         };
         // Fewest victims; freezing (nothing lost) before stopping.
-        let better = best.as_ref().is_none_or(|(other, other_frozen, other_stop)| {
-            (frozen.len(), stop, &worker.name) < (other_frozen.len(), *other_stop, &other.name)
-        });
+        let better = best
+            .as_ref()
+            .is_none_or(|(other, other_frozen, other_stop)| {
+                (frozen.len(), stop, &worker.name) < (other_frozen.len(), *other_stop, &other.name)
+            });
         if found && better {
             best = Some((worker, frozen, stop));
         }
@@ -524,7 +526,11 @@ mod tests {
     }
 
     /// A preemption by freezing, as (node, frozen jobs).
-    fn frozen_for(job: &Wanted, priority: i64, workers: &[Candidate]) -> Option<(String, Vec<String>)> {
+    fn frozen_for(
+        job: &Wanted,
+        priority: i64,
+        workers: &[Candidate],
+    ) -> Option<(String, Vec<String>)> {
         preempt(job, priority, workers).map(|room| {
             assert!(!room.stop, "stopped instead of frozen");
             (room.node_id, room.victims)
@@ -683,24 +689,42 @@ mod tests {
             panic!("placed where the owner needs the memory")
         };
         // 3 GiB less the 512 MiB reserve.
-        assert!(why.contains("busy: only 2.5 GiB of memory is free there now"), "{why}");
+        assert!(
+            why.contains("busy: only 2.5 GiB of memory is free there now"),
+            "{why}"
+        );
         // Without --memory it may go: the Worker starts it with what is free.
         let no_limit = Wanted {
             cpu_millicores: Some(1000),
             ..job("echo")
         };
-        assert!(matches!(choose(&no_limit, &[busy.clone()]), Choice::Chosen(..)));
+        assert!(matches!(
+            choose(&no_limit, &[busy.clone()]),
+            Choice::Chosen(..)
+        ));
         let mut full = busy.clone();
         full.hardware.as_mut().unwrap().memory.available_bytes = GIB / 2;
         assert!(matches!(choose(&no_limit, &[full]), Choice::Wait(_)));
         assert!(matches!(
-            choose(&Wanted { memory_max_bytes: Some(GIB), ..job_cpus(1) }, &[busy.clone()]),
+            choose(
+                &Wanted {
+                    memory_max_bytes: Some(GIB),
+                    ..job_cpus(1)
+                },
+                &[busy.clone()]
+            ),
             Choice::Chosen(..)
         ));
         // Jobs given to it that have not started yet count as used.
         busy.pending_memory_bytes = 2 * GIB;
         assert!(matches!(
-            choose(&Wanted { memory_max_bytes: Some(GIB), ..job_cpus(1) }, &[busy.clone()]),
+            choose(
+                &Wanted {
+                    memory_max_bytes: Some(GIB),
+                    ..job_cpus(1)
+                },
+                &[busy.clone()]
+            ),
             Choice::Wait(_)
         ));
         // The reserve is 5 % of a big machine.
@@ -709,7 +733,13 @@ mod tests {
         hardware.memory.total_bytes = 64 * GIB;
         hardware.memory.available_bytes = 4 * GIB;
         assert!(matches!(
-            choose(&Wanted { memory_max_bytes: Some(GIB), ..job_cpus(1) }, &[busy]),
+            choose(
+                &Wanted {
+                    memory_max_bytes: Some(GIB),
+                    ..job_cpus(1)
+                },
+                &[busy]
+            ),
             Choice::Wait(_)
         ));
     }

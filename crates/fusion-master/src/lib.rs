@@ -2241,7 +2241,10 @@ mod tests {
         // 4-8 MiB fit in the queue at once: they measure nothing.
         assert_eq!(super::download_speed(8 * MIB, 0.001), None);
         // 64 MiB in 2 s: the last 4 MiB were still on their way.
-        assert_eq!(super::download_speed(64 * MIB, 2.0), Some((30 * MIB) as f64));
+        assert_eq!(
+            super::download_speed(64 * MIB, 2.0),
+            Some((30 * MIB) as f64)
+        );
     }
 
     use super::*;

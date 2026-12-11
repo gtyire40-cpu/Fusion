@@ -43,7 +43,9 @@ jobs:
       - uses: actions/checkout@v5
       # The compilation sandbox (bubblewrap) needs unprivileged user
       # namespaces: Ubuntu's AppArmor restricts them on the runner and
-      # Docker's seccomp profile blocks them in the container. With
+      # Docker's seccomp profile blocks them in the container. The job
+      # sandbox also mounts its own /proc, which Docker refuses while it
+      # masks parts of the container's /proc (systempaths=unconfined). With
       # FUSION_REQUIRE_SANDBOX the sandbox tests fail instead of skipping.
       - name: Allow user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
@@ -51,5 +53,6 @@ jobs:
         run: >
           docker run --rm
           --security-opt seccomp=unconfined --security-opt apparmor=unconfined
+          --security-opt systempaths=unconfined
           -e FUSION_REQUIRE_SANDBOX=1
           -v "$PWD":/src:ro ${{ matrix.image }} sh /src/ci/distro-test.sh

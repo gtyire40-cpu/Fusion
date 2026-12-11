@@ -118,7 +118,7 @@ impl JobRegistry {
         if names.is_empty() {
             return;
         }
-        let sandbox = fusion_build::remote::probe_sandbox();
+        let sandbox = crate::sandbox::probe();
         for name in names {
             let spec = self.types.get_mut(&name).expect("listed");
             let ready =
@@ -363,7 +363,7 @@ impl JobRegistry {
             .types
             .values()
             .any(JobTypeSpec::sandboxed)
-            .then(fusion_build::remote::probe_sandbox);
+            .then(crate::sandbox::probe);
         let mut reports = Vec::new();
         for (name, spec) in &registry.types {
             let mut report = TypeReport {

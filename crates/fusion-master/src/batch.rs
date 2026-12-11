@@ -278,7 +278,7 @@ pub fn cancel_batch(data_dir: &Path, batch: &str) -> Result<(usize, usize)> {
     )?;
     let running = connection.execute(
         &format!(
-            "UPDATE jobs SET cancel_requested = 1 WHERE batch_id = ?1 AND state IN {}",
+            "UPDATE jobs SET cancel_requested = 1, preempted = 0 WHERE batch_id = ?1 AND state IN {}",
             jobs::ACTIVE_STATES
         ),
         [&batch_id],

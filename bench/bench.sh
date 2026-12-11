@@ -86,7 +86,11 @@ cd "$src"
 # The Master's shared cache outlives the runs: a define with a new value in
 # a header every unit includes makes each distributed run compile anew.
 # The clone gets the header back at the end.
-fresh() { printf '#define FUSION_BENCH_RUN %s\n' "$(date +%s%N)" >>"$header"; }
+# Only one at a time: a redefinition is an error with -Werror (AWS-LC).
+fresh() {
+    sed -i '/^#define FUSION_BENCH_RUN /d' "$header"
+    printf '#define FUSION_BENCH_RUN %s\n' "$(date +%s%N)" >>"$header"
+}
 trap 'git checkout --quiet -- "$header" 2>/dev/null || true' EXIT
 
 # One run of "$@" after a clean: prints "seconds cpu_seconds".

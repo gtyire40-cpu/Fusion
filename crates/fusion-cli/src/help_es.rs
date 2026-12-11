@@ -94,6 +94,9 @@ fn es(en: &str) -> Option<&'static str> {
         "CPU weight of the Worker's systemd scope against the rest of the machine (1-10000; desktop programs have 100): with the CPU busy, the owner's programs get 100 parts for every one of these of the Worker" => {
             "Peso de CPU del scope de systemd del Worker frente al resto del equipo (1-10000; los programas del escritorio tienen 100): con la CPU ocupada, los programas del dueño reciben 100 partes por cada una de estas del Worker"
         }
+        "Run jobs and compilation units only on these CPUs (e.g. 2-3 or 0,2,4), leaving the others to the owner. The budget then defaults to these CPUs. Default: any CPU" => {
+            "Ejecutar los trabajos y las unidades de compilación solo en estas CPUs (por ejemplo 2-3 o 0,2,4) y dejar las demás al dueño. El presupuesto pasa a ser, por defecto, estas CPUs. Por defecto: cualquier CPU"
+        }
         "Cancel a queued or running job" => "Cancelar un trabajo en cola o en marcha",
         "Change this machine's budget for jobs without restarting the Worker (over its --max-job-* options; it stays after a restart). Running jobs go on. Without options, shows what was set" => {
             "Cambiar el presupuesto de trabajos de este equipo sin reiniciar el Worker (por encima de sus opciones --max-job-*; se mantiene al reiniciar). Los trabajos en marcha siguen. Sin opciones, muestra lo que hay puesto"

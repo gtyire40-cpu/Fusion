@@ -22,7 +22,7 @@ Real measurements with `bench/bench.sh` (part 4f). They are published as they co
 - **Full cache:** with the cache full, the build takes 3.2 times less time and uses 4.6 times less CPU. All 518 units come from the cache; the time left is preprocessing, linking and the `make` steps that do not compile.
 - **When it pays off:** the cache pays off from the second build of the same code, for example when switching branches and back or after `make clean`.
 
-**Still to measure:** the distributed cases are in the next sections; the cable and the T410 are missing.
+**The distributed cases** are in the next sections, over Wi-Fi (X280) and over cable (T410).
 
 ## First test distributed between two computers, over Wi-Fi (2026-12-06)
 
@@ -136,7 +136,7 @@ Git 2.47.1 launched from the X280 (Wi-Fi), with the Master and a Worker on the A
 
 **Measurements that ruled out other causes:** the Master opens each unit in 3 ms and forwards it in about 6 ms; the Worker prepares it (unpacking and preprocessing) in about 40 ms; compressing the returned objects at a higher level would only save 10 %.
 
-**Still missing:** testing it over a cable and with the T410.
+**Over cable and with the T410:** see the 2026-12-11 section below.
 
 ## `fusion watch` with preprocessing on the Worker, from the X280 (2026-12-07)
 
@@ -168,6 +168,71 @@ In every case, 0 of 383 objects differ.
 - **In the background they do win:** `fusion watch` finishes earlier and the next build finds everything without preprocessing.
 - **The first build** (empty cache, no manifests, so no trees): 45.6 s against 49.0 s without Fusion. Not investigated further.
 
+## Git over cable with the T410 (2026-12-11)
+
+- **Computers:**
+  - ASUS: the one above (16 threads, GCC 13.3.0). Master and Worker.
+  - ThinkPad T410: Intel Core i5 M 520 (4 threads, from 2010), 5.6 GiB of memory, Manjaro, GCC 16.2.1. Worker; it launches builds with `fusion nodes allow-build`.
+- **Network:** direct cable between the two, at 1 Gb/s (10.10.10.1 and 10.10.10.2).
+- **Calibration** (`fusion unit calibrate`, the same GCC on both): the T410 takes 1.43 s and the ASUS 0.44 s, 3.3 times as long.
+- **Build:** Git 2.47.1 as above. GCC 16 defaults to C23, and Git 2.47.1 does not build that way (`unreachable` is now a macro): on the T410, `CFLAGS += -std=gnu17` was added in `config.mak`, the same for every case.
+
+**From the T410** (`make -j4` alone; `-j28` distributed):
+
+| Case | Time (median) | CPU of the T410 (median) |
+|---|---|---|
+| Without Fusion | 138.52 s | 538.6 s |
+| Fusion on the T410, empty cache | 177.30 s | 693.9 s |
+| Fusion on the T410, full cache | 11.52 s | 36.9 s |
+| Fusion distributed, empty caches | 58.53 s | 222.6 s |
+
+**From the ASUS** (`make -j16` alone; `-j28` distributed; the X280 drained):
+
+| Case | Time (median) | CPU of the ASUS (median) |
+|---|---|---|
+| Without Fusion | 12.34 s | 149.8 s |
+| Fusion on the ASUS, empty cache | 14.92 s | 192.0 s |
+| Fusion on the ASUS, full cache | 3.16 s | 19.5 s |
+| Fusion distributed, empty caches | 16.07 s | 218.3 s |
+
+**What these numbers say:**
+
+- **The T410 builds Git 2.4 times faster** with the ASUS helping over the cable (58.5 s against 138.5 s), and uses 2.4 times less CPU. The ASUS compiled 517 of the 518 units.
+- **What is left on the T410 is preprocessing:** 731 ms median per unit (820 s of CPU in all), plus 279 ms waiting for the Master's answer. Compiling on the ASUS takes 139 ms, and the trip over the cable 125 ms with the queue.
+- **From the ASUS, distributing does not help:** the Master sent 3 of 518 units to the T410, as with the X280. That is the right choice for a helper 3.3 times slower with 4 slots.
+- **Empty cache without distributing:** Fusion costs 28 % more on the T410, 21 % on the ASUS.
+- **Full cache on the T410:** from 138.5 s to 11.5 s, 12 times less.
+
+**AWS-LC 1.41.1 from the T410** (1 run per case, not 3; `make -j4` alone and `-j28` distributed). AWS-LC 1.41.1 does not build as it is with GCC 16 either: a new warning (`discarded-qualifiers`) is an error with its `-Werror`, so it was built with `CFLAGS=-Wno-error=discarded-qualifiers` in every case, and with `CMAKE_POLICY_VERSION_MINIMUM=3.5`, because CMake 4 no longer accepts its `cmake_minimum_required(VERSION 3.0)`.
+
+| Case | Time | CPU of the T410 |
+|---|---|---|
+| Without Fusion | 118.58 s | 413.5 s |
+| Fusion on the T410, empty cache | 132.49 s | 469.4 s |
+| Fusion on the T410, full cache | 6.40 s | 21.8 s |
+| Fusion distributed, empty caches | 75.77 s | 242.7 s |
+
+- **The T410 builds AWS-LC 1.6 times faster** with the ASUS helping (306 of 315 units on the ASUS). It gains less than with Git: AWS-LC's units are shorter, and the T410 still preprocesses each of them.
+- The time breakdown (E1) of this round is not valid: `bench.sh` appended a `#define` to the header on every run without removing the earlier one, and with `-Werror` the redefinition broke preprocessing. It is fixed now.
+
+## Preprocessing on the Worker (4g) from the T410, over cable (2026-12-11)
+
+Git 2.47.1 launched from the T410 (1 Gb/s cable), with the Master and a Worker on the ASUS. It is the same method as with the X280: before each build `git-compat-util.h` is changed and `make clean` is run, with the `-j` that `fusion build` proposes (`-j28`). This time there are 5 s between the change and the build, as happens while programming. Without trees means the same with `env -u FUSION_TREES make`. Two series of two rounds each:
+
+| Case | Series 1 | Series 2 | Units preprocessed on the Worker |
+|---|---|---|---|
+| Without trees | 35.5 and 34.4 s | 35.0 and 33.9 s | 0 |
+| With trees | 35.0 and 35.3 s | 34.8 and 35.9 s | 147-158 of 513 |
+
+The same build without Fusion (`make -j4` on the T410): 139.4 and 154.8 s.
+
+- **Here 4g does not change the time:** the difference is within the noise. The distributed build already takes 35 s against 139 s without Fusion, because with the manifests of the earlier build the T410 only preprocesses what changed.
+- **Only about 30 % of the units go as trees,** and that is right. The T410 has `/usr/include/sha1.h` (from the libmd package), which has the same name as a Git header. Fusion does not send a unit as a tree when the Worker could take another file with that name (306 units because of `sha1.h`, a few more because of `archive.h` and `tar.h`). Those units are preprocessed on the T410 as before.
+- **The results are correct.** They were compared with a normal `make` on the T410, with the same header:
+  - **Machine code:** the same in all 518 units (objects compared without their debug information).
+  - **Debug information:** equal in 517, except the list of options GCC records (`-fdirectives-only`, already known). In `read-cache.o` some variable location lists change too. Compiling that file by hand on the T410 with `-E -fdirectives-only` and then `-fpreprocessed -fdirectives-only`, without Fusion or a network, gives exactly the same, so GCC 16 with that option causes it, not the network or the Worker. Git works (`./git --version`).
+- **A trap when measuring:** switching scripts between rounds changes the key of the manifests, and the first round with the new script finds none. It is not a Fusion bug: only compare rounds launched the same way.
+
 ## Distributed lab in Docker (2026-12-07, simulated)
 
 **This is not a validation:** the two "computers" are containers on the ASUS and the networks are simulated with `tc netem`. It is for comparing versions under the same conditions, not for saying how much Fusion speeds things up on real computers.
@@ -198,7 +263,7 @@ In every case, 0 of 383 objects differ.
 - **X280's cache full:** about 5 s on any network, because 511 of the 518 units come from the cache without preprocessing.
 - **What does not improve:** on bad Wi-Fi, a full Master cache does not help (66 s), because the units are compiled on the X280 before it gets to ask.
 
-**Still missing:** with normal Wi-Fi, it was repeated on the real computers on 2026-12-07 (previous section: 24.2 s, against the lab's 20-21 s). Bad Wi-Fi and the cable are missing, also with the T410.
+**Still missing:** with normal Wi-Fi, it was repeated on the real computers on 2026-12-07 (previous section: 24.2 s, against the lab's 20-21 s). The cable was measured with the T410 on 2026-12-11 (earlier sections). Bad Wi-Fi on real computers is still missing.
 
 ## How to repeat it
 

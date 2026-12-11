@@ -59,7 +59,8 @@ socket2 = "0.5"
 tokio = { version = "1.43", features = ["macros", "rt-multi-thread", "signal", "time", "net", "io-util", "process", "sync", "fs"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 time = "0.3"
-if-addrs = "0.13"
+# link-local: an interface with only fe80:: (IPv6-only cable) must count.
+if-addrs = { version = "0.13", features = ["link-local"] }
 nix = { version = "0.29", features = ["signal", "process", "user"] }
 tonic = { version = "0.12", features = ["transport", "tls"] }
 tonic-build = "0.12"

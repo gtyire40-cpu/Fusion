@@ -768,7 +768,7 @@ fn revoke_node(connection: &Connection, node_id: &str, node_name: &str, now: i64
     // Running jobs become "cancelled" when their channel closes.
     let running = transaction.execute(
         &format!(
-            "UPDATE jobs SET cancel_requested = 1
+            "UPDATE jobs SET cancel_requested = 1, preempted = 0
              WHERE node_id = ?1 AND state IN {}",
             jobs::ACTIVE_STATES
         ),
@@ -1449,8 +1449,11 @@ impl NodeService for NodeApi {
             .await
             .map_err(|error| Status::internal(error.to_string()))?;
         let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        let data_dir = self.data_dir.clone();
         tokio::spawn(async move {
             let mut first = true;
+            let started = std::time::Instant::now();
+            let mut sent = 0u64;
             loop {
                 let mut data = vec![0u8; fusion_build::artifact::CHUNK_BYTES];
                 let read = match file.read(&mut data).await {
@@ -1472,6 +1475,15 @@ impl NodeService for NodeApi {
                 first = false;
                 if sender.send(Ok(chunk)).await.is_err() || read == 0 {
                     break;
+                }
+                sent += read as u64;
+            }
+            // Phase 5: the speed to this Worker, from big files only (small
+            // ones measure the round trip, not the link).
+            if sent >= MEASURED_DOWNLOAD_BYTES {
+                let speed = sent as f64 / started.elapsed().as_secs_f64().max(0.001);
+                if let Err(error) = record_download_speed(&data_dir, &node_id, speed) {
+                    eprintln!("Could not record the download speed of {node_id}: {error:#}");
                 }
             }
         });
@@ -1934,7 +1946,9 @@ fn node_status(node_id: String, node_name: String, last_seen: i64) -> NodeStatus
 /// of an older version changes, a copy of it is made (S1).
 /// 2: the job columns of Phase 5 (placement, priority, retries) and the node
 /// columns `drained` and `paused`.
-/// 3: the job columns `inputs_json` and `outputs_json` (Alfa 1a).
+/// 3: the job columns `inputs_json` and `outputs_json` (Alfa 1a), the
+/// batch and type-version columns, `preempted` (Phase 5d without cgroups)
+/// and the node column `download_bps` (Phase 5).
 const SCHEMA_VERSION: i64 = 3;
 
 /// Copies a database with data before its schema changes.
@@ -1965,6 +1979,20 @@ fn mark_schema(connection: &Connection) -> Result<()> {
     if version < SCHEMA_VERSION {
         connection.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
+    Ok(())
+}
+
+/// The smallest file sent to a Worker whose transfer measures its speed.
+const MEASURED_DOWNLOAD_BYTES: u64 = 4 << 20;
+
+/// Smooths each new measure with the last one (a busy moment counts half).
+fn record_download_speed(data_dir: &Path, node_id: &str, speed: f64) -> Result<()> {
+    open_database(data_dir)?.execute(
+        "UPDATE nodes SET download_bps = CASE WHEN download_bps IS NULL THEN ?2
+                                             ELSE (download_bps + ?2) / 2 END
+         WHERE node_id = ?1",
+        params![node_id, speed],
+    )?;
     Ok(())
 }
 
@@ -2109,6 +2137,11 @@ fn ensure_node_capability_columns(connection: &Connection) -> Result<()> {
                 [],
             )?;
         }
+    }
+    // Phase 5: how fast the job files the Master sent reached it (bytes
+    // per second, smoothed; NULL: not measured).
+    if !columns.iter().any(|column| column == "download_bps") {
+        connection.execute("ALTER TABLE nodes ADD COLUMN download_bps REAL", [])?;
     }
     Ok(())
 }

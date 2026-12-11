@@ -10,10 +10,10 @@ Este documento trata los **trabajos** (`fusion job`). Las unidades de compilaci�
 
 | Parte | Qué | Estado |
 |---|---|---|
-| **5a** | Elegir Worker: `job submit` sin `--node`; filtrado por tipo, requisitos y presupuesto; puntuación; registro de la decisión; volver a elegir al reintentar | Implementada y probada en el ASUS y el X280 (07-12-2026) |
-| **5b** | Cola con prioridades (P1) y reintentos por tipo de fallo, con tipos repetibles o no (R1, R2) | Implementada y probada en el ASUS y el X280 (07-12-2026) |
-| **5c** | Modo drenar (D3), pausar cuando el usuario necesita su equipo y prioridad baja de CPU para los trabajos | Implementada y probada en el ASUS y el X280 (08-12-2026); falta el T410 |
-| **5d** | Expropiación (P2), métricas (E2) y pruebas de caos (R6) | Implementada y probada en el ASUS y el X280 (08-12-2026): P2, E2 y R6; falta el T410 |
+| **5a** | Elegir Worker: `job submit` sin `--node`; filtrado por tipo, requisitos y presupuesto; puntuación; registro de la decisión; volver a elegir al reintentar | Implementada y probada en el ASUS y el X280 (07-12-2026) y con el T410 (11-12-2026) |
+| **5b** | Cola con prioridades (P1) y reintentos por tipo de fallo, con tipos repetibles o no (R1, R2) | Implementada y probada en el ASUS y el X280 (07-12-2026) y con el T410 (11-12-2026) |
+| **5c** | Modo drenar (D3), pausar cuando el usuario necesita su equipo y prioridad baja de CPU para los trabajos | Implementada y probada en el ASUS y el X280 (08-12-2026) y con el T410 (11-12-2026) |
+| **5d** | Expropiación (P2), métricas (E2) y pruebas de caos (R6) | Implementada y probada en el ASUS y el X280 (08-12-2026) y con el T410 (11-12-2026): P2, E2 y R6 |
 
 ## 5a: elegir Worker
 
@@ -40,7 +40,7 @@ En el Master, en el despachador que cada 500 ms envía a los Workers conectados 
    - tienen un presupuesto menor que lo pedido con `--cpus` o `--memory`;
    - no cumplen los requisitos (`--architectures`, `--min-cpus`, `--min-memory` con la memoria disponible de la última telemetría). El Worker los vuelve a comprobar al recibirlo, con datos del momento.
 3. **Presupuesto:** cada trabajo en marcha ocupa lo que pidió (`--cpus`, `--memory`) o, si no pidió nada, todo el presupuesto del Worker, que es su límite real. Un Worker sin CPU o memoria libre para el trabajo no se elige: el trabajo espera. Así ningún Worker supera su presupuesto con los trabajos que reparte el Master. Para que quepan varios a la vez en un Worker, hay que pedir `--cpus` y `--memory`.
-4. **Puntuación:** entre los que quedan, el de más CPU libre en proporción a su presupuesto; a igualdad, el de más memoria disponible, y después por nombre (para que sea reproducible).
+4. **Puntuación:** entre los que quedan, el de más CPU libre en proporción a su presupuesto; a igualdad, el de más memoria disponible, y después por nombre (para que sea reproducible). **Antes que todo eso, si el trabajo lleva ficheros** (11-12-2026): el Worker donde llegan antes, en segundos enteros (la latencia al Master más su tamaño a la velocidad medida), si esa velocidad se conoce para todos los posibles. El Master la mide al enviar a cada Worker un fichero de 4 MiB o más (media con la medida anterior, columna `nodes.download_bps`). `fusion job show` lo dice: "its files arrive there in about N s".
 5. **Registro:** el trabajo guarda por qué se eligió ese Worker y por qué no los demás, o por qué espera. `fusion job show` lo muestra.
 
 ### Lo que no hace todavía
@@ -109,6 +109,7 @@ En el Master, en el despachador que cada 500 ms envía a los Workers conectados 
 ### Ceder la CPU
 
 - El Worker se relanza en su scope de systemd con `CPUWeight=20` (por defecto es 100): con la CPU llena, el dueño del equipo tiene preferencia sobre los trabajos, que se reparten lo que sobra. Se cambia con `--cpu-weight <1-10000>`. Si systemd no acepta el peso, el Worker arranca sin él y lo avisa.
+- **Afinidad:** `fusion worker join --cpu-affinity 2-3` (o `0,2,4`) fija el Worker, todos sus hilos, sus trabajos y sus unidades de compilación en esas CPUs; las demás quedan para el dueño. Sin `--max-job-cpus`, el presupuesto pasa a ser esas CPUs (no "todas menos una"). Funciona con y sin cgroups (es `sched_setaffinity`, que los procesos hijos heredan).
 
 ### Cambiar el presupuesto sin reiniciar
 
@@ -147,9 +148,19 @@ En el Master, en el despachador que cada 500 ms envía a los Workers conectados 
 - El Master guarda lo que quiere y lo que ya envió (columnas `freeze_wanted` y `freeze_sent`, como con la cancelación), así que la orden se envía una vez. Al reintentar un trabajo, empieza sin congelar.
 - **Se ve:** `fusion job show` dice "running (frozen for a higher-priority job)"; el urgente dice en `Placement` a quién congeló; el registro del trabajo congelado (`fusion job logs`) tiene "frozen to make room for higher-priority job …" y "thawed: there is room for it again". Cancelar un trabajo congelado lo descongela primero, para que reciba la señal.
 
+### En un Worker que no puede congelar
+
+Sin cgroups (por ejemplo, con `--allow-unlimited`) no se puede congelar. Entonces el Master **para** trabajos de menor prioridad y los vuelve a poner en cola:
+
+- solo los que se pueden repetir (su tipo es idempotente) y que eligió el Master: uno enviado con `--node` volvería al mismo Worker;
+- parar libera también su memoria, no solo la CPU;
+- el trabajo parado vuelve a la cola sin gastar un intento (se le suma uno a su máximo), y se elige otra vez su Worker;
+- el urgente espera ("is stopping lower-priority job(s)") hasta que los parados terminan; mientras, no se para ninguno más;
+- si el usuario cancela uno que se estaba parando, queda cancelado;
+- con dos Workers igual de buenos, se prefiere el que congela (no se pierde nada) al que para.
+
 ### Lo que P2 no hace todavía
 
-- En un Worker que no puede congelar, cancelar y reencolar los trabajos repetibles para hacer sitio.
 - Las unidades de compilación no congelan trabajos, ni al revés (tienen sus propias plazas).
 - Un trabajo enviado con `--node` no congela a nadie: espera como hasta ahora.
 - Si el Worker no logra congelar (por ejemplo, porque falla al escribir en el cgroup), solo lo apunta en su registro, y los dos trabajos se reparten la CPU.
@@ -200,3 +211,26 @@ Cada arreglo tiene un test que falla sin él (comprobado quitándolo): sin el re
 - Un Worker que muere y no vuelve conserva sus trabajos 150 s antes de que se reintenten (para no repetir trabajo si vuelve); la prueba no espera tanto.
 - Disco lleno en el Worker: lo que escribe es el directorio de cada trabajo; un trabajo que no puede escribir falla y se reintenta según `--retry-on`.
 - Más de 1 MiB de salida por salida perdida en un corte: se avisa en el registro ("bytes … were lost"), no se recupera.
+
+## Con el T410 (11-12-2026)
+
+Se repitieron todas las pruebas de 5a a 5d en los equipos con el T410 como Worker, conectado por cable. Había un Master de prueba en el ASUS (no la base de datos real), el Worker del ASUS y el X280 drenado. Scripts: `target/rm/p5-t410.sh` y `r6-t410.sh`. Los tipos `flaky` (sale con código 3), `once` (igual, pero no repetible) y `primos` (gasta CPU) solo estaban en el T410.
+
+- **5a:**
+  - `flaky` fue al T410 ("asus: does not run flaky");
+  - con `--min-cpus 8`, el trabajo fue al ASUS ("t410: has 4 logical CPUs");
+  - con `--architectures aarch64`, esperó, diciendo la arquitectura de cada Worker.
+- **5b:**
+  - `flaky` con `--retries 2 --retry-on exit` se ejecutó 3 veces (esperas de 1 s y 2 s) y terminó con "no attempts left (3 of 3)";
+  - sin `--retry-on` no se reintentó;
+  - `once` no se reintentó solo, y `fusion job retry` lo volvió a ejecutar;
+  - con el T410 lleno (tres `sleep 8`), arrancaron alta, normal y baja, en ese orden y con 0,5 s entre cada uno.
+- **5c:**
+  - el Worker corre con `cpu.weight` 20 (en su scope);
+  - drenado el T410, un trabajo con `--node` esperó ("t410 is drained") y uno sin `--node` fue al ASUS, diciendo por qué no al T410;
+  - pausado con un `ticker` en marcha, en 10 s no avanzó (6 de 15 líneas), y un trabajo nuevo esperó ("paused by its owner"); al reanudar, el `ticker` terminó con sus 15 líneas en 29,1 s, sin caducar con su `--timeout 20`;
+  - con `fusion worker budget --cpus 1`, un `primos --cpus 2` esperó ("its budget is 1 CPUs"), y con `--reset` se ejecutó en el T410.
+- **5d:**
+  - **P2:** un `ticker` bajo con `--cpus 3` quedó congelado (`frozen 1`) al llegar uno alto. El alto tardó 15,05 s, y el bajo se descongeló y terminó con sus 15 líneas en 30,5 s.
+  - **E2:** tres `primos` usaron 0,99 CPUs cada uno. `job stats` dijo 22 trabajos en 10 min (2,2 por minuto), una mediana de 0,3 s en la cola y el uso de cada Worker.
+  - **R6:** con seis `ticker` en el T410, se hizo `kill -9` de su Worker a los 4 s y se volvió a arrancar, y 8 s después `kill -9` del Master, que también se volvió a arrancar. Los seis terminaron en el segundo intento, cada uno con sus 15 líneas exactas. No quedó ningún proceso de un trabajo y `integrity_check` dio `ok`. La prueba de disco lleno es del Master y no se repitió.

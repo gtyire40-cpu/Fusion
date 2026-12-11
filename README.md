@@ -433,7 +433,7 @@ printf '[Service]\nDelegate=cpu cpuset io memory pids\n' | sudo tee /etc/systemd
 sudo systemctl daemon-reload   # y cierra y vuelve a abrir la sesión
 ```
 
-**Drenar y pausar (Fase 5c).** En el Master, `fusion nodes drain <nodo>` deja de enviarle trabajos y unidades de compilación y espera a que termine los que tiene (para actualizarlo o apagarlo); `fusion nodes undrain <nodo>` lo devuelve. En el equipo del Worker, su dueño puede usar `fusion worker pause`: congela los trabajos (sin matarlos, y el tiempo en pausa no cuenta para el timeout) y el Master no le envía nada nuevo hasta `fusion worker resume`. Además, el Worker corre con menos peso de CPU que el resto del equipo (`CPUWeight=20`, cambiable con `--cpu-weight`), así que el dueño tiene preferencia cuando la CPU está llena.
+**Drenar y pausar (Fase 5c).** En el Master, `fusion nodes drain <nodo>` deja de enviarle trabajos y unidades de compilación y espera a que termine los que tiene (para actualizarlo o apagarlo); `fusion nodes undrain <nodo>` lo devuelve. En el equipo del Worker, su dueño puede usar `fusion worker pause`: congela los trabajos (sin matarlos, y el tiempo en pausa no cuenta para el timeout) y el Master no le envía nada nuevo hasta `fusion worker resume`. Además, el Worker corre con menos peso de CPU que el resto del equipo (`CPUWeight=20`, cambiable con `--cpu-weight`), así que el dueño tiene preferencia cuando la CPU está llena. Con `--cpu-affinity 2-3`, el Worker y sus trabajos solo usan esas CPUs.
 
 La prueba con cgroups reales no puede ejecutarse dentro de sandboxes (por ejemplo, VS Code en Flatpak). Desde una terminal normal:
 

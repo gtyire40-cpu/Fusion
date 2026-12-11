@@ -6,7 +6,9 @@
 //! source, column numbers included; the only difference is that, with -g,
 //! GCC lists `-fdirectives-only` among the options it records in the debug
 //! information (none with `-gno-record-gcc-switches`). Measured with GCC 16,
-//! see docs/compilacion-distribuida.md. Units with macro debug information
+//! see docs/compilacion-distribuida.md; with Git on GCC 16.2, one unit in 518
+//! also got slightly different variable location lists (GCC's own doing:
+//! the same without Fusion, docs/resultados-compilacion.md). Units with macro debug information
 //! (`-g3`) are compiled locally.
 //!
 //! On the Worker the compiler runs in bubblewrap: the compiler package as a

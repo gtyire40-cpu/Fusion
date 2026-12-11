@@ -47,12 +47,67 @@ pub struct LimitOptions {
     #[arg(long, value_name = "WEIGHT", default_value_t = 20,
           value_parser = clap::value_parser!(u16).range(1..=10000))]
     pub cpu_weight: u16,
+    /// Run jobs and compilation units only on these CPUs (e.g. 2-3 or
+    /// 0,2,4), leaving the others to the owner. The budget then defaults to
+    /// these CPUs. Default: any CPU.
+    #[arg(long, value_name = "LIST")]
+    pub cpu_affinity: Option<String>,
+}
+
+/// The CPUs of a list such as `0-3,6`, in order and without repeats.
+fn parse_cpu_list(list: &str) -> Result<Vec<usize>> {
+    let mut cpus = Vec::new();
+    for part in list.split(',').map(str::trim) {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        let number = |text: &str| -> Result<usize> {
+            text.trim()
+                .parse()
+                .with_context(|| format!("--cpu-affinity {list:?}: {text:?} is not a CPU number"))
+        };
+        let (first, last) = (number(first)?, number(last)?);
+        anyhow::ensure!(
+            first <= last && last < nix::sched::CpuSet::count(),
+            "--cpu-affinity {list:?}: {part:?} is not a valid range"
+        );
+        cpus.extend(first..=last);
+    }
+    cpus.sort_unstable();
+    cpus.dedup();
+    Ok(cpus)
+}
+
+/// Pins this process to `--cpu-affinity`: every thread it has now (the
+/// call changes one thread only, and the runtime's are already running);
+/// new threads, jobs and units inherit it, also across the re-execution
+/// in its systemd scope.
+fn pin(options: &LimitOptions) -> Result<()> {
+    let Some(list) = &options.cpu_affinity else {
+        return Ok(());
+    };
+    let mut set = nix::sched::CpuSet::new();
+    for cpu in parse_cpu_list(list)? {
+        set.set(cpu)?;
+    }
+    for task in fs::read_dir("/proc/self/task").context("listing this process's threads")? {
+        let Some(thread) = task?.file_name().to_str().and_then(|tid| tid.parse().ok()) else {
+            continue;
+        };
+        match nix::sched::sched_setaffinity(nix::unistd::Pid::from_raw(thread), &set) {
+            // A thread that ended meanwhile.
+            Err(nix::errno::Errno::ESRCH) => {}
+            other => other.with_context(|| {
+                format!("--cpu-affinity {list:?}: this machine cannot use those CPUs")
+            })?,
+        }
+    }
+    Ok(())
 }
 
 /// Prepares cgroups for jobs. If the current cgroup cannot be used and the
 /// Worker is not yet in its own scope, it re-executes itself through
 /// `systemd-run --user --scope -p Delegate=yes`; this call then never returns.
 pub fn prepare(options: &LimitOptions, data_dir: &Path) -> Result<ExecutionPolicy> {
+    pin(options)?;
     let budget = set_budget(budget(options)?, &read_budget_file(data_dir))?;
     if data_dir.join(BUDGET_FILE).exists() {
         say!(
@@ -196,6 +251,10 @@ pub fn budget(options: &LimitOptions) -> Result<Budget> {
     }
     if let Some(cpus) = &options.max_job_cpus {
         budget.cpu_millicores = parse_cpus(cpus).context("--max-job-cpus")?;
+    } else if let Some(list) = &options.cpu_affinity {
+        // The owner keeps the other CPUs: these are all for Fusion.
+        let count = u32::try_from(parse_cpu_list(list)?.len()).unwrap_or(u32::MAX);
+        budget.cpu_millicores = count.saturating_mul(1000);
     }
     if let Some(pids) = options.max_job_pids {
         anyhow::ensure!(pids > 0, "--max-job-pids must be greater than zero");
@@ -348,6 +407,25 @@ mod tests {
         assert!(set_budget(base, "cpus=lots").is_err());
         assert!(set_budget(base, "pids=0").is_err());
         assert!(set_budget(base, "disk=1G").is_err());
+    }
+
+    #[test]
+    fn a_cpu_list_gives_its_cpus_and_sets_the_budget() {
+        assert_eq!(parse_cpu_list("2-3").unwrap(), vec![2, 3]);
+        assert_eq!(parse_cpu_list("4, 0-1,1").unwrap(), vec![0, 1, 4]);
+        for bad in ["", "3-1", "a", "1-", "99999"] {
+            assert!(parse_cpu_list(bad).is_err(), "{bad:?}");
+        }
+        let options = LimitOptions {
+            cpu_affinity: Some("0,2".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(budget(&options).unwrap().cpu_millicores, 2000);
+        let options = LimitOptions {
+            max_job_cpus: Some("1.5".to_owned()),
+            ..options
+        };
+        assert_eq!(budget(&options).unwrap().cpu_millicores, 1500);
     }
 
     #[test]

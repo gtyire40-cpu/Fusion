@@ -25,6 +25,8 @@ pub(crate) struct Wanted {
     /// The version its type must declare (Alfa 1a), e.g. one Blender for
     /// all the pieces of a render.
     pub type_version: Option<String>,
+    /// The size of its input files, to send to its Worker.
+    pub input_bytes: u64,
 }
 
 /// A connected Worker as the Master sees it.
@@ -44,6 +46,9 @@ pub(crate) struct Candidate {
     pub held: Option<String>,
     /// Its running jobs, newest first (Phase 5d).
     pub running: Vec<Running>,
+    /// How fast the Master's files reached it (measured; `None`: no big
+    /// file sent to it yet).
+    pub download_bytes_per_sec: Option<f64>,
 }
 
 /// A running job, as preemption sees it (Phase 5d).
@@ -57,6 +62,25 @@ pub(crate) struct Running {
     /// taken in `used_millicores`: it holds its memory, and keeps its room
     /// against jobs that are not above it.
     pub frozen: bool,
+    /// What it takes of the memory budget (see [`taken`]).
+    pub memory: u64,
+    /// On a Worker that cannot freeze: it may be stopped and queued again
+    /// (its type is idempotent and the Master chose its Worker, so it is
+    /// not sent straight back).
+    pub stoppable: bool,
+    /// Asked to stop for a higher-priority job: its room is about to free.
+    pub stopping: bool,
+}
+
+/// Room made for a waiting job (Phase 5d, P2).
+#[derive(Debug, PartialEq)]
+pub(crate) struct Preemption {
+    pub node_id: String,
+    /// The jobs to freeze or to stop.
+    pub victims: Vec<String>,
+    /// The Worker cannot freeze: the victims are stopped and queued again,
+    /// and the job waits until they are gone.
+    pub stop: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -87,11 +111,24 @@ pub(crate) fn choose(job: &Wanted, workers: &[Candidate]) -> Choice {
             Err(why) => unable.push(format!("{}: {why}", worker.name)),
         }
     }
-    // Most free CPU for its budget, then most available memory, then by
-    // name: the same state always gives the same choice.
+    // A job with files goes where they arrive sooner (whole seconds), if
+    // that is known for every Worker that could take it.
+    // shortcut: a Worker never measured makes the network count for none;
+    // estimate it from its link (Wi-Fi or cable) if that matters.
+    let network = job.input_bytes > 0 && fits.iter().all(|(w, _)| arrival(job, w).is_some());
+    let seconds = |worker: &Candidate| {
+        if network {
+            arrival(job, worker).map_or(0, |secs| secs as u64)
+        } else {
+            0
+        }
+    };
+    // Then most free CPU for its budget, then most available memory, then
+    // by name: the same state always gives the same choice.
     fits.sort_by(|(a, a_free), (b, b_free)| {
-        b_free
-            .total_cmp(a_free)
+        seconds(a)
+            .cmp(&seconds(b))
+            .then_with(|| b_free.total_cmp(a_free))
             .then_with(|| available(b).cmp(&available(a)))
             .then_with(|| a.name.cmp(&b.name))
     });
@@ -105,6 +142,11 @@ pub(crate) fn choose(job: &Wanted, workers: &[Candidate]) -> Choice {
         return Choice::Wait(format!("waiting for a Worker: {}", parts.join("; ")));
     };
     let mut why = format!("chosen by the Master: {}", room(chosen));
+    if network {
+        if let Some(secs) = arrival(job, chosen) {
+            why.push_str(&format!(", its files arrive there in about {secs:.0} s"));
+        }
+    }
     let also = others
         .iter()
         .map(|(worker, _)| worker.name.as_str())
@@ -127,27 +169,38 @@ pub(crate) fn choose(job: &Wanted, workers: &[Candidate]) -> Choice {
 /// are taken, the Worker that takes it after freezing the fewest running
 /// jobs of lower priority (lowest first, then newest), and those jobs.
 /// Only CPU is freed: a frozen job keeps its memory. Jobs already frozen
-/// below `priority` lend their room too (an empty list then).
-pub(crate) fn preempt(
-    job: &Wanted,
-    priority: i64,
-    workers: &[Candidate],
-) -> Option<(String, Vec<String>)> {
-    let mut best: Option<(&Candidate, Vec<String>)> = None;
+/// below `priority` lend their room too (no victims then). A Worker that
+/// cannot freeze stops jobs instead, only stoppable ones, which frees their
+/// memory too; jobs already stopping lend their room the same way.
+pub(crate) fn preempt(job: &Wanted, priority: i64, workers: &[Candidate]) -> Option<Preemption> {
+    let mut best: Option<(&Candidate, Vec<String>, bool)> = None;
     for worker in workers {
-        if !worker.jobs.as_ref().is_some_and(|jobs| jobs.can_freeze) {
+        let Some(support) = &worker.jobs else {
             continue;
-        }
+        };
+        let stop = !support.can_freeze;
         let below = |running: &&Running| running.priority < priority;
         let mut trial = worker.clone();
-        for running in worker.running.iter().filter(below).filter(|r| r.frozen) {
+        let free = |trial: &mut Candidate, running: &Running| {
             trial.used_millicores = trial.used_millicores.saturating_sub(running.millicores);
+            if stop {
+                trial.used_memory_bytes = trial.used_memory_bytes.saturating_sub(running.memory);
+            }
+        };
+        for running in worker
+            .running
+            .iter()
+            .filter(below)
+            .filter(|r| if stop { r.stopping } else { r.frozen })
+        {
+            free(&mut trial, running);
         }
         let mut victims = worker
             .running
             .iter()
             .filter(below)
-            .filter(|running| !running.frozen)
+            .filter(|running| !running.frozen && !running.stopping)
+            .filter(|running| !stop || running.stoppable)
             .collect::<Vec<_>>();
         // Stable: newest first within a priority, as `running` comes.
         victims.sort_by_key(|running| running.priority);
@@ -159,22 +212,26 @@ pub(crate) fn preempt(
                 Err(_) => break false,
                 Ok(None) => match victims.next() {
                     Some(running) => {
-                        trial.used_millicores =
-                            trial.used_millicores.saturating_sub(running.millicores);
+                        free(&mut trial, running);
                         frozen.push(running.job_id.clone());
                     }
                     None => break false,
                 },
             }
         };
-        let better = best.as_ref().is_none_or(|(other, other_frozen)| {
-            (frozen.len(), &worker.name) < (other_frozen.len(), &other.name)
+        // Fewest victims; freezing (nothing lost) before stopping.
+        let better = best.as_ref().is_none_or(|(other, other_frozen, other_stop)| {
+            (frozen.len(), stop, &worker.name) < (other_frozen.len(), *other_stop, &other.name)
         });
         if found && better {
-            best = Some((worker, frozen));
+            best = Some((worker, frozen, stop));
         }
     }
-    best.map(|(worker, frozen)| (worker.node_id.clone(), frozen))
+    best.map(|(worker, victims, stop)| Preemption {
+        node_id: worker.node_id.clone(),
+        victims,
+        stop,
+    })
 }
 
 /// Phase 5d (P2): the frozen jobs of a Worker that fit again in its budget,
@@ -202,6 +259,18 @@ pub(crate) fn thaw(worker: &Candidate) -> Vec<String> {
         thawed.push(running.job_id.clone());
     }
     thawed
+}
+
+/// Seconds for the job's files to reach `worker`: its round trip to the
+/// Master plus their size at its measured speed.
+fn arrival(job: &Wanted, worker: &Candidate) -> Option<f64> {
+    let speed = worker.download_bytes_per_sec.filter(|speed| *speed > 0.0)?;
+    let latency_ms = worker
+        .hardware
+        .as_ref()
+        .and_then(|hardware| hardware.master_latency_ms)
+        .unwrap_or(0.0);
+    Some(latency_ms / 1000.0 + job.input_bytes as f64 / speed)
 }
 
 /// `Err`: it can never take the job as things are. `Ok(None)`: not now,
@@ -382,6 +451,7 @@ mod tests {
             used_memory_bytes: used.1 * GIB,
             held: None,
             running: Vec::new(),
+            download_bytes_per_sec: None,
         }
     }
 
@@ -392,7 +462,64 @@ mod tests {
             priority,
             millicores: cpus * 1000,
             frozen,
+            ..Default::default()
         }
+    }
+
+    /// A preemption by freezing, as (node, frozen jobs).
+    fn frozen_for(job: &Wanted, priority: i64, workers: &[Candidate]) -> Option<(String, Vec<String>)> {
+        preempt(job, priority, workers).map(|room| {
+            assert!(!room.stop, "stopped instead of frozen");
+            (room.node_id, room.victims)
+        })
+    }
+
+    #[test]
+    fn a_worker_that_cannot_freeze_stops_only_stoppable_jobs_and_waits_for_them() {
+        let urgent = Wanted {
+            cpu_millicores: Some(2000),
+            memory_max_bytes: Some(2 * GIB),
+            ..job("echo")
+        };
+        // 4 CPUs and 4 GiB, all taken by a low job that may stop (2 CPUs,
+        // 2 GiB), a low one that may not (1 CPU) and a high one (1 CPU).
+        let mut plain = worker("plain", &[("echo", 0)], 4, 4, (4, 4));
+        plain.jobs.as_mut().unwrap().can_freeze = false;
+        let stoppable = |id: &str, cpus: u64| Running {
+            memory: 2 * GIB,
+            stoppable: true,
+            ..running(id, -1, cpus, false)
+        };
+        plain.running = vec![
+            stoppable("low", 2),
+            running("pinned", -1, 1, false),
+            running("high", 1, 1, false),
+        ];
+        // Stopping frees memory too (freezing would not).
+        let room = preempt(&urgent, 1, &[plain.clone()]).expect("no room made");
+        assert_eq!(
+            room,
+            Preemption {
+                node_id: "id-plain".to_owned(),
+                victims: vec!["low".to_owned()],
+                stop: true,
+            }
+        );
+        // While it stops, its room counts: nothing more is stopped.
+        plain.running[0].stopping = true;
+        let again = preempt(&urgent, 1, &[plain.clone()]).expect("no room");
+        assert!(again.stop && again.victims.is_empty());
+        // Only stoppable jobs: without "low", nothing to do.
+        plain.running.remove(0);
+        assert_eq!(preempt(&urgent, 1, &[plain.clone()]), None);
+        // A Worker that can freeze wins over one that must stop.
+        let mut frozen = worker("zz-freezer", &[("echo", 0)], 4, 8, (4, 3));
+        frozen.running = vec![running("other-low", -1, 2, false)];
+        let mut plain = worker("plain", &[("echo", 0)], 4, 4, (4, 4));
+        plain.jobs.as_mut().unwrap().can_freeze = false;
+        plain.running = vec![stoppable("low", 2)];
+        let room = preempt(&urgent, 1, &[plain, frozen]).expect("no room");
+        assert_eq!((room.node_id.as_str(), room.stop), ("id-zz-freezer", false));
     }
 
     #[test]
@@ -412,28 +539,29 @@ mod tests {
         assert!(matches!(choose(&urgent, &[full.clone()]), Choice::Wait(_)));
         // High priority: freezing the low job is not enough, so the normal
         // one too (lowest first); never the high one.
-        let (node, frozen) = preempt(&urgent, 1, &[full.clone()]).expect("no preemption");
+        let (node, frozen) = frozen_for(&urgent, 1, &[full.clone()]).expect("no preemption");
         assert_eq!(
             (node.as_str(), frozen),
             ("id-full", vec!["low".to_owned(), "normal".to_owned()])
         );
         // Normal priority may only freeze the low job: not enough room.
-        assert_eq!(preempt(&urgent, 0, &[full.clone()]), None);
+        assert_eq!(frozen_for(&urgent, 0, &[full.clone()]), None);
         // The Worker that needs fewer frozen jobs wins.
         let mut lighter = worker("lighter", &[("echo", 0)], 4, 8, (4, 3));
         lighter.running = vec![running("big-low", -1, 3, false), running("x", 1, 1, false)];
-        let (node, frozen) = preempt(&urgent, 1, &[full.clone(), lighter]).expect("none");
+        let (node, frozen) = frozen_for(&urgent, 1, &[full.clone(), lighter]).expect("none");
         assert_eq!(
             (node.as_str(), frozen),
             ("id-lighter", vec!["big-low".to_owned()])
         );
-        // Memory is not freed by freezing; a Worker that cannot freeze is skipped.
+        // Memory is not freed by freezing; a Worker that cannot freeze stops
+        // only stoppable jobs (none here).
         let mut no_memory = full.clone();
         no_memory.used_memory_bytes = 8 * GIB;
-        assert_eq!(preempt(&urgent, 1, &[no_memory]), None);
+        assert_eq!(frozen_for(&urgent, 1, &[no_memory]), None);
         let mut old = full.clone();
         old.jobs.as_mut().unwrap().can_freeze = false;
-        assert_eq!(preempt(&urgent, 1, &[old]), None);
+        assert_eq!(frozen_for(&urgent, 1, &[old]), None);
 
         // After the freeze, the urgent job runs: the frozen ones stay frozen.
         let mut after = full.clone();
@@ -448,11 +576,11 @@ mod tests {
             Choice::Wait(_)
         ));
         assert_eq!(
-            preempt(&job_cpus(1), 1, &[after.clone()]),
+            frozen_for(&job_cpus(1), 1, &[after.clone()]),
             Some(("id-full".to_owned(), Vec::new())),
             "a high job uses the room of frozen lower ones"
         );
-        assert_eq!(preempt(&job_cpus(1), -1, &[after.clone()]), None);
+        assert_eq!(frozen_for(&job_cpus(1), -1, &[after.clone()]), None);
         // ...and when the urgent job ends, both thaw, normal first.
         after.running.pop();
         after.used_millicores = 4000;
@@ -483,6 +611,35 @@ mod tests {
             Choice::Chosen(node, _) => node,
             Choice::Wait(why) => panic!("expected a Worker, it waits: {why}"),
         }
+    }
+
+    #[test]
+    fn a_job_with_files_goes_where_they_arrive_sooner_if_that_is_known() {
+        // "wifi" has more free CPU; "cable" gets files 20 times faster.
+        let mut wifi = worker("wifi", &[("echo", 0)], 8, 8, (0, 0));
+        wifi.download_bytes_per_sec = Some(5e6);
+        let mut cable = worker("cable", &[("echo", 0)], 4, 8, (2, 0));
+        cable.download_bytes_per_sec = Some(100e6);
+        let big = Wanted {
+            input_bytes: 500_000_000,
+            ..job_cpus(1)
+        };
+        let workers = [wifi.clone(), cable.clone()];
+        let Choice::Chosen(node, why) = choose(&big, &workers) else {
+            panic!("waits")
+        };
+        assert_eq!(node, "id-cable");
+        assert!(why.contains("its files arrive there in about 5 s"), "{why}");
+        // Without files, or with a small difference, free CPU decides.
+        assert_eq!(chosen(&choose(&job_cpus(1), &workers)), "id-wifi");
+        let small = Wanted {
+            input_bytes: 1_000_000,
+            ..job_cpus(1)
+        };
+        assert_eq!(chosen(&choose(&small, &workers)), "id-wifi");
+        // A Worker never measured: the network does not count.
+        cable.download_bytes_per_sec = None;
+        assert_eq!(chosen(&choose(&big, &[wifi, cable])), "id-wifi");
     }
 
     #[test]

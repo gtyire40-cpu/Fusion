@@ -142,6 +142,9 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
         // higher-priority job, and the last value it sent the Worker.
         ("freeze_wanted", "INTEGER"),
         ("freeze_sent", "INTEGER"),
+        // Phase 5d (P2) on a Worker that cannot freeze: 1 while it is being
+        // stopped for a higher-priority job, to be queued again.
+        ("preempted", "INTEGER"),
         // Phase 5d (E2): what it really used, from its cgroup (NULL: unknown).
         ("used_cpu_usec", "INTEGER"),
         ("used_memory_peak_bytes", "INTEGER"),
@@ -1372,7 +1375,8 @@ pub(crate) fn cancel(data_dir: &Path, job: &str) -> Result<(String, bool)> {
     }
     let active = connection.execute(
         &format!(
-            "UPDATE jobs SET cancel_requested = 1 WHERE job_id = ?1 AND state IN {ACTIVE_STATES}"
+            "UPDATE jobs SET cancel_requested = 1, preempted = 0
+             WHERE job_id = ?1 AND state IN {ACTIVE_STATES}"
         ),
         [&job_id],
     )?;
@@ -2016,15 +2020,19 @@ fn assign_waiting(
         .prepare_cached(
             "SELECT job_id, job_type, timeout_secs, COALESCE(timeout_default, 0), cpu_millicores,
                     memory_max_bytes, req_min_cpus, req_min_memory_bytes, req_architectures,
-                    placement, COALESCE(priority, 0), inputs_json IS NOT NULL,
+                    placement, COALESCE(priority, 0), inputs_json,
                     req_type_version
              FROM jobs WHERE node_id = '' AND state = 'queued' AND cancel_requested = 0
                   AND COALESCE(not_before_ms, 0) <= ?1
              ORDER BY COALESCE(priority, 0) DESC, created_ms LIMIT 64",
         )?
         .query_map([now_unix_ms()?], |row| {
+            let inputs = row.get::<_, Option<String>>(11)?;
             let wanted = Wanted {
-                files: row.get(11)?,
+                files: inputs.is_some(),
+                input_bytes: inputs
+                    .and_then(|json| serde_json::from_str::<Vec<artifact::Entry>>(&json).ok())
+                    .map_or(0, |entries| entries.iter().map(|entry| entry.size).sum()),
                 type_version: row.get(12)?,
                 job_type: row.get(1)?,
                 timeout_secs: (!row.get::<_, bool>(3)?)
@@ -2065,7 +2073,19 @@ fn assign_waiting(
     for (job_id, wanted, placement, priority) in waiting {
         let choice = match choose(&wanted, &candidates) {
             Choice::Wait(why) => match preempt(&wanted, priority, &candidates) {
-                Some((node_id, victims)) => {
+                Some(room) if room.stop => {
+                    stop_for(connection, &job_id, &room.victims, &mut candidates)?;
+                    let name = candidates
+                        .iter()
+                        .find(|c| c.node_id == room.node_id)
+                        .map_or("", |c| c.name.as_str());
+                    Choice::Wait(format!(
+                        "waiting for a Worker: {name} is stopping lower-priority job(s) to make room (they are queued again)"
+                    ))
+                }
+                Some(crate::assign::Preemption {
+                    node_id, victims, ..
+                }) => {
                     freeze_for(connection, &job_id, &victims, &mut candidates)?;
                     let name = candidates
                         .iter()
@@ -2139,13 +2159,26 @@ fn load_candidates(
         if is_revoked(connection, node_id)? {
             continue;
         }
-        let (name, hardware, drained, paused): (String, Option<String>, bool, bool) = connection
-            .query_row(
-                "SELECT node_name, capabilities_json, drained, paused FROM nodes
-                 WHERE node_id = ?1",
-                [node_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )?;
+        let (name, hardware, drained, paused, download): (
+            String,
+            Option<String>,
+            bool,
+            bool,
+            Option<f64>,
+        ) = connection.query_row(
+            "SELECT node_name, capabilities_json, drained, paused, download_bps FROM nodes
+             WHERE node_id = ?1",
+            [node_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )?;
         let jobs = support(node_id);
         // What its jobs in flight (or already given to it) take.
         let (mut used_millicores, mut used_memory_bytes) = (0, 0);
@@ -2168,8 +2201,11 @@ fn load_candidates(
         }
         let running = connection
             .prepare_cached(
-                "SELECT job_id, COALESCE(priority, 0), cpu_millicores, COALESCE(freeze_wanted, 0)
-                 FROM jobs WHERE node_id = ?1 AND state = 'running' AND cancel_requested = 0
+                "SELECT job_id, COALESCE(priority, 0), cpu_millicores, COALESCE(freeze_wanted, 0),
+                        memory_max_bytes, COALESCE(not_idempotent, 0) = 0 AND placement IS NOT NULL,
+                        COALESCE(preempted, 0)
+                 FROM jobs WHERE node_id = ?1 AND state = 'running'
+                      AND (cancel_requested = 0 OR COALESCE(preempted, 0) = 1)
                  ORDER BY started_ms DESC",
             )?
             .query_map([node_id], |row| {
@@ -2182,6 +2218,13 @@ fn load_candidates(
                             .map_or(0, |budget| u64::from(budget.cpu_millicores)),
                     ),
                     frozen: row.get(3)?,
+                    memory: taken(
+                        row.get::<_, Option<i64>>(4)?
+                            .and_then(|value| u64::try_from(value).ok()),
+                        jobs.as_ref().map_or(0, |budget| budget.memory_max_bytes),
+                    ),
+                    stoppable: row.get(5)?,
+                    stopping: row.get(6)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2194,6 +2237,7 @@ fn load_candidates(
             used_millicores,
             used_memory_bytes,
             held: crate::hold_reason(drained, paused).map(str::to_owned),
+            download_bytes_per_sec: download,
         });
     }
     Ok(candidates)
@@ -2222,6 +2266,40 @@ fn freeze_for(
                 // Still counted as taken, as on the next load: only jobs
                 // above its priority may use its room.
                 running.frozen = true;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Phase 5d (P2) on a Worker that cannot freeze: asks it to stop `victims`
+/// for `job_id`; each is queued again when it has stopped (see [`requeue`]).
+fn stop_for(
+    connection: &Connection,
+    job_id: &str,
+    victims: &[String],
+    candidates: &mut [crate::assign::Candidate],
+) -> Result<()> {
+    for victim in victims {
+        let changed = connection.execute(
+            &format!(
+                "UPDATE jobs SET cancel_requested = 1, preempted = 1
+                 WHERE job_id = ?1 AND cancel_requested = 0 AND state IN {ACTIVE_STATES}"
+            ),
+            [victim],
+        )?;
+        if changed == 1 {
+            append_system_log(
+                connection,
+                victim,
+                &format!(
+                    "stopped to make room for higher-priority job {job_id}; it will be queued again"
+                ),
+            )?;
+        }
+        for worker in candidates.iter_mut() {
+            if let Some(running) = worker.running.iter_mut().find(|r| &r.job_id == victim) {
+                running.stopping = true;
             }
         }
     }
@@ -2418,13 +2496,13 @@ fn collect_commands_for(
     }
 
     let mut cancels = connection.prepare_cached(&format!(
-        "SELECT job_id FROM jobs WHERE dispatch_session = ?1 AND cancel_requested = 1
-         AND cancel_sent = 0 AND state IN {ACTIVE_STATES}"
+        "SELECT job_id, COALESCE(preempted, 0) FROM jobs WHERE dispatch_session = ?1
+         AND cancel_requested = 1 AND cancel_sent = 0 AND state IN {ACTIVE_STATES}"
     ))?;
     let job_ids = cancels
-        .query_map([session], |row| row.get::<_, String>(0))?
+        .query_map([session], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for job_id in job_ids {
+    for (job_id, preempted) in job_ids {
         connection.execute(
             "UPDATE jobs SET cancel_sent = 1 WHERE job_id = ?1",
             [&job_id],
@@ -2432,7 +2510,11 @@ fn collect_commands_for(
         commands.push(MasterJobCommand {
             command: Some(Command::Cancel(JobCancel {
                 job_id,
-                reason: "cancelled by the user".to_owned(),
+                reason: if preempted {
+                    "stopped for a higher-priority job".to_owned()
+                } else {
+                    "cancelled by the user".to_owned()
+                },
             })),
         });
     }
@@ -2676,7 +2758,17 @@ fn record_event(
             )?;
             let (state, cause) = match JobFailureKind::try_from(failed.kind) {
                 Ok(JobFailureKind::Timeout) => ("timed_out", Some("timeout")),
-                Ok(JobFailureKind::Cancelled) => ("cancelled", None),
+                // Stopped for a higher-priority job: queued again.
+                Ok(JobFailureKind::Cancelled) => (
+                    "cancelled",
+                    connection
+                        .query_row(
+                            "SELECT COALESCE(preempted, 0) FROM jobs WHERE job_id = ?1",
+                            [&job_id],
+                            |row| row.get::<_, bool>(0),
+                        )?
+                        .then_some("preempted"),
+                ),
                 Ok(JobFailureKind::MemoryLimit) => ("oom_killed", Some("oom")),
                 Ok(JobFailureKind::NonzeroExit | JobFailureKind::Killed) => {
                     ("failed", Some("exit"))
@@ -2931,15 +3023,16 @@ fn interrupt_job(connection: &Connection, job_id: &str, reason: &str) -> Result<
 /// before 1, 2, 4… s (at most 60). Logs each retry, and why not when the
 /// job had retries. Returns whether it was queued again.
 fn requeue(connection: &Connection, job_id: &str, cause: &str, reason: &str) -> Result<bool> {
-    let (attempts, max_attempts, cancel_requested, retry_on, not_idempotent): (
+    let (attempts, max_attempts, cancel_requested, retry_on, not_idempotent, preempted): (
         i64,
         i64,
         bool,
         Option<String>,
         bool,
+        bool,
     ) = connection.query_row(
         "SELECT attempts, max_attempts, cancel_requested, retry_on,
-                COALESCE(not_idempotent, 0)
+                COALESCE(not_idempotent, 0), COALESCE(preempted, 0)
          FROM jobs WHERE job_id = ?1",
         [job_id],
         |row| {
@@ -2949,9 +3042,29 @@ fn requeue(connection: &Connection, job_id: &str, cause: &str, reason: &str) -> 
                 row.get(2)?,
                 row.get(3)?,
                 row.get(4)?,
+                row.get(5)?,
             ))
         },
     )?;
+    // Phase 5d (P2): stopped (or cut while stopping) for a higher-priority
+    // job: queued again, chosen again, without using one of its attempts.
+    if preempted {
+        connection.execute(
+            &format!(
+                "UPDATE jobs SET state = 'queued', dispatch_session = NULL, cancel_requested = 0,
+                        cancel_sent = 0, preempted = 0, not_before_ms = NULL,
+                        max_attempts = max_attempts + 1, node_id = '', placement = '{CHOOSING}'
+                 WHERE job_id = ?1 AND state IN {ACTIVE_STATES}"
+            ),
+            [job_id],
+        )?;
+        append_system_log(
+            connection,
+            job_id,
+            &format!("{reason}; queued again (this stop does not use one of its attempts)"),
+        )?;
+        return Ok(true);
+    }
     let listed = retry_on
         .as_deref()
         .unwrap_or("disconnect")
@@ -3502,6 +3615,113 @@ mod tests {
         let commands = collect_commands(&connection, "node-a", "s1")?;
         assert_eq!(freezes(&commands), vec![(low.clone(), false)]);
         assert!(system_log(&connection, &low).contains("thawed"));
+        Ok(())
+    }
+
+    #[test]
+    fn without_freezing_an_urgent_job_stops_a_lower_one_which_is_queued_again() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let start = |job_id: &str| {
+            record_event(
+                &connection,
+                "node-a",
+                "s1",
+                event(Event::Start(JobStart {
+                    job_id: job_id.to_owned(),
+                    ..JobStart::default()
+                })),
+            )
+        };
+        let connected = ["node-a".to_owned()];
+        // A Worker without cgroups: it cannot freeze.
+        let support = |_: &str| {
+            Some(fusion_proto::v1::JobSupport {
+                can_freeze: false,
+                ..budget()
+            })
+        };
+        let cancels = |commands: &[MasterJobCommand]| {
+            commands
+                .iter()
+                .filter_map(|command| match &command.command {
+                    Some(Command::Cancel(cancel)) => {
+                        Some((cancel.job_id.clone(), cancel.reason.clone()))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let low = submit_job(
+            dir.path(),
+            SubmitOptions {
+                node: None,
+                priority: -1,
+                ..options(0)
+            },
+        )?;
+        assign_waiting(&connection, &connected, support)?;
+        collect_commands(&connection, "node-a", "s1")?;
+        start(&low)?;
+        let high = submit_job(
+            dir.path(),
+            SubmitOptions {
+                node: None,
+                priority: 1,
+                ..options(0)
+            },
+        )?;
+        // The low job is stopped (it frees memory too) and the high one
+        // waits for it, asking only once.
+        assign_waiting(&connection, &connected, support)?;
+        assert_eq!(node_of(&connection, &high).0, "");
+        let commands = collect_commands(&connection, "node-a", "s1")?;
+        assert_eq!(
+            cancels(&commands),
+            vec![(low.clone(), "stopped for a higher-priority job".to_owned())]
+        );
+        assert!(freezes(&commands).is_empty());
+        assign_waiting(&connection, &connected, support)?;
+        assert!(cancels(&collect_commands(&connection, "node-a", "s1")?).is_empty());
+        assert!(
+            node_of(&connection, &high)
+                .1
+                .unwrap_or_default()
+                .contains("is stopping lower-priority job(s)")
+        );
+        // It stops: queued again without using an attempt, and the high job
+        // goes first.
+        record_event(&connection, "node-a", "s1", fail(&low, JobFailureKind::Cancelled))?;
+        let (state, attempts, max_attempts): (String, i64, i64) = connection.query_row(
+            "SELECT state, attempts, max_attempts FROM jobs WHERE job_id = ?1",
+            [&low],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!((state.as_str(), attempts, max_attempts), ("queued", 1, 2));
+        assert!(system_log(&connection, &low).contains("does not use one of its attempts"));
+        assign_waiting(&connection, &connected, support)?;
+        assert_eq!(node_of(&connection, &high).0, "node-a");
+        assert_eq!(node_of(&connection, &low).0, "");
+        // A job the user cancels while it is being stopped stays cancelled.
+        let other = submit_job(
+            dir.path(),
+            SubmitOptions {
+                node: None,
+                priority: -1,
+                ..options(0)
+            },
+        )?;
+        connection.execute(
+            "UPDATE jobs SET node_id = 'node-a', state = 'running', dispatch_session = 's1',
+                    cancel_requested = 1, preempted = 1, placement = 'x' WHERE job_id = ?1",
+            [&other],
+        )?;
+        cancel(dir.path(), &other)?;
+        record_event(&connection, "node-a", "s1", fail(&other, JobFailureKind::Cancelled))?;
+        let state: String =
+            connection.query_row("SELECT state FROM jobs WHERE job_id = ?1", [&other], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(state, "cancelled");
         Ok(())
     }
 

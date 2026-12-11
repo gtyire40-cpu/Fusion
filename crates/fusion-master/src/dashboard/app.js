@@ -1922,7 +1922,10 @@ function drawEvents(data) {
   const tone = { completed: "ok", queued: "info", dispatched: "info", running: "info", cancelled: "warn" };
   list.replaceChildren(...data.events.map((event) => {
     const item = el("li");
-    const time = el("time", "num", new Date(event.ms).toLocaleTimeString(lang, { hour: "2-digit", minute: "2-digit", hour12 }));
+    const when = new Date(event.ms);
+    // Older than today: a bare 22:49 below 19:17 reads as wrong order.
+    const day = when.toDateString() === new Date().toDateString() ? {} : { day: "numeric", month: "short" };
+    const time = el("time", "num", when.toLocaleString(lang, { ...day, hour: "2-digit", minute: "2-digit", hour12 }));
     time.dateTime = new Date(event.ms).toISOString();
     const dot = el("span", `dot-ev tone-${tone[event.state] ?? "bad"}`);
     dot.setAttribute("aria-hidden", "true");

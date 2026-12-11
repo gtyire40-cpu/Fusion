@@ -411,7 +411,11 @@ fn read_cpu_temperature(sys_root: &Path) -> Option<f64> {
             let Some(name) = label.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
-            let Some(sensor) = name.strip_suffix("_label") else {
+            // Only temp*: a fan labelled "cpu_fan" read 2400 RPM as 2.4 °C.
+            let Some(sensor) = name
+                .strip_suffix("_label")
+                .filter(|sensor| sensor.starts_with("temp"))
+            else {
                 continue;
             };
             let Ok(label_name) = fs::read_to_string(&label) else {
@@ -657,6 +661,22 @@ mod tests {
         let second = collect_from_sources(&paths, Vec::new(), None, None, &mut previous)?;
         assert_eq!(second.cpu.utilization_percent, Some(75.0));
         assert_eq!(second.cpu.temperature_celsius, Some(45.0));
+        Ok(())
+    }
+
+    #[test]
+    fn a_cpu_fan_is_not_read_as_the_cpu_temperature() -> Result<()> {
+        // As on the ASUS: asus hwmon sorts before k10temp and labels a fan "cpu_fan".
+        let sys_root = tempfile::tempdir()?;
+        let fan = sys_root.path().join("class/hwmon/hwmon11");
+        let k10temp = sys_root.path().join("class/hwmon/hwmon8");
+        fs::create_dir_all(&fan)?;
+        fs::create_dir_all(&k10temp)?;
+        fs::write(fan.join("fan1_label"), "cpu_fan\n")?;
+        fs::write(fan.join("fan1_input"), "2400\n")?;
+        fs::write(k10temp.join("temp1_label"), "Tctl\n")?;
+        fs::write(k10temp.join("temp1_input"), "38750\n")?;
+        assert_eq!(read_cpu_temperature(sys_root.path()), Some(38.75));
         Ok(())
     }
 

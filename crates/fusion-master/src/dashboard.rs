@@ -1296,6 +1296,8 @@ impl Dashboard {
                 crate::jobs::queue_job(
                     &self.data_dir,
                     crate::jobs::SubmitOptions {
+                        files: Vec::new(),
+                        type_version: None,
                         node: Some(id),
                         job_type: BENCHMARK_TYPE.to_owned(),
                         args: Vec::new(),

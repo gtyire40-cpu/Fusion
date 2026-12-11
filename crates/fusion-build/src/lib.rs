@@ -4,6 +4,8 @@
 //! `fusion build`. Design and algorithms: `docs/compilacion-distribuida.md`.
 
 pub mod ahead;
+pub mod artifact;
+pub mod blender;
 pub mod build;
 pub mod cache;
 pub mod calibration;

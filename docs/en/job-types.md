@@ -1,0 +1,124 @@
+# How to create a job type
+
+*[Español](../tipos-de-trabajo.md)*
+
+Fusion does not run whatever the Master asks: it runs only the **job types** that the owner of each Worker has written in its `job-types.json` file. A job type is a program already installed on that machine, plus the rules Fusion follows to start it. This is how Fusion works with any command-line program, without changing it.
+
+## 1. Which programs fit
+
+Fusion spreads a program's work well if:
+
+1. **The work splits into independent pieces:** frames, files, stretches of a video, ranges of numbers… Each piece is done without waiting for the others.
+2. **It runs without a window:** it reads files, writes results and exits.
+3. **It is installed on every Worker** that will run it.
+
+It does not speed up a single program that cannot be split (a game, the browser), interactive programs, or, for now, pieces that must talk to each other while they work (MPI, Ray: Alpha 1b and 1c).
+
+## 2. Where it goes
+
+On the Worker, in `job-types.json`, in its data folder (by default `~/.local/share/fusion/`). Each entry is one type:
+
+```json
+{
+  "compress": {
+    "program": "/bin/sh",
+    "fixed_args": ["-c", "xz -9 -c \"in/$1\" > \"out/$1.xz\"", "compress"],
+    "allow_args": true,
+    "files": true,
+    "sandbox": true
+  }
+}
+```
+
+The Worker reads the file when it starts: restart it after changing it. First, check it with `fusion worker types`: it says whether the file is well written (and if not, at which line), and for each type whether it is ready or would be off and why (the program does not exist, the sandbox does not work on this machine…), whether it runs in the sandbox, which version it announces and whether it is risky (for example, a shell the Master can give any command). If a type would be off, it ends with an error. If the file exists, it replaces the default types (`echo` and `sleep`).
+
+## 3. The fields
+
+| Field | What it does |
+|---|---|
+| `program` | Absolute path of the program. Required. |
+| `fixed_args` | Arguments always placed before the Master's. |
+| `allow_args` | `true`: the Master may add arguments. Default: no. |
+| `max_timeout_secs` | Longest time this type allows. |
+| `version` | The program's version, recorded with every job. |
+| `idempotent` | `false` if repeating it after a failure is not safe: the Master does not retry it by itself. |
+| `files` | `true`: it receives files in `in/` (read-only) and returns what it leaves in `out/`. |
+| `sandbox` | `true`: it runs in a bubblewrap sandbox (section 5). |
+| `adapter` | A Fusion adapter for one program. Today, `"blender"` (see the README). |
+
+## 4. How arguments arrive
+
+Fusion never uses a shell on its own: it starts `program` with `fixed_args` and then the Master's arguments, as they are. If you need pipes or redirections, use `/bin/sh -c "script"` as in the example. The last element of `fixed_args` (`"compress"`) is then the script's `$0`, and the Master's arguments are `$1`, `$2`… Always quote them (`"$1"`).
+
+**Careful:** a type with `/bin/sh`, `allow_args: true` and no `fixed_args` lets the Master run anything on your machine. Write a fixed script and let the Master pass only data (names, numbers). With `"sandbox": true`, even if something goes wrong, the program sees none of your home folders and has no network.
+
+## 5. The sandbox (`"sandbox": true`)
+
+The program runs with bubblewrap:
+
+- no network;
+- the system read-only;
+- none of the home folders, `/root`, `/run`, `/var`, `/tmp`, `/mnt`, `/media`, `/srv` or the Worker's data;
+- `in/` read-only and `out/` writable, in its working directory, as outside the sandbox.
+
+Its install folder is visible read-only (only the file, if the program sits loose in a home folder). The Worker's CPU, memory and process limits still apply inside. Without bubblewrap on the machine, the type is turned off and the Worker warns when it starts.
+
+Use it whenever the program receives other people's files or is not fully trusted. Do not use it if the program needs the network or files of the machine outside its install folder.
+
+## 6. Sending jobs (on the Master)
+
+One job:
+
+```bash
+fusion job submit --file data.txt compress data.txt
+fusion job show <id>
+fusion job fetch <id> results/
+```
+
+`--file PATH` puts it in `in/` under its own name; `--file PATH=NAME`, under another. Without `--node`, the Master picks a Worker that has that type.
+
+A batch, split into pieces (`{first}` and `{last}` become each piece's range):
+
+```bash
+fusion job submit --range 0-119 --per 30 --file video.mp4 video {first} {last}
+fusion batch show <batch>
+fusion batch fetch <batch> parts/
+fusion batch cancel <batch>
+```
+
+Each free Worker takes the next piece, and a piece whose Worker goes away is retried (3 times by default).
+
+Declare `"version"` in the type: it is recorded with every job (`fusion job show` says which version did it). `fusion render` already requires the same Blender version of every piece; for other programs `fusion job submit` has no such option yet, so make sure all the Workers have the same version.
+
+## 7. Full example: converting a video by stretches with ffmpeg
+
+On each Worker with ffmpeg:
+
+```json
+"video": {
+  "program": "/bin/sh",
+  "fixed_args": ["-c", "ffmpeg -loglevel error -ss \"$1\" -t $(( $2 - $1 + 1 )) -i in/video.mp4 -vf scale=320:-2 -c:v libx264 -preset veryfast \"out/part_$(printf %05d \"$1\").mp4\"", "video"],
+  "allow_args": true,
+  "files": true,
+  "sandbox": true
+}
+```
+
+On the Master, a 120 s video in 4 stretches of 30 s, then joined:
+
+```bash
+fusion job submit --range 0-119 --per 30 --file video.mp4 video {first} {last}
+fusion batch fetch <batch> parts/
+cd parts
+for f in part_*.mp4; do echo "file '$f'"; done > list.txt
+ffmpeg -f concat -safe 0 -i list.txt -c copy joined.mp4
+```
+
+*Tested on 11-12-2026 on the ASUS with real cgroups and the sandbox: 4 stretches converted and joined into a 120 s video. The `compress` example too.*
+
+## 8. Limits to know
+
+- `--file` and batches are launched on the Master's machine: the files are read there.
+- **Every piece of a batch receives all its files.** With many large files, each Worker downloads all of them (once: then they are in its cache). Sending each piece only its own files comes later.
+- 2 GiB per file and 4 GiB per job; the Master keeps the files 7 days after the job ends.
+- CPU only; GPUs come in Phase 8.

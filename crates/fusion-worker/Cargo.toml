@@ -31,6 +31,7 @@ hyper.workspace = true
 http-body-util.workspace = true
 tower.workspace = true
 zstd.workspace = true
+tempfile = "3"
 
 [dev-dependencies]
 tempfile = "3"

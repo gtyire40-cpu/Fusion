@@ -34,6 +34,42 @@ enum Command {
         #[command(subcommand)]
         command: JobCommand,
     },
+    /// Follow and collect batches: jobs split into pieces (job submit --range).
+    Batch {
+        #[command(subcommand)]
+        command: BatchCommand,
+    },
+    /// Render a Blender scene on the Workers (run on the Master): its resources must be packed in the .blend. Waits and copies the frames to a folder.
+    Render {
+        /// The .blend file.
+        scene: std::path::PathBuf,
+        /// Frames to render, e.g. 1-250. Default: the scene's own range.
+        #[arg(long, value_name = "FIRST-LAST")]
+        frames: Option<String>,
+        /// Frames per piece: each free Worker takes the next piece.
+        #[arg(long, default_value_t = 1, value_name = "N")]
+        per: u64,
+        /// The Blender on this machine that checks the scene first.
+        #[arg(long, default_value = "blender", value_name = "PATH")]
+        blender: std::path::PathBuf,
+        /// Blender version the Workers must have. Default: the one of --blender.
+        #[arg(long, value_name = "VERSION")]
+        blender_version: Option<String>,
+        /// Folder for the frames (created if missing). Default: NAME-frames here.
+        #[arg(long, value_name = "DIR")]
+        out: Option<std::path::PathBuf>,
+        /// Queue it and return without waiting (collect it later with fusion batch fetch).
+        #[arg(long)]
+        no_wait: bool,
+        /// Seconds each piece may take.
+        #[arg(long, value_name = "SECONDS")]
+        timeout: Option<u64>,
+        /// Times to retry a piece whose Worker went away.
+        #[arg(long, default_value_t = 3, value_name = "N")]
+        retries: u32,
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
     /// Run a build with every compiler call going through Fusion's cache
     /// (for example: fusion build -- make -j8).
     Build {
@@ -162,10 +198,9 @@ enum JobCommand {
         /// maximum on the Worker if lower.
         #[arg(long)]
         timeout: Option<u64>,
-        /// Times to retry the job (on another Worker if the Master chose it)
-        /// when it fails for a cause in --retry-on.
-        #[arg(long, default_value_t = 0)]
-        retries: u32,
+        /// Times to retry the job (on another Worker if the Master chose it) when it fails for a cause in --retry-on. Default: 0, and 3 for each piece of a batch (--range).
+        #[arg(long)]
+        retries: Option<u32>,
         /// Failure causes that use --retries: disconnect (the Worker went
         /// away), error (it could not start), exit (non-zero exit or killed),
         /// timeout, oom (memory limit), rejected (the Worker refused it).
@@ -194,6 +229,15 @@ enum JobCommand {
         /// Requirement: accepted CPU architectures, comma-separated (e.g. x86_64,aarch64).
         #[arg(long, value_name = "ARCH,...", value_delimiter = ',')]
         architectures: Vec<String>,
+        /// Input file for the job, placed read-only in its in/ folder: PATH, or PATH=NAME to give it another name there. Repeat it for more files.
+        #[arg(long = "file", value_name = "PATH[=NAME]")]
+        files: Vec<String>,
+        /// Make it a batch: one job per piece of this range (e.g. 1-100), each with {first} and {last} in its arguments replaced by its piece. Follow it with fusion batch show.
+        #[arg(long, value_name = "FIRST-LAST")]
+        range: Option<String>,
+        /// Numbers per piece of a --range batch.
+        #[arg(long, default_value_t = 1, requires = "range")]
+        per: u64,
         /// Job type registered on the Worker (for example: echo, sleep).
         job_type: String,
         /// Arguments for the job type.
@@ -216,6 +260,15 @@ enum JobCommand {
         /// The last this many minutes.
         #[arg(long, default_value_t = 60)]
         minutes: u32,
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
+    /// Copy a finished job's result files (its out/ folder) to a folder.
+    Fetch {
+        /// Job ID or a unique prefix.
+        job: String,
+        /// Folder to copy them to (created if missing). Default: the job ID.
+        dir: Option<std::path::PathBuf>,
         #[arg(long)]
         data_dir: Option<std::path::PathBuf>,
     },
@@ -251,6 +304,33 @@ enum JobCommand {
     Retry {
         /// Job ID or a unique prefix.
         job: String,
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum BatchCommand {
+    /// How far a batch got: pieces done, waiting or failed, and where each ran.
+    Show {
+        /// Batch ID or a unique prefix.
+        batch: String,
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
+    /// Copy the results of all the pieces of a finished batch to one folder.
+    Fetch {
+        /// Batch ID or a unique prefix.
+        batch: String,
+        /// Folder to copy them to (created if missing). Default: the batch ID.
+        dir: Option<std::path::PathBuf>,
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
+    /// Cancel the pieces of a batch that have not finished.
+    Cancel {
+        /// Batch ID or a unique prefix.
+        batch: String,
         #[arg(long)]
         data_dir: Option<std::path::PathBuf>,
     },
@@ -502,6 +582,52 @@ async fn run() -> Result<()> {
                 },
         } => fusion_master::show_node(&fusion_master::resolve_data_dir(data_dir)?, &node_id, json),
         Command::Job { command } => run_job_command(command).await,
+        Command::Render {
+            scene,
+            frames,
+            per,
+            blender,
+            blender_version,
+            out,
+            no_wait,
+            timeout,
+            retries,
+            data_dir,
+        } => fusion_master::render::render(
+            &fusion_master::resolve_data_dir(data_dir)?,
+            fusion_master::render::RenderOptions {
+                scene,
+                frames: frames
+                    .as_deref()
+                    .map(fusion_master::batch::parse_range)
+                    .transpose()?,
+                per,
+                blender,
+                blender_version,
+                out,
+                wait: !no_wait,
+                timeout_secs: timeout,
+                retries,
+            },
+        ),
+        Command::Batch { command } => {
+            use fusion_master::{batch, resolve_data_dir};
+            match command {
+                BatchCommand::Show {
+                    batch: id,
+                    data_dir,
+                } => batch::show_batch(&resolve_data_dir(data_dir)?, &id),
+                BatchCommand::Fetch {
+                    batch: id,
+                    dir,
+                    data_dir,
+                } => batch::fetch_batch(&resolve_data_dir(data_dir)?, &id, dir),
+                BatchCommand::Cancel {
+                    batch: id,
+                    data_dir,
+                } => batch::cancel_batch(&resolve_data_dir(data_dir)?, &id).map(|_| ()),
+            }
+        }
         Command::Build {
             local,
             data_dir,
@@ -607,17 +733,22 @@ async fn run_job_command(command: JobCommand) -> Result<()> {
             min_cpus,
             min_memory,
             architectures,
+            files,
+            range,
+            per,
             job_type,
             args,
             data_dir,
-        } => jobs::submit_job(
-            &resolve_data_dir(data_dir)?,
-            jobs::SubmitOptions {
+        } => {
+            let data_dir = resolve_data_dir(data_dir)?;
+            let options = jobs::SubmitOptions {
                 node,
                 job_type,
                 args,
                 timeout_secs: timeout,
-                retries,
+                // A batch's pieces are retried by default: a Worker that
+                // goes away must not leave a hole in the result.
+                retries: retries.unwrap_or(if range.is_some() { 3 } else { 0 }),
                 retry_on,
                 priority: match priority.as_str() {
                     "low" => -1,
@@ -639,9 +770,23 @@ async fn run_job_command(command: JobCommand) -> Result<()> {
                     .map(fusion_resources::parse_size)
                     .transpose()?,
                 architectures,
-            },
-        )
-        .map(drop),
+                files: files.iter().map(|file| jobs::file_argument(file)).collect(),
+                type_version: None,
+            };
+            match range {
+                Some(range) => fusion_master::batch::submit_batch(
+                    &data_dir,
+                    options,
+                    fusion_master::batch::parse_range(&range)?,
+                    per,
+                )
+                .map(drop),
+                None => jobs::submit_job(&data_dir, options).map(drop),
+            }
+        }
+        JobCommand::Fetch { job, dir, data_dir } => {
+            jobs::fetch_outputs(&resolve_data_dir(data_dir)?, &job, dir)
+        }
         JobCommand::List { limit, data_dir } => {
             jobs::list_jobs(&resolve_data_dir(data_dir)?, limit)
         }

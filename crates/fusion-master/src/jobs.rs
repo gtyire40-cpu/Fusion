@@ -10,19 +10,22 @@
 
 use std::{
     collections::HashMap,
+    fs,
     io::Write,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
+use fusion_build::artifact;
 use fusion_i18n::t;
 use fusion_network::protocol;
 use fusion_proto::v1::{
-    JobCancel, JobFailureKind, JobFreeze, JobLimits, JobRequirements, JobSubmit, MasterJobCommand,
-    OutputStream, WorkerJobEvent, job_service_server::JobService, master_job_command::Command,
-    worker_job_event::Event,
+    ArtifactEntry, JobCancel, JobFailureKind, JobFreeze, JobLimits, JobRequirements, JobSubmit,
+    MasterJobCommand, OutputStream, WorkerJobEvent, job_service_server::JobService,
+    master_job_command::Command, worker_job_event::Event,
 };
 use fusion_resources::{format_bytes, format_cpus};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -51,7 +54,7 @@ pub(crate) const ACTIVE_STATES: &str = "('dispatched', 'running')";
 /// (Phase 5a).
 const UNCHOSEN: &str = "";
 /// `placement` of such a job while it waits for that choice.
-const CHOOSING: &str = "waiting for the Master to choose a Worker";
+pub(crate) const CHOOSING: &str = "waiting for the Master to choose a Worker";
 /// Failure causes `--retry-on` accepts.
 pub const RETRY_CAUSES: [&str; 6] = ["disconnect", "error", "exit", "timeout", "oom", "rejected"];
 /// Longest wait before retrying a job that failed.
@@ -142,6 +145,17 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
         // Phase 5d (E2): what it really used, from its cgroup (NULL: unknown).
         ("used_cpu_usec", "INTEGER"),
         ("used_memory_peak_bytes", "INTEGER"),
+        // Alfa 1a: manifests of its input and result files (JSON lists of
+        // artifact::Entry; NULL: none).
+        ("inputs_json", "TEXT"),
+        ("outputs_json", "TEXT"),
+        // Alfa 1a: the batch it is a piece of, and the piece's range.
+        ("batch_id", "TEXT"),
+        ("batch_first", "INTEGER"),
+        ("batch_last", "INTEGER"),
+        // Alfa 1a: the version of its type a Worker must run (e.g. the
+        // same Blender for every piece of a render).
+        ("req_type_version", "TEXT"),
     ] {
         if !columns.iter().any(|existing| existing == column) {
             connection.execute(
@@ -150,6 +164,10 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
             )?;
         }
     }
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS jobs_by_batch ON jobs (batch_id) WHERE batch_id IS NOT NULL",
+        [],
+    )?;
     // R6: the attempt each output chunk belongs to (NULL: from before).
     let logs_have_attempt = connection
         .prepare("PRAGMA table_info(job_logs)")?
@@ -165,6 +183,7 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
 
 // ---------------------------------------------------------------- CLI side
 
+#[derive(Clone)]
 pub struct SubmitOptions {
     /// `None`: the Master chooses (Phase 5a).
     pub node: Option<String>,
@@ -187,6 +206,11 @@ pub struct SubmitOptions {
     pub min_memory_bytes: Option<u64>,
     /// Accepted CPU architectures; empty accepts any.
     pub architectures: Vec<String>,
+    /// Alfa 1a: input files on this machine, and the path each gets in the
+    /// job's in/ folder.
+    pub files: Vec<(PathBuf, String)>,
+    /// Alfa 1a: only Workers whose job type declares this version.
+    pub type_version: Option<String>,
 }
 
 pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
@@ -229,6 +253,24 @@ pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
 /// Checks and queues a job: its ID and the name of its Worker (empty
 /// when the Master chooses).
 pub(crate) fn queue_job(data_dir: &Path, options: SubmitOptions) -> Result<(String, String)> {
+    queue_piece(data_dir, &open_database(data_dir)?, options, None)
+}
+
+/// One piece of a batch (Alfa 1a): its batch, its range, and the batch's
+/// input files, already stored once for all the pieces.
+pub(crate) struct Piece<'a> {
+    pub batch_id: &'a str,
+    pub first: u64,
+    pub last: u64,
+    pub inputs: &'a [artifact::Entry],
+}
+
+pub(crate) fn queue_piece(
+    data_dir: &Path,
+    connection: &Connection,
+    options: SubmitOptions,
+    piece: Option<Piece<'_>>,
+) -> Result<(String, String)> {
     if options.job_type.is_empty() || options.job_type.len() > 64 {
         bail!(
             "{}",
@@ -315,12 +357,11 @@ pub(crate) fn queue_job(data_dir: &Path, options: SubmitOptions) -> Result<(Stri
             architectures.push(architecture);
         }
     }
-    let connection = open_database(data_dir)?;
     let (node_id, node_name) = match &options.node {
-        Some(node) => resolve_node(&connection, node)?,
+        Some(node) => resolve_node(connection, node)?,
         None => (UNCHOSEN.to_owned(), String::new()),
     };
-    if options.node.is_some() && is_revoked(&connection, &node_id)? {
+    if options.node.is_some() && is_revoked(connection, &node_id)? {
         bail!(
             "{}",
             fusion_i18n::t!(
@@ -329,14 +370,19 @@ pub(crate) fn queue_job(data_dir: &Path, options: SubmitOptions) -> Result<(Stri
             )
         );
     }
+    let inputs = match &piece {
+        Some(piece) => piece.inputs.to_vec(),
+        None => store_inputs(data_dir, &options.files)?,
+    };
     let job_id = uuid::Uuid::new_v4().to_string();
     connection.execute(
         "INSERT INTO jobs (job_id, node_id, job_type, args_json, timeout_secs, state, max_attempts,
                            created_ms, memory_max_bytes, cpu_millicores, pids_max,
                            req_min_cpus, req_min_memory_bytes, req_architectures,
-                           timeout_default, placement, priority, retry_on)
+                           timeout_default, placement, priority, retry_on, inputs_json,
+                           batch_id, batch_first, batch_last, req_type_version)
          VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                 ?16, ?17)",
+                 ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
         params![
             job_id,
             node_id,
@@ -368,9 +414,277 @@ pub(crate) fn queue_job(data_dir: &Path, options: SubmitOptions) -> Result<(Stri
             options.node.is_none().then_some(CHOOSING),
             options.priority,
             retry_on.join(","),
+            (!inputs.is_empty())
+                .then(|| serde_json::to_string(&inputs))
+                .transpose()?,
+            piece.as_ref().map(|piece| piece.batch_id),
+            piece
+                .as_ref()
+                .map(|piece| i64::try_from(piece.first))
+                .transpose()?,
+            piece
+                .as_ref()
+                .map(|piece| i64::try_from(piece.last))
+                .transpose()?,
+            options.type_version,
         ],
     )?;
     Ok((job_id, node_name))
+}
+
+/// Job files are kept this long after their job ends (Alfa 1a).
+pub const KEEP_FILES: Duration = Duration::from_secs(7 * 86_400);
+
+/// Every hour: [`clean_files`].
+pub async fn clean_files_hourly(data_dir: PathBuf) {
+    let mut tick = tokio::time::interval(Duration::from_secs(3600));
+    loop {
+        tick.tick().await;
+        let dir = data_dir.clone();
+        match tokio::task::spawn_blocking(move || clean_files(&dir)).await {
+            Ok(Ok(0)) => {}
+            Ok(Ok(count)) => println!(
+                "{}",
+                t!(
+                    "Deleted {count} job file(s) no job needs any more.",
+                    "Borrados {count} archivo(s) de trabajos que ya no necesita ningún trabajo."
+                )
+            ),
+            Ok(Err(error)) => eprintln!(
+                "{}",
+                t!(
+                    "WARNING: cleaning job files failed: {error:#}",
+                    "AVISO: falló la limpieza de archivos de trabajos: {error:#}"
+                )
+            ),
+            Err(_) => {}
+        }
+    }
+}
+
+/// Deletes from the store the files no job needs: not used by a job that
+/// waits, runs or ended less than [`KEEP_FILES`] ago. Also leftovers of
+/// cut uploads. A file stored in the last hour stays (its job may be
+/// being created). Returns how many files it deleted.
+pub(crate) fn clean_files(data_dir: &Path) -> Result<usize> {
+    let store = artifact_store(data_dir);
+    let young = Duration::from_secs(3600);
+    artifact::remove_stale(store.dir(), young, |name| {
+        name.starts_with("upload-") || name.starts_with(".tmp")
+    });
+    let Ok(entries) = fs::read_dir(store.dir()) else {
+        return Ok(0);
+    };
+    let connection = open_database(data_dir)?;
+    let cutoff = now_unix_ms()? - i64::try_from(KEEP_FILES.as_millis()).unwrap_or(i64::MAX);
+    let mut needed = std::collections::HashSet::new();
+    let mut statement = connection.prepare(
+        "SELECT inputs_json, outputs_json FROM jobs
+         WHERE (inputs_json IS NOT NULL OR outputs_json IS NOT NULL)
+           AND (finished_ms IS NULL OR finished_ms >= ?1 OR state IN ('queued', 'dispatched', 'running'))",
+    )?;
+    let rows = statement.query_map([cutoff], |row| {
+        Ok((
+            row.get::<_, Option<String>>(0)?,
+            row.get::<_, Option<String>>(1)?,
+        ))
+    })?;
+    for row in rows {
+        let (inputs, outputs) = row?;
+        for json in [inputs, outputs].into_iter().flatten() {
+            let entries: Vec<artifact::Entry> =
+                serde_json::from_str(&json).context("stored job files")?;
+            needed.extend(entries.into_iter().map(|entry| entry.sha256));
+        }
+    }
+    let mut deleted = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".zst")) else {
+            continue;
+        };
+        let recent = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_none_or(|age| age < young);
+        if artifact::is_id(id)
+            && !needed.contains(id)
+            && !recent
+            && fs::remove_file(entry.path()).is_ok()
+        {
+            deleted += 1;
+        }
+    }
+    Ok(deleted)
+}
+
+/// Where the Master keeps job files (Alfa 1a).
+pub fn artifact_store(data_dir: &Path) -> artifact::Store {
+    artifact::Store::new(data_dir.join("artifacts"))
+}
+
+/// Copies a job's input files into the store; returns their manifest.
+pub(crate) fn store_inputs(
+    data_dir: &Path,
+    files: &[(PathBuf, String)],
+) -> Result<Vec<artifact::Entry>> {
+    // Names, sizes and count first: nothing is copied for a job that is
+    // refused anyway.
+    let mut planned = Vec::new();
+    for (source, path) in files {
+        let metadata =
+            fs::metadata(source).with_context(|| format!("--file {}", source.display()))?;
+        if !metadata.is_file() {
+            bail!("--file {}: not a regular file", source.display());
+        }
+        planned.push(artifact::Entry {
+            path: path.clone(),
+            sha256: "0".repeat(64),
+            size: metadata.len(),
+            executable: false,
+        });
+    }
+    artifact::check_manifest(&planned).context("--file")?;
+    let store = artifact_store(data_dir);
+    artifact::ensure_room(store.dir(), planned.iter().map(|entry| entry.size).sum())
+        .context("--file")?;
+    let mut entries = Vec::new();
+    for (source, path) in files {
+        let metadata =
+            fs::metadata(source).with_context(|| format!("--file {}", source.display()))?;
+        let (sha256, size) = store
+            .add_file(source)
+            .with_context(|| format!("--file {}", source.display()))?;
+        entries.push(artifact::Entry {
+            path: path.clone(),
+            sha256,
+            size,
+            executable: metadata.permissions().mode() & 0o111 != 0,
+        });
+    }
+    artifact::check_manifest(&entries).context("--file")?;
+    Ok(entries)
+}
+
+/// `--file PATH` or `PATH=NAME`: the file and its path in the job's in/.
+pub fn file_argument(argument: &str) -> (PathBuf, String) {
+    // A file whose own name has `=` in it is taken whole.
+    let whole = Path::new(argument).exists();
+    match argument.rsplit_once('=').filter(|_| !whole) {
+        Some((source, name)) if !source.is_empty() => (PathBuf::from(source), name.to_owned()),
+        _ => {
+            let source = PathBuf::from(argument);
+            let name = source
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            (source, name)
+        }
+    }
+}
+
+pub(crate) fn manifest(
+    connection: &Connection,
+    job_id: &str,
+    column: &str,
+) -> Result<Vec<artifact::Entry>> {
+    let json: Option<String> = connection.query_row(
+        &format!("SELECT {column} FROM jobs WHERE job_id = ?1"),
+        [job_id],
+        |row| row.get(0),
+    )?;
+    Ok(match json {
+        Some(json) => serde_json::from_str(&json).context("stored job files")?,
+        None => Vec::new(),
+    })
+}
+
+/// `fusion job fetch`: a finished job's results into `dir`.
+pub fn fetch_outputs(data_dir: &Path, job: &str, dir: Option<PathBuf>) -> Result<()> {
+    let connection = open_database(data_dir)?;
+    let job_id = resolve_job_id(&connection, job)?;
+    let state: String = connection.query_row(
+        "SELECT state FROM jobs WHERE job_id = ?1",
+        [&job_id],
+        |row| row.get(0),
+    )?;
+    if state != "completed" {
+        bail!(
+            "{}",
+            t!(
+                "job {job_id} is {state}: only a completed job has results",
+                "el trabajo {job_id} está {state}: solo uno terminado tiene resultados"
+            )
+        );
+    }
+    let outputs = manifest(&connection, &job_id, "outputs_json")?;
+    let dir = dir.unwrap_or_else(|| PathBuf::from(&job_id));
+    write_outputs(data_dir, &outputs, &dir)
+}
+
+/// Writes result files from the store into `dir`.
+pub(crate) fn write_outputs(
+    data_dir: &Path,
+    outputs: &[artifact::Entry],
+    dir: &Path,
+) -> Result<()> {
+    // Checked again here: these paths are written on this machine.
+    artifact::check_manifest(outputs)?;
+    let store = artifact_store(data_dir);
+    if outputs
+        .iter()
+        .any(|entry| store.path(&entry.sha256).is_none())
+    {
+        let days = KEEP_FILES.as_secs() / 86_400;
+        bail!(
+            "{}",
+            t!(
+                "the results were deleted: job files are kept {days} days after the job ends",
+                "los resultados se borraron: los archivos se guardan {days} días después de terminar el trabajo"
+            )
+        );
+    }
+    for entry in outputs {
+        let target = dir.join(&entry.path);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        store
+            .extract(&entry.sha256, &target)
+            .with_context(|| entry.path.clone())?;
+        if entry.executable {
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
+        }
+    }
+    let (count, folder) = (outputs.len(), dir.display());
+    println!(
+        "{}",
+        t!(
+            "{count} result file(s) in {folder}",
+            "{count} archivo(s) de resultado en {folder}"
+        )
+    );
+    Ok(())
+}
+
+pub(crate) fn to_proto(entry: artifact::Entry) -> ArtifactEntry {
+    ArtifactEntry {
+        path: entry.path,
+        sha256: entry.sha256,
+        size: entry.size,
+        executable: entry.executable,
+    }
+}
+
+fn from_proto(entry: &ArtifactEntry) -> artifact::Entry {
+    artifact::Entry {
+        path: entry.path.clone(),
+        sha256: entry.sha256.clone(),
+        size: entry.size,
+        executable: entry.executable,
+    }
 }
 
 pub fn list_jobs(data_dir: &Path, limit: u32) -> Result<()> {
@@ -622,6 +936,51 @@ pub fn show_job(data_dir: &Path, job: &str) -> Result<()> {
     if let Some(placement) = &row.16 {
         println!("{}", t!("Placement: {placement}", "Elección: {placement}"));
     }
+    let batch: Option<(String, i64, i64)> = connection.query_row(
+        "SELECT batch_id, batch_first, batch_last FROM jobs WHERE job_id = ?1",
+        [&job_id],
+        |row| {
+            Ok(row
+                .get::<_, Option<String>>(0)?
+                .zip(row.get::<_, Option<i64>>(1)?)
+                .zip(row.get::<_, Option<i64>>(2)?)
+                .map(|((id, first), last)| (id, first, last)))
+        },
+    )?;
+    if let Some((batch_id, first, last)) = batch {
+        println!(
+            "{}",
+            t!(
+                "Batch: {batch_id} (piece {first}-{last})",
+                "Lote: {batch_id} (trozo {first}-{last})"
+            )
+        );
+    }
+    for (column, english, spanish) in [
+        ("inputs_json", "Input files", "Archivos de entrada"),
+        ("outputs_json", "Result files", "Archivos de resultado"),
+    ] {
+        let files = manifest(&connection, &job_id, column)?;
+        if !files.is_empty() {
+            let size = format_bytes(files.iter().map(|entry| entry.size).sum());
+            let names: Vec<&str> = files
+                .iter()
+                .take(5)
+                .map(|entry| entry.path.as_str())
+                .collect();
+            let more = if files.len() > 5 { ", …" } else { "" };
+            let label = if fusion_i18n::is_es() {
+                spanish
+            } else {
+                english
+            };
+            println!(
+                "{label}: {} ({size}): {}{more}",
+                files.len(),
+                names.join(", ")
+            );
+        }
+    }
     if row.5 == "queued" && row.0 != UNCHOSEN {
         let held = connection
             .query_row(
@@ -806,14 +1165,17 @@ pub fn show_job(data_dir: &Path, job: &str) -> Result<()> {
 }
 
 fn print_job_requirements(connection: &Connection, job_id: &str) -> Result<()> {
-    let (cpus, memory, architectures): (Option<u32>, Option<i64>, Option<String>) = connection
-        .query_row(
-            "SELECT req_min_cpus, req_min_memory_bytes, req_architectures
+    type Row = (Option<u32>, Option<i64>, Option<String>, Option<String>);
+    let (cpus, memory, architectures, version): Row = connection.query_row(
+        "SELECT req_min_cpus, req_min_memory_bytes, req_architectures, req_type_version
              FROM jobs WHERE job_id = ?1",
-            [job_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
+        [job_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
     let mut parts = Vec::new();
+    if let Some(version) = version {
+        parts.push(t!("type version {version}", "versión del tipo {version}"));
+    }
     if let Some(cpus) = cpus {
         parts.push(t!(
             "at least {cpus} logical CPUs",
@@ -1193,7 +1555,7 @@ pub(crate) fn resolve_node(connection: &Connection, node: &str) -> Result<(Strin
 }
 
 /// Accepts a full job ID or a unique prefix of at least 4 characters.
-fn resolve_job_id(connection: &Connection, job: &str) -> Result<String> {
+pub(crate) fn resolve_job_id(connection: &Connection, job: &str) -> Result<String> {
     if job.len() < 4
         || !job
             .bytes()
@@ -1591,7 +1953,11 @@ pub async fn run_dispatcher(
                 );
                 continue;
             }
-            let mut commands = match collect_commands(&connection, &node_id, &session) {
+            let protocol = hub
+                .features(&node_id)
+                .map_or(protocol::LEGACY_PROTOCOL, |features| features.protocol);
+            let mut commands = match collect_commands_for(&connection, &node_id, &session, protocol)
+            {
                 Ok(commands) => commands,
                 Err(error) => {
                     eprintln!(
@@ -1650,13 +2016,16 @@ fn assign_waiting(
         .prepare_cached(
             "SELECT job_id, job_type, timeout_secs, COALESCE(timeout_default, 0), cpu_millicores,
                     memory_max_bytes, req_min_cpus, req_min_memory_bytes, req_architectures,
-                    placement, COALESCE(priority, 0)
+                    placement, COALESCE(priority, 0), inputs_json IS NOT NULL,
+                    req_type_version
              FROM jobs WHERE node_id = '' AND state = 'queued' AND cancel_requested = 0
                   AND COALESCE(not_before_ms, 0) <= ?1
              ORDER BY COALESCE(priority, 0) DESC, created_ms LIMIT 64",
         )?
         .query_map([now_unix_ms()?], |row| {
             let wanted = Wanted {
+                files: row.get(11)?,
+                type_version: row.get(12)?,
                 job_type: row.get(1)?,
                 timeout_secs: (!row.get::<_, bool>(3)?)
                     .then(|| row.get::<_, i64>(2))
@@ -1932,24 +2301,48 @@ fn mark_not_idempotent(
     Ok(())
 }
 
+#[cfg(test)]
 fn collect_commands(
     connection: &Connection,
     node_id: &str,
     session: &str,
 ) -> Result<Vec<MasterJobCommand>> {
+    collect_commands_for(connection, node_id, session, protocol::MAX_PROTOCOL)
+}
+
+/// `protocol`: what the node negotiated; jobs with files wait for one
+/// that speaks [`protocol::ARTIFACTS`].
+fn collect_commands_for(
+    connection: &Connection,
+    node_id: &str,
+    session: &str,
+    protocol: u32,
+) -> Result<Vec<MasterJobCommand>> {
     let mut commands = Vec::new();
+    let files = protocol >= protocol::ARTIFACTS;
+    if !files {
+        // Sent with --node to a Worker too old for files: say why it waits.
+        connection.execute(
+            "UPDATE jobs SET placement = ?2 WHERE node_id = ?1 AND state = 'queued'
+             AND inputs_json IS NOT NULL AND placement IS NULL",
+            params![
+                node_id,
+                "waiting: this Worker's Fusion is too old for job files (it needs protocol 7)"
+            ],
+        )?;
+    }
     let mut queued = connection.prepare_cached(
         "SELECT job_id, job_type, args_json, timeout_secs, memory_max_bytes, cpu_millicores,
                 pids_max, req_min_cpus, req_min_memory_bytes, req_architectures,
-                COALESCE(timeout_default, 0)
+                COALESCE(timeout_default, 0), inputs_json
          FROM jobs WHERE node_id = ?1 AND state = 'queued' AND cancel_requested = 0
-              AND COALESCE(not_before_ms, 0) <= ?2
+              AND COALESCE(not_before_ms, 0) <= ?2 AND (?3 OR inputs_json IS NULL)
               AND NOT EXISTS (SELECT 1 FROM nodes WHERE nodes.node_id = ?1
                               AND (drained = 1 OR paused = 1))
          ORDER BY COALESCE(priority, 0) DESC, created_ms LIMIT 16",
     )?;
     let jobs = queued
-        .query_map(params![node_id, now_unix_ms()?], |row| {
+        .query_map(params![node_id, now_unix_ms()?, files], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -1975,6 +2368,7 @@ fn collect_commands(
                         .unwrap_or_default(),
                 },
                 row.get::<_, bool>(10)?,
+                row.get::<_, Option<String>>(11)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1988,8 +2382,13 @@ fn collect_commands(
         pids,
         requirements,
         timeout_default,
+        inputs_json,
     ) in jobs
     {
+        let inputs: Vec<artifact::Entry> = match &inputs_json {
+            Some(json) => serde_json::from_str(json).context("stored job files")?,
+            None => Vec::new(),
+        };
         let changed = connection.execute(
             "UPDATE jobs SET state = 'dispatched', dispatch_session = ?2, attempts = attempts + 1,
                     cancel_sent = 0, freeze_wanted = 0, freeze_sent = 0
@@ -2013,6 +2412,7 @@ fn collect_commands(
                 requirements: Some(requirements),
                 compile: None,
                 timeout_default,
+                inputs: inputs.into_iter().map(to_proto).collect(),
             })),
         });
     }
@@ -2230,7 +2630,42 @@ fn record_event(
                 complete.cpu_usec,
                 complete.memory_peak_bytes,
             )?;
-            finish("completed", Some(complete.exit_code), "")?;
+            // Results count only if every file arrived whole (PutArtifact
+            // checked each one); otherwise the job failed.
+            let outputs: Vec<artifact::Entry> = complete.outputs.iter().map(from_proto).collect();
+            // The store lives next to the database, in the data directory.
+            let store = connection
+                .path()
+                .and_then(|path| Path::new(path).parent())
+                .map(artifact_store);
+            let missing = artifact::check_manifest(&outputs)
+                .err()
+                .map(|error| format!("{error:#}"))
+                .or_else(|| {
+                    outputs
+                        .iter()
+                        .find(|entry| {
+                            store
+                                .as_ref()
+                                .and_then(|store| store.path(&entry.sha256))
+                                .is_none()
+                        })
+                        .map(|entry| format!("result {} did not arrive", entry.path))
+                });
+            if let Some(problem) = missing {
+                let message = format!("failed: {problem}");
+                if !requeue(connection, &job_id, "error", &message)? {
+                    finish("failed", None, &problem)?;
+                }
+            } else {
+                if !outputs.is_empty() {
+                    connection.execute(
+                        "UPDATE jobs SET outputs_json = ?2 WHERE job_id = ?1",
+                        params![job_id, serde_json::to_string(&outputs)?],
+                    )?;
+                }
+                finish("completed", Some(complete.exit_code), "")?;
+            }
         }
         Event::Failed(failed) => {
             record_usage(
@@ -2603,6 +3038,8 @@ mod tests {
 
     fn options(retries: u32) -> SubmitOptions {
         SubmitOptions {
+            files: Vec::new(),
+            type_version: None,
             node: Some("worker-a".to_owned()),
             job_type: "echo".to_owned(),
             args: vec!["hi".to_owned()],
@@ -2621,6 +3058,100 @@ mod tests {
 
     fn submit(dir: &Path, retries: u32) -> Result<String> {
         submit_job(dir, options(retries))
+    }
+
+    #[test]
+    fn the_store_keeps_only_files_some_job_still_needs() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let old = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
+        let age = |path: &Path| -> Result<()> {
+            fs::File::options()
+                .write(true)
+                .open(path)?
+                .set_modified(old)?;
+            Ok(())
+        };
+        let input = dir.path().join("in.txt");
+        fs::write(&input, "needed")?;
+        let job = submit_job(
+            dir.path(),
+            SubmitOptions {
+                files: vec![(input.clone(), "in.txt".to_owned())],
+                ..options(0)
+            },
+        )?;
+        let store = artifact_store(dir.path());
+        let (needed, _) = artifact::hash_file(&input)?;
+        age(&store.path(&needed).unwrap())?;
+        // A file no job names, and the leftover of a cut upload.
+        let orphan = dir.path().join("orphan.txt");
+        fs::write(&orphan, "nobody")?;
+        let (orphan_id, _) = store.add_file(&orphan)?;
+        age(&store.path(&orphan_id).unwrap())?;
+        let part = store.dir().join("upload-cut.part");
+        fs::write(&part, "half")?;
+        age(&part)?;
+        assert_eq!(clean_files(dir.path())?, 1);
+        assert!(store.path(&needed).is_some(), "a waiting job's file went");
+        assert!(store.path(&orphan_id).is_none() && !part.exists());
+        // Ended within the last week: kept; longer ago: deleted.
+        let day = 86_400_000i64;
+        let finished = |ms: i64| {
+            connection.execute(
+                "UPDATE jobs SET state = 'completed', finished_ms = ?2 WHERE job_id = ?1",
+                params![job, now_unix_ms().unwrap() - ms],
+            )
+        };
+        finished(day)?;
+        assert_eq!(clean_files(dir.path())?, 0);
+        finished(8 * day)?;
+        assert_eq!(clean_files(dir.path())?, 1);
+        let fetched = fetch_outputs(dir.path(), &job, Some(dir.path().join("out")));
+        assert!(
+            fetched.is_ok(),
+            "a job without results has nothing to fetch"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn job_files_wait_for_a_worker_that_speaks_them() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let input = dir.path().join("a=b.txt");
+        fs::write(&input, "x")?;
+        // A file with `=` in its own name is taken whole.
+        let (source, name) = file_argument(input.to_str().unwrap());
+        assert_eq!(
+            (source.as_path(), name.as_str()),
+            (input.as_path(), "a=b.txt")
+        );
+        let job = submit_job(
+            dir.path(),
+            SubmitOptions {
+                files: vec![(input.clone(), "in.txt".to_owned())],
+                ..options(0)
+            },
+        )?;
+        // Not to a Worker before protocol 7, which is told why it waits.
+        let old = collect_commands_for(&connection, "node-a", "s1", protocol::OUTPUT_OFFSETS)?;
+        assert!(dispatched(&old).is_empty());
+        let placement: String = connection.query_row(
+            "SELECT placement FROM jobs WHERE job_id = ?1",
+            [&job],
+            |row| row.get(0),
+        )?;
+        assert!(placement.contains("too old for job files"), "{placement}");
+        let sent = dispatched(&collect_commands(&connection, "node-a", "s1")?);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].inputs[0].path, "in.txt");
+        assert_eq!(sent[0].inputs[0].size, 1);
+        // Too large or unsafe: refused before anything is stored.
+        let unsafe_name = SubmitOptions {
+            files: vec![(input, "../x".to_owned())],
+            ..options(0)
+        };
+        assert!(submit_job(dir.path(), unsafe_name).is_err());
+        Ok(())
     }
 
     fn dispatched(commands: &[MasterJobCommand]) -> Vec<JobSubmit> {
@@ -2808,6 +3339,8 @@ mod tests {
     fn budget() -> fusion_proto::v1::JobSupport {
         fusion_proto::v1::JobSupport {
             types: vec![fusion_proto::v1::JobTypeInfo {
+                files: false,
+                version: String::new(),
                 name: "echo".to_owned(),
                 max_timeout_secs: 0,
                 not_idempotent: false,
@@ -3554,6 +4087,8 @@ mod tests {
         let job_id = submit(dir.path(), 3)?;
         let commands = collect_commands(&connection, "node-a", "s1")?;
         let types = [fusion_proto::v1::JobTypeInfo {
+            files: false,
+            version: String::new(),
             name: "echo".to_owned(),
             max_timeout_secs: 0,
             not_idempotent: true,

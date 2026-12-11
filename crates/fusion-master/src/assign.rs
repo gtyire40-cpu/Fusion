@@ -19,6 +19,12 @@ pub(crate) struct Wanted {
     pub min_memory_bytes: Option<u64>,
     /// Normalized names; empty accepts any.
     pub architectures: Vec<String>,
+    /// It has input files (Alfa 1a): only for a type that takes them,
+    /// which Workers from before never announce.
+    pub files: bool,
+    /// The version its type must declare (Alfa 1a), e.g. one Blender for
+    /// all the pieces of a render.
+    pub type_version: Option<String>,
 }
 
 /// A connected Worker as the Master sees it.
@@ -213,6 +219,22 @@ fn check(job: &Wanted, worker: &Candidate) -> Result<Option<f64>, String> {
         .iter()
         .find(|kind| kind.name == job.job_type)
         .ok_or_else(|| format!("does not run {:?}", job.job_type))?;
+    if job.files && !kind.files {
+        return Err(format!("its {:?} does not take files", job.job_type));
+    }
+    if let Some(wanted) = &job.type_version {
+        if &kind.version != wanted {
+            let has = if kind.version.is_empty() {
+                "no declared version".to_owned()
+            } else {
+                format!("version {}", kind.version)
+            };
+            return Err(format!(
+                "its {:?} has {has}; the job needs {wanted}",
+                job.job_type
+            ));
+        }
+    }
     if let Some(timeout) = job.timeout_secs {
         if kind.max_timeout_secs > 0 && timeout > kind.max_timeout_secs {
             return Err(format!(
@@ -332,6 +354,8 @@ mod tests {
                 types: types
                     .iter()
                     .map(|(name, max)| JobTypeInfo {
+                        files: false,
+                        version: String::new(),
                         name: (*name).to_owned(),
                         max_timeout_secs: *max,
                         not_idempotent: false,
@@ -459,6 +483,45 @@ mod tests {
             Choice::Chosen(node, _) => node,
             Choice::Wait(why) => panic!("expected a Worker, it waits: {why}"),
         }
+    }
+
+    #[test]
+    fn a_job_with_files_goes_only_where_its_type_takes_them() {
+        let plain = worker("plain", &[("render", 0)], 8, 8, (0, 0));
+        let mut takes = worker("takes", &[("render", 0)], 2, 2, (0, 0));
+        takes.jobs.as_mut().unwrap().types[0].files = true;
+        let with_files = Wanted {
+            files: true,
+            ..job("render")
+        };
+        let choice = choose(&with_files, &[plain.clone(), takes]);
+        assert_eq!(chosen(&choice), "id-takes");
+        let Choice::Wait(why) = choose(&with_files, &[plain.clone()]) else {
+            panic!("sent to a type without files")
+        };
+        assert!(why.contains("does not take files"), "{why}");
+        // Without files, any Worker of the type.
+        assert_eq!(chosen(&choose(&job("render"), &[plain])), "id-plain");
+    }
+
+    #[test]
+    fn a_job_that_needs_a_version_goes_only_where_the_type_has_it() {
+        let mut new = worker("new", &[("blender-render", 0)], 2, 2, (0, 0));
+        new.jobs.as_mut().unwrap().types[0].version = "4.2.3 LTS".to_owned();
+        let mut old = worker("old", &[("blender-render", 0)], 8, 8, (0, 0));
+        old.jobs.as_mut().unwrap().types[0].version = "3.6.0".to_owned();
+        let pinned = Wanted {
+            type_version: Some("4.2.3 LTS".to_owned()),
+            ..job("blender-render")
+        };
+        assert_eq!(chosen(&choose(&pinned, &[old.clone(), new])), "id-new");
+        let Choice::Wait(why) = choose(&pinned, &[old]) else {
+            panic!("sent to another version")
+        };
+        assert!(
+            why.contains("version 3.6.0; the job needs 4.2.3 LTS"),
+            "{why}"
+        );
     }
 
     #[test]

@@ -551,6 +551,8 @@ impl Dashboard {
                 let (id, name) = crate::jobs::queue_job(
                     data_dir,
                     crate::jobs::SubmitOptions {
+                        files: Vec::new(),
+                        type_version: None,
                         node: chosen,
                         job_type: asked.job_type.trim().to_owned(),
                         args: asked.args.clone(),

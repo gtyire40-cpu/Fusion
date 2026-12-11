@@ -16,6 +16,7 @@ macro_rules! say_err {
     }};
 }
 
+pub mod artifacts;
 pub mod benchmark;
 pub mod build_relay;
 pub mod compile;
@@ -23,6 +24,7 @@ pub mod dashboard;
 pub mod executor;
 pub mod job_types;
 pub mod limits;
+pub mod sandbox;
 
 use std::{
     fmt, fs,
@@ -192,6 +194,9 @@ pub enum WorkerCommand {
         /// `fusion worker budget` here changes it.
         #[arg(long)]
         allow_master_budget: bool,
+        /// Most disk for the copies of job files this Worker keeps (e.g. 2G). Default: the lower of 5 GiB and 10 % of the free disk.
+        #[arg(long, value_name = "SIZE")]
+        files_cache: Option<String>,
         /// Serve this Worker's own panel, a web page on this machine with its
         /// state, pause, budget, recent jobs and local cache. Without an
         /// address it listens at 127.0.0.1:50056; another one goes after
@@ -211,6 +216,11 @@ pub enum WorkerCommand {
     /// compilation units go to other machines and the Master sends it nothing
     /// new. It stays paused, also after a restart, until `fusion worker resume`.
     Pause {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Check this Worker's job types (job-types.json) as it would start them: whether each is ready or off and why, its sandbox, version and risks.
+    Types {
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
@@ -269,6 +279,8 @@ struct JoinOptions {
     protocol: WorkerProtocol,
     compile_units: bool,
     allow_master_budget: bool,
+    /// `--files-cache`: the owner's limit for the job files kept.
+    files_cache: Option<u64>,
     dashboard: Option<std::net::SocketAddr>,
 }
 
@@ -404,6 +416,7 @@ pub async fn run(command: WorkerCommand) -> Result<()> {
             simulate_protocol,
             compile_units,
             allow_master_budget,
+            files_cache,
             dashboard,
             limits,
         } => {
@@ -437,10 +450,19 @@ pub async fn run(command: WorkerCommand) -> Result<()> {
                 protocol: simulate_protocol.unwrap_or(WorkerProtocol::Range(protocol::supported())),
                 compile_units,
                 allow_master_budget,
+                files_cache: files_cache
+                    .as_deref()
+                    .map(fusion_resources::parse_size)
+                    .transpose()
+                    .context("--files-cache")?,
                 dashboard,
             })
             .await
         }
+        WorkerCommand::Types { data_dir } => job_types::print_report(&match data_dir {
+            Some(path) => path,
+            None => default_data_dir()?,
+        }),
         WorkerCommand::Pause { data_dir } => set_pause_mark(data_dir, true),
         WorkerCommand::Resume { data_dir } => set_pause_mark(data_dir, false),
         WorkerCommand::Budget {
@@ -1631,13 +1653,17 @@ async fn join(options: JoinOptions) -> Result<()> {
         private_key_pem,
         node_id,
         node_name,
-        data_dir: options.data_dir,
+        data_dir: options.data_dir.clone(),
         probe: HardwareProbe::new(),
         pending_identity_save,
         protocol: options.protocol,
         compile: compile_support,
         jobs: job_support,
         bwrap,
+        files: Arc::new(artifacts::Transfer::new(
+            options.data_dir.join("artifacts"),
+            options.files_cache,
+        )),
     };
 
     let mut connected_once = false;
@@ -1753,6 +1779,9 @@ struct Session {
     jobs: JobSupport,
     /// The sandbox program, when units are accepted.
     bwrap: Option<PathBuf>,
+    /// Job files (Alfa 1a): kept across connections, so a download cut by
+    /// a disconnection goes on over the next one.
+    files: Arc<artifacts::Transfer>,
 }
 
 impl Session {
@@ -1899,6 +1928,16 @@ impl Session {
             }
         };
         self.relay.connected(relay_channel, negotiated);
+        // Files only with a Master that speaks them (Alfa 1a).
+        {
+            let mut executor = self.executor.lock().await;
+            if negotiated >= protocol::ARTIFACTS {
+                self.files.set_channel(node_channel.clone());
+                executor.set_files(Some(Arc::clone(&self.files)));
+            } else {
+                executor.set_files(None);
+            }
+        }
         let result = self
             .job_session(
                 &mut node_client,

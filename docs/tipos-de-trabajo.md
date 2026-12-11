@@ -1,0 +1,124 @@
+# Cómo crear un tipo de trabajo
+
+*[English](en/job-types.md)*
+
+Fusion no ejecuta lo que le pide el Master: ejecuta solo los **tipos de trabajo** que el dueño de cada Worker ha escrito en su archivo `job-types.json`. Un tipo de trabajo es un programa que ya está instalado en ese equipo y las reglas con las que Fusion lo puede arrancar. Así se puede usar Fusion con cualquier programa que funcione desde la terminal, sin cambiarlo.
+
+## 1. Qué programas sirven
+
+Fusion reparte bien un programa si:
+
+1. **El trabajo se parte en trozos independientes:** fotogramas, archivos, tramos de un vídeo, rangos de números… Cada trozo se hace sin esperar a los demás.
+2. **Funciona sin ventana:** lee archivos, escribe resultados y termina.
+3. **Está instalado en cada Worker** que lo vaya a ejecutar.
+
+No sirve para acelerar un solo programa que no se puede partir (un juego, el navegador), para programas interactivos, ni, por ahora, para trozos que tienen que hablar entre sí mientras trabajan (MPI, Ray: Alfa 1b y 1c).
+
+## 2. Dónde se escribe
+
+En el Worker, en `job-types.json`, dentro de su carpeta de datos (por defecto `~/.local/share/fusion/`). Cada entrada es un tipo:
+
+```json
+{
+  "comprimir": {
+    "program": "/bin/sh",
+    "fixed_args": ["-c", "xz -9 -c \"in/$1\" > \"out/$1.xz\"", "comprimir"],
+    "allow_args": true,
+    "files": true,
+    "sandbox": true
+  }
+}
+```
+
+El Worker lee el archivo al arrancar: tras cambiarlo, hay que reiniciarlo. Antes, compruébalo con `fusion worker types`: dice si el archivo está bien escrito (y si no, en qué línea), y para cada tipo si está listo o quedaría apagado y por qué (el programa no existe, la caja no funciona en este equipo…), si va en la caja, qué versión anuncia y si es peligroso (por ejemplo, una shell a la que el Master puede dar cualquier orden). Si algún tipo quedaría apagado, termina con error. Si el archivo existe, sustituye a los tipos por defecto (`echo` y `sleep`).
+
+## 3. Los campos
+
+| Campo | Qué hace |
+|---|---|
+| `program` | Ruta absoluta del programa. Obligatorio. |
+| `fixed_args` | Argumentos que van siempre delante de los del Master. |
+| `allow_args` | `true`: el Master puede añadir argumentos. Por defecto, no. |
+| `max_timeout_secs` | Tiempo máximo que admite este tipo. |
+| `version` | Versión del programa, que se guarda con cada trabajo y que un trabajo puede exigir. |
+| `idempotent` | `false` si repetirlo tras un fallo no es seguro: el Master no lo reintenta solo. |
+| `files` | `true`: recibe archivos en `in/` (solo lectura) y devuelve lo que deje en `out/`. |
+| `sandbox` | `true`: corre en una caja de bubblewrap (sección 5). |
+| `adapter` | Un adaptador de Fusion para un programa concreto. Hoy, `"blender"` (ver el README). |
+
+## 4. Cómo llegan los argumentos
+
+Fusion nunca usa una shell por su cuenta: arranca `program` con `fixed_args` y después los argumentos del Master, tal cual. Si necesitas tuberías o redirecciones, usa `/bin/sh -c "script"` como en el ejemplo. Entonces el último elemento de `fixed_args` (`"comprimir"`) es el `$0` del script, y los argumentos del Master son `$1`, `$2`… Ponlos siempre entre comillas (`"$1"`).
+
+**Cuidado:** un tipo con `/bin/sh`, `allow_args: true` y sin `fixed_args` deja al Master ejecutar lo que quiera en tu equipo. Escribe un script fijo y deja que el Master solo pase datos (nombres, números). Con `"sandbox": true`, aunque algo salga mal, el programa no ve tus carpetas personales ni tiene red.
+
+## 5. La caja (`"sandbox": true`)
+
+El programa corre con bubblewrap:
+
+- sin red;
+- con el sistema en solo lectura;
+- sin ver las carpetas personales, `/root`, `/run`, `/var`, `/tmp`, `/mnt`, `/media`, `/srv` ni los datos del Worker;
+- con `in/` en solo lectura y `out/` para escribir, en su directorio de trabajo, como fuera de la caja.
+
+Su carpeta de instalación se ve en solo lectura (si el programa está suelto en una carpeta personal, solo el archivo). Los límites de CPU, memoria y procesos del Worker siguen aplicándose dentro. Si el equipo no tiene bubblewrap, el tipo queda apagado y el Worker avisa al arrancar.
+
+Úsala siempre que el programa reciba archivos de otros o no sea del todo de confianza. No la uses si el programa necesita red o archivos del equipo fuera de su carpeta de instalación.
+
+## 6. Enviar trabajos (en el Master)
+
+Un trabajo:
+
+```bash
+fusion job submit --file datos.txt comprimir datos.txt
+fusion job show <id>
+fusion job fetch <id> resultados/
+```
+
+`--file RUTA` lo pone en `in/` con su nombre; `--file RUTA=NOMBRE`, con otro nombre. Sin `--node`, el Master elige un Worker que tenga ese tipo.
+
+Un lote, partido en trozos (`{first}` y `{last}` se cambian por cada trozo):
+
+```bash
+fusion job submit --range 0-119 --per 30 --file video.mp4 video {first} {last}
+fusion batch show <lote>
+fusion batch fetch <lote> partes/
+fusion batch cancel <lote>
+```
+
+Cada Worker libre coge el siguiente trozo, y un trozo cuyo Worker se cae se reintenta (3 veces por defecto).
+
+Declara `"version"` en el tipo: se guarda con cada trabajo (`fusion job show` dice con qué versión se hizo). `fusion render` ya exige la misma versión de Blender a todos los trozos; para otros programas, `fusion job submit` aún no tiene esa opción, así que asegúrate de que todos los Workers tienen la misma versión.
+
+## 7. Ejemplo completo: convertir un vídeo por tramos con ffmpeg
+
+En cada Worker con ffmpeg:
+
+```json
+"video": {
+  "program": "/bin/sh",
+  "fixed_args": ["-c", "ffmpeg -loglevel error -ss \"$1\" -t $(( $2 - $1 + 1 )) -i in/video.mp4 -vf scale=320:-2 -c:v libx264 -preset veryfast \"out/parte_$(printf %05d \"$1\").mp4\"", "video"],
+  "allow_args": true,
+  "files": true,
+  "sandbox": true
+}
+```
+
+En el Master, un vídeo de 120 s en 4 tramos de 30 s, y después se juntan:
+
+```bash
+fusion job submit --range 0-119 --per 30 --file video.mp4 video {first} {last}
+fusion batch fetch <lote> partes/
+cd partes
+for f in parte_*.mp4; do echo "file '$f'"; done > lista.txt
+ffmpeg -f concat -safe 0 -i lista.txt -c copy junto.mp4
+```
+
+*Probado el 11-12-2026 en el ASUS con cgroups reales y la caja: 4 tramos convertidos y juntados en un vídeo de 120 s. El ejemplo de `comprimir` también.*
+
+## 8. Límites que hay que saber
+
+- `--file` y los lotes se lanzan en el equipo del Master: los archivos se leen allí.
+- **Todos los trozos de un lote reciben todos sus archivos.** Para muchos archivos grandes, cada Worker se baja todos (una vez: luego los tiene en su caché). Repartir archivos distintos a cada trozo, más adelante.
+- 2 GiB por archivo y 4 GiB por trabajo; el Master guarda los archivos 7 días después de que acabe el trabajo.
+- Solo CPU; la GPU llega en la Fase 8.

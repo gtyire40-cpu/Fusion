@@ -18,8 +18,8 @@ use std::{
 use fusion_discovery::HostFacts;
 use fusion_i18n::t;
 use fusion_proto::v1::{
-    CompileUnit, JobAccept, JobCancel, JobComplete, JobFailed, JobFailureKind, JobLimits,
-    JobProgress, JobRequirements, JobStart, JobSubmit, MasterJobCommand, OutputStream,
+    ArtifactEntry, CompileUnit, JobAccept, JobCancel, JobComplete, JobFailed, JobFailureKind,
+    JobLimits, JobProgress, JobRequirements, JobStart, JobSubmit, MasterJobCommand, OutputStream,
     WorkerJobEvent, master_job_command::Command, worker_job_event::Event,
 };
 use fusion_resources::{Budget, CgroupManager, Controllers, JobCgroup, Limits, format_bytes};
@@ -35,6 +35,7 @@ use tokio::{
 
 use crate::{
     JOB_EXEC_SHIM_ARG,
+    artifacts::{self, Transfer},
     compile::{self, CompileContext},
     job_types::{JobRegistry, ResolvedJob},
 };
@@ -48,6 +49,8 @@ const MAX_UNIT_TIMEOUT_SECS: u64 = 3600;
 /// Longest the preparation of a unit may take (mostly downloading its
 /// compiler package the first time; the Master allows 120 s for it).
 const STAGE_TIMEOUT: Duration = Duration::from_secs(110);
+/// Most time to download a job's input files (Alfa 1a).
+const FILES_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// How long the final event of a job is kept to send it again after a
 /// reconnection (it may have been lost with the connection): the Worker's
 /// grace period plus the time it takes to notice a dead connection.
@@ -146,6 +149,8 @@ pub struct Executor {
     running: HashMap<String, RunningJob>,
     /// Set when this Worker accepts compilation units.
     compile: Option<Arc<CompileContext>>,
+    /// Job files (Alfa 1a): set when connected to a Master that speaks them.
+    files: Option<Arc<Transfer>>,
     /// Final events of recent jobs (not units), by job ID.
     finished: Arc<Mutex<HashMap<String, (Instant, WorkerJobEvent)>>>,
     /// Paused by its owner (Phase 5c): jobs frozen, their timeouts stopped.
@@ -175,6 +180,10 @@ struct PreparedJob {
     args: Vec<OsString>,
     /// A compilation unit: the command is built once its package is there.
     compile: Option<(Arc<CompileContext>, CompileUnit)>,
+    /// Its job type takes files: its inputs, staged before it runs.
+    files: Option<(Arc<Transfer>, Vec<ArtifactEntry>)>,
+    /// Run inside this bubblewrap (`"sandbox": true` or an adapter).
+    sandbox: Option<PathBuf>,
     timeout: Duration,
     limits: Limits,
     cgroup: Option<JobCgroup>,
@@ -204,6 +213,7 @@ impl Executor {
             policy,
             running: HashMap::new(),
             compile: None,
+            files: None,
             finished: Arc::default(),
             paused: watch::channel(false).0,
             outputs: HashMap::new(),
@@ -329,6 +339,11 @@ impl Executor {
     /// Accept compilation units from now on with this context (or none).
     pub fn set_compile(&mut self, context: Option<Arc<CompileContext>>) {
         self.compile = context;
+    }
+
+    /// Accept jobs with files from now on (or not).
+    pub fn set_files(&mut self, transfer: Option<Arc<Transfer>>) {
+        self.files = transfer;
     }
 
     /// The jobs a reconnecting Worker tells the Master it still has: the
@@ -519,6 +534,9 @@ impl Executor {
                 args: Vec::new(),
                 timeout_secs: submit.timeout_secs.clamp(1, MAX_UNIT_TIMEOUT_SECS),
                 version: None,
+                files: false,
+                sandbox: None,
+                required_input: None,
             },
             None => self
                 .registry
@@ -529,6 +547,28 @@ impl Executor {
                     submit.timeout_default,
                 )
                 .map_err(|error| format!("{error:#}"))?,
+        };
+        // Alfa 1a: files only for a job type that takes them, and only if
+        // they are safe to place.
+        let files = if resolved.files {
+            let transfer = self.files.as_ref().ok_or_else(|| {
+                "this Worker cannot receive files from this Master (it needs protocol 7)".to_owned()
+            })?;
+            artifacts::check_inputs(&submit.inputs)?;
+            // An input it cannot run without (the Blender adapter's scene).
+            if let Some(required) = &resolved.required_input {
+                if !submit.inputs.iter().any(|entry| &entry.path == required) {
+                    return Err(format!("{required:?} is not among the job's files"));
+                }
+            }
+            Some((Arc::clone(transfer), submit.inputs.clone()))
+        } else if !submit.inputs.is_empty() {
+            return Err(format!(
+                "job type {:?} does not take files (\"files\": true in its job-types.json)",
+                submit.job_type
+            ));
+        } else {
+            None
         };
         // Requirements are checked before anything is created or run, with
         // values read now (not the capabilities the Master last saw).
@@ -588,6 +628,8 @@ impl Executor {
             program: resolved.program,
             args: resolved.args.into_iter().map(OsString::from).collect(),
             compile,
+            files,
+            sandbox: resolved.sandbox,
             timeout: Duration::from_secs(resolved.timeout_secs),
             limits,
             cgroup,
@@ -991,6 +1033,8 @@ async fn run_job(
         program,
         args,
         compile,
+        files,
+        sandbox,
         timeout,
         limits,
         cgroup,
@@ -1011,6 +1055,35 @@ async fn run_job(
             format!("creating job directory: {error}"),
             None,
         );
+    }
+    // Alfa 1a: its input files first. Downloading can be cancelled and is
+    // bounded, and does not count against the job's own timeout.
+    if let Some((transfer, inputs)) = &files {
+        tokio::select! {
+            staged = artifacts::stage(transfer, inputs, work_dir) => if let Err(error) = staged {
+                return failed(
+                    job_id,
+                    JobFailureKind::Error,
+                    format!("preparing the job's files: {error:#}"),
+                    None,
+                );
+            },
+            reason = &mut cancel => return failed(
+                job_id,
+                JobFailureKind::Cancelled,
+                reason.unwrap_or_else(|_| "Worker is shutting down".to_owned()),
+                None,
+            ),
+            () = tokio::time::sleep(FILES_TIMEOUT) => return failed(
+                job_id,
+                JobFailureKind::Timeout,
+                format!(
+                    "downloading the job's files took more than {} min",
+                    FILES_TIMEOUT.as_secs() / 60
+                ),
+                None,
+            ),
+        }
     }
     // A compilation unit: its package and input, then the sandbox command.
     // Downloading the package the first time can be cancelled and is
@@ -1052,6 +1125,29 @@ async fn run_job(
         },
         None => (program, args, 0),
     };
+    // In a sandbox: the same program, inside bubblewrap. Its real path, so
+    // that a link into a hidden folder still works there; in/ and out/
+    // exist even for a job without files (they are mounted).
+    let (program, args, launched) = match &sandbox {
+        Some(bwrap) => {
+            for dir in ["in", "out"] {
+                if let Err(error) = tokio::fs::create_dir_all(work_dir.join(dir)).await {
+                    return failed(
+                        job_id,
+                        JobFailureKind::Error,
+                        format!("creating the job's {dir}/ folder: {error}"),
+                        None,
+                    );
+                }
+            }
+            let real = std::fs::canonicalize(&program).unwrap_or_else(|_| program.clone());
+            let mut wrapped = crate::sandbox::sandbox_args(&real, work_dir, job_id);
+            wrapped.push(real.into_os_string());
+            wrapped.extend(args);
+            (program, wrapped, bwrap.clone())
+        }
+        None => (program.clone(), args, program),
+    };
     // With a cgroup, start through the Worker binary itself: the shim joins
     // the job cgroup and then execs the program, so not even the first
     // instruction of the job runs outside its limits.
@@ -1061,10 +1157,10 @@ async fn run_job(
             command
                 .arg(JOB_EXEC_SHIM_ARG)
                 .arg(job_cgroup.procs_file())
-                .arg(&program);
+                .arg(&launched);
             command
         }
-        None => tokio::process::Command::new(&program),
+        None => tokio::process::Command::new(&launched),
     };
     command
         .args(&args)
@@ -1256,12 +1352,30 @@ async fn run_job(
                 }),
                 Err(message) => failed(job_id, JobFailureKind::Error, message, None),
             },
-            (Some(0), _) => Event::Complete(JobComplete {
-                job_id: job_id.to_owned(),
-                exit_code: 0,
-                finished_unix_ms: now_unix_ms(),
-                ..JobComplete::default()
-            }),
+            (Some(0), _) => match &files {
+                // Its results count only once they are all on the Master.
+                Some((transfer, _)) => match artifacts::collect(transfer, job_id, work_dir).await {
+                    Ok(outputs) => Event::Complete(JobComplete {
+                        job_id: job_id.to_owned(),
+                        exit_code: 0,
+                        finished_unix_ms: now_unix_ms(),
+                        outputs,
+                        ..JobComplete::default()
+                    }),
+                    Err(error) => failed(
+                        job_id,
+                        JobFailureKind::Error,
+                        format!("sending the job's results: {error:#}"),
+                        None,
+                    ),
+                },
+                None => Event::Complete(JobComplete {
+                    job_id: job_id.to_owned(),
+                    exit_code: 0,
+                    finished_unix_ms: now_unix_ms(),
+                    ..JobComplete::default()
+                }),
+            },
             (Some(code), _) => failed(
                 job_id,
                 JobFailureKind::NonzeroExit,
@@ -1449,6 +1563,7 @@ mod tests {
                 requirements: None,
                 compile: None,
                 timeout_default: false,
+                inputs: Vec::new(),
             })),
         }
     }

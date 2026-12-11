@@ -39,11 +39,34 @@ pub struct JobTypeSpec {
     /// If not, the Master never retries it by itself (Phase 5b).
     #[serde(default)]
     pub idempotent: Option<bool>,
+    /// Alfa 1a: it takes input files (read-only in its in/ folder) and
+    /// returns as results whatever it leaves in out/ (default: no).
+    #[serde(default)]
+    pub files: Option<bool>,
+    /// Alfa 1a: `"blender"` makes it the Blender adapter: the Master sends
+    /// only the scene and frames, the Worker builds the command and runs it
+    /// in a sandbox without network (see fusion_build::blender).
+    #[serde(default)]
+    pub adapter: Option<String>,
+    /// Alfa 1a: run it inside bubblewrap, for any program: no network, the
+    /// system read-only, none of the owner's folders, in/ read-only and
+    /// out/ writable (see crate::sandbox). Always on with an adapter.
+    #[serde(default)]
+    pub sandbox: Option<bool>,
+}
+
+impl JobTypeSpec {
+    /// It runs inside bubblewrap.
+    fn sandboxed(&self) -> bool {
+        self.sandbox == Some(true) || self.adapter.is_some()
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct JobRegistry {
     types: BTreeMap<String, JobTypeSpec>,
+    /// bubblewrap, for the types that run in a sandbox.
+    bwrap: Option<PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -52,6 +75,12 @@ pub struct ResolvedJob {
     pub args: Vec<String>,
     pub timeout_secs: u64,
     pub version: Option<String>,
+    /// Input files in in/ and results from out/ (Alfa 1a).
+    pub files: bool,
+    /// Run inside this bubblewrap, without network (see crate::sandbox).
+    pub sandbox: Option<PathBuf>,
+    /// The input file it cannot run without (the Blender adapter's scene).
+    pub required_input: Option<String>,
 }
 
 impl JobRegistry {
@@ -72,7 +101,49 @@ impl JobRegistry {
         if let Ok(program) = std::env::current_exe() {
             registry.add_benchmark(program);
         }
+        registry.prepare_sandbox();
         Ok(registry)
+    }
+
+    /// A type in a sandbox needs bubblewrap, and the Blender adapter
+    /// announces its Blender's version; a type that cannot have what it
+    /// needs is left out, with a warning.
+    fn prepare_sandbox(&mut self) {
+        let names: Vec<String> = self
+            .types
+            .iter()
+            .filter(|(_, spec)| spec.sandboxed())
+            .map(|(name, _)| name.clone())
+            .collect();
+        if names.is_empty() {
+            return;
+        }
+        let sandbox = fusion_build::remote::probe_sandbox();
+        for name in names {
+            let spec = self.types.get_mut(&name).expect("listed");
+            let ready =
+                sandbox
+                    .clone()
+                    .map_err(anyhow::Error::msg)
+                    .and_then(|_| match &spec.version {
+                        Some(_) => Ok(()),
+                        None if spec.adapter.is_none() => Ok(()),
+                        None => fusion_build::blender::version(&spec.program).map(|version| {
+                            spec.version = Some(version);
+                        }),
+                    });
+            if let Err(error) = ready {
+                eprintln!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "WARNING: job type {name:?} is off: {error:#}",
+                        "AVISO: el tipo de trabajo {name:?} queda apagado: {error:#}"
+                    )
+                );
+                self.types.remove(&name);
+            }
+        }
+        self.bwrap = sandbox.ok();
     }
 
     /// The `benchmark` type: this same binary with the hidden argument.
@@ -86,6 +157,9 @@ impl JobRegistry {
                 max_timeout_secs: Some(120),
                 version: Some(crate::benchmark::BENCHMARK_VERSION.to_string()),
                 idempotent: Some(true),
+                files: None,
+                adapter: None,
+                sandbox: None,
             });
     }
 
@@ -101,10 +175,13 @@ impl JobRegistry {
                     max_timeout_secs: None,
                     version: None,
                     idempotent: None,
+                    files: None,
+                    adapter: None,
+                    sandbox: None,
                 },
             );
         }
-        Self { types }
+        Self { types, bwrap: None }
     }
 
     pub fn from_json(contents: &str) -> Result<Self> {
@@ -129,8 +206,21 @@ impl JobRegistry {
                     bail!("job type {name:?}: version must be 1-128 printable characters");
                 }
             }
+            match spec.adapter.as_deref() {
+                None => {}
+                Some("blender") => {
+                    if !spec.fixed_args.is_empty() || spec.files == Some(false) {
+                        bail!(
+                            "job type {name:?}: the Blender adapter builds its own command and takes files (no fixed_args, no \"files\": false)"
+                        );
+                    }
+                }
+                Some(other) => {
+                    bail!("job type {name:?}: unknown adapter {other:?} (use \"blender\")")
+                }
+            }
         }
-        Ok(Self { types })
+        Ok(Self { types, bwrap: None })
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
@@ -146,6 +236,8 @@ impl JobRegistry {
                 name: name.clone(),
                 max_timeout_secs: spec.max_timeout_secs.unwrap_or(0),
                 not_idempotent: spec.idempotent == Some(false),
+                files: spec.files == Some(true) || spec.adapter.is_some(),
+                version: spec.version.clone().unwrap_or_default(),
             })
             .collect()
     }
@@ -162,7 +254,7 @@ impl JobRegistry {
             .types
             .get(job_type)
             .with_context(|| format!("job type {job_type:?} is not allowed on this Worker"))?;
-        if !args.is_empty() && !spec.allow_args {
+        if !args.is_empty() && !spec.allow_args && spec.adapter.is_none() {
             bail!("job type {job_type:?} does not accept arguments");
         }
         if spec.fixed_args.len() + args.len() > MAX_ARGS {
@@ -193,13 +285,242 @@ impl JobRegistry {
                 spec.program.display()
             );
         }
+        let sandbox = if spec.sandboxed() {
+            Some(
+                self.bwrap
+                    .clone()
+                    .with_context(|| format!("job type {job_type:?} needs bubblewrap"))?,
+            )
+        } else {
+            None
+        };
+        if spec.adapter.is_some() {
+            let (scene, first, last) = fusion_build::blender::check_args(args)?;
+            return Ok(ResolvedJob {
+                program: spec.program.clone(),
+                args: fusion_build::blender::render_args(
+                    scene,
+                    first,
+                    last,
+                    crate::sandbox::INPUT,
+                    crate::sandbox::OUTPUT,
+                ),
+                timeout_secs,
+                version: spec.version.clone(),
+                files: true,
+                sandbox,
+                required_input: Some(scene.to_owned()),
+            });
+        }
         Ok(ResolvedJob {
             program: spec.program.clone(),
             args: spec.fixed_args.iter().chain(args).cloned().collect(),
             timeout_secs,
             version: spec.version.clone(),
+            files: spec.files == Some(true),
+            sandbox,
+            required_input: None,
         })
     }
+}
+
+/// What `fusion worker types` says of one job type.
+#[derive(Debug)]
+pub struct TypeReport {
+    pub name: String,
+    /// Why the Worker would turn it off (empty: ready).
+    pub problems: Vec<String>,
+    /// What it is: files, sandbox, version, limits.
+    pub notes: Vec<String>,
+    /// Allowed but risky, e.g. a shell the Master can give any command.
+    pub warnings: Vec<String>,
+}
+
+/// Interpreters that run whatever they are given.
+const SHELLS: &[&str] = &[
+    "sh", "bash", "dash", "zsh", "ksh", "fish", "python", "python3", "perl", "ruby", "node", "env",
+];
+
+impl JobRegistry {
+    /// Checks the job types of the Worker in `data_dir` as it would start
+    /// them: the file itself (an error says where it is wrong), and per type
+    /// its program, its sandbox and its version.
+    pub fn report(data_dir: &Path) -> Result<(Option<PathBuf>, Vec<TypeReport>)> {
+        let path = data_dir.join(JOB_TYPES_FILE);
+        let (file, registry) = match fs::read_to_string(&path) {
+            Ok(contents) => (
+                Some(path.clone()),
+                Self::from_json(&contents).with_context(|| {
+                    fusion_i18n::t!("{} is wrong", "{} está mal", path.display())
+                })?,
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, Self::defaults()),
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading {}", path.display()));
+            }
+        };
+        let sandbox = registry
+            .types
+            .values()
+            .any(JobTypeSpec::sandboxed)
+            .then(fusion_build::remote::probe_sandbox);
+        let mut reports = Vec::new();
+        for (name, spec) in &registry.types {
+            let mut report = TypeReport {
+                name: name.clone(),
+                problems: Vec::new(),
+                notes: Vec::new(),
+                warnings: Vec::new(),
+            };
+            use std::os::unix::fs::PermissionsExt;
+            match fs::metadata(&spec.program) {
+                Ok(metadata)
+                    if metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 => {}
+                Ok(_) => report.problems.push(fusion_i18n::t!(
+                    "{} is not an executable file",
+                    "{} no es un archivo ejecutable",
+                    spec.program.display()
+                )),
+                Err(_) => report.problems.push(fusion_i18n::t!(
+                    "{} does not exist",
+                    "{} no existe",
+                    spec.program.display()
+                )),
+            }
+            if spec.sandboxed() {
+                match &sandbox {
+                    Some(Err(why)) => report.problems.push(fusion_i18n::t!(
+                        "it runs in the sandbox, but {why}",
+                        "va en la caja, pero {why}"
+                    )),
+                    _ => report.notes.push(fusion_i18n::t!("sandbox", "caja")),
+                }
+            }
+            let mut version = spec.version.clone();
+            if spec.adapter.is_some() && version.is_none() && report.problems.is_empty() {
+                match fusion_build::blender::version(&spec.program) {
+                    Ok(found) => version = Some(found),
+                    Err(error) => report.problems.push(format!("{error:#}")),
+                }
+            }
+            if let Some(adapter) = &spec.adapter {
+                report
+                    .notes
+                    .push(fusion_i18n::t!("adapter {adapter}", "adaptador {adapter}"));
+            }
+            if spec.files == Some(true) || spec.adapter.is_some() {
+                report.notes.push(fusion_i18n::t!("files", "archivos"));
+            }
+            if let Some(version) = version {
+                report
+                    .notes
+                    .push(fusion_i18n::t!("version {version}", "versión {version}"));
+            }
+            if let Some(max) = spec.max_timeout_secs {
+                report
+                    .notes
+                    .push(fusion_i18n::t!("at most {max} s", "como mucho {max} s"));
+            }
+            if spec.idempotent == Some(false) {
+                report
+                    .notes
+                    .push(fusion_i18n::t!("not retried", "no se reintenta"));
+            }
+            let program = spec
+                .program
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            let shell = SHELLS.contains(&program)
+                || program.starts_with("python")
+                || program.starts_with("perl");
+            // Open when the Master's first argument is the program to run: no fixed
+            // arguments, or they end in an option such as `-c`.
+            let open = spec
+                .fixed_args
+                .last()
+                .is_none_or(|last| last.starts_with('-'));
+            if shell && spec.allow_args && open && spec.adapter.is_none() {
+                report.warnings.push(if spec.sandboxed() {
+                    fusion_i18n::t!(
+                        "the Master can give it any command (inside the sandbox)",
+                        "el Master le puede dar cualquier orden (dentro de la caja)"
+                    )
+                } else {
+                    fusion_i18n::t!(
+                        "the Master can give it any command, with your user's access: write a fixed script in fixed_args, or add \"sandbox\": true",
+                        "el Master le puede dar cualquier orden, con los permisos de tu usuario: escribe un script fijo en fixed_args, o añade \"sandbox\": true"
+                    )
+                });
+            }
+            reports.push(report);
+        }
+        Ok((file, reports))
+    }
+}
+
+/// `fusion worker types`: [`JobRegistry::report`], printed. An error if a
+/// type would be off.
+pub fn print_report(data_dir: &Path) -> Result<()> {
+    let (file, reports) = JobRegistry::report(data_dir)?;
+    match &file {
+        Some(path) => println!(
+            "{}",
+            fusion_i18n::t!("Job types in {}", "Tipos de trabajo en {}", path.display())
+        ),
+        None => println!(
+            "{}",
+            fusion_i18n::t!(
+                "No {} in {}: the default types (echo, sleep).",
+                "No hay {} en {}: los tipos por defecto (echo, sleep).",
+                JOB_TYPES_FILE,
+                data_dir.display()
+            )
+        ),
+    }
+    let mut off = 0;
+    for report in &reports {
+        let notes = report.notes.join(", ");
+        if report.problems.is_empty() {
+            println!(
+                "  {:<20} {}  {notes}",
+                report.name,
+                fusion_i18n::t!("ready", "listo")
+            );
+        } else {
+            off += 1;
+            println!(
+                "  {:<20} {}  {}",
+                report.name,
+                fusion_i18n::t!("WON'T WORK", "NO FUNCIONA"),
+                report.problems.join("; ")
+            );
+        }
+        for warning in &report.warnings {
+            println!(
+                "  {:<20} {}: {warning}",
+                "",
+                fusion_i18n::t!("careful", "cuidado")
+            );
+        }
+    }
+    println!(
+        "{}",
+        fusion_i18n::t!(
+            "The built-in type benchmark is always there too. The Worker reads this file when it starts: restart it after a change.",
+            "El tipo propio benchmark también está siempre. El Worker lee este archivo al arrancar: reinícialo tras un cambio."
+        )
+    );
+    if off > 0 {
+        bail!(
+            "{}",
+            fusion_i18n::t!(
+                "{off} job type(s) would not work on this Worker",
+                "{off} tipo(s) de trabajo no funcionarían en este Worker"
+            )
+        );
+    }
+    Ok(())
 }
 
 fn validate_type_name(name: &str) -> Result<()> {
@@ -227,6 +548,48 @@ fn validate_argument(argument: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_report_says_which_types_are_off_and_which_are_risky() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            dir.path().join(JOB_TYPES_FILE),
+            r#"{
+                "fine": { "program": "/bin/echo", "allow_args": true, "max_timeout_secs": 60 },
+                "missing": { "program": "/no/such/program" },
+                "open-shell": { "program": "/bin/sh", "allow_args": true },
+                "fixed-shell": { "program": "/bin/sh", "fixed_args": ["-c", "echo $1", "x"], "allow_args": true },
+                "dash-c": { "program": "/bin/sh", "fixed_args": ["-c"], "allow_args": true }
+            }"#,
+        )
+        .expect("job types");
+        let (file, reports) = JobRegistry::report(dir.path()).expect("report");
+        assert!(file.is_some());
+        let find = |name: &str| {
+            reports
+                .iter()
+                .find(|report| report.name == name)
+                .expect(name)
+        };
+        assert!(find("fine").problems.is_empty());
+        assert!(find("fine").notes.contains(&"at most 60 s".to_owned()));
+        assert!(find("missing").problems[0].contains("does not exist"));
+        assert!(find("open-shell").warnings[0].contains("any command"));
+        assert!(find("fixed-shell").warnings.is_empty());
+        assert!(find("dash-c").warnings[0].contains("any command"));
+        assert!(print_report(dir.path()).is_err(), "a type is off");
+        // A broken file says where.
+        fs::write(
+            dir.path().join(JOB_TYPES_FILE),
+            "{ \"x\": { \"program\": } }",
+        )
+        .expect("write");
+        let error = format!("{:#}", JobRegistry::report(dir.path()).expect_err("broken"));
+        assert!(error.contains("line 1"), "{error}");
+        // No file: the defaults, all ready.
+        fs::remove_file(dir.path().join(JOB_TYPES_FILE)).expect("remove");
+        assert!(print_report(dir.path()).is_ok());
+    }
 
     #[test]
     fn unknown_types_are_rejected() {

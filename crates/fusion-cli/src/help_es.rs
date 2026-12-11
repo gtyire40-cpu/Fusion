@@ -274,6 +274,18 @@ fn es(en: &str) -> Option<&'static str> {
             "Mostrar las capacidades detalladas de un Worker emparejado"
         }
         "Show details of a job" => "Mostrar los detalles de un trabajo",
+        "Most disk for the copies of job files this Worker keeps (e.g. 2G). Default: the lower of 5 GiB and 10 % of the free disk" => {
+            "Disco máximo para las copias de archivos de trabajos que guarda este Worker (por ejemplo 2G). Por defecto, lo menor entre 5 GiB y el 10 % del disco libre"
+        }
+        "Copy a finished job's result files (its out/ folder) to a folder" => {
+            "Copiar a una carpeta los archivos de resultado de un trabajo terminado (su carpeta out/)"
+        }
+        "Folder to copy them to (created if missing). Default: the job ID" => {
+            "Carpeta a la que copiarlos (se crea si no existe). Por defecto, el ID del trabajo"
+        }
+        "Input file for the job, placed read-only in its in/ folder: PATH, or PATH=NAME to give it another name there. Repeat it for more files" => {
+            "Archivo de entrada del trabajo, que se pone en solo lectura en su carpeta in/: RUTA, o RUTA=NOMBRE para darle otro nombre allí. Repítelo para más archivos"
+        }
         "Show hardware capabilities for a paired worker" => {
             "Mostrar el hardware de un Worker emparejado"
         }
@@ -301,8 +313,57 @@ fn es(en: &str) -> Option<&'static str> {
         "Time the calibration unit on a Worker and on this machine, with the same compiler, and compare them" => {
             "Medir la unidad de calibración en un Worker y en este equipo, con el mismo compilador, y compararlas"
         }
-        "Times to retry the job (on another Worker if the Master chose it) when it fails for a cause in --retry-on" => {
-            "Veces que se reintenta el trabajo (en otro Worker si lo eligió el Master) cuando falla por una causa de --retry-on"
+        "Times to retry the job (on another Worker if the Master chose it) when it fails for a cause in --retry-on. Default: 0, and 3 for each piece of a batch (--range)" => {
+            "Veces que se reintenta el trabajo (en otro Worker si lo eligió el Master) cuando falla por una causa de --retry-on. Por defecto 0, y 3 en cada trozo de un lote (--range)"
+        }
+        "Make it a batch: one job per piece of this range (e.g. 1-100), each with {first} and {last} in its arguments replaced by its piece. Follow it with fusion batch show" => {
+            "Hacerlo un lote: un trabajo por cada trozo de este rango (por ejemplo 1-100), con {first} y {last} de sus argumentos cambiados por su trozo. Síguelo con fusion batch show"
+        }
+        "Numbers per piece of a --range batch" => "Números por trozo de un lote --range",
+        "Follow and collect batches: jobs split into pieces (job submit --range)" => {
+            "Seguir y recoger lotes: trabajos partidos en trozos (job submit --range)"
+        }
+        "How far a batch got: pieces done, waiting or failed, and where each ran" => {
+            "Cómo va un lote: trozos hechos, en espera o fallidos, y dónde se hizo cada uno"
+        }
+        "Copy the results of all the pieces of a finished batch to one folder" => {
+            "Copiar a una carpeta los resultados de todos los trozos de un lote terminado"
+        }
+        "Batch ID or a unique prefix" => "ID del lote o un prefijo único",
+        "Check this Worker's job types (job-types.json) as it would start them: whether each is ready or off and why, its sandbox, version and risks" => {
+            "Comprobar los tipos de trabajo de este Worker (job-types.json) como los arrancaría: si cada uno está listo o apagado y por qué, su caja, versión y riesgos"
+        }
+        "Render a Blender scene on the Workers (run on the Master): its resources must be packed in the .blend. Waits and copies the frames to a folder" => {
+            "Renderizar una escena de Blender en los Workers (se ejecuta en el Master): sus recursos deben ir empaquetados en el .blend. Espera y copia los fotogramas a una carpeta"
+        }
+        "The .blend file" => "El archivo .blend",
+        "Frames to render, e.g. 1-250. Default: the scene's own range" => {
+            "Fotogramas a renderizar, p. ej. 1-250. Por defecto: el rango de la escena"
+        }
+        "Frames per piece: each free Worker takes the next piece" => {
+            "Fotogramas por trozo: cada Worker libre coge el siguiente trozo"
+        }
+        "The Blender on this machine that checks the scene first" => {
+            "El Blender de este equipo que comprueba antes la escena"
+        }
+        "Blender version the Workers must have. Default: the one of --blender" => {
+            "Versión de Blender que deben tener los Workers. Por defecto: la de --blender"
+        }
+        "Folder for the frames (created if missing). Default: NAME-frames here" => {
+            "Carpeta para los fotogramas (se crea si falta). Por defecto: NOMBRE-frames aquí"
+        }
+        "Queue it and return without waiting (collect it later with fusion batch fetch)" => {
+            "Ponerlo en cola y volver sin esperar (se recoge luego con fusion batch fetch)"
+        }
+        "Seconds each piece may take" => "Segundos que puede tardar cada trozo",
+        "Times to retry a piece whose Worker went away" => {
+            "Veces que se reintenta un trozo cuyo Worker se fue"
+        }
+        "Cancel the pieces of a batch that have not finished" => {
+            "Cancelar los trozos de un lote que no han terminado"
+        }
+        "Folder to copy them to (created if missing). Default: the batch ID" => {
+            "Carpeta a la que copiarlos (se crea si no existe). Por defecto, el ID del lote"
         }
         "Total CPUs all jobs may use together (e.g. 2.5)" => {
             "CPU que pueden usar entre todos los trabajos (por ejemplo 2.5)"

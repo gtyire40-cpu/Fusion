@@ -21,6 +21,12 @@ service NodeService {
   rpc UpdateResources(ResourceUpdate) returns (NodeStatus);
   // Protocol 3 (Phase 4b): a compiler package, by its SHA-256, in chunks.
   rpc GetToolchain(ToolchainRequest) returns (stream ToolchainChunk);
+  // Protocol 7 (Alfa 1a): an input file of a job sent to this Worker, by its
+  // SHA-256, zstd-compressed, from an offset (to resume a cut download).
+  rpc GetArtifact(ArtifactRequest) returns (stream ArtifactChunk);
+  // Protocol 7: a result file of a job running on this Worker. The first
+  // message names the job and the file; the data follows in chunks.
+  rpc PutArtifact(stream ArtifactUpload) returns (ArtifactStored);
 }
 
 // Protocol 3 (Phase 4b): compilation requests from the Master's own machine,
@@ -164,6 +170,11 @@ message JobTypeInfo {
   // Running it twice is not safe: the Master never retries it by itself
   // (Phase 5b). False in Workers from before.
   bool not_idempotent = 3;
+  // Protocol 7: it takes input files (in/) and returns results (out/).
+  bool files = 4;
+  // Protocol 7: its version (D2), e.g. the Blender of blender-render, for
+  // jobs that need one (empty: none declared).
+  string version = 5;
 }
 
 message CompileSupport {
@@ -190,6 +201,38 @@ message ToolchainRequest {
 
 message ToolchainChunk {
   bytes data = 1;
+}
+
+// Alfa 1a: one file of a job, by content.
+message ArtifactEntry {
+  // Relative to the job's folder; no `.`, `..` or empty parts.
+  string path = 1;
+  string sha256 = 2;
+  uint64 size = 3;
+  bool executable = 4;
+}
+
+message ArtifactRequest {
+  string sha256 = 1;
+  // Bytes of the compressed file already received.
+  uint64 offset = 2;
+}
+
+message ArtifactChunk {
+  bytes data = 1;
+  // Size of the whole compressed file (first chunk).
+  uint64 compressed_size = 2;
+}
+
+message ArtifactUpload {
+  string job_id = 1;
+  string sha256 = 2;
+  // zstd-compressed contents.
+  bytes data = 3;
+}
+
+message ArtifactStored {
+  uint64 size = 1;
 }
 
 // One compilation: preprocessed source in, object file out (Phase 4b).
@@ -437,6 +480,8 @@ message JobSubmit {
   // whose job type allows less runs it with that maximum. Older Workers
   // ignore it (and refuse the default above their maximum, as before).
   bool timeout_default = 8;
+  // Protocol 7 (Alfa 1a): its input files, placed read-only in in/.
+  repeated ArtifactEntry inputs = 9;
 }
 
 // Minimum hardware a job needs, unlike JobLimits (the most it may use).
@@ -540,6 +585,8 @@ message JobComplete {
   // as without cgroups or from Workers from before).
   uint64 cpu_usec = 8;
   uint64 memory_peak_bytes = 9;
+  // Protocol 7: its result files (out/), already uploaded with PutArtifact.
+  repeated ArtifactEntry outputs = 10;
 }
 
 enum JobFailureKind {

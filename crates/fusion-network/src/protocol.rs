@@ -27,6 +27,10 @@
 //! - 5: units compressed against an earlier unit (`source_base`,
 //!   `keep_as_base`): most of a unit is the same headers as the last one.
 //!   Only sent to a Worker, or from a Worker's relay, that negotiated 5.
+//! - 6: job output resent with offsets after a reconnection (R6).
+//! - 7: job files (Alfa 1a): `JobSubmit.inputs`, `JobComplete.outputs`,
+//!   `GetArtifact` and `PutArtifact`. Jobs with files are only sent to
+//!   Workers that negotiated 7.
 
 use std::{fmt, ops::RangeInclusive};
 
@@ -35,7 +39,7 @@ pub const LEGACY_PROTOCOL: u32 = 2;
 /// Lowest version this build speaks.
 pub const MIN_PROTOCOL: u32 = 2;
 /// Highest version this build speaks.
-pub const MAX_PROTOCOL: u32 = 6;
+pub const MAX_PROTOCOL: u32 = 7;
 /// First version with compilation units.
 pub const COMPILE_UNITS: u32 = 3;
 /// First version where jobs survive a short disconnection.
@@ -45,6 +49,9 @@ pub const SOURCE_BASES: u32 = 5;
 /// First version where a Worker sends the output it kept again after a
 /// reconnection, with offsets, and the Master stores only what it lacks.
 pub const OUTPUT_OFFSETS: u32 = 6;
+/// First version with job files (Alfa 1a): inputs, results and their
+/// transfers.
+pub const ARTIFACTS: u32 = 7;
 /// Largest gRPC message: compilation units and objects can be large.
 pub const MAX_MESSAGE_BYTES: usize = 256 << 20;
 /// Fusion version of this build, shown when versions do not match.

@@ -2,7 +2,7 @@
 
 *Español: [../colaborativo.md](../colaborativo.md)*
 
-**Status (09-12-2026): design, pending review.** Nothing is implemented. It starts once 4c is closed (see the ROADMAP, in Spanish). Part 1a can be started early in the Docker lab, but no part counts as done until it is tested on the real machines.
+**Status (10-12-2026): 1a implemented, not tested on the machines yet** (decisions in section 7; the image tolerance is still to be measured with real Blender). Steps 1 to 4 of section 8 are done, with automated tests covering the cases of 5.1; 5.2 is left. It starts once 4c is closed (see the ROADMAP, in Spanish). Part 1a can be started early in the Docker lab, but no part counts as done until it is tested on the real machines.
 
 ## 1. What it is
 
@@ -90,12 +90,12 @@ blender --background --disable-autoexec scene.blend -o //out/frame_#### -F PNG -
 
 A `.blend` does not always carry everything inside. It can depend on external textures, linked libraries (other `.blend` files), fonts, simulation caches and other resources. Sending only the main file would give frames without textures, or a failure, on every Worker.
 
-Proposal for 1a:
+**Decided (10-12-2026):** 1a accepts only a `.blend` with its resources packed (*File → External Data → Pack Resources*).
 
-- **List the dependencies on the machine that starts the render**, which is the one that has them. Its own Blender can do it, because there the file is the user's own and trusted. All of them go into the manifest with relative paths.
-- A dependency with an absolute path, or that cannot be found, **stops the render before it starts** and says which one is missing. Nothing is ever half-rendered without a warning.
-- Simpler alternative: require in 1a a `.blend` with its resources packed (*File → External Data → Pack Resources*) and refuse the rest. To be decided at review.
-- Simulation caches and scenes with sequential evaluation are left out of the first test.
+- Packing does not take everything: images, fonts and sounds yes, but not simulation caches, and linked libraries depending on the version. So **the Blender of the machine that starts the render** (where the file is the user's own and trusted) lists whatever is left outside: unpacked images, linked libraries, caches and other external resources.
+- If anything is left outside, **the render does not start** and says what it is. Nothing is ever half-rendered without a warning (a missing texture is not an error in Blender: it comes out pink).
+- Scenes with sequential evaluation are left out of the first test.
+- Listing and sending loose dependencies, later.
 
 ### 4.3 Security
 
@@ -103,7 +103,7 @@ A `.blend` can carry Python scripts. Rendering someone else's `.blend` means run
 
 - `--disable-autoexec` always. Blender's documentation says it is the default, but it is passed anyway and cannot be removed.
 - **It is not enough on its own.** Blender documents other ways scripts run (for example, some uses of Freestyle). Policy for 1a: scenes that need scripts are not supported.
-- bubblewrap **without network**, seeing only the job's folder, its own temporary folder and Blender's files read-only.
+- bubblewrap **without network**, without seeing the owner's personal folders: only the input files **read-only**, a separate output folder, its own temporary folder and Blender's files read-only.
 - The Worker's CPU, memory and process limits (cgroups).
 - Blender as an unprivileged user, like any job.
 - The Worker's owner decides whether their machine renders: the `blender-render` type exists only if they turn it on and say which Blender to use.
@@ -175,14 +175,24 @@ Designed in detail once 1a is tested on the machines.
   - The Master gives each process its list of peers.
   - Uses 1b's network.
 
-## 7. Questions for the review
+## 7. Review decisions (10-12-2026)
 
-Before starting 1a, decide:
+1. **Dependencies:** a packed `.blend`, checked before starting with the Blender of the machine that starts the render (4.2).
+2. **Who splits the batch:** the Master. `fusion render` only says which frames and how many per piece. If the starting machine shuts down, the batch goes on. Distribution is dynamic with no new code: the batch is many small pieces and each Worker that becomes free gets the next one, so a fast one does more pieces than a slow one. 4c's duplicate execution, for the last piece on a slow machine, is left for later.
+3. **Where results end up:** in the Master's store; the starting machine downloads them (`fusion render` waits and fetches them; if it was cut off, they are fetched later). The Worker uploads them to a temporary place, the Master checks their sha256 and they count only once the piece finished well: a frame from a piece that failed or was cut off never counts.
+4. **Default limits**, which the owner can change: 2 GiB per file, 4 GiB per job, each Worker's cache the lower of 5 GiB and 10 % of free disk (least recently used is deleted first), and always a minimum of free disk kept for the owner.
+5. **1 MiB chunks**, like the compiler packages. Not adapted to the network: the connection already paces itself; revisited if measurements call for it.
+6. **Protocol:** files travel over separate calls (like `GetToolchain`), never inside job messages; `JobSubmit` carries only the manifest. A new protocol version. An older Worker keeps working: it does not announce `blender-render` and never receives these jobs.
+7. **Tolerance between machines: to be measured.** The same frame with the same scene and settings is rendered on the ASUS (twice) and on the X280, and the maximum difference, the mean and the PSNR are measured with a test script (no new libraries in Fusion). The tolerance comes from those measurements. Blender has to be installed on both machines.
 
-1. **Dependencies:** list them with the Blender of the machine that starts the render, or require a packed `.blend` in 1a?
-2. **Who splits the batch:** `fusion render` on the starting machine, or the Master?
-3. **Where results end up:** in the Master's store to be downloaded, or sent straight to the machine that started the render?
-4. **Default limits:** size per job, per file, and of each Worker's cache.
-5. **Chunk size** for transfers.
-6. **Protocol message:** new fields in `JobSubmit` (with their protocol version) or a separate message for artifacts? It has to keep working with already-paired Workers.
-7. **Tolerance** for comparing images between different machines.
+Fusion does not depend on Blender: files, batches, retries and results belong to the common layer (section 3) and Blender is the first adapter.
+
+## 8. Work plan for 1a
+
+1. **Generic artifacts.** *Done on 10-12-2026 (not tested on the machines yet): test `alfa1a_files` (round trip, cache, resuming a half download, corrupt download, links in `out/`, types without files and dangerous paths).* Content-addressed store on the Master; manifest in `JobSubmit` (protocol 7); download resumable by offset (`GetArtifact`) and result upload (`PutArtifact`); on the Worker, inputs in `in/` read-only and results in `out/`; `fusion job submit --file` and `fusion job fetch`. Tested with any job type, without Blender.
+2. **Limits and cleanup.** *Done on 10-12-2026 (not tested on the machines yet): disk reserve for the owner (5 %, at least 1 GiB) on the Master and the Worker; Worker cache with a limit (`--files-cache`) that deletes the least recently used first; every hour the Master's store deletes what no job needs (files of jobs that ended over 7 days ago) and the leftovers of cut uploads.* Before: per-file and per-job limits, the Worker cache (least recently used deleted first) and store cleanup.
+3. **Batches.** *Done on 10-12-2026 (not tested on the machines yet): `job submit --range --per` with `{first}` and `{last}`, `fusion batch show` and `fusion batch fetch`; test `alfa1a_batch` with two Workers.* Before: a big job split into pieces, collected, with no duplicate pieces.
+4. **Blender adapter.** *Done on 10-12-2026 (not tested with real Blender yet): `"adapter": "blender"` in `job-types.json` (the Worker builds the command: `--disable-autoexec`, `--factory-startup`, CPU only); bubblewrap without network that hides the home folders, `/run`, `/var` and the Worker's data, with the input read-only; the Worker announces its Blender version and the batch requires it of all of them (`req_type_version`); `fusion render` checks the scene with the local Blender (unpacked resources, libraries, caches, unbaked simulations, Python scripts and drivers, an engine other than Cycles) and waits, collects, or is cancelled with `fusion batch cancel`. Test `alfa1a_render` with a fake Blender that checks the sandbox from inside. The sandbox is not only for Blender: `"sandbox": true` gives it to any job type (test `alfa1a_files` with a plain script).* Before: bubblewrap without network, `--disable-autoexec`, the packing check and `fusion render`.
+5. **Tests:** lab (5.1) and machines (5.2). *10-12-2026: the cases of 5.1 have automated tests with local processes (not Docker): a download cut and resumed, a Worker that dies mid-batch and comes back (`alfa1a_batch`), a corrupt file, cache reuse, unsafe paths (`alfa1a_files`), a missing dependency and a Worker with another version (`alfa1a_render`); limits and a repeated result, with unit tests. 5.2 is left, which needs Blender on the machines.*
+
+First version: `fusion job submit --file` and `fusion render` run on the Master's machine, like `fusion job submit` today. Starting them from another machine (the same way as `fusion build` with permission) comes later.

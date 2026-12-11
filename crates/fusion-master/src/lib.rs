@@ -1,10 +1,12 @@
 mod assign;
 pub mod backup;
+pub mod batch;
 pub mod build;
 pub mod code_pairing;
 pub mod dashboard;
 pub mod jobs;
 pub mod placement;
+pub mod render;
 pub mod shared_cache;
 
 use std::{
@@ -1094,6 +1096,7 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
     let build_server = build::serve(build_api, planner);
     let daily_backups = tokio::spawn(backup::run_daily(data_dir.clone()));
     tokio::spawn(jobs::expire_after_restart(data_dir.clone(), earlier_jobs));
+    tokio::spawn(jobs::clean_files_hourly(data_dir.clone()));
 
     let pair_server = Server::builder()
         .tls_config(pair_tls)?
@@ -1390,6 +1393,187 @@ impl NodeService for NodeApi {
         Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
             receiver,
         )))
+    }
+
+    type GetArtifactStream =
+        tokio_stream::wrappers::ReceiverStream<Result<fusion_proto::v1::ArtifactChunk, Status>>;
+
+    /// An input file of a job dispatched to this Worker, from `offset`.
+    async fn get_artifact(
+        &self,
+        request: Request<fusion_proto::v1::ArtifactRequest>,
+    ) -> Result<Response<Self::GetArtifactStream>, Status> {
+        use tokio::io::AsyncSeekExt;
+        let node_id = peer_node_id(&request)?;
+        let fusion_proto::v1::ArtifactRequest { sha256, offset } = request.into_inner();
+        if !fusion_build::artifact::is_id(&sha256) {
+            return Err(Status::invalid_argument("invalid artifact id"));
+        }
+        {
+            let connection = open_database(&self.data_dir)
+                .map_err(|error| Status::internal(format!("opening node database: {error}")))?;
+            reject_revoked(&connection, &node_id)?;
+            // Only the files of its own active jobs.
+            let allowed = connection
+                .query_row(
+                    &format!(
+                        "SELECT EXISTS (SELECT 1 FROM jobs WHERE node_id = ?1
+                         AND state IN {} AND inputs_json LIKE ?2)",
+                        jobs::ACTIVE_STATES
+                    ),
+                    params![node_id, format!("%\"sha256\":\"{sha256}\"%")],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(|error| Status::internal(format!("checking the job: {error}")))?;
+            if !allowed {
+                return Err(Status::permission_denied(
+                    "no active job of this Worker has that file",
+                ));
+            }
+        }
+        let path = jobs::artifact_store(&self.data_dir)
+            .path(&sha256)
+            .ok_or_else(|| Status::not_found("the file is not in the Master's store"))?;
+        let mut file = tokio::fs::File::open(&path)
+            .await
+            .map_err(|_| Status::not_found("the file is not in the Master's store"))?;
+        let compressed_size = file
+            .metadata()
+            .await
+            .map_err(|error| Status::internal(error.to_string()))?
+            .len();
+        if offset > compressed_size {
+            return Err(Status::out_of_range("offset past the end of the file"));
+        }
+        file.seek(std::io::SeekFrom::Start(offset))
+            .await
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move {
+            let mut first = true;
+            loop {
+                let mut data = vec![0u8; fusion_build::artifact::CHUNK_BYTES];
+                let read = match file.read(&mut data).await {
+                    Ok(read) => read,
+                    Err(error) => {
+                        let _ = sender.send(Err(Status::internal(error.to_string()))).await;
+                        break;
+                    }
+                };
+                // Always one message, so the size arrives even when empty.
+                if read == 0 && !first {
+                    break;
+                }
+                data.truncate(read);
+                let chunk = fusion_proto::v1::ArtifactChunk {
+                    data,
+                    compressed_size: if first { compressed_size } else { 0 },
+                };
+                first = false;
+                if sender.send(Ok(chunk)).await.is_err() || read == 0 {
+                    break;
+                }
+            }
+        });
+        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
+            receiver,
+        )))
+    }
+
+    /// A result file of a job running on this Worker.
+    async fn put_artifact(
+        &self,
+        request: Request<tonic::Streaming<fusion_proto::v1::ArtifactUpload>>,
+    ) -> Result<Response<fusion_proto::v1::ArtifactStored>, Status> {
+        let node_id = peer_node_id(&request)?;
+        let mut stream = request.into_inner();
+        let first = stream
+            .message()
+            .await?
+            .ok_or_else(|| Status::invalid_argument("no file"))?;
+        let sha256 = first.sha256.clone();
+        if !fusion_build::artifact::is_id(&sha256) {
+            return Err(Status::invalid_argument("invalid artifact id"));
+        }
+        {
+            let connection = open_database(&self.data_dir)
+                .map_err(|error| Status::internal(format!("opening node database: {error}")))?;
+            reject_revoked(&connection, &node_id)?;
+            let active = connection
+                .query_row(
+                    &format!(
+                        "SELECT EXISTS (SELECT 1 FROM jobs WHERE job_id = ?1 AND node_id = ?2
+                         AND state IN {})",
+                        jobs::ACTIVE_STATES
+                    ),
+                    params![first.job_id, node_id],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(|error| Status::internal(format!("checking the job: {error}")))?;
+            if !active {
+                return Err(Status::permission_denied(
+                    "that job is not running on this Worker",
+                ));
+            }
+        }
+        let store = jobs::artifact_store(&self.data_dir);
+        tokio::fs::create_dir_all(store.dir())
+            .await
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let no_room =
+            |error: anyhow::Error| Status::resource_exhausted(format!("on the Master: {error:#}"));
+        fusion_build::artifact::ensure_room(store.dir(), 0).map_err(no_room)?;
+        // Received apart, and only moved into the store once checked.
+        let part = store
+            .dir()
+            .join(format!("upload-{}.part", uuid::Uuid::new_v4()));
+        let mut file = tokio::fs::File::create(&part)
+            .await
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let mut received = 0u64;
+        let mut data = first.data;
+        let result: Result<(), Status> = async {
+            loop {
+                received += data.len() as u64;
+                // Compressed data never grows much past the original.
+                if received > fusion_build::artifact::MAX_FILE_BYTES + (64 << 20) {
+                    return Err(Status::resource_exhausted("result file too large"));
+                }
+                file.write_all(&data)
+                    .await
+                    .map_err(|error| Status::internal(error.to_string()))?;
+                // Every 64 MiB: the owner's reserve is never used up.
+                if received % (64 << 20) < data.len() as u64 {
+                    fusion_build::artifact::ensure_room(store.dir(), 0).map_err(no_room)?;
+                }
+                match stream.message().await? {
+                    Some(next) => data = next.data,
+                    None => break,
+                }
+            }
+            file.flush()
+                .await
+                .map_err(|error| Status::internal(error.to_string()))
+        }
+        .await;
+        drop(file);
+        if let Err(status) = result {
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err(status);
+        }
+        let checked = part.clone();
+        let size = tokio::task::spawn_blocking(move || {
+            store.add_compressed(&checked, &sha256, fusion_build::artifact::MAX_FILE_BYTES)
+        })
+        .await
+        .map_err(|error| Status::internal(error.to_string()))?;
+        match size {
+            Ok(size) => Ok(Response::new(fusion_proto::v1::ArtifactStored { size })),
+            Err(error) => {
+                let _ = tokio::fs::remove_file(&part).await;
+                Err(Status::invalid_argument(format!("{error:#}")))
+            }
+        }
     }
 
     async fn register(
@@ -1750,7 +1934,8 @@ fn node_status(node_id: String, node_name: String, last_seen: i64) -> NodeStatus
 /// of an older version changes, a copy of it is made (S1).
 /// 2: the job columns of Phase 5 (placement, priority, retries) and the node
 /// columns `drained` and `paused`.
-const SCHEMA_VERSION: i64 = 2;
+/// 3: the job columns `inputs_json` and `outputs_json` (Alfa 1a).
+const SCHEMA_VERSION: i64 = 3;
 
 /// Copies a database with data before its schema changes.
 fn backup_before_migration(connection: &Connection, data_dir: &Path) -> Result<()> {
@@ -2076,6 +2261,8 @@ mod tests {
             jobs::submit_job(
                 directory.path(),
                 jobs::SubmitOptions {
+                    files: Vec::new(),
+                    type_version: None,
                     node: Some(node.to_owned()),
                     job_type: "echo".to_owned(),
                     args: Vec::new(),
@@ -2217,6 +2404,8 @@ mod tests {
             let job = jobs::submit_job(
                 directory.path(),
                 jobs::SubmitOptions {
+                    files: Vec::new(),
+                    type_version: None,
                     node: Some(node.to_owned()),
                     job_type: "echo".to_owned(),
                     args: Vec::new(),

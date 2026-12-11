@@ -2,7 +2,7 @@
 
 *English: [en/collaborative.md](en/collaborative.md)*
 
-**Estado (09-12-2026): diseño, pendiente de revisar.** No hay nada implementado. Empieza cuando se cierre la 4c (ver [ROADMAP](../ROADMAP.md#alfa-1-computación-colaborativa)). La parte 1a se puede adelantar en el laboratorio de Docker, pero ninguna parte se da por hecha sin probarla en los equipos.
+**Estado (10-12-2026): 1a implementada, sin probar en los equipos** (decisiones en la sección 7; la tolerancia de imágenes, pendiente de medir con Blender de verdad). Los pasos 1 a 4 de la sección 8 están hechos, con pruebas automáticas que cubren los casos de 5.1; falta 5.2. Empieza cuando se cierre la 4c (ver [ROADMAP](../ROADMAP.md#alfa-1-computación-colaborativa)). La parte 1a se puede adelantar en el laboratorio de Docker, pero ninguna parte se da por hecha sin probarla en los equipos.
 
 ## 1. Qué es
 
@@ -92,10 +92,12 @@ El `.blend` no siempre lleva todo dentro. Puede depender de texturas externas, b
 
 Propuesta para 1a:
 
-- **Listar las dependencias en el equipo que lanza el render**, que es de quien las tiene. Puede hacerlo su propio Blender, porque ahí el archivo es suyo y de confianza. Todas entran en el manifiesto con sus rutas relativas.
-- Una dependencia con ruta absoluta, o que no se encuentra, **para el render antes de empezar** y dice cuál falta. Nunca se renderiza a medias sin avisar.
-- Alternativa más simple: exigir en 1a un `.blend` con los recursos empaquetados (*File → External Data → Pack Resources*) y rechazar el resto. Decidir al revisar.
-- Las cachés de simulación y las escenas con evaluación secuencial quedan fuera de la primera prueba.
+**Decidido (10-12-2026):** en 1a solo se acepta un `.blend` con los recursos empaquetados (*File → External Data → Pack Resources*).
+
+- Empaquetar no lo mete todo: las imágenes, fuentes y sonidos sí, pero las cachés de simulación no, y las bibliotecas enlazadas según la versión. Por eso **el Blender del equipo que lanza** (donde el archivo es suyo y de confianza) lista lo que quede fuera: imágenes sin empaquetar, bibliotecas enlazadas, cachés y otros recursos externos.
+- Si queda algo fuera, **el render no empieza** y dice qué es. Nunca se renderiza a medias sin avisar (una textura que falta no da error en Blender: sale rosa).
+- Las escenas con evaluación secuencial quedan fuera de la primera prueba.
+- Listar y enviar las dependencias sueltas, más adelante.
 
 ### 4.3 Seguridad
 
@@ -103,7 +105,7 @@ Un `.blend` puede llevar scripts de Python. Renderizar el `.blend` de otro es ej
 
 - `--disable-autoexec` siempre. La documentación de Blender dice que es el comportamiento por defecto, pero se pone igual, y no se puede quitar.
 - **No basta solo.** Blender documenta otras vías por las que se ejecutan scripts (por ejemplo, ciertos usos de Freestyle). Política de 1a: escenas que necesiten scripts, no soportadas.
-- bubblewrap **sin red**, viendo solo la carpeta del trabajo, una carpeta temporal propia y los archivos de Blender en solo lectura.
+- bubblewrap **sin red**, sin ver las carpetas personales del dueño: solo los archivos de entrada **en solo lectura**, una carpeta de salida aparte, una carpeta temporal propia y los archivos de Blender en solo lectura.
 - Los límites de CPU, memoria y procesos del Worker (cgroups).
 - Blender como usuario sin privilegios, como cualquier trabajo.
 - El dueño del Worker decide si su equipo renderiza: el tipo `blender-render` solo existe si él lo activa y dice qué Blender usar.
@@ -175,14 +177,24 @@ Se diseñan en detalle cuando 1a esté probada en los equipos.
   - El Master da a cada proceso la lista de sus compañeros.
   - Usa la red de 1b.
 
-## 7. Preguntas para la revisión
+## 7. Decisiones de la revisión (10-12-2026)
 
-Antes de empezar 1a hay que decidir:
+1. **Dependencias:** `.blend` empaquetado, comprobado antes de empezar con el Blender del equipo que lanza (4.2).
+2. **Quién parte el lote:** el Master. `fusion render` solo dice qué fotogramas y de cuántos en cuántos. Si el equipo que lanzó se apaga, el lote sigue. El reparto es dinámico sin código nuevo: el lote son muchos trozos pequeños y cada Worker que queda libre recibe el siguiente, así que uno rápido hace más trozos que uno lento. La ejecución duplicada de la 4c, para el último trozo en un equipo lento, queda para más adelante.
+3. **Dónde quedan los resultados:** en el almacén del Master; el equipo que lanzó los descarga (`fusion render` espera y los baja; si se cortó, se bajan después). El Worker los sube a un sitio temporal, el Master comprueba su sha256 y solo cuentan cuando el trozo terminó bien: un fotograma de un trozo que falló o se cortó nunca cuenta.
+4. **Límites por defecto**, que el dueño puede cambiar: 2 GiB por archivo, 4 GiB por trabajo, caché de cada Worker de lo menor entre 5 GiB y el 10 % del disco libre (se borra lo que lleva más tiempo sin usarse), y siempre un mínimo de disco libre para el dueño.
+5. **Trozos de 1 MiB**, como los paquetes de compilador. Que se adapte a la red, no: la conexión ya regula la velocidad; se revisa si las medidas lo piden.
+6. **Protocolo:** los archivos van por llamadas aparte (como `GetToolchain`), nunca dentro de los mensajes de trabajo; `JobSubmit` solo lleva el manifiesto. Versión de protocolo nueva. Un Worker antiguo sigue funcionando: no anuncia `blender-render` y nunca recibe estos trabajos.
+7. **Tolerancia entre equipos: pendiente de medir.** Se renderiza el mismo fotograma con la misma escena y ajustes en el ASUS (dos veces) y en el X280, y se miden la diferencia máxima, la media y el PSNR con un script de prueba (sin librerías nuevas en Fusion). La tolerancia sale de esas medidas. Hace falta instalar Blender en los dos equipos.
 
-1. **Dependencias:** ¿listarlas con el Blender del equipo que lanza, o exigir en 1a un `.blend` empaquetado?
-2. **Quién parte el lote:** ¿`fusion render` en el equipo que lanza, o el Master?
-3. **Dónde quedan los resultados:** ¿en el almacén del Master y se descargan, o se mandan directamente al equipo que lanzó?
-4. **Límites por defecto:** tamaño por trabajo, por archivo y de la caché de cada Worker.
-5. **Tamaño de trozo** de las transferencias.
-6. **Mensaje del protocolo:** ¿campos nuevos en `JobSubmit` (con su versión de protocolo) o un mensaje aparte para los artefactos? Tiene que seguir funcionando con los Workers ya emparejados.
-7. **Tolerancia** para comparar imágenes entre equipos distintos.
+Fusion no depende de Blender: archivos, lotes, reintentos y resultados son de la capa común (sección 3) y Blender es el primer adaptador.
+
+## 8. Plan de trabajo de 1a
+
+1. **Artefactos genéricos.** *Hecho el 10-12-2026 (sin probar en los equipos): test `alfa1a_files` (ida y vuelta, caché, reanudación desde media descarga, descarga corrupta, enlaces en `out/`, tipos sin archivos y rutas peligrosas).* Almacén por contenido en el Master; manifiesto en `JobSubmit` (protocolo 7); descarga reanudable por posición (`GetArtifact`) y subida de resultados (`PutArtifact`); en el Worker, entradas en `in/` en solo lectura y resultados en `out/`; `fusion job submit --file` y `fusion job fetch`. Se prueba con un tipo de trabajo cualquiera, sin Blender.
+2. **Límites y limpieza.** *Hecho el 10-12-2026 (sin probar en los equipos): reserva de disco para el dueño (5 %, al menos 1 GiB) en el Master y en el Worker; caché del Worker con límite (`--files-cache`) que borra lo usado hace más tiempo; el almacén del Master borra cada hora lo que ningún trabajo necesita (archivos de trabajos terminados hace más de 7 días) y los restos de subidas cortadas.* Antes: límites por archivo y por trabajo, caché del Worker (lo usado hace más tiempo se borra primero) y limpieza del almacén.
+3. **Lotes.** *Hecho el 10-12-2026 (sin probar en los equipos): `job submit --range --per` con `{first}` y `{last}`, `fusion batch show` y `fusion batch fetch`; test `alfa1a_batch` con dos Workers.* Antes: un trabajo grande partido en trozos, con su recogida y sin trozos repetidos.
+4. **Adaptador Blender.** *Hecho el 10-12-2026 (sin probar con Blender de verdad): `"adapter": "blender"` en `job-types.json` (el Worker arma la orden: `--disable-autoexec`, `--factory-startup`, solo CPU); bubblewrap sin red que oculta las carpetas personales, `/run`, `/var` y los datos del Worker, con la entrada en solo lectura; el Worker anuncia su versión de Blender y el lote la exige a todos (`req_type_version`); `fusion render` comprueba la escena con el Blender local (recursos sin empaquetar, bibliotecas, cachés, simulaciones sin hornear, scripts y drivers de Python, motor que no es Cycles) y espera, recoge o se cancela con `fusion batch cancel`. Test `alfa1a_render` con un Blender falso que comprueba la caja desde dentro. La caja no es solo de Blender: `"sandbox": true` la da a cualquier tipo de trabajo (test `alfa1a_files` con un script normal).* Antes: bubblewrap sin red, `--disable-autoexec`, comprobación del empaquetado y `fusion render`.
+5. **Pruebas:** laboratorio (5.1) y equipos (5.2). *10-12-2026: los casos de 5.1 tienen test automático con procesos locales (no Docker): corte y reanudación de una descarga, Worker que se cae a mitad de un lote y vuelve (`alfa1a_batch`), archivo corrupto, caché reutilizada, rutas peligrosas (`alfa1a_files`), dependencia que falta y Worker con otra versión (`alfa1a_render`); límites y resultado repetido, con tests unitarios. Falta 5.2, que necesita Blender en los equipos.*
+
+Primera versión: `fusion job submit --file` y `fusion render` se lanzan en el equipo del Master, como `fusion job submit` hoy. Lanzarlos desde otro equipo (por el mismo camino que `fusion build` con permiso) viene después.

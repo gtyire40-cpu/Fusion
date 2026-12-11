@@ -101,17 +101,17 @@ Definidos en [`fusion.proto`](crates/fusion-proto/proto/fusion.proto):
 
 Cada fase deja algo funcionando y demostrable, y no se cierra sin cumplir su criterio de finalización en equipos reales. Tareas, criterios y pruebas: [ROADMAP.md](ROADMAP.md). Equipos de prueba: un ASUS TUF Gaming A16 con Pop!_OS (Master), un ThinkPad T410 con Manjaro y un ThinkPad X280 con Linux Mint (Workers).
 
-| Fase | Qué | Estado (08-12-2026) |
+| Fase | Qué | Estado (12-12-2026) |
 | --- | --- | --- |
 | 1 | Red y emparejamiento seguro (CA propia, mTLS) | Hecha |
 | 2 | Hardware Discovery básico | Hecha |
 | 3 | Ejecución remota con límites (cgroups v2) | Criterio cumplido; faltan los requisitos en el T410 y el corte de un cable |
-| 3.5 | Descubrimiento y emparejamiento sin configuración (mDNS, código con SPAKE2). Diseño: [docs/descubrimiento-y-emparejamiento.md](docs/descubrimiento-y-emparejamiento.md) | Criterio cumplido; falta la conexión solo por `fe80::` |
-| 4 | Compilación distribuida. Diseño: [docs/compilacion-distribuida.md](docs/compilacion-distribuida.md) | En curso: todo implementado; con Git lanzado desde el X280, 24,2 s repartido frente a 97,5 s sin Fusion ([resultados](docs/resultados-compilacion.md)). Faltan las pruebas por cable y con el T410 |
-| Alfa 1 | Computación colaborativa: repartir el trabajo de aplicaciones externas (Blender, después Ray y MPI). Diseño: [docs/colaborativo.md](docs/colaborativo.md) | Diseño, pendiente de revisar; empieza tras la 4c |
-| 5 | Scheduler y Resource Manager: el Master elige dónde ejecutar y respeta presupuestos. Diseño: [docs/planificador.md](docs/planificador.md) | En curso: 5a–5d hechas y probadas en el ASUS y el X280 (elegir Worker, prioridades y reintentos, drenar y pausar, expropiación, métricas y presupuesto sin reiniciar); falta el T410 |
+| 3.5 | Descubrimiento y emparejamiento sin configuración (mDNS, código con SPAKE2). Diseño: [docs/descubrimiento-y-emparejamiento.md](docs/descubrimiento-y-emparejamiento.md) | Hecha (11-12-2026, también la conexión solo por `fe80::`) |
+| 4 | Compilación distribuida. Diseño: [docs/compilacion-distribuida.md](docs/compilacion-distribuida.md) | Hecha (11-12-2026). Por cable, Git lanzado desde el T410 tarda 58,5 s repartido frente a 138,5 s sin Fusion (unos 35 s al recompilar con los manifiestos del build anterior); AWS-LC, 75,8 s frente a 118,6 s ([resultados](docs/resultados-compilacion.md)). Desde el equipo rápido todavía no gana: lo ataca la 5e |
+| Alfa 1 | Computación colaborativa: repartir el trabajo de aplicaciones externas (Blender, después Ray y MPI). Diseño: [docs/colaborativo.md](docs/colaborativo.md) | 1a hecha (11-12-2026): Blender repartido en el ASUS, el T410 y el X280; con dos equipos parecidos, 1,68 veces más rápido. 1b (Ray) y 1c (MPI) sin empezar |
+| 5 | Scheduler y Resource Manager: el Master elige dónde ejecutar y respeta presupuestos. Diseño: [docs/planificador.md](docs/planificador.md) | 5a–5d hechas y probadas en los tres equipos (elegir Worker, prioridades y reintentos, drenar y pausar, expropiación, métricas, presupuesto sin reiniciar, afinidad de CPU). 5e (quitar los casos en que Fusion frena) planificada |
 | 6 | Experiencia de uso: paquetes, servicio systemd, dashboard, perfiles | Pendiente |
-| 7 | Nuevos tipos de trabajo: render por fotogramas, datos, almacenamiento | Pendiente |
+| 7 | Nuevos tipos de trabajo: render por fotogramas, datos, almacenamiento | Pendiente (el render por fotogramas se adelantó a Alfa 1) |
 | 8 | GPU, ARM64 y más distribuciones | Pendiente |
 
 ---

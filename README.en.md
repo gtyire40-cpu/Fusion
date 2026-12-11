@@ -101,17 +101,17 @@ Defined in [`fusion.proto`](crates/fusion-proto/proto/fusion.proto):
 
 Each phase leaves something working that can be shown, and is not closed until its completion criterion is met on real machines. Tasks, criteria and tests: [ROADMAP.md](ROADMAP.md) (in Spanish). Test machines: an ASUS TUF Gaming A16 with Pop!_OS (Master), a ThinkPad T410 with Manjaro and a ThinkPad X280 with Linux Mint (Workers).
 
-| Phase | What | Status (2026-12-08) |
+| Phase | What | Status (2026-12-12) |
 | --- | --- | --- |
 | 1 | Network and secure pairing (own CA, mTLS) | Done |
 | 2 | Basic Hardware Discovery | Done |
 | 3 | Remote execution with limits (cgroups v2) | Criterion met; requirements on the T410 and a cable cut are missing |
-| 3.5 | Zero-configuration discovery and pairing (mDNS, code with SPAKE2). Design: [docs/en/discovery-and-pairing.md](docs/en/discovery-and-pairing.md) | Criterion met; connecting only over `fe80::` is missing |
-| 4 | Distributed compilation. Design: [docs/en/distributed-compilation.md](docs/en/distributed-compilation.md) | In progress: everything implemented; Git launched from the X280 builds in 24.2 s distributed against 97.5 s without Fusion ([results](docs/en/compilation-results.md)). Cable tests and tests with the T410 are missing |
-| Alpha 1 | Collaborative computing: distributing the work of external applications (Blender, then Ray and MPI). Design: [docs/en/collaborative.md](docs/en/collaborative.md) | Design, pending review; starts after 4c |
-| 5 | Scheduler and Resource Manager: the Master chooses where to run and respects budgets. Design: [docs/en/scheduler.md](docs/en/scheduler.md) | In progress: 5a–5d done and tested on the ASUS and the X280 (choosing a Worker, priorities and retries, draining and pausing, preemption, metrics and changing the budget without a restart); the T410 is missing |
+| 3.5 | Zero-configuration discovery and pairing (mDNS, code with SPAKE2). Design: [docs/en/discovery-and-pairing.md](docs/en/discovery-and-pairing.md) | Done (2026-12-11, including connecting only over `fe80::`) |
+| 4 | Distributed compilation. Design: [docs/en/distributed-compilation.md](docs/en/distributed-compilation.md) | Done (2026-12-11). Over a cable, Git launched from the T410 takes 58.5 s distributed against 138.5 s without Fusion (about 35 s when rebuilding with the previous build's manifests); AWS-LC, 75.8 s against 118.6 s ([results](docs/en/compilation-results.md)). From the fast machine it does not win yet: 5e deals with that |
+| Alpha 1 | Collaborative computing: distributing the work of external applications (Blender, then Ray and MPI). Design: [docs/en/collaborative.md](docs/en/collaborative.md) | 1a done (2026-12-11): Blender distributed across the ASUS, the T410 and the X280; with two similar machines, 1.68 times faster. 1b (Ray) and 1c (MPI) not started |
+| 5 | Scheduler and Resource Manager: the Master chooses where to run and respects budgets. Design: [docs/en/scheduler.md](docs/en/scheduler.md) | 5a–5d done and tested on the three machines (choosing a Worker, priorities and retries, draining and pausing, preemption, metrics, changing the budget without a restart, CPU affinity). 5e (removing the cases where Fusion slows things down) planned |
 | 6 | User experience: packages, systemd service, dashboard, profiles | Pending |
-| 7 | New job types: frame rendering, data, storage | Pending |
+| 7 | New job types: frame rendering, data, storage | Pending (frame rendering was moved forward to Alpha 1) |
 | 8 | GPU, ARM64 and more distributions | Pending |
 
 ---

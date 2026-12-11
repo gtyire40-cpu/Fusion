@@ -90,8 +90,6 @@ blender --background --disable-autoexec escena.blend -o //out/frame_#### -F PNG 
 
 El `.blend` no siempre lleva todo dentro. Puede depender de texturas externas, bibliotecas enlazadas (otros `.blend`), fuentes, cachés de simulación y otros recursos. Enviar solo el archivo principal daría fotogramas sin texturas, o un fallo, en cada Worker.
 
-Propuesta para 1a:
-
 **Decidido (10-12-2026):** en 1a solo se acepta un `.blend` con los recursos empaquetados (*File → External Data → Pack Resources*).
 
 - Empaquetar no lo mete todo: las imágenes, fuentes y sonidos sí, pero las cachés de simulación no, y las bibliotecas enlazadas según la versión. Por eso **el Blender del equipo que lanza** (donde el archivo es suyo y de confianza) lista lo que quede fuera: imágenes sin empaquetar, bibliotecas enlazadas, cachés y otros recursos externos.

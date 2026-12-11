@@ -153,23 +153,30 @@ fn resolve_batch(connection: &rusqlite::Connection, batch: &str) -> Result<Strin
     }
 }
 
-struct PieceRow {
+pub(crate) struct PieceRow {
     job_id: String,
     first: u64,
     last: u64,
-    state: String,
+    pub(crate) state: String,
     node: String,
     attempts: i64,
     seconds: Option<f64>,
+    finished_ms: Option<i64>,
+    copy: bool,
+    /// How many times it ran or was queued: 2 with a copy (see
+    /// `jobs::copy_slow_pieces`).
+    runs: usize,
 }
 
-fn piece_rows(connection: &rusqlite::Connection, batch_id: &str) -> Result<Vec<PieceRow>> {
+/// One row per piece. A piece with a copy counts once: the run that
+/// completed first, else the one still active, else the first run.
+pub(crate) fn piece_rows(connection: &rusqlite::Connection, batch_id: &str) -> Result<Vec<PieceRow>> {
     let mut statement = connection.prepare(
         "SELECT jobs.job_id, batch_first, batch_last, state,
                 CASE WHEN jobs.node_id = '' THEN '' ELSE COALESCE(nodes.node_name, jobs.node_id) END,
-                attempts, started_ms, finished_ms
+                attempts, started_ms, finished_ms, copy_of IS NOT NULL
          FROM jobs LEFT JOIN nodes ON nodes.node_id = jobs.node_id
-         WHERE batch_id = ?1 ORDER BY batch_first",
+         WHERE batch_id = ?1 ORDER BY batch_first, copy_of IS NOT NULL, created_ms",
     )?;
     let rows = statement
         .query_map([batch_id], |row| {
@@ -185,10 +192,55 @@ fn piece_rows(connection: &rusqlite::Connection, batch_id: &str) -> Result<Vec<P
                 seconds: started
                     .zip(finished)
                     .map(|(start, end)| (end - start) as f64 / 1000.0),
+                finished_ms: finished,
+                copy: row.get(8)?,
+                runs: 1,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
+    let mut pieces: Vec<PieceRow> = Vec::new();
+    for row in rows {
+        match pieces.last_mut() {
+            Some(piece) if piece.first == row.first => {
+                let runs = piece.runs + 1;
+                if counts_before(&row, piece) {
+                    *piece = row;
+                }
+                piece.runs = runs;
+            }
+            _ => pieces.push(row),
+        }
+    }
+    Ok(pieces)
+}
+
+impl PieceRow {
+    pub(crate) fn job_id(&self) -> &str {
+        &self.job_id
+    }
+}
+
+/// It ended without completing (failed, cancelled, timed out…).
+pub(crate) fn ended_otherwise(piece: &PieceRow) -> bool {
+    !matches!(
+        piece.state.as_str(),
+        "completed" | "queued" | "dispatched" | "running"
+    )
+}
+
+/// `a` stands for its piece rather than `b`: completed (the first to),
+/// then still active, then the first run.
+fn counts_before(a: &PieceRow, b: &PieceRow) -> bool {
+    let rank = |row: &PieceRow| match row.state.as_str() {
+        "completed" => 0,
+        "queued" | "dispatched" | "running" => 1,
+        _ => 2,
+    };
+    match rank(a).cmp(&rank(b)) {
+        std::cmp::Ordering::Less => true,
+        std::cmp::Ordering::Equal => rank(a) == 0 && a.finished_ms < b.finished_ms,
+        std::cmp::Ordering::Greater => false,
+    }
 }
 
 /// `fusion batch show`: how far it got and which piece ran where.
@@ -251,8 +303,13 @@ pub fn show_batch(data_dir: &Path, batch: &str) -> Result<()> {
         let seconds = row
             .seconds
             .map_or_else(|| "-".to_owned(), |value| format!("{value:.1} s"));
+        let runs = match (row.runs, row.copy) {
+            (1, _) => String::new(),
+            (_, true) => t!("  (its copy, done first)", "  (su copia, acabó antes)"),
+            (_, false) => t!("  (it had a copy)", "  (tuvo una copia)"),
+        };
         println!(
-            "{:>13}  {:<11}  {:<16}  {:>8}  {}x  {}",
+            "{:>13}  {:<11}  {:<16}  {:>8}  {}x  {}{runs}",
             format!("{}-{}", row.first, row.last),
             row.state,
             if row.node.is_empty() { "-" } else { &row.node },

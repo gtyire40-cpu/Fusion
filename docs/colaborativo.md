@@ -2,7 +2,7 @@
 
 *English: [en/collaborative.md](en/collaborative.md)*
 
-**Estado (10-12-2026): 1a implementada, sin probar en los equipos** (decisiones en la sección 7; la tolerancia de imágenes, pendiente de medir con Blender de verdad). Los pasos 1 a 4 de la sección 8 están hechos, con pruebas automáticas que cubren los casos de 5.1; falta 5.2. Empieza cuando se cierre la 4c (ver [ROADMAP](../ROADMAP.md#alfa-1-computación-colaborativa)). La parte 1a se puede adelantar en el laboratorio de Docker, pero ninguna parte se da por hecha sin probarla en los equipos.
+**Estado (11-12-2026): 1a terminada.** Los pasos 1 a 4 de la sección 8 están hechos, con pruebas automáticas que cubren los casos de 5.1, y la 5.2 pasó en el ASUS y el T410 con Blender de verdad (resultados en la sección 5.2; repartir entre esos dos fue más lento que el ASUS solo). Empieza cuando se cierre la 4c (ver [ROADMAP](../ROADMAP.md#alfa-1-computación-colaborativa)). La parte 1a se puede adelantar en el laboratorio de Docker, pero ninguna parte se da por hecha sin probarla en los equipos.
 
 ## 1. Qué es
 
@@ -164,6 +164,43 @@ Cada caso, con un test automático que falle sin la pieza que lo cubre, como en 
 
 **Criterio de finalización de 1a:** un proyecto real de Blender se reparte entre al menos dos equipos físicos y cumple esta tabla.
 
+**Resultados (11-12-2026).** Blender 4.5.17 LTS en el ASUS y el T410; después, también en el X280 (por Wi-Fi). Escena de prueba hecha para esto (`orbita.blend`, 728 KB: un mono dorado con 3 esferas y la cámara girando alrededor; Cycles en CPU, 64 muestras, sin *denoising*, 640×360, fotogramas 1-24). Comparación con un script de prueba que usa el Python y el numpy del propio Blender (diferencia máxima y media en la escala 0-255, y PSNR).
+
+| Prueba | Resultado |
+|---|---|
+| Local frente a repartido, en el ASUS | Los 22 fotogramas que hizo el ASUS por Fusion, idénticos píxel a píxel al render local (diferencia 0). Los bytes del PNG no son iguales (metadatos), los píxeles sí |
+| ASUS frente a T410 | Máx. 5-7 de 255, media 0,0001-0,0002, PSNR 83-86 dB (fotograma 1 hecho por separado en cada equipo, y fotogramas 3-4 del T410 por Fusion). A simple vista no se distinguen. X280 frente a ASUS: máx. 2 de 255, PSNR 97-98 dB. Tolerancia que se fija: PSNR ≥ 60 dB |
+| Archivos de salida | PNG 640×360 RGBA de 8 bits, 308-335 KB; Blender abre los 24 |
+| Render interrumpido | `kill -9` al Worker del T410 a mitad de su trozo (su Blender murió con él). El trozo 3-4 se repitió en el ASUS ("2x"), sin fotogramas del trozo cortado; el lote acabó 12/12 y los 24 fotogramas son idénticos al render local |
+| Resultado final | 24 de 24 en las cinco tandas, ninguno repetido ni perdido |
+| Tiempo | Ver abajo: **repartir fue más lento** |
+
+Tiempos de los 24 fotogramas, de pared:
+
+| Cómo | Tiempo |
+|---|---|
+| Blender en el ASUS, sin Fusion | 47,1 s |
+| Fusion, solo el ASUS (`--per 2`) | 56,4 s |
+| Fusion, ASUS + T410 (`--per 2`) | 76,5 s (el ASUS hizo 11 trozos de 4,3 s; el T410, 1 de 74,3 s) |
+| Fusion, ASUS + T410 (`--per 1`) | 80,6 s (ASUS 22, T410 2 de 37,1 s) |
+| Fusion, ASUS + T410 + X280 (`--per 2`) | 78,4 s (ASUS 10, T410 1 de 74,7 s, X280 1 de 57,0 s) |
+| Con el corte del T410 (`--per 2`) | 176,5 s (los 150 s de espera antes de repetir el trozo) |
+
+Por qué: el T410 y el X280 renderizan un fotograma de esta escena unas 12 veces más lento que el ASUS (T410: 29 s frente a 2,4 s sin Fusion, 37 s dentro de Fusion; X280: 28,5 s dentro de Fusion), así que el último trozo de cada uno acaba mucho después que los del ASUS. Fusion añade, además, unos 0,4 s por fotograma, 9 s en 24 (arrancar Blender en cada trozo, subir y bajar archivos). Con equipos tan distintos, repartir solo compensa si los lentos reciben trozos que acaben a tiempo; la ejecución duplicada del último trozo (sección 7, punto 2) es lo que lo arreglaría. Con dos equipos parecidos se espera ganancia, pero eso no se ha medido.
+
+**Después de la mejora (11-12-2026):** el Master ya no da trozos a quien los acabaría tarde y copia el trozo lento al final (ver [planificador](planificador.md), paso 4b). Mismos equipos y escena:
+
+| Cómo | Antes | Después |
+|---|---|---|
+| ASUS solo con Fusion (`--per 2`) | 56,4 s | 50,5 s |
+| ASUS + T410 + X280 (`--per 2`), 3 veces | 78,4 s | 51,0 / 50,5 / 50,0 s (los trozos del T410 y el X280 los acabó antes una copia en el ASUS) |
+| ASUS + T410 + X280 (`--per 1`) | 80,6 s (solo ASUS + T410) | 51,5 s (el T410 y el X280 aportaron 1 fotograma cada uno) |
+| `kill -9` al Worker del T410 a mitad (`--per 2`) | 176,5 s | 50,0 s (la copia no espera los 150 s) |
+
+Hubo dos cambios más: el Master reparte el siguiente trozo en cuanto acaba uno, en vez de esperar a su siguiente vuelta de medio segundo (se perdían unos 0,5 s por trozo), y `fusion render` mira cada 0,5 s si el lote acabó, en vez de cada 2 s. Con eso, lo que añade Fusion bajó de 9 s a 3,4 s en 24 fotogramas (Blender solo, 47,1 s).
+
+Todas las tandas, 24 de 24 fotogramas, y los del ASUS idénticos al render local. Ahora repartir ya no es más lento que el ASUS solo con Fusion, pero tampoco más rápido: con equipos 12 veces más lentos, el máximo teórico de los tres juntos es un 12 % (unos 45 s). Queda por medir con dos equipos parecidos.
+
 ## 6. Partes 1b y 1c, a grandes rasgos
 
 Se diseñan en detalle cuando 1a esté probada en los equipos.
@@ -180,21 +217,21 @@ Se diseñan en detalle cuando 1a esté probada en los equipos.
 ## 7. Decisiones de la revisión (10-12-2026)
 
 1. **Dependencias:** `.blend` empaquetado, comprobado antes de empezar con el Blender del equipo que lanza (4.2).
-2. **Quién parte el lote:** el Master. `fusion render` solo dice qué fotogramas y de cuántos en cuántos. Si el equipo que lanzó se apaga, el lote sigue. El reparto es dinámico sin código nuevo: el lote son muchos trozos pequeños y cada Worker que queda libre recibe el siguiente, así que uno rápido hace más trozos que uno lento. La ejecución duplicada de la 4c, para el último trozo en un equipo lento, queda para más adelante.
+2. **Quién parte el lote:** el Master. `fusion render` solo dice qué fotogramas y de cuántos en cuántos. Si el equipo que lanzó se apaga, el lote sigue. El reparto es dinámico sin código nuevo: el lote son muchos trozos pequeños y cada Worker que queda libre recibe el siguiente, así que uno rápido hace más trozos que uno lento. Desde el 11-12-2026, un Worker lento no recibe trozos que acabaría tarde, y el último trozo lento se copia en otro Worker (planificador, paso 4b).
 3. **Dónde quedan los resultados:** en el almacén del Master; el equipo que lanzó los descarga (`fusion render` espera y los baja; si se cortó, se bajan después). El Worker los sube a un sitio temporal, el Master comprueba su sha256 y solo cuentan cuando el trozo terminó bien: un fotograma de un trozo que falló o se cortó nunca cuenta.
 4. **Límites por defecto**, que el dueño puede cambiar: 2 GiB por archivo, 4 GiB por trabajo, caché de cada Worker de lo menor entre 5 GiB y el 10 % del disco libre (se borra lo que lleva más tiempo sin usarse), y siempre un mínimo de disco libre para el dueño.
 5. **Trozos de 1 MiB**, como los paquetes de compilador. Que se adapte a la red, no: la conexión ya regula la velocidad; se revisa si las medidas lo piden.
 6. **Protocolo:** los archivos van por llamadas aparte (como `GetToolchain`), nunca dentro de los mensajes de trabajo; `JobSubmit` solo lleva el manifiesto. Versión de protocolo nueva. Un Worker antiguo sigue funcionando: no anuncia `blender-render` y nunca recibe estos trabajos.
-7. **Tolerancia entre equipos: pendiente de medir.** Se renderiza el mismo fotograma con la misma escena y ajustes en el ASUS (dos veces) y en el X280, y se miden la diferencia máxima, la media y el PSNR con un script de prueba (sin librerías nuevas en Fusion). La tolerancia sale de esas medidas. Hace falta instalar Blender en los dos equipos.
+7. **Tolerancia entre equipos: medida el 11-12-2026 (sección 5.2), con el T410 en lugar del X280: PSNR 83-86 dB, máx. 7 de 255; se fija PSNR ≥ 60 dB.** Plan original: Se renderiza el mismo fotograma con la misma escena y ajustes en el ASUS (dos veces) y en el X280, y se miden la diferencia máxima, la media y el PSNR con un script de prueba (sin librerías nuevas en Fusion). La tolerancia sale de esas medidas. Hace falta instalar Blender en los dos equipos.
 
 Fusion no depende de Blender: archivos, lotes, reintentos y resultados son de la capa común (sección 3) y Blender es el primer adaptador.
 
 ## 8. Plan de trabajo de 1a
 
-1. **Artefactos genéricos.** *Hecho el 10-12-2026 (sin probar en los equipos): test `alfa1a_files` (ida y vuelta, caché, reanudación desde media descarga, descarga corrupta, enlaces en `out/`, tipos sin archivos y rutas peligrosas).* Almacén por contenido en el Master; manifiesto en `JobSubmit` (protocolo 7); descarga reanudable por posición (`GetArtifact`) y subida de resultados (`PutArtifact`); en el Worker, entradas en `in/` en solo lectura y resultados en `out/`; `fusion job submit --file` y `fusion job fetch`. Se prueba con un tipo de trabajo cualquiera, sin Blender.
+1. **Artefactos genéricos.** *Hecho el 10-12-2026, probado en el ASUS y el T410 el 11-12-2026 con Blender (sección 5.2): test `alfa1a_files` (ida y vuelta, caché, reanudación desde media descarga, descarga corrupta, enlaces en `out/`, tipos sin archivos y rutas peligrosas).* Almacén por contenido en el Master; manifiesto en `JobSubmit` (protocolo 7); descarga reanudable por posición (`GetArtifact`) y subida de resultados (`PutArtifact`); en el Worker, entradas en `in/` en solo lectura y resultados en `out/`; `fusion job submit --file` y `fusion job fetch`. Se prueba con un tipo de trabajo cualquiera, sin Blender.
 2. **Límites y limpieza.** *Hecho el 10-12-2026 (sin probar en los equipos): reserva de disco para el dueño (5 %, al menos 1 GiB) en el Master y en el Worker; caché del Worker con límite (`--files-cache`) que borra lo usado hace más tiempo; el almacén del Master borra cada hora lo que ningún trabajo necesita (archivos de trabajos terminados hace más de 7 días) y los restos de subidas cortadas.* Antes: límites por archivo y por trabajo, caché del Worker (lo usado hace más tiempo se borra primero) y limpieza del almacén.
-3. **Lotes.** *Hecho el 10-12-2026 (sin probar en los equipos): `job submit --range --per` con `{first}` y `{last}`, `fusion batch show` y `fusion batch fetch`; test `alfa1a_batch` con dos Workers.* Antes: un trabajo grande partido en trozos, con su recogida y sin trozos repetidos.
+3. **Lotes.** *Hecho el 10-12-2026, probado en el ASUS y el T410 el 11-12-2026 con Blender (sección 5.2): `job submit --range --per` con `{first}` y `{last}`, `fusion batch show` y `fusion batch fetch`; test `alfa1a_batch` con dos Workers.* Antes: un trabajo grande partido en trozos, con su recogida y sin trozos repetidos.
 4. **Adaptador Blender.** *Hecho el 10-12-2026 (sin probar con Blender de verdad): `"adapter": "blender"` en `job-types.json` (el Worker arma la orden: `--disable-autoexec`, `--factory-startup`, solo CPU); bubblewrap sin red que oculta las carpetas personales, `/run`, `/var` y los datos del Worker, con la entrada en solo lectura; el Worker anuncia su versión de Blender y el lote la exige a todos (`req_type_version`); `fusion render` comprueba la escena con el Blender local (recursos sin empaquetar, bibliotecas, cachés, simulaciones sin hornear, scripts y drivers de Python, motor que no es Cycles) y espera, recoge o se cancela con `fusion batch cancel`. Test `alfa1a_render` con un Blender falso que comprueba la caja desde dentro. La caja no es solo de Blender: `"sandbox": true` la da a cualquier tipo de trabajo (test `alfa1a_files` con un script normal).* Antes: bubblewrap sin red, `--disable-autoexec`, comprobación del empaquetado y `fusion render`.
-5. **Pruebas:** laboratorio (5.1) y equipos (5.2). *10-12-2026: los casos de 5.1 tienen test automático con procesos locales (no Docker): corte y reanudación de una descarga, Worker que se cae a mitad de un lote y vuelve (`alfa1a_batch`), archivo corrupto, caché reutilizada, rutas peligrosas (`alfa1a_files`), dependencia que falta y Worker con otra versión (`alfa1a_render`); límites y resultado repetido, con tests unitarios. Falta 5.2, que necesita Blender en los equipos.*
+5. **Pruebas:** laboratorio (5.1) y equipos (5.2). *10-12-2026: los casos de 5.1 tienen test automático con procesos locales (no Docker): corte y reanudación de una descarga, Worker que se cae a mitad de un lote y vuelve (`alfa1a_batch`), archivo corrupto, caché reutilizada, rutas peligrosas (`alfa1a_files`), dependencia que falta y Worker con otra versión (`alfa1a_render`); límites y resultado repetido, con tests unitarios. 5.2 hecha el 11-12-2026 en el ASUS y el T410 (sección 5.2).*
 
 Primera versión: `fusion job submit --file` y `fusion render` se lanzan en el equipo del Master, como `fusion job submit` hoy. Lanzarlos desde otro equipo (por el mismo camino que `fusion build` con permiso) viene después.

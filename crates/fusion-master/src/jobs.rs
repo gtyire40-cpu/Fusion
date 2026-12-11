@@ -38,6 +38,10 @@ use crate::{
 };
 
 const DISPATCH_INTERVAL: Duration = Duration::from_millis(500);
+
+/// A job ended: the dispatcher runs now instead of at its next tick, so a
+/// batch's next piece does not wait up to DISPATCH_INTERVAL.
+static JOB_ENDED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 const MAX_LOG_BYTES_PER_JOB: i64 = 8 * 1024 * 1024;
 const MAX_PROGRESS_CHUNK: usize = 64 * 1024;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 3600;
@@ -159,6 +163,9 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
         // Alfa 1a: the version of its type a Worker must run (e.g. the
         // same Blender for every piece of a render).
         ("req_type_version", "TEXT"),
+        // A second run of a slow batch piece (the job it copies): the
+        // first of the two to complete counts, the other is cancelled.
+        ("copy_of", "TEXT"),
     ] {
         if !columns.iter().any(|existing| existing == column) {
             connection.execute(
@@ -1799,7 +1806,15 @@ impl JobService for JobApi {
                         {
                             continue;
                         }
-                        if let Err(error) = record_event(&connection, &node_id, &session, event) {
+                        let ended = matches!(
+                            event.event,
+                            Some(Event::Complete(_) | Event::Failed(_))
+                        );
+                        let recorded = record_event(&connection, &node_id, &session, event);
+                        if ended {
+                            JOB_ENDED.notify_one();
+                        }
+                        if let Err(error) = recorded {
                             // R6: the disk is full (or failing). A Worker that
                             // keeps its jobs sends what it kept again when it
                             // reconnects, so close its channel instead of
@@ -1904,7 +1919,10 @@ pub async fn run_dispatcher(
     let mut interval = tokio::time::interval(DISPATCH_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        interval.tick().await;
+        tokio::select! {
+            _ = interval.tick() => {}
+            () = JOB_ENDED.notified() => {}
+        }
         let connected: Vec<String> = workers
             .snapshot()
             .into_iter()
@@ -1927,6 +1945,15 @@ pub async fn run_dispatcher(
                 fusion_i18n::t!(
                     "Thawing frozen jobs failed: {error:#}",
                     "Falló el descongelado de los trabajos: {error:#}"
+                )
+            );
+        }
+        if let Err(error) = copy_slow_pieces(&connection) {
+            eprintln!(
+                "{}",
+                fusion_i18n::t!(
+                    "Copying slow batch pieces failed: {error:#}",
+                    "Falló la copia de trozos lentos de los lotes: {error:#}"
                 )
             );
         }
@@ -2021,7 +2048,9 @@ fn assign_waiting(
             "SELECT job_id, job_type, timeout_secs, COALESCE(timeout_default, 0), cpu_millicores,
                     memory_max_bytes, req_min_cpus, req_min_memory_bytes, req_architectures,
                     placement, COALESCE(priority, 0), inputs_json,
-                    req_type_version
+                    req_type_version, batch_id,
+                    (SELECT original.node_id FROM jobs AS original
+                     WHERE original.job_id = jobs.copy_of AND original.state IN ('dispatched', 'running'))
              FROM jobs WHERE node_id = '' AND state = 'queued' AND cancel_requested = 0
                   AND COALESCE(not_before_ms, 0) <= ?1
              ORDER BY COALESCE(priority, 0) DESC, created_ms LIMIT 64",
@@ -2057,12 +2086,18 @@ fn assign_waiting(
                             .collect()
                     })
                     .unwrap_or_default(),
+                avoid: row
+                    .get::<_, Option<String>>(14)?
+                    .map(|node| (node, "it already runs this piece (this is its copy)".to_owned()))
+                    .into_iter()
+                    .collect(),
             };
             Ok((
                 row.get::<_, String>(0)?,
                 wanted,
                 row.get::<_, Option<String>>(9)?,
                 row.get::<_, i64>(10)?,
+                row.get::<_, Option<String>>(13)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2070,7 +2105,24 @@ fn assign_waiting(
         return Ok(());
     }
     let mut candidates = load_candidates(connection, connected, support)?;
-    for (job_id, wanted, placement, priority) in waiting {
+    // Per batch: each Worker's seconds per piece, and the pieces not given yet.
+    let mut paces: HashMap<String, (Vec<(String, f64)>, u64)> = HashMap::new();
+    for (job_id, mut wanted, placement, priority, batch_id) in waiting {
+        if let Some(batch_id) = &batch_id {
+            if !paces.contains_key(batch_id) {
+                let pace = batch_pace(connection, batch_id, &candidates)?;
+                paces.insert(batch_id.clone(), pace);
+            }
+            let (seconds, left) = &paces[batch_id];
+            for (node, mine, others) in crate::assign::too_slow(seconds, *left) {
+                wanted.avoid.push((
+                    node,
+                    format!(
+                        "a piece of this batch takes it about {mine:.0} s; the faster Workers should end the {left} piece(s) left in about {others:.0} s"
+                    ),
+                ));
+            }
+        }
         let choice = match choose(&wanted, &candidates) {
             Choice::Wait(why) => match preempt(&wanted, priority, &candidates) {
                 Some(room) if room.stop => {
@@ -2121,6 +2173,9 @@ fn assign_waiting(
                      WHERE job_id = ?1 AND node_id = '' AND state = 'queued'",
                     params![job_id, node_id, why],
                 )?;
+                if let Some((_, left)) = batch_id.as_ref().and_then(|id| paces.get_mut(id)) {
+                    *left = left.saturating_sub(1);
+                }
                 // Taken from now on, for the jobs after it.
                 if let Some(worker) = candidates.iter_mut().find(|c| c.node_id == node_id) {
                     if let Some(budget) = &worker.jobs {
@@ -2128,8 +2183,9 @@ fn assign_waiting(
                             wanted.cpu_millicores.map(u64::from),
                             u64::from(budget.cpu_millicores),
                         );
-                        worker.used_memory_bytes +=
-                            taken(wanted.memory_max_bytes, budget.memory_max_bytes);
+                        let memory = taken(wanted.memory_max_bytes, budget.memory_max_bytes);
+                        worker.used_memory_bytes += memory;
+                        worker.pending_memory_bytes += memory;
                     }
                 }
             }
@@ -2142,6 +2198,155 @@ fn assign_waiting(
             }
             Choice::Wait(_) => {}
         }
+    }
+    Ok(())
+}
+
+/// A batch's pace: each usable Worker's seconds per piece in it (the mean
+/// of its completed pieces, or at least how long its piece has run, or ran
+/// before it ended otherwise), and its pieces not given to a Worker yet.
+fn batch_pace(
+    connection: &Connection,
+    batch_id: &str,
+    candidates: &[crate::assign::Candidate],
+) -> Result<(Vec<(String, f64)>, u64)> {
+    let now = now_unix_ms()?;
+    let seconds = connection
+        .prepare_cached(
+            "SELECT node_id,
+                    AVG(CASE WHEN state = 'completed' THEN finished_ms - started_ms END),
+                    MAX(CASE WHEN state = 'running' THEN ?2 - started_ms
+                             WHEN state NOT IN ('completed', 'queued', 'dispatched')
+                             THEN finished_ms - started_ms END)
+             FROM jobs WHERE batch_id = ?1 AND node_id != '' AND started_ms IS NOT NULL
+             GROUP BY node_id",
+        )?
+        .query_map(params![batch_id, now], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<f64>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+            ))
+        })?
+        .filter_map(|row| match row {
+            Ok((node, mean, running)) => {
+                let ms = mean.unwrap_or(0.0).max(running.unwrap_or(0) as f64);
+                let usable = candidates
+                    .iter()
+                    .any(|c| c.node_id == node && c.held.is_none() && c.jobs.is_some());
+                (usable && ms > 0.0).then(|| Ok((node, ms / 1000.0)))
+            }
+            Err(error) => Some(Err(error)),
+        })
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let left: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM jobs WHERE batch_id = ?1 AND state = 'queued' AND node_id = ''
+              AND cancel_requested = 0",
+        [batch_id],
+        |row| row.get(0),
+    )?;
+    Ok((seconds, u64::try_from(left).unwrap_or(0)))
+}
+
+/// A batch piece that runs much longer than the batch's others (twice
+/// their mean) once nothing of its batch waits: a copy is queued, for
+/// another Worker, and the first of the two to complete counts. So one
+/// slow or vanished Worker does not hold the whole batch back.
+fn copy_slow_pieces(connection: &Connection) -> Result<()> {
+    let now = now_unix_ms()?;
+    let slow = connection
+        .prepare_cached(
+            "SELECT piece.job_id, ?1 - piece.started_ms,
+                    (SELECT AVG(done.finished_ms - done.started_ms) FROM jobs AS done
+                     WHERE done.batch_id = piece.batch_id AND done.state = 'completed')
+             FROM jobs AS piece
+             WHERE piece.batch_id IS NOT NULL AND piece.copy_of IS NULL
+               AND piece.state = 'running' AND piece.cancel_requested = 0
+               AND COALESCE(piece.not_idempotent, 0) = 0
+               AND NOT EXISTS (SELECT 1 FROM jobs AS twin WHERE twin.copy_of = piece.job_id)
+               AND NOT EXISTS (SELECT 1 FROM jobs AS other
+                               WHERE other.batch_id = piece.batch_id AND other.state = 'queued')",
+        )?
+        .query_map([now], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<f64>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (job_id, running_ms, mean_ms) in slow {
+        let Some(mean_ms) = mean_ms else {
+            continue;
+        };
+        if (running_ms as f64) <= 2.0 * mean_ms.max(500.0) {
+            continue;
+        }
+        let copy_id = uuid::Uuid::new_v4().to_string();
+        connection.execute(
+            &format!(
+                "INSERT INTO jobs (job_id, node_id, job_type, args_json, timeout_secs, state,
+                                   max_attempts, created_ms, memory_max_bytes, cpu_millicores,
+                                   pids_max, req_min_cpus, req_min_memory_bytes,
+                                   req_architectures, timeout_default, placement, priority,
+                                   retry_on, inputs_json, batch_id, batch_first, batch_last,
+                                   req_type_version, copy_of)
+                 SELECT ?2, '', job_type, args_json, timeout_secs, 'queued', 1, ?3,
+                        memory_max_bytes, cpu_millicores, pids_max, req_min_cpus,
+                        req_min_memory_bytes, req_architectures, timeout_default, '{CHOOSING}',
+                        priority, retry_on, inputs_json, batch_id, batch_first, batch_last,
+                        req_type_version, job_id
+                 FROM jobs WHERE job_id = ?1"
+            ),
+            params![job_id, copy_id, now],
+        )?;
+        append_system_log(
+            connection,
+            &job_id,
+            &format!(
+                "running for {:.0} s, more than twice the {:.1} s of this batch's other pieces: copy {} queued for another Worker; the first of the two to complete counts",
+                running_ms as f64 / 1000.0,
+                mean_ms / 1000.0,
+                copy_id.get(..8).unwrap_or(&copy_id)
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+/// A batch piece completed: its other run (the copy, or the job it
+/// copies) is no longer needed.
+fn cancel_twins(connection: &Connection, job_id: &str) -> Result<()> {
+    let now = now_unix_ms()?;
+    let short = job_id.get(..8).unwrap_or(job_id);
+    let twins = connection
+        .prepare_cached(
+            &format!(
+                "SELECT twin.job_id FROM jobs AS done JOIN jobs AS twin
+                   ON twin.batch_id = done.batch_id AND twin.batch_first = done.batch_first
+                  AND twin.job_id != done.job_id
+                 WHERE done.job_id = ?1 AND twin.cancel_requested = 0
+                   AND (twin.state = 'queued' OR twin.state IN {ACTIVE_STATES})"
+            ),
+        )?
+        .query_map([job_id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for twin in twins {
+        let message = format!("not needed: {short} completed this piece first");
+        connection.execute(
+            "UPDATE jobs SET state = 'cancelled', cancel_requested = 1, finished_ms = ?2,
+                    message = ?3
+             WHERE job_id = ?1 AND state = 'queued'",
+            params![twin, now, message],
+        )?;
+        connection.execute(
+            &format!(
+                "UPDATE jobs SET cancel_requested = 1, preempted = 0
+                 WHERE job_id = ?1 AND state IN {ACTIVE_STATES}"
+            ),
+            [&twin],
+        )?;
+        append_system_log(connection, &twin, &message)?;
     }
     Ok(())
 }
@@ -2181,22 +2386,30 @@ fn load_candidates(
         )?;
         let jobs = support(node_id);
         // What its jobs in flight (or already given to it) take.
-        let (mut used_millicores, mut used_memory_bytes) = (0, 0);
+        let (mut used_millicores, mut used_memory_bytes, mut pending_memory_bytes) = (0, 0, 0);
         if let Some(budget) = &jobs {
             let mut taking = connection.prepare_cached(
-                "SELECT cpu_millicores, memory_max_bytes FROM jobs
+                "SELECT cpu_millicores, memory_max_bytes, state != 'running' FROM jobs
                  WHERE node_id = ?1 AND state IN ('queued', 'dispatched', 'running')",
             )?;
             let rows = taking.query_map([node_id], |row| {
-                Ok((row.get::<_, Option<u32>>(0)?, row.get::<_, Option<i64>>(1)?))
+                Ok((
+                    row.get::<_, Option<u32>>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
             })?;
             for row in rows {
-                let (cpu, memory) = row?;
+                let (cpu, memory, pending) = row?;
                 used_millicores += taken(cpu.map(u64::from), u64::from(budget.cpu_millicores));
-                used_memory_bytes += taken(
+                let memory = taken(
                     memory.and_then(|value| u64::try_from(value).ok()),
                     budget.memory_max_bytes,
                 );
+                used_memory_bytes += memory;
+                if pending {
+                    pending_memory_bytes += memory;
+                }
             }
         }
         let running = connection
@@ -2236,6 +2449,7 @@ fn load_candidates(
             hardware: hardware.and_then(|json| serde_json::from_str(&json).ok()),
             used_millicores,
             used_memory_bytes,
+            pending_memory_bytes,
             held: crate::hold_reason(drained, paused).map(str::to_owned),
             download_bytes_per_sec: download,
         });
@@ -2496,13 +2710,19 @@ fn collect_commands_for(
     }
 
     let mut cancels = connection.prepare_cached(&format!(
-        "SELECT job_id, COALESCE(preempted, 0) FROM jobs WHERE dispatch_session = ?1
+        "SELECT job_id, COALESCE(preempted, 0),
+                EXISTS (SELECT 1 FROM jobs AS twin WHERE twin.batch_id = jobs.batch_id
+                        AND twin.batch_first = jobs.batch_first AND twin.job_id != jobs.job_id
+                        AND twin.state = 'completed')
+         FROM jobs WHERE dispatch_session = ?1
          AND cancel_requested = 1 AND cancel_sent = 0 AND state IN {ACTIVE_STATES}"
     ))?;
     let job_ids = cancels
-        .query_map([session], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)))?
+        .query_map([session], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?, row.get::<_, bool>(2)?))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (job_id, preempted) in job_ids {
+    for (job_id, preempted, twin_done) in job_ids {
         connection.execute(
             "UPDATE jobs SET cancel_sent = 1 WHERE job_id = ?1",
             [&job_id],
@@ -2512,6 +2732,8 @@ fn collect_commands_for(
                 job_id,
                 reason: if preempted {
                     "stopped for a higher-priority job".to_owned()
+                } else if twin_done {
+                    "not needed: another run of this piece completed first".to_owned()
                 } else {
                     "cancelled by the user".to_owned()
                 },
@@ -2747,6 +2969,7 @@ fn record_event(
                     )?;
                 }
                 finish("completed", Some(complete.exit_code), "")?;
+                cancel_twins(connection, &job_id)?;
             }
         }
         Event::Failed(failed) => {
@@ -4332,6 +4555,129 @@ mod tests {
         assert_eq!((attempts, max_attempts), (2, 2));
         // Only jobs that ended without completing.
         assert!(retry_job(dir.path(), &job_id).is_err());
+        Ok(())
+    }
+
+    /// The pieces of `batch_id`: (first, node, state, copy of).
+    fn pieces_of(connection: &Connection, batch_id: &str) -> Vec<(i64, String, String, bool)> {
+        connection
+            .prepare(
+                "SELECT batch_first, node_id, state, copy_of IS NOT NULL FROM jobs
+                 WHERE batch_id = ?1 ORDER BY batch_first, created_ms",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_map([batch_id], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    })?
+                    .collect()
+            })
+            .expect("pieces")
+    }
+
+    fn job_at(connection: &Connection, batch_id: &str, first: i64, copy: bool) -> String {
+        connection
+            .query_row(
+                "SELECT job_id FROM jobs WHERE batch_id = ?1 AND batch_first = ?2
+                      AND (copy_of IS NOT NULL) = ?3",
+                params![batch_id, first, copy],
+                |row| row.get(0),
+            )
+            .expect("piece")
+    }
+
+    /// Dispatches what `node` was given and starts it `ago_ms` back.
+    fn run_on(connection: &Connection, node: &str, session: &str, ago_ms: i64) -> Result<()> {
+        for submit in dispatched(&collect_commands(connection, node, session)?) {
+            record_event(
+                connection,
+                node,
+                session,
+                event(Event::Start(JobStart {
+                    job_id: submit.job_id.clone(),
+                    ..JobStart::default()
+                })),
+            )?;
+            connection.execute(
+                "UPDATE jobs SET started_ms = started_ms - ?2 WHERE job_id = ?1",
+                params![submit.job_id, ago_ms],
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_slow_worker_gets_no_more_pieces_and_its_last_one_is_copied() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let batch_id = crate::batch::submit_batch(
+            dir.path(),
+            SubmitOptions {
+                node: None,
+                args: vec!["{first}".to_owned()],
+                ..options(0)
+            },
+            (1, 4),
+            1,
+        )?;
+        let both = ["node-a".to_owned(), "node-b".to_owned()];
+        let all = |_: &str| Some(budget());
+        // One piece each (a job without --cpus takes a whole budget).
+        assign_waiting(&connection, &both, all)?;
+        run_on(&connection, "node-a", "sa", 2_000)?;
+        run_on(&connection, "node-b", "sb", 60_000)?;
+        let first_a = job_at(&connection, &batch_id, 1, false);
+        record_event(&connection, "node-a", "sa", complete(&first_a))?;
+        // node-a: 2 s a piece; node-b: still on its first after 60 s. Two
+        // pieces left take node-a 4 s, so node-b gets none of them.
+        assign_waiting(&connection, &both, all)?;
+        let third = job_at(&connection, &batch_id, 3, false);
+        let fourth = job_at(&connection, &batch_id, 4, false);
+        assert_eq!(node_of(&connection, &third).0, "node-a");
+        let (node, why) = node_of(&connection, &fourth);
+        assert_eq!(node, "");
+        let why = why.unwrap_or_default();
+        assert!(why.contains("worker-b: a piece of this batch takes it about 60 s"), "{why}");
+        // Nothing is copied while pieces wait.
+        copy_slow_pieces(&connection)?;
+        assert_eq!(pieces_of(&connection, &batch_id).len(), 4);
+        run_on(&connection, "node-a", "sa", 2_000)?;
+        record_event(&connection, "node-a", "sa", complete(&third))?;
+        assign_waiting(&connection, &both, all)?;
+        assert_eq!(node_of(&connection, &fourth).0, "node-a");
+        run_on(&connection, "node-a", "sa", 2_000)?;
+        record_event(&connection, "node-a", "sa", complete(&fourth))?;
+        // Now node-b's piece holds the batch back: it is copied, and the
+        // copy goes to node-a only, never to node-b.
+        copy_slow_pieces(&connection)?;
+        copy_slow_pieces(&connection)?;
+        let slow = job_at(&connection, &batch_id, 2, false);
+        let copy = job_at(&connection, &batch_id, 2, true);
+        assert_eq!(pieces_of(&connection, &batch_id).len(), 5);
+        assign_waiting(&connection, &["node-b".to_owned()], all)?;
+        let (node, why) = node_of(&connection, &copy);
+        assert_eq!(node, "");
+        assert!(why.unwrap_or_default().contains("it already runs this piece"));
+        assign_waiting(&connection, &both, all)?;
+        assert_eq!(node_of(&connection, &copy).0, "node-a");
+        run_on(&connection, "node-a", "sa", 2_000)?;
+        record_event(&connection, "node-a", "sa", complete(&copy))?;
+        // The copy counts; node-b's run is stopped, not retried.
+        let cancel = collect_commands(&connection, "node-b", "sb")?;
+        assert!(
+            matches!(cancel.as_slice(), [MasterJobCommand { command: Some(Command::Cancel(c)) }]
+                if c.reason.contains("another run of this piece completed first")),
+            "{cancel:?}"
+        );
+        record_event(&connection, "node-b", "sb", fail(&slow, JobFailureKind::Cancelled))?;
+        assert_eq!(state(&connection, &slow), "cancelled");
+        assert!(system_log(&connection, &slow).contains("completed this piece first"));
+        let pieces = crate::batch::piece_rows(&connection, &batch_id)?;
+        assert_eq!(pieces.len(), 4);
+        assert!(pieces.iter().all(|piece| piece.state == "completed"));
+        assert_eq!(pieces[1].job_id(), copy);
+        // A late result from the slow run changes nothing.
+        record_event(&connection, "node-b", "sb", complete(&slow))?;
+        assert_eq!(crate::batch::piece_rows(&connection, &batch_id)?[1].job_id(), copy);
         Ok(())
     }
 }

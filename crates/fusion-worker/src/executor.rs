@@ -582,11 +582,30 @@ impl Executor {
             cpu_millicores: limits.cpu_millicores,
             pids_max: limits.pids_max,
         });
-        let limits = self
+        let mut limits = self
             .budget
             .borrow()
             .effective(requested)
             .map_err(|error| format!("{error:#}"))?;
+        // Without --memory its limit is the whole budget, a share of the RAM
+        // whatever the owner uses: no more than is free now, less the
+        // owner's reserve, so that it is the job that runs out, not them.
+        if requested.memory_max_bytes.is_none()
+            && submit.compile.is_none()
+            && self.policy.cgroups.is_some()
+        {
+            if let (Ok(host), Ok((total, _))) = (HostFacts::read(), fusion_resources::machine_size())
+            {
+                let room = fusion_resources::room_for_jobs(host.available_memory_bytes, total);
+                if room < fusion_resources::MIN_JOB_MEMORY_BYTES {
+                    return Err(format!(
+                        "only {} of memory is free on this machine now (its owner's programs use the rest)",
+                        format_bytes(room)
+                    ));
+                }
+                limits.memory_max_bytes = limits.memory_max_bytes.map(|memory| memory.min(room));
+            }
+        }
         if requested.cpu_millicores.is_some()
             && self
                 .policy

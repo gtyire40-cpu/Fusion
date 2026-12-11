@@ -27,6 +27,9 @@ pub(crate) struct Wanted {
     pub type_version: Option<String>,
     /// The size of its input files, to send to its Worker.
     pub input_bytes: u64,
+    /// Workers it must not go to, and why: the one already running the
+    /// piece it copies, and those too slow for its batch (see [`too_slow`]).
+    pub avoid: Vec<(String, String)>,
 }
 
 /// A connected Worker as the Master sees it.
@@ -42,6 +45,9 @@ pub(crate) struct Candidate {
     /// budget (see [`taken`]).
     pub used_millicores: u64,
     pub used_memory_bytes: u64,
+    /// The memory of its jobs that have not started yet, which its last
+    /// telemetry cannot show as used.
+    pub pending_memory_bytes: u64,
     /// Why it takes no new work now (drained or paused, Phase 5c).
     pub held: Option<String>,
     /// Its running jobs, newest first (Phase 5d).
@@ -261,6 +267,28 @@ pub(crate) fn thaw(worker: &Candidate) -> Vec<String> {
     thawed
 }
 
+/// A batch's pieces on Workers of very different speed: the Workers that
+/// would end a piece after the faster ones end all `pieces_left` (this one
+/// included), from each Worker's seconds per piece in this batch. A Worker
+/// with no measure yet takes pieces: that is how it is measured. Returns
+/// each such Worker with its seconds and those of the faster ones.
+// shortcut: the faster Workers are counted as free, even if busy with
+// other jobs; count only their share for this batch if that misleads.
+pub(crate) fn too_slow(seconds: &[(String, f64)], pieces_left: u64) -> Vec<(String, f64, f64)> {
+    seconds
+        .iter()
+        .filter_map(|(node, mine)| {
+            let rate: f64 = seconds
+                .iter()
+                .filter(|(_, other)| other < mine && *other > 0.0)
+                .map(|(_, other)| 1.0 / other)
+                .sum();
+            let others = pieces_left as f64 / rate;
+            (rate > 0.0 && others < *mine).then(|| (node.clone(), *mine, others))
+        })
+        .collect()
+}
+
 /// Seconds for the job's files to reach `worker`: its round trip to the
 /// Master plus their size at its measured speed.
 fn arrival(job: &Wanted, worker: &Candidate) -> Option<f64> {
@@ -277,6 +305,9 @@ fn arrival(job: &Wanted, worker: &Candidate) -> Option<f64> {
 /// its budget is taken. `Ok(Some(free))`: its free share of CPU.
 fn check(job: &Wanted, worker: &Candidate) -> Result<Option<f64>, String> {
     if let Some(why) = &worker.held {
+        return Err(why.clone());
+    }
+    if let Some((_, why)) = job.avoid.iter().find(|(node, _)| *node == worker.node_id) {
         return Err(why.clone());
     }
     let support = worker
@@ -363,6 +394,31 @@ fn check(job: &Wanted, worker: &Candidate) -> Result<Option<f64>, String> {
     let free_memory = budget_memory.saturating_sub(worker.used_memory_bytes);
     let need_cpu = taken(job.cpu_millicores.map(u64::from), budget_cpu);
     let need_memory = taken(job.memory_max_bytes, budget_memory);
+    // The budget is a share of the RAM, whatever the owner uses: a job's
+    // --memory must also fit in what is free on the machine now, less a
+    // reserve for the owner and the jobs given to it not yet started. One
+    // without --memory is started with what is free (the Worker lowers its
+    // limit), so it only needs some.
+    // shortcut: jobs already running may still grow up to their limits,
+    // and jobs sent with --node are not checked; watch the owner's memory
+    // pressure on the Worker if that is not enough.
+    if let Some(hardware) = &worker.hardware {
+        let room = fusion_resources::room_for_jobs(
+            hardware.memory.available_bytes,
+            hardware.memory.total_bytes,
+        )
+        .saturating_sub(worker.pending_memory_bytes);
+        let need = job
+            .memory_max_bytes
+            .map_or(fusion_resources::MIN_JOB_MEMORY_BYTES, |_| need_memory);
+        if need > room {
+            return Err(format!(
+                "only {} of memory is free there now for jobs (its owner's programs use the rest); \
+                 a smaller --memory may fit",
+                format_bytes(room)
+            ));
+        }
+    }
     if free_cpu < need_cpu || free_memory < need_memory || budget_cpu == 0 {
         return Ok(None);
     }
@@ -452,6 +508,7 @@ mod tests {
             held: None,
             running: Vec::new(),
             download_bytes_per_sec: None,
+            pending_memory_bytes: 0,
         }
     }
 
@@ -611,6 +668,86 @@ mod tests {
             Choice::Chosen(node, _) => node,
             Choice::Wait(why) => panic!("expected a Worker, it waits: {why}"),
         }
+    }
+
+    #[test]
+    fn a_job_waits_when_the_owner_uses_the_memory_its_budget_promised() {
+        // 8 GiB budget, but the machine has only 3 GiB available now.
+        let mut busy = worker("busy", &[("echo", 0)], 4, 8, (0, 0));
+        busy.hardware.as_mut().unwrap().memory.available_bytes = 3 * GIB;
+        let big = Wanted {
+            memory_max_bytes: Some(4 * GIB),
+            ..job_cpus(1)
+        };
+        let Choice::Wait(why) = choose(&big, &[busy.clone()]) else {
+            panic!("placed where the owner needs the memory")
+        };
+        // 3 GiB less the 512 MiB reserve.
+        assert!(why.contains("busy: only 2.5 GiB of memory is free there now"), "{why}");
+        // Without --memory it may go: the Worker starts it with what is free.
+        let no_limit = Wanted {
+            cpu_millicores: Some(1000),
+            ..job("echo")
+        };
+        assert!(matches!(choose(&no_limit, &[busy.clone()]), Choice::Chosen(..)));
+        let mut full = busy.clone();
+        full.hardware.as_mut().unwrap().memory.available_bytes = GIB / 2;
+        assert!(matches!(choose(&no_limit, &[full]), Choice::Wait(_)));
+        assert!(matches!(
+            choose(&Wanted { memory_max_bytes: Some(GIB), ..job_cpus(1) }, &[busy.clone()]),
+            Choice::Chosen(..)
+        ));
+        // Jobs given to it that have not started yet count as used.
+        busy.pending_memory_bytes = 2 * GIB;
+        assert!(matches!(
+            choose(&Wanted { memory_max_bytes: Some(GIB), ..job_cpus(1) }, &[busy.clone()]),
+            Choice::Wait(_)
+        ));
+        // The reserve is 5 % of a big machine.
+        busy.pending_memory_bytes = 0;
+        let hardware = busy.hardware.as_mut().unwrap();
+        hardware.memory.total_bytes = 64 * GIB;
+        hardware.memory.available_bytes = 4 * GIB;
+        assert!(matches!(
+            choose(&Wanted { memory_max_bytes: Some(GIB), ..job_cpus(1) }, &[busy]),
+            Choice::Wait(_)
+        ));
+    }
+
+    #[test]
+    fn a_slow_worker_gets_no_piece_it_would_end_after_the_fast_ones_end_all() {
+        let pace = |pairs: &[(&str, f64)]| {
+            pairs
+                .iter()
+                .map(|(node, secs)| ((*node).to_owned(), *secs))
+                .collect::<Vec<_>>()
+        };
+        // The ASUS and the T410 of the 11-12-2026 render: 4.3 s and 74 s.
+        let both = pace(&[("asus", 4.3), ("t410", 74.0)]);
+        let slow = too_slow(&both, 11);
+        assert_eq!(slow.len(), 1);
+        assert_eq!(slow[0].0, "t410");
+        assert!((slow[0].2 - 47.3).abs() < 0.01, "{slow:?}");
+        // Many pieces left: the slow one helps.
+        assert!(too_slow(&both, 30).is_empty());
+        // Two fast Workers clear it twice as fast.
+        let three = pace(&[("a", 4.0), ("b", 4.0), ("slow", 30.0)]);
+        assert_eq!(too_slow(&three, 14).len(), 1);
+        assert!(too_slow(&three, 16).is_empty());
+        // Equal Workers never rule each other out.
+        assert!(too_slow(&pace(&[("a", 4.0), ("b", 4.0)]), 1).is_empty());
+        // The job then avoids it, and says why.
+        let job = Wanted {
+            avoid: vec![("id-b".to_owned(), "too slow here".to_owned())],
+            ..job("echo")
+        };
+        let only_b = [worker("b", &[("echo", 0)], 4, 4, (0, 0))];
+        assert_eq!(
+            choose(&job, &only_b),
+            Choice::Wait("waiting for a Worker: b: too slow here".to_owned())
+        );
+        let with_a = [worker("a", &[("echo", 0)], 4, 4, (0, 0)), only_b[0].clone()];
+        assert_eq!(chosen(&choose(&job, &with_a)), "id-a");
     }
 
     #[test]

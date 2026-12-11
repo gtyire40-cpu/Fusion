@@ -31,6 +31,20 @@ use nix::{
 pub const DEFAULT_CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const CPU_PERIOD_US: u64 = 100_000;
 pub const DEFAULT_PIDS_MAX: u64 = 1024;
+/// The least memory a job is started with when it did not ask for any.
+pub const MIN_JOB_MEMORY_BYTES: u64 = 64 << 20;
+
+/// Memory kept free for the owner's programs on a Worker: 5 % of the RAM,
+/// at least 512 MiB.
+pub fn owner_reserve_bytes(total: u64) -> u64 {
+    (total / 20).max(512 << 20)
+}
+
+/// What a job may use of the memory free on the machine now (`available`
+/// of `total`), leaving the owner's reserve.
+pub fn room_for_jobs(available: u64, total: u64) -> u64 {
+    available.saturating_sub(owner_reserve_bytes(total))
+}
 
 /// Limits applied to one job (or to the whole Worker budget).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -592,6 +606,14 @@ pub fn format_cpus(millicores: u32) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn jobs_leave_the_owner_a_reserve() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(super::room_for_jobs(3 * GIB, 6 * GIB), 3 * GIB - (512 << 20));
+        assert_eq!(super::room_for_jobs(10 * GIB, 64 * GIB), 10 * GIB - 64 * GIB / 20);
+        assert_eq!(super::room_for_jobs(GIB / 4, 6 * GIB), 0);
+    }
+
     use super::*;
 
     /// Builds a fake cgroup2 tree: regular files stand in for kernel files.

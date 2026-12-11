@@ -151,18 +151,21 @@ pub fn render(data_dir: &Path, options: RenderOptions) -> Result<()> {
             }
             return batch::fetch_batch(data_dir, &batch_id, Some(out));
         }
-        std::thread::sleep(Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(500));
     }
 }
 
 /// The state and message of the first piece that ended without completing.
 fn first_failure(data_dir: &Path, batch_id: &str) -> Result<String> {
     let connection = open_database(data_dir)?;
+    let pieces = batch::piece_rows(&connection, batch_id)?;
+    let failed = pieces
+        .iter()
+        .find(|piece| batch::ended_otherwise(piece))
+        .context("no failed piece")?;
     Ok(connection.query_row(
-        "SELECT state || ': ' || COALESCE(message, '') FROM jobs
-         WHERE batch_id = ?1 AND state NOT IN ('completed', 'queued', 'dispatched', 'running')
-         ORDER BY batch_first LIMIT 1",
-        [batch_id],
+        "SELECT state || ': ' || COALESCE(message, '') FROM jobs WHERE job_id = ?1",
+        [failed.job_id()],
         |row| row.get(0),
     )?)
 }
@@ -184,13 +187,14 @@ fn waiting_reason(data_dir: &Path, batch_id: &str) -> Result<Option<String>> {
 /// Pieces completed, still waiting or running, ended otherwise, and all.
 fn progress(data_dir: &Path, batch_id: &str) -> Result<(u64, u64, u64, u64)> {
     let connection = open_database(data_dir)?;
-    Ok(connection.query_row(
-        "SELECT COUNT(*) FILTER (WHERE state = 'completed'),
-                COUNT(*) FILTER (WHERE state IN ('queued', 'dispatched', 'running')),
-                COUNT(*) FILTER (WHERE state NOT IN ('completed', 'queued', 'dispatched', 'running')),
-                COUNT(*)
-         FROM jobs WHERE batch_id = ?1",
-        [batch_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-    )?)
+    let pieces = batch::piece_rows(&connection, batch_id)?;
+    let count = |test: &dyn Fn(&batch::PieceRow) -> bool| {
+        pieces.iter().filter(|piece| test(piece)).count() as u64
+    };
+    Ok((
+        count(&|piece| piece.state == "completed"),
+        count(&|piece| matches!(piece.state.as_str(), "queued" | "dispatched" | "running")),
+        count(&batch::ended_otherwise),
+        pieces.len() as u64,
+    ))
 }

@@ -51,6 +51,9 @@ pub struct PlaceRequest<'a> {
     /// Part 4g: `source` is a [`crate::tree::Tree`], to preprocess with
     /// these arguments on a Worker that takes trees.
     pub tree: Option<Vec<String>>,
+    /// Part 5e.3: asked before preprocessing (`source` is empty): the
+    /// answer is [`Placement::Here`] or [`Placement::Send`].
+    pub ask_first: bool,
 }
 
 /// What a Worker found preprocessing a tree (part 4g).
@@ -90,6 +93,15 @@ pub enum Placement {
         /// the build's summary.
         alone: bool,
     },
+    /// Part 5e.3: on a Worker; send it the unit's code.
+    Send(Box<dyn PendingUnit>),
+}
+
+/// A unit asked about before preprocessing that goes to a Worker.
+pub trait PendingUnit {
+    /// Sends the unit, now with its code; the answer as for a unit sent
+    /// at once.
+    fn send(self: Box<Self>, request: PlaceRequest<'_>) -> Result<Placement>;
 }
 
 /// A unit the placer asked this machine to compile.
@@ -102,6 +114,10 @@ pub trait LocalTurn {
 pub trait Placer {
     /// `Err`: the placer is not available; the unit compiles here.
     fn place(&self, request: PlaceRequest<'_>) -> Result<Placement>;
+    /// Part 5e.3: whether to ask before preprocessing.
+    fn asks_first(&self) -> bool {
+        false
+    }
 }
 /// Environment variables that change the compiler's messages, or which
 /// programs GCC runs (and so the object it produces).
@@ -239,7 +255,11 @@ fn compile(name: &OsStr, compiler: &Path, unit: &Compilation) -> Result<i32> {
         timing.log("hit");
         return serve(unit, &entry, source);
     }
-    if let Some(direct_key) = &direct_key {
+    // A unit compiled ahead is there for the build's own call, which finds
+    // it only under the key of its preprocessed code (its arguments, and so
+    // its direct key, are not the build's).
+    let ahead = std::env::var_os(crate::AHEAD_COLOR_ENV).is_some();
+    if let (Some(direct_key), false) = (&direct_key, ahead) {
         let depend = compile_depend(
             name,
             compiler,
@@ -250,6 +270,8 @@ fn compile(name: &OsStr, compiler: &Path, unit: &Compilation) -> Result<i32> {
             color,
             &cwd,
             &mut timing,
+            false,
+            &mut None,
         )?;
         if let Some(code) = depend {
             return Ok(code);
@@ -352,6 +374,8 @@ fn compile_depend(
     color: bool,
     cwd: &Path,
     timing: &mut Timing,
+    distributed: bool,
+    turn: &mut Option<Box<dyn LocalTurn>>,
 ) -> Result<Option<i32>> {
     // Compiled here before, and something changed since: preprocessing
     // may still find it (an edit undone, a unit compiled ahead moments
@@ -361,7 +385,7 @@ fn compile_depend(
     }
     let scratch = cache.root().join("tmp");
     let own_depfile = scratch.join(format!("{}.d", std::process::id()));
-    let Some((args, depfile)) = depend_command(unit, &own_depfile) else {
+    let Some((args, depfile, only_own_headers)) = depend_command(unit, &own_depfile) else {
         return Ok(None);
     };
     if depfile == own_depfile {
@@ -399,11 +423,33 @@ fn compile_depend(
         Err(error) => bail!("running the compiler: {error}"),
     };
     let millis = started.elapsed().as_millis();
+    // Part 5e.3: the turn goes back before the bookkeeping below (some
+    // 11 ms a unit), so the next unit compiles meanwhile.
+    if let Some(turn) = turn.take() {
+        turn.done(millis as u64, output.status.success());
+    }
     let _ = std::io::stderr().write_all(&output.stderr);
     let code = output.status.code().unwrap_or(1);
     let dependencies = fs::read(&depfile).ok();
     if depfile == own_depfile {
         let _ = fs::remove_file(&own_depfile);
+    }
+    if only_own_headers {
+        // The build asked for -MMD: its file as the compiler writes it,
+        // rebuilt from the full list or, failing that, by the preprocessor.
+        let rewritten = dependencies.as_deref().and_then(|full| {
+            direct::without_system_headers(cache.root(), compiler, identity, unit, full)
+        });
+        let written = rewritten
+            .is_some_and(|content| cache::write_atomically(&depfile, &content, None).is_ok());
+        if !written {
+            let _ = Command::new(compiler)
+                .args(unit.preprocess_args())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
     if !output.status.success() {
         log(&format!("error\t{source}"));
@@ -445,7 +491,16 @@ fn compile_depend(
                 .and_then(direct::depfile_prerequisites)
                 .unwrap_or_default();
             store_preprocessed(
-                name, compiler, unit, cache, identity, color, &entry, &names, started_at,
+                name,
+                compiler,
+                unit,
+                cache,
+                identity,
+                color,
+                &entry,
+                &names,
+                started_at,
+                distributed,
             );
         }
         (_, Err(error)) => {
@@ -469,7 +524,9 @@ fn compile_depend(
 /// Depend mode without a manifest (a file changed too recently): the
 /// result is stored under the key of the unit's preprocessed code, as
 /// without depend mode, if none of its files (`names`) changed since its
-/// compilation started, so the key is that of the code it compiled.
+/// compilation started, so the key is that of the code it compiled. With
+/// `distributed` (asked first in a distributed build, part 5e.3), under the
+/// key the distributed path looks for: that of its `-fdirectives-only` form.
 #[allow(clippy::too_many_arguments)]
 fn store_preprocessed(
     name: &OsStr,
@@ -481,12 +538,18 @@ fn store_preprocessed(
     entry: &Entry,
     names: &[String],
     started: std::time::SystemTime,
+    distributed: bool,
 ) {
     let Ok(cwd) = std::env::current_dir() else {
         return;
     };
+    let preprocess_args = if distributed {
+        remote::preprocess_args(unit)
+    } else {
+        unit.preprocess_args()
+    };
     let preprocessed = Command::new(compiler)
-        .args(unit.preprocess_args())
+        .args(preprocess_args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output();
@@ -499,7 +562,18 @@ fn store_preprocessed(
     {
         return;
     }
-    let Ok(key) = key(name, identity, unit, color, &preprocessed.stdout) else {
+    let key = if distributed {
+        distributed_key(
+            name,
+            identity,
+            unit,
+            color,
+            &Sha256::digest(&preprocessed.stdout),
+        )
+    } else {
+        key(name, identity, unit, color, &preprocessed.stdout)
+    };
+    let Ok(key) = key else {
         return;
     };
     if let Err(error) = cache.put(&key, entry) {
@@ -509,20 +583,36 @@ fn store_preprocessed(
 
 /// The command of depend mode and the dependency file it writes, which
 /// must list every file the unit read: the build's own when it asks for
-/// one with `-MD`, `own` (added) when it asks for none. `None` with
-/// `-MMD`, which leaves the system headers out (and the build's file must
-/// stay as the compiler writes it), and with `-MG`.
-fn depend_command(unit: &Compilation, own: &Path) -> Option<(Vec<String>, std::path::PathBuf)> {
-    if unit.args.iter().any(|arg| arg == "-MMD" || arg == "-MG") {
+/// one with `-MD`, `own` (added) when it asks for none. With `-MMD`,
+/// which leaves the system headers out, the command says `-MD` (the
+/// object is the same) and `true` asks to write the build's file without
+/// them afterwards. `None` with `-MG`.
+fn depend_command(
+    unit: &Compilation,
+    own: &Path,
+) -> Option<(Vec<String>, std::path::PathBuf, bool)> {
+    if unit.args.iter().any(|arg| arg == "-MG") {
         return None;
     }
     if unit.dependencies.is_some() {
-        return Some((unit.args.clone(), direct::depfile_path(unit)?));
+        let only_own_headers = unit.args.iter().any(|arg| arg == "-MMD");
+        let args = unit
+            .args
+            .iter()
+            .map(|arg| {
+                if arg == "-MMD" {
+                    "-MD".to_owned()
+                } else {
+                    arg.clone()
+                }
+            })
+            .collect();
+        return Some((args, direct::depfile_path(unit)?, only_own_headers));
     }
     let mut args = unit.args.clone();
     args.extend(["-MD".to_owned(), "-MF".to_owned()]);
     args.push(own.to_string_lossy().into_owned());
-    Some((args, own.to_path_buf()))
+    Some((args, own.to_path_buf(), false))
 }
 
 /// The distributed path: the unit is preprocessed with `-fdirectives-only`,
@@ -619,6 +709,78 @@ fn compile_distributed(
         }
     }
 
+    // Part 5e.3: asked before preprocessing. A unit this machine compiles
+    // then compiles from its source, as without the Master (depend mode),
+    // and is filed under the distributed direct key for the next build.
+    // Only a unit never compiled here (depend mode would not take any
+    // other), and never one compiled ahead: its twin in the build finds it
+    // under the key of its preprocessed code.
+    // shortcut: with the history kept and the cache emptied, a unit
+    // compiled ahead is compiled again by the build; fine until it shows.
+    let mut pending = None;
+    let ahead = std::env::var_os(crate::AHEAD_COLOR_ENV).is_some();
+    if let (None, Some(direct_key), true, false) =
+        (&turn_given, &direct_key, placer.asks_first(), ahead)
+    {
+        let args = remote::remote_args(unit);
+        if !direct::known(cache.root(), direct_key) && remote::check_remote_args(&args).is_ok() {
+            let asked = placer.place(PlaceRequest {
+                compiler,
+                identity: &identity,
+                unit_key: unit_key(&identity, unit)?,
+                args,
+                cxx: remote::is_cxx(unit),
+                source: &[],
+                name: &source,
+                tree: None,
+                ask_first: true,
+            });
+            timing.placed();
+            match asked {
+                Ok(Placement::Here {
+                    reason,
+                    turn,
+                    alone,
+                }) => {
+                    if alone {
+                        log(&format!("alone\t{source}"));
+                    }
+                    let started = Instant::now();
+                    let mut turn = Some(turn);
+                    let compiled = compile_depend(
+                        name,
+                        compiler,
+                        unit,
+                        &cache,
+                        &identity,
+                        direct_key,
+                        color,
+                        &cwd,
+                        &mut timing,
+                        true,
+                        &mut turn,
+                    )?;
+                    match (compiled, turn) {
+                        // Found in the cache: the turn is still held.
+                        (Some(code), Some(turn)) => {
+                            turn.done(started.elapsed().as_millis() as u64, code == 0);
+                            return Ok(code);
+                        }
+                        (Some(code), None) => return Ok(code),
+                        // Compiled here before: preprocessed below.
+                        (None, Some(turn)) => turn_given = Some((turn, reason)),
+                        (None, None) => unreachable!("the turn goes only with a compilation"),
+                    }
+                }
+                Ok(Placement::Send(next)) => pending = Some(next),
+                Ok(Placement::Compiled { .. }) => {
+                    debug(|| format!("{source}: a result for a unit without code; asking again"))
+                }
+                Err(error) => debug(|| format!("{source}: asking first: {error:#}")),
+            }
+        }
+    }
+
     let preprocess_started = std::time::SystemTime::now();
     let preprocessed = Command::new(compiler)
         .args(remote::preprocess_args(unit))
@@ -676,14 +838,16 @@ fn compile_distributed(
         source: &code,
         name: &source,
         tree: None,
+        ask_first: false,
     };
-    let placed = match turn_given {
-        Some((turn, reason)) => Ok(Placement::Here {
+    let placed = match (turn_given, pending) {
+        (Some((turn, reason)), _) => Ok(Placement::Here {
             reason,
             turn,
             alone: false,
         }),
-        None => placer.place(request),
+        (None, Some(pending)) => pending.send(request),
+        (None, None) => placer.place(request),
     };
     timing.placed();
     let (turn, reason) = match placed {
@@ -751,6 +915,7 @@ fn compile_distributed(
             }
             (Some(turn), reason)
         }
+        Ok(Placement::Send(_)) => (None, "asked for the code twice".to_owned()),
         Err(error) => (None, format!("{error:#}")),
     };
     debug(|| format!("{source}: compiling here ({reason})"));
@@ -960,6 +1125,7 @@ fn send_tree(
     timing.preprocessed();
     let started = Instant::now();
     let placed = placer.place(PlaceRequest {
+        ask_first: false,
         compiler,
         identity,
         unit_key: unit_key(identity, unit)?,
@@ -973,6 +1139,7 @@ fn send_tree(
     let (node, exit_code, object, diagnostics, run_millis, reply) = match placed {
         Ok(Placement::Here { turn, reason, .. }) => return Ok(TreeOutcome::Here(turn, reason)),
         Err(error) => return not_sent(format!("{error:#}")),
+        Ok(Placement::Send(_)) => return not_sent("asked for the code of a tree".to_owned()),
         // Answered without a tree's result: never trusted.
         Ok(Placement::Compiled { tree: None, .. }) => {
             return not_sent("answered without what its preprocessing found".to_owned());

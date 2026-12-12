@@ -749,13 +749,18 @@ impl BuildService for BuildServer {
             .message()
             .await?
             .ok_or_else(|| Status::invalid_argument("no unit"))?;
-        let Some(place_message::Kind::Request(request)) = first.kind else {
-            return Err(Status::invalid_argument(
-                "the first message must be the unit",
-            ));
+        // Part 5e.3: or asked about before the client preprocesses it.
+        let (request, asking) = match first.kind {
+            Some(place_message::Kind::Request(request)) => (request, false),
+            Some(place_message::Kind::Ask(request)) => (request, true),
+            _ => {
+                return Err(Status::invalid_argument(
+                    "the first message must be the unit",
+                ));
+            }
         };
         let (out, replies) = tokio::sync::mpsc::channel(2);
-        tokio::spawn(Arc::clone(&self.planner).handle(Client::Here, request, inbound, out));
+        tokio::spawn(Arc::clone(&self.planner).handle(Client::Here, request, asking, inbound, out));
         Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
             replies,
         )))
@@ -1046,6 +1051,7 @@ impl RemoteBuildService for RemoteBuildServer {
         tokio::spawn(Arc::clone(&self.planner).handle(
             Client::Node { id, name },
             request,
+            false,
             inbound,
             out,
         ));

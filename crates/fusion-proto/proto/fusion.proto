@@ -341,6 +341,12 @@ message PlaceMessage {
   oneof kind {
     PlaceRequest request = 1;
     LocalDone done = 2;
+    // Part 5e.3 (BuildService only): as `request`, but its unit has no
+    // code yet. The Master answers `here`, or `send` and then waits for
+    // `unit`: a unit this machine compiles is never preprocessed for
+    // nothing. An older Master refuses it, and the client asks as before.
+    PlaceRequest ask = 3;
+    CompileUnit unit = 4;
   }
 }
 
@@ -358,8 +364,12 @@ message PlaceReply {
   oneof kind {
     CompileHere here = 1;
     UnitResult result = 2;
+    // Part 5e.3: the unit goes to a Worker; send its code.
+    SendUnit send = 3;
   }
 }
+
+message SendUnit {}
 
 message HeartbeatRequest {
   string node_id = 1;

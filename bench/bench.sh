@@ -52,6 +52,10 @@ case $project in
 git)
     src=$work/git-2.47.1
     [ -d "$src" ] || git clone --quiet --depth 1 --branch v2.47.1 https://github.com/git/git "$src"
+    # Git 2.47.1 misses this dependency (clar.c includes clar.suite): with
+    # cache hits the build gets fast enough to lose that race.
+    rule='t/unit-tests/clar/clar.o: t/unit-tests/clar.suite'
+    grep -qxF "$rule" "$src/config.mak" 2>/dev/null || printf '%s\n' "$rule" >>"$src/config.mak"
     plain_build='make -j"$J" NO_CURL=1 NO_OPENSSL=1 NO_EXPAT=1 NO_TCLTK=1 NO_GETTEXT=1 >/dev/null'
     plain_clean="make clean >/dev/null 2>&1 || true"
     plain_check="./git --version >/dev/null"

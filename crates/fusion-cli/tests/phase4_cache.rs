@@ -182,7 +182,9 @@ fn the_cache_gives_the_same_files_as_the_compiler_and_never_stale_ones() {
 
     // 3. A header change is never answered with an old object. main.c does
     //    not use FACTOR, so its preprocessed code is unchanged and it may
-    //    come from the cache; util.c must be compiled again.
+    //    come from the cache (not if it was compiled in depend mode, which
+    //    files it only by the files it was made from); util.c must be
+    //    compiled again.
     let header = fs::read_to_string(project.path("util.h")).expect("header");
     fs::write(
         project.path("util.h"),
@@ -190,7 +192,10 @@ fn the_cache_gives_the_same_files_as_the_compiler_and_never_stale_ones() {
     )
     .expect("edit");
     let report = project.fusion_build();
-    assert!(report.contains("1 compiled"), "{report}");
+    assert!(
+        report.contains(" 1 compiled") || report.contains(" 2 compiled"),
+        "{report}"
+    );
     assert_eq!(project.run_app(), "63\n");
     project.make("clean");
     project.fusion_build();

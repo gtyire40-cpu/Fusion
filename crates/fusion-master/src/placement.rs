@@ -25,8 +25,8 @@ use std::{
 use anyhow::{Context, Result};
 use fusion_build::{cache::Cache, calibration, toolchain};
 use fusion_proto::v1::{
-    CompileHere, CompileUnit, LocalDone, PlaceMessage, PlaceReply, PlaceRequest, UnitRequest,
-    UnitResult, place_message, place_reply,
+    CompileHere, CompileUnit, LocalDone, PlaceMessage, PlaceReply, PlaceRequest, SendUnit,
+    UnitRequest, UnitResult, place_message, place_reply,
 };
 use fusion_scheduler::{Learned, Observation, Scheduler, Ticket, Unit};
 use tokio::{
@@ -166,6 +166,9 @@ pub struct Planner {
     setups: Mutex<HashMap<String, Arc<SetupCell>>>,
     /// Units Workers compiled, for any node that builds the same again.
     shared: Arc<crate::shared_cache::SharedCache>,
+    /// Part 5e.3: size and compressed size of the last unit that came with
+    /// its code, to plan a unit asked about before it has any.
+    typical_unit: Mutex<(u64, u64)>,
 }
 
 impl Planner {
@@ -176,6 +179,7 @@ impl Planner {
             clock: Instant::now(),
             state: Mutex::new(State::default()),
             setups: Mutex::new(HashMap::new()),
+            typical_unit: Mutex::new((0, 0)),
         });
         // Late units are looked for every second (no event announces them).
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -304,7 +308,13 @@ impl Planner {
         .await
         .map_err(|error| error.to_string())?
         .map_err(|error| format!("{error:#}"))?;
-        let slots = std::thread::available_parallelism().map_or(1, usize::from);
+        // One thread left to Fusion's own work outside the turns (part
+        // 5e.3): starting each compiler call, preprocessing the units that
+        // go out, the bookkeeping after compiling, this Master. With every
+        // thread compiling, that work took them from the compilers (8 %
+        // more compiling time with `make -j33`).
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        let slots = threads.saturating_sub(1).max(1);
         Ok((setup, local_seconds, slots))
     }
 
@@ -861,10 +871,61 @@ impl Planner {
     }
 
     /// Handles one unit, from its request to its end.
+    /// Part 5e.3: asks the client for the code of a unit it asked about.
+    async fn code_of(
+        out: &mpsc::Sender<Result<PlaceReply, Status>>,
+        inbound: &mut Streaming<PlaceMessage>,
+    ) -> Option<CompileUnit> {
+        let send = PlaceReply {
+            kind: Some(place_reply::Kind::Send(SendUnit {})),
+        };
+        out.send(Ok(send)).await.ok()?;
+        match inbound.message().await {
+            Ok(Some(PlaceMessage {
+                kind: Some(place_message::Kind::Unit(code)),
+            })) => Some(code),
+            _ => None,
+        }
+    }
+
+    /// Part 5e.3: the typical size of a unit, from one that came with its
+    /// code (a running average, so one odd unit does not decide).
+    fn learn_size(&self, unit: &CompileUnit) {
+        let mut typical = self.typical_unit.lock().expect("unit lock");
+        let size = (unit.source_size, unit.source_zstd.len() as u64);
+        *typical = if *typical == (0, 0) {
+            size
+        } else {
+            ((typical.0 * 7 + size.0) / 8, (typical.1 * 7 + size.1) / 8)
+        };
+    }
+
+    /// The key of `unit` in the shared cache.
+    async fn shared_key(&self, unit: &CompileUnit) -> Option<String> {
+        let unit = unit.clone();
+        tokio::task::spawn_blocking(move || crate::shared_cache::SharedCache::key(&unit))
+            .await
+            .ok()
+            .and_then(Result::ok)
+    }
+
+    /// The result kept for `key`: compiled before, for this node or
+    /// another.
+    async fn shared_result(&self, key: Option<&String>) -> Option<UnitResult> {
+        let (shared, key) = (Arc::clone(&self.shared), key?.clone());
+        tokio::task::spawn_blocking(move || shared.lookup(&key))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Places one unit. `asking` (part 5e.3): it has no code yet, which
+    /// it is asked for only if it goes to a Worker.
     pub async fn handle(
         self: Arc<Self>,
         client: Client,
         request: PlaceRequest,
+        mut asking: bool,
         mut inbound: Streaming<PlaceMessage>,
         out: mpsc::Sender<Result<PlaceReply, Status>>,
     ) {
@@ -893,38 +954,45 @@ impl Planner {
             Client::Node { id, .. } => id.as_str(),
         };
         self.api.hub.record_launch(launcher, false);
-        // Compiled before, for this node or another: nothing to compile.
-        let shared_key = {
-            let unit = unit.clone();
-            tokio::task::spawn_blocking(move || crate::shared_cache::SharedCache::key(&unit))
-                .await
-                .ok()
-                .and_then(Result::ok)
-        };
-        if let Some(key) = &shared_key {
-            let found = {
-                let (shared, key) = (Arc::clone(&self.shared), key.clone());
-                tokio::task::spawn_blocking(move || shared.lookup(&key))
-                    .await
-                    .ok()
-                    .flatten()
-            };
-            if let Some(result) = found {
-                self.api.hub.record_launch(launcher, true);
-                let _ = out
-                    .send(Ok(PlaceReply {
-                        kind: Some(place_reply::Kind::Result(result)),
-                    }))
-                    .await;
+        // Nothing to plan an asked unit with yet: its code first.
+        if asking && *self.typical_unit.lock().expect("unit lock") == (0, 0) {
+            let Some(code) = Self::code_of(&out, &mut inbound).await else {
                 return;
-            }
+            };
+            unit = CompileUnit {
+                toolchain_id: unit.toolchain_id,
+                ..code
+            };
+            asking = false;
+        }
+        if !asking {
+            self.learn_size(&unit);
+        }
+        // Compiled before, for this node or another: nothing to compile.
+        let mut shared_key = if asking {
+            None
+        } else {
+            self.shared_key(&unit).await
+        };
+        if let Some(result) = self.shared_result(shared_key.as_ref()).await {
+            self.api.hub.record_launch(launcher, true);
+            let _ = out
+                .send(Ok(PlaceReply {
+                    kind: Some(place_reply::Kind::Result(result)),
+                }))
+                .await;
+            return;
         }
         // Workers that connected since: calibrated in the background.
         drop(self.calibrate_new(&setup));
-        // Nobody to share with: the client compiles at once, without a turn
-        // (its own `make -j` limits it, as without Fusion) and, relayed from
-        // another node, without asking again for a while.
-        if self.alone(&setup, &client) {
+        // Nobody to share with: a client on another node compiles at once,
+        // without a turn (its own `make -j` limits it, as without Fusion)
+        // and, relayed, without asking again for a while. This machine's
+        // own builds keep their turns (part 5e.3): their `make -j` counts
+        // the Workers too, and would run twice as many compilers as it has
+        // processors.
+        let alone = self.alone(&setup, &client);
+        if alone && !matches!(client, Client::Here) {
             let _ = out
                 .send(Ok(PlaceReply {
                     kind: Some(place_reply::Kind::Here(CompileHere {
@@ -935,11 +1003,16 @@ impl Planner {
                 .await;
             return;
         }
+        let (source_bytes, packed_bytes) = if asking {
+            *self.typical_unit.lock().expect("unit lock")
+        } else {
+            (unit.source_size, unit.source_zstd.len() as u64)
+        };
         let scheduled = Unit {
             key: request.unit_key.clone(),
-            source_bytes: unit.source_size,
+            source_bytes,
             // The unit there and an object of about the same size back.
-            transfer_bytes: unit.source_zstd.len() as u64 * 2,
+            transfer_bytes: packed_bytes * 2,
         };
         let mut excluded: Vec<String> = Vec::new();
         // Part 4g: a tree only goes to Workers that preprocess trees (any
@@ -1013,7 +1086,10 @@ impl Planner {
                     "this machine is the best choice ({:.1} s estimated)",
                     assignment.finish - now
                 );
-                if out.send(Ok(here(reason))).await.is_err() {
+                let reply = PlaceReply {
+                    kind: Some(place_reply::Kind::Here(CompileHere { reason, alone })),
+                };
+                if out.send(Ok(reply)).await.is_err() {
                     return;
                 }
                 // The client compiles and reports; a closed stream cancels.
@@ -1025,6 +1101,29 @@ impl Planner {
                     guard.armed = false;
                 }
                 return;
+            }
+            if asking {
+                // Its code, now that it goes to a Worker (a closed stream
+                // cancels; the guard gives the slot back).
+                let Some(code) = Self::code_of(&out, &mut inbound).await else {
+                    return;
+                };
+                unit = CompileUnit {
+                    toolchain_id: unit.toolchain_id,
+                    ..code
+                };
+                asking = false;
+                self.learn_size(&unit);
+                shared_key = self.shared_key(&unit).await;
+                if let Some(result) = self.shared_result(shared_key.as_ref()).await {
+                    self.api.hub.record_launch(launcher, true);
+                    let _ = out
+                        .send(Ok(PlaceReply {
+                            kind: Some(place_reply::Kind::Result(result)),
+                        }))
+                        .await;
+                    return;
+                }
             }
             // On a Worker. Copies may join it (a free slot at the end of
             // the build, or the unit is late): the first good result wins
@@ -1450,33 +1549,27 @@ impl fusion_build::cc::Placer for SocketPlacer {
         &self,
         request: fusion_build::cc::PlaceRequest<'_>,
     ) -> Result<fusion_build::cc::Placement> {
-        use fusion_build::cc::Placement;
+        let asking = request.ask_first;
+        let request = PlaceRequest {
+            // Absolute: the Master does not run in this directory.
+            compiler: std::fs::canonicalize(request.compiler)
+                .unwrap_or_else(|_| request.compiler.to_path_buf())
+                .to_string_lossy()
+                .into_owned(),
+            compiler_identity: request.identity.to_owned(),
+            unit_key: request.unit_key.clone(),
+            unit: Some(unit_of(&request)?),
+            timeout_secs: 600,
+            unit_name: request.name.to_owned(),
+            // Filled in by the Worker that relays a build to the Master.
+            ..PlaceRequest::default()
+        };
         let message = PlaceMessage {
-            kind: Some(place_message::Kind::Request(PlaceRequest {
-                // Absolute: the Master does not run in this directory.
-                compiler: std::fs::canonicalize(request.compiler)
-                    .unwrap_or_else(|_| request.compiler.to_path_buf())
-                    .to_string_lossy()
-                    .into_owned(),
-                compiler_identity: request.identity.to_owned(),
-                unit_key: request.unit_key,
-                unit: Some(CompileUnit {
-                    toolchain_id: String::new(),
-                    args: request.args,
-                    cxx: request.cxx,
-                    source_zstd: zstd::encode_all(request.source, 1)?,
-                    source_size: request.source.len() as u64,
-                    source_base: String::new(),
-                    keep_as_base: false,
-                    tree: request
-                        .tree
-                        .map(|preprocess_args| fusion_proto::v1::TreeUnit { preprocess_args }),
-                }),
-                timeout_secs: 600,
-                unit_name: request.name.to_owned(),
-                // Filled in by the Worker that relays a build to the Master.
-                ..PlaceRequest::default()
-            })),
+            kind: Some(if asking {
+                place_message::Kind::Ask(request)
+            } else {
+                place_message::Kind::Request(request)
+            }),
         };
         let socket = self.socket.clone();
         let runtime = Arc::clone(&self.runtime);
@@ -1497,49 +1590,116 @@ impl fusion_build::cc::Placer for SocketPlacer {
                 .await
                 .context("waiting for the Master")?
                 .context("the Master closed the request")?;
-            match reply.kind {
-                Some(place_reply::Kind::Result(result)) => {
-                    anyhow::ensure!(result.error.is_empty(), "{}", result.error);
-                    // A tree the Worker could not preprocess has no object.
-                    let unusable = result
-                        .tree
-                        .as_ref()
-                        .is_some_and(|tree| !tree.unusable.is_empty());
-                    let object = if result.exit_code == 0 && !unusable {
-                        zstd::decode_all(&result.object_zstd[..])
-                            .context("reading the object file")?
-                    } else {
-                        Vec::new()
-                    };
-                    Ok(Placement::Compiled {
-                        node: result.node_id,
-                        exit_code: result.exit_code,
-                        object,
-                        diagnostics: result.diagnostics,
-                        run_millis: result.run_millis,
-                        shared: result.from_cache,
-                        tree: result.tree.map(|tree| fusion_build::cc::TreeReply {
-                            unusable: tree.unusable,
-                            code_sha256: tree.code_sha256,
-                            files: tree.files,
-                            depfile: tree.depfile,
-                        }),
-                    })
-                }
-                Some(place_reply::Kind::Here(CompileHere { reason, alone })) => {
-                    Ok(Placement::Here {
-                        reason,
-                        alone,
-                        turn: Box::new(Turn {
-                            runtime,
-                            _client: client,
-                            sender,
-                            replies,
-                        }),
-                    })
-                }
-                None => anyhow::bail!("empty answer from the Master"),
-            }
+            placement_of(
+                reply,
+                Turn {
+                    runtime,
+                    _client: client,
+                    sender,
+                    replies,
+                },
+            )
+        })
+    }
+
+    /// Only the Master on this machine: a Worker that relays the build
+    /// sends units as before.
+    fn asks_first(&self) -> bool {
+        self.socket.file_name() == Some(std::ffi::OsStr::new("build.sock"))
+    }
+}
+
+/// The unit as it travels: its code compressed (none when asking first).
+fn unit_of(request: &fusion_build::cc::PlaceRequest<'_>) -> Result<CompileUnit> {
+    Ok(CompileUnit {
+        toolchain_id: String::new(),
+        args: request.args.clone(),
+        cxx: request.cxx,
+        source_zstd: zstd::encode_all(request.source, 1)?,
+        source_size: request.source.len() as u64,
+        source_base: String::new(),
+        keep_as_base: false,
+        tree: request
+            .tree
+            .clone()
+            .map(|preprocess_args| fusion_proto::v1::TreeUnit { preprocess_args }),
+    })
+}
+
+/// What the Master's answer means for the unit; `connection` stays open
+/// for a unit compiled here (its report) or whose code is still to send.
+fn placement_of(reply: PlaceReply, connection: Turn) -> Result<fusion_build::cc::Placement> {
+    use fusion_build::cc::Placement;
+    match reply.kind {
+        Some(place_reply::Kind::Result(result)) => {
+            anyhow::ensure!(result.error.is_empty(), "{}", result.error);
+            // A tree the Worker could not preprocess has no object.
+            let unusable = result
+                .tree
+                .as_ref()
+                .is_some_and(|tree| !tree.unusable.is_empty());
+            let object = if result.exit_code == 0 && !unusable {
+                zstd::decode_all(&result.object_zstd[..]).context("reading the object file")?
+            } else {
+                Vec::new()
+            };
+            Ok(Placement::Compiled {
+                node: result.node_id,
+                exit_code: result.exit_code,
+                object,
+                diagnostics: result.diagnostics,
+                run_millis: result.run_millis,
+                shared: result.from_cache,
+                tree: result.tree.map(|tree| fusion_build::cc::TreeReply {
+                    unusable: tree.unusable,
+                    code_sha256: tree.code_sha256,
+                    files: tree.files,
+                    depfile: tree.depfile,
+                }),
+            })
+        }
+        Some(place_reply::Kind::Here(CompileHere { reason, alone })) => Ok(Placement::Here {
+            reason,
+            alone,
+            turn: Box::new(connection),
+        }),
+        Some(place_reply::Kind::Send(_)) => Ok(Placement::Send(Box::new(connection))),
+        None => anyhow::bail!("empty answer from the Master"),
+    }
+}
+
+impl fusion_build::cc::PendingUnit for Turn {
+    fn send(
+        self: Box<Self>,
+        request: fusion_build::cc::PlaceRequest<'_>,
+    ) -> Result<fusion_build::cc::Placement> {
+        let unit = unit_of(&request)?;
+        let Turn {
+            runtime,
+            _client,
+            sender,
+            mut replies,
+        } = *self;
+        let handle = Arc::clone(&runtime);
+        handle.block_on(async move {
+            let message = PlaceMessage {
+                kind: Some(place_message::Kind::Unit(unit)),
+            };
+            sender.send(message).await.context("sending the unit")?;
+            let reply = replies
+                .message()
+                .await
+                .context("waiting for the Master")?
+                .context("the Master closed the request")?;
+            placement_of(
+                reply,
+                Turn {
+                    runtime,
+                    _client,
+                    sender,
+                    replies,
+                },
+            )
         })
     }
 }

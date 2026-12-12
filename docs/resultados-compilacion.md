@@ -110,7 +110,7 @@ Lo que cuesta Fusion cuando compila solo, con la caché vacía. El modo depend (
 - El caso sin Fusion varió mucho entre rondas (63,5 y 79,3 s), probablemente por la temperatura del X280. Con la media, Fusion pasa de costar un 34 % más a un 16 % más.
 - El build siguiente tras `make clean`: 7,1 s, 511 de 518 unidades de la caché sin preprocesar.
 - En el ASUS (16 hilos), lo que Fusion añade fuera del compilador es ~10 ms por unidad (5,3 s sumando las 518, `FUSION_TIMINGS=1`); con el modo depend el build queda dentro del ruido del caso sin Fusion (11,2–12,6 s frente a 10,6–13,2 s).
-- Con `-MMD` (Git tal cual), nada cambia: esas unidades se siguen preprocesando.
+- Con `-MMD` (Git tal cual), nada cambiaba: esas unidades se seguían preprocesando. *Desde la 5e.2 (12-12-2026) el modo depend también vale con `-MMD`: ver la sección de la 5e.*
 
 ## Preprocesado en el Worker (4g) desde el X280 (07-12-2026)
 

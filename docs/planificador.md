@@ -236,6 +236,8 @@ Lo que cuesta Fusion en sí, sin contar el trabajo. Se mide con `bench/overhead.
 
 Resultado: de 3,1 a 0,3 s por trabajo, y de 602 a 61 ms de CPU del Master.
 
+**Repetida el 13-12-2026** (tras la 5e, binario 51cb7690a724): en reposo Master 0,67 % de CPU y Worker 0,12 %; memoria Master 28-39 MiB y Worker 26-48 MiB; 200 trabajos cortos en 2,09 s (10 ms cada uno, 2 ms de CPU en el Master y 2 en el Worker); 8 MiB de salida en 0,37 s por trabajo (unos 22 MB/s), con 57 ms de CPU del Master (7 ms por MB). Todo dentro de los objetivos. Al repetirla salió un fallo del propio `overhead.sh`: ponía `--data-dir` detrás de los argumentos del trabajo, que se lo tragaban, así que los lotes iban al Master por defecto; ahora va delante y el script para si el lote no se creó.
+
 **Lo que no se mide aquí:** la red. Con un Worker remoto se suma su latencia al Master; el desglose de las unidades de compilación por Wi-Fi y por cable está en la 4f (`FUSION_TIMINGS=1`).
 
 ## Con el T410 (11-12-2026)

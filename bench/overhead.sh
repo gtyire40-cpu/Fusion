@@ -24,7 +24,10 @@ report() { # label "before" "after" jobs seconds
     "per job Master $(( ($4-$2)*1000/HZ/$6 )) ms, Worker $(( ($5-$3)*1000/HZ/$6 )) ms; $7 s"
 }
 batch() { # args…: queues a batch and waits for it
-  id=$($F job submit "$@" $D </dev/null | grep -o "Batch [0-9a-f-]*" | cut -d" " -f2)
+  # $D first: after the job's arguments it would be one more of them, and
+  # the batch would go to the default Master.
+  id=$($F job submit $D "$@" </dev/null | grep -o "Batch [0-9a-f-]*" | cut -d" " -f2)
+  [ -n "$id" ] || { echo "the batch was not queued" >&2; exit 1; }
   while ! $F batch show "$id" $D </dev/null 2>/dev/null | grep -q "^Done: \([0-9]*\)/\1 "; do sleep 0.2; done
 }
 echo "Memory at the start: Master $(mem "$M")/ Worker $(mem "$W")"

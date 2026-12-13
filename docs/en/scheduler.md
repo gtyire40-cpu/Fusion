@@ -236,6 +236,8 @@ What Fusion itself costs, not counting the work. Measured with `bench/overhead.s
 
 Result: from 3.1 to 0.3 s per job, and from 602 to 61 ms of Master CPU.
 
+**Repeated on 13-12-2026** (after 5e, binary 51cb7690a724): idle, Master 0.67 % CPU and Worker 0.12 %; memory Master 28-39 MiB and Worker 26-48 MiB; 200 short jobs in 2.09 s (10 ms each, 2 ms of CPU on the Master and 2 on the Worker); 8 MiB of output in 0.37 s per job (about 22 MB/s), with 57 ms of Master CPU (7 ms per MB). All within the targets. Repeating it found a bug in `overhead.sh` itself: it put `--data-dir` after the job's arguments, which swallowed it, so the batches went to the default Master; now it goes first and the script stops if the batch was not queued.
+
 **Not measured here:** the network. With a remote Worker its latency to the Master adds up; the breakdown of compilation units over Wi-Fi and cable is in 4f (`FUSION_TIMINGS=1`).
 
 ## With the T410 (2026-12-11)

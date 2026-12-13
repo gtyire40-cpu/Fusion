@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect width="64" height="64" rx="12" fill="#1e1f24"/>
+  <g fill="none" stroke="#3d7ef2" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round">
+    <!-- outer cube -->
+    <path d="M32 9 L52 20.5 V43.5 L32 55 L12 43.5 V20.5 Z"/>
+    <!-- inner cube -->
+    <path d="M32 21.5 L42 27.25 V38.75 L32 44.5 L22 38.75 V27.25 Z"/>
+    <path d="M22 27.25 L32 33 L42 27.25 M32 33 V44.5"/>
+    <!-- links between the two -->
+    <path d="M12 20.5 L22 27.25 M52 20.5 L42 27.25 M32 55 V44.5"/>
+  </g>
+</svg>

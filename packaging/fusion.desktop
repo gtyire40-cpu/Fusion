@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Fusion
+Comment=Fusion dashboard: machines, jobs and builds
+Comment[es]=Panel de Fusion: equipos, trabajos y compilaciones
+Exec=fusion-app
+Icon=fusion
+Terminal=false
+Categories=Development;System;Monitor;
+StartupWMClass=fusion-app

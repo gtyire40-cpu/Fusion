@@ -222,6 +222,32 @@ The layout may change as the design moves on.
 
 ## 9. Usage
 
+### Installing (Phase 6)
+
+`sh packaging/build.sh` makes two packages in `target/packages` with `fusion` and the `fusion-app` window (with its icon and menu entry):
+
+```bash
+sudo apt install ./fusion_0.1.0_amd64.deb      # Debian, Ubuntu, Pop!_OS, Mint
+tar xzf fusion-0.1.0-x86_64.tar.gz && fusion-0.1.0-x86_64/install.sh   # any distribution, in ~/.local
+```
+
+`install.sh` keeps the version it replaces: `install.sh --rollback` goes back to it and `install.sh --uninstall` removes the programs (not your data). With the `.deb`, go back by installing the previous `.deb`. The programs need a glibc as new as the one of the machine that built them, or newer; `sh packaging/build-old.sh` builds them inside Debian 12 (with Docker), and then they run from glibc 2.34 on (Ubuntu 22.04, Debian 12, Fedora 35).
+
+To have the Master or a Worker start with your session and restart if they stop (a systemd user service):
+
+```bash
+fusion master install --dashboard          # takes the options of `fusion master start`
+fusion worker join 192.168.1.13            # pair the Worker once by hand, stop it with Ctrl+C
+fusion worker install 192.168.1.13         # takes the options of `fusion worker join`
+fusion worker install --print 192.168.1.13 # only shows the service file
+loginctl enable-linger $USER               # optional: keep them running with nobody logged in
+fusion worker uninstall                    # stops and removes it
+```
+
+A mistake in the options is reported before anything is installed. Updating with `install.sh` restarts the services on the new version. Logs: `journalctl --user -u fusion-worker`.
+
+If something does not work, `fusion doctor` checks the machine without changing anything and says what is wrong and how to fix it: systemd user services, cgroups to limit jobs, bubblewrap, whether services keep running after you log out, whether the Worker is paired and reaches its Master, whether the Master answers, the firewall, and whether a service runs another `fusion` than the one you run. It reads the data folder of the installed services (`--data-dir` for another one). It ends with an error if anything is marked ✘.
+
 ### First steps
 
 Build with `cargo build --release`, or use `cargo run -p fusion-cli -- <command>` as in the examples. Start the Master:

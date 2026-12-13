@@ -1,0 +1,16 @@
+[package]
+name = "fusion-app"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+description = "Fusion's dashboard in a window of its own"
+
+# Outside the main workspace: it needs WebKitGTK to build, and `fusion`
+# itself (Workers without a desktop, CI on every distribution) must not.
+[workspace]
+
+[dependencies]
+fusion-i18n = { path = "../../crates/fusion-i18n" }
+tao = "0.34"
+wry = "0.53"

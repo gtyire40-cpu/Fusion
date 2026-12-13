@@ -121,6 +121,24 @@ const NODE_PORT: u16 = 50052;
 const CA_PORT: u16 = 50053;
 const CODE_PAIRING_PORT: u16 = 50054;
 const WORKER_IDENTITY_FILE: &str = "worker-identity.json";
+
+/// Whether a Worker with this data directory has paired already (its
+/// identity is saved): `fusion worker install` needs one that has.
+pub fn is_paired(data_dir: &Path) -> bool {
+    data_dir.join(WORKER_IDENTITY_FILE).is_file()
+}
+
+/// For `fusion doctor`: this Worker's name, the addresses where it last
+/// reached its Master and the Master's node port. None if it never paired.
+pub fn paired_master(data_dir: &Path) -> Result<Option<(String, Vec<IpAddr>, u16)>> {
+    Ok(load_worker_identity(data_dir)?.map(|identity| {
+        (
+            identity.node_name,
+            identity.last_master_addresses,
+            identity.last_master_node_port.unwrap_or(NODE_PORT),
+        )
+    }))
+}
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 /// Time to establish one connection (TCP and TLS) to one address.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
@@ -248,6 +266,21 @@ pub enum WorkerCommand {
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
+    /// Install this Worker as a user service (systemd) that starts with your session and restarts if it stops. Takes the options of `fusion worker join`; pair it with `fusion worker join` first.
+    Install {
+        /// Print the service file instead of installing it.
+        #[arg(long)]
+        print: bool,
+        /// The options of `fusion worker join` it runs with.
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "JOIN_OPTIONS"
+        )]
+        options: Vec<String>,
+    },
+    /// Stop and remove the service of `fusion worker install`.
+    Uninstall,
     /// List the Fusion Masters announced on the local network (mDNS).
     Discover {
         /// Seconds to listen for announcements.
@@ -398,6 +431,9 @@ const REMEMBERED_MASTER_ADDRESSES: usize = 5;
 
 pub async fn run(command: WorkerCommand) -> Result<()> {
     match command {
+        WorkerCommand::Install { .. } | WorkerCommand::Uninstall => {
+            bail!("`fusion worker install` and `uninstall` are run by the fusion command")
+        }
         WorkerCommand::Join {
             master_ip,
             fingerprint,

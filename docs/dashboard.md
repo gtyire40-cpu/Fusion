@@ -327,6 +327,16 @@ El número de versión (`v1`) deja cambiar la API sin romper una página abierta
 - La topología se mantiene pero sin nombres largos (se ven al tocar); el flujo de builds pasa a una lista por Worker con barras.
 - Todo se puede tocar con el dedo (mínimo 44 px) y usar con teclado (foco visible y contraste AA).
 
+## 8b. Aplicación de escritorio (`fusion-app`, 13-12-2026)
+
+El dueño prefirió una aplicación a una pestaña del navegador. `fusion-app` es un programa aparte ([apps/fusion-app](../apps/fusion-app)) que abre una ventana «Fusion» con esta misma página dentro (WebKitGTK, con `wry` y `tao`), así que todo lo de este documento vale igual. Está fuera del workspace: para compilarla hace falta `libwebkit2gtk-4.1-dev` (en Debian/Ubuntu/Pop!_OS), y `fusion` y los Workers sin escritorio no la necesitan.
+
+- `fusion-app` busca el dashboard del Master de este equipo (`127.0.0.1:50055`) y, si no hay, el panel del Worker (`127.0.0.1:50056`); `fusion-app URL` abre otra dirección.
+- Si no contesta ninguno, dice cómo encenderlo y sigue buscando cada 2 s.
+- La barra de título va en oscuro (`GTK_THEME=Adwaita:dark`, salvo que el usuario tenga otro tema puesto): en COSMIC, GTK no hacía caso de la preferencia de tema oscuro.
+- Compilar: `cd apps/fusion-app && cargo build --release`. Probada en el ASUS (Pop!_OS, COSMIC) con el Master de prueba y los tres equipos.
+- Falta (con el instalador, 6a): icono propio y entrada en el menú de aplicaciones. Un enlace hacia fuera se abriría dentro de la ventana (sin comprobar).
+
 ## 9. Alcance
 
 **Primera versión (solo lectura, datos reales):**

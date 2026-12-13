@@ -56,6 +56,21 @@ const MAX_PENDING_PAIRING_REQUESTS: i64 = 32;
 
 #[derive(Debug, Subcommand)]
 pub enum MasterCommand {
+    /// Install the Master as a user service (systemd) that starts with your session and restarts if it stops. Takes the options of `fusion master start`.
+    Install {
+        /// Print the service file instead of installing it.
+        #[arg(long)]
+        print: bool,
+        /// The options of `fusion master start` it runs with.
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "START_OPTIONS"
+        )]
+        options: Vec<String>,
+    },
+    /// Stop and remove the service of `fusion master install`.
+    Uninstall,
     /// Start the Fusion Master services.
     Start {
         /// Extra address or hostname for the TLS certificate. Optional: the
@@ -165,6 +180,9 @@ pub enum MasterCommand {
 
 pub async fn run(command: MasterCommand) -> Result<()> {
     match command {
+        MasterCommand::Install { .. } | MasterCommand::Uninstall => {
+            bail!("`fusion master install` and `uninstall` are run by the fusion command")
+        }
         MasterCommand::Start {
             advertise_host,
             pairing_bind,

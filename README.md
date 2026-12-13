@@ -221,6 +221,32 @@ La estructura puede cambiar a medida que avance el diseño.
 
 ## 9. Uso
 
+### Instalar (Fase 6)
+
+`sh packaging/build.sh` crea en `target/packages` dos paquetes con `fusion` y la ventana `fusion-app` (con su icono y su entrada en el menú):
+
+```bash
+sudo apt install ./fusion_0.1.0_amd64.deb      # Debian, Ubuntu, Pop!_OS, Mint
+tar xzf fusion-0.1.0-x86_64.tar.gz && fusion-0.1.0-x86_64/install.sh   # cualquier distribución, en ~/.local
+```
+
+`install.sh` guarda la versión que sustituye: `install.sh --rollback` vuelve a ella y `install.sh --uninstall` quita los programas (no tus datos). Con el `.deb`, se vuelve atrás instalando el `.deb` anterior. Los programas necesitan una glibc igual o más nueva que la del equipo donde se crearon; `sh packaging/build-old.sh` los crea dentro de Debian 12 (con Docker) y así valen desde glibc 2.34 (Ubuntu 22.04, Debian 12, Fedora 35).
+
+Para que el Master o un Worker arranquen solos con tu sesión y se reinicien si se paran (servicio de usuario de systemd):
+
+```bash
+fusion master install --dashboard          # acepta las opciones de `fusion master start`
+fusion worker join 192.168.1.13            # el Worker se empareja una vez a mano y se para con Ctrl+C
+fusion worker install 192.168.1.13         # acepta las opciones de `fusion worker join`
+fusion worker install --print 192.168.1.13 # solo muestra el archivo del servicio
+loginctl enable-linger $USER               # opcional: que sigan sin sesión abierta
+fusion worker uninstall                    # lo para y lo quita
+```
+
+Un error en las opciones se avisa antes de instalar nada. Al actualizar con `install.sh`, los servicios se reinician con la versión nueva. Registros: `journalctl --user -u fusion-worker`.
+
+Si algo no funciona, `fusion doctor` revisa el equipo sin cambiar nada y dice qué falla y cómo arreglarlo: servicios de usuario de systemd, cgroups para limitar los trabajos, bubblewrap, si los servicios siguen al cerrar la sesión, si el Worker está emparejado y llega a su Master, si el Master contesta, el cortafuegos, y si un servicio usa otro `fusion` que el que ejecutas. Lee la carpeta de datos de los servicios instalados (`--data-dir` para otra). Termina con error si hay algo marcado con ✘.
+
 ### Primeros pasos
 
 Compila con `cargo build --release` o usa `cargo run -p fusion-cli -- <orden>` como en los ejemplos. Arranca el Master:

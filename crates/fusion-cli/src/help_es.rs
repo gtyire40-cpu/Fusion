@@ -381,6 +381,33 @@ fn es(en: &str) -> Option<&'static str> {
             "Memoria que pueden usar entre todos los trabajos (por ejemplo 4G). Por defecto: la mitad de la RAM"
         }
         "Worker node ID or name" => "ID o nombre del Worker",
+        "Check this machine and say what stops Fusion from working here and how to fix it. Changes nothing" => {
+            "Revisa este equipo y dice qué impide que Fusion funcione aquí y cómo arreglarlo. No cambia nada"
+        }
+        "Data folder, when it is not the usual one (the installed services' own folders are read from them)" => {
+            "Carpeta de datos, si no es la de siempre (la de los servicios instalados se lee de ellos)"
+        }
+        "Install the Master as a user service (systemd) that starts with your session and restarts if it stops. Takes the options of `fusion master start`" => {
+            "Instala el Master como servicio de usuario (systemd), que arranca con tu sesión y se reinicia si se para. Acepta las opciones de `fusion master start`"
+        }
+        "Install this Worker as a user service (systemd) that starts with your session and restarts if it stops. Takes the options of `fusion worker join`; pair it with `fusion worker join` first" => {
+            "Instala este Worker como servicio de usuario (systemd), que arranca con tu sesión y se reinicia si se para. Acepta las opciones de `fusion worker join`; antes emparéjalo con `fusion worker join`"
+        }
+        "Print the service file instead of installing it" => {
+            "Muestra el archivo del servicio en vez de instalarlo"
+        }
+        "Stop and remove the service of `fusion master install`" => {
+            "Para y quita el servicio de `fusion master install`"
+        }
+        "Stop and remove the service of `fusion worker install`" => {
+            "Para y quita el servicio de `fusion worker install`"
+        }
+        "The options of `fusion master start` it runs with" => {
+            "Las opciones de `fusion master start` con las que se ejecuta"
+        }
+        "The options of `fusion worker join` it runs with" => {
+            "Las opciones de `fusion worker join` con las que se ejecuta"
+        }
         "Worker node ID or name. Without it, the Master chooses one that runs the job type and meets the requirements, with room in its budget (see `fusion job show`)" => {
             "ID o nombre del Worker. Sin él, el Master elige uno que tenga el tipo de trabajo, cumpla los requisitos y tenga sitio en su presupuesto (ver `fusion job show`)"
         }

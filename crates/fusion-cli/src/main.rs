@@ -1,7 +1,9 @@
 use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
+mod doctor;
 mod help_es;
+mod service;
 use fusion_master::MasterCommand;
 use fusion_worker::WorkerCommand;
 
@@ -117,6 +119,14 @@ enum Command {
     Unit {
         #[command(subcommand)]
         command: UnitCommand,
+    },
+    /// Check this machine and say what stops Fusion from working here and
+    /// how to fix it. Changes nothing.
+    Doctor {
+        /// Data folder, when it is not the usual one (the installed
+        /// services' own folders are read from them).
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
     },
     /// Show or change the language of Fusion's messages (en, es).
     Language {
@@ -548,6 +558,19 @@ async fn run() -> Result<()> {
     }
     match cli.command {
         Command::Language { lang } => language(lang),
+        Command::Doctor { data_dir } => doctor::run(data_dir),
+        Command::Master {
+            command: MasterCommand::Install { print, options },
+        } => service::install(service::Role::Master, options, print),
+        Command::Master {
+            command: MasterCommand::Uninstall,
+        } => service::uninstall(service::Role::Master),
+        Command::Worker {
+            command: WorkerCommand::Install { print, options },
+        } => service::install(service::Role::Worker, options, print),
+        Command::Worker {
+            command: WorkerCommand::Uninstall,
+        } => service::uninstall(service::Role::Worker),
         Command::Master { command } => fusion_master::run(command).await,
         Command::Worker { command } => fusion_worker::run(command).await,
         Command::Nodes {

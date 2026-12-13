@@ -327,6 +327,16 @@ The version number (`v1`) lets the API change without breaking an open page from
 - The topology stays but without long names (shown on tap); the build flow becomes a list per Worker with bars.
 - Everything is finger-sized (at least 44 px) and keyboard-usable (visible focus, AA contrast).
 
+## 8b. Desktop application (`fusion-app`, 13-12-2026)
+
+The owner preferred an application to a browser tab. `fusion-app` is a separate program ([apps/fusion-app](../../apps/fusion-app)) that opens a «Fusion» window with this same page inside (WebKitGTK, through `wry` and `tao`), so everything in this document applies as is. It is outside the workspace: building it needs `libwebkit2gtk-4.1-dev` (on Debian/Ubuntu/Pop!_OS), and `fusion` and Workers without a desktop do not need it.
+
+- `fusion-app` looks for this machine's Master dashboard (`127.0.0.1:50055`) and, without one, the Worker's panel (`127.0.0.1:50056`); `fusion-app URL` opens another address.
+- If none answers, it says how to turn one on and keeps looking every 2 s.
+- The title bar is dark (`GTK_THEME=Adwaita:dark`, unless the user set another theme): on COSMIC, GTK ignored the dark theme preference.
+- Build: `cd apps/fusion-app && cargo build --release`. Tested on the ASUS (Pop!_OS, COSMIC) with the test Master and the three machines.
+- Missing (with the installer, 6a): its own icon and an entry in the applications menu. A link going out would open inside the window (not checked).
+
 ## 9. Scope
 
 **First version (read-only, real data):**

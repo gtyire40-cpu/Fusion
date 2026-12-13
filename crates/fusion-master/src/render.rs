@@ -21,7 +21,8 @@ pub struct RenderOptions {
     pub scene: PathBuf,
     /// `None`: the scene's own range.
     pub frames: Option<(u64, u64)>,
-    pub per: u64,
+    /// `None`: two pieces per connected Worker ([`per_for`]).
+    pub per: Option<u64>,
     /// The Blender that checks the scene here.
     pub blender: PathBuf,
     /// `None`: that Blender's version.
@@ -101,7 +102,11 @@ pub fn render(data_dir: &Path, options: RenderOptions) -> Result<()> {
         files: vec![(scene.clone(), name.clone())],
         type_version: Some(version),
     };
-    let batch_id = batch::submit_batch(data_dir, submit, (first, last), options.per)?;
+    let per = match options.per {
+        Some(per) => per,
+        None => per_for(last - first + 1, connected_workers(data_dir)?),
+    };
+    let batch_id = batch::submit_batch(data_dir, submit, (first, last), per)?;
     if !options.wait {
         return Ok(());
     }
@@ -151,8 +156,34 @@ pub fn render(data_dir: &Path, options: RenderOptions) -> Result<()> {
             }
             return batch::fetch_batch(data_dir, &batch_id, Some(out));
         }
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(200));
     }
+}
+
+/// Part 5e.5: frames per piece by default, two pieces per Worker. Each
+/// piece starts Blender and loads the scene again: with one frame per piece
+/// 24 frames took 26 % longer than Blender alone, with one piece 5 %. Two
+/// per Worker still lets a free fast one take a slow one's piece (a copy).
+/// With one Worker (or none known) nobody can copy a piece: one piece
+/// (part 5e.7: two cost a Blender start more, +8.6 %).
+fn per_for(frames: u64, workers: u64) -> u64 {
+    if workers <= 1 {
+        return frames.max(1);
+    }
+    frames.div_ceil(2 * workers).max(1)
+}
+
+/// Workers seen lately and neither drained nor paused.
+// shortcut: counts every Worker, also one without that Blender; the Master
+// knows which have it only while running. Ask it if that ever misleads.
+fn connected_workers(data_dir: &Path) -> Result<u64> {
+    let connection = open_database(data_dir)?;
+    let since = crate::now_unix_ms()? - crate::OFFLINE_AFTER_MS;
+    Ok(connection.query_row(
+        "SELECT COUNT(*) FROM nodes WHERE last_seen_ms >= ?1 AND drained = 0 AND paused = 0",
+        [since],
+        |row| row.get::<_, i64>(0),
+    )? as u64)
 }
 
 /// The state and message of the first piece that ended without completing.
@@ -197,4 +228,21 @@ fn progress(data_dir: &Path, batch_id: &str) -> Result<(u64, u64, u64, u64)> {
         count(&batch::ended_otherwise),
         pieces.len() as u64,
     ))
+}
+
+#[cfg(test)]
+mod per_tests {
+    use super::per_for;
+
+    #[test]
+    fn pieces_are_two_per_worker() {
+        assert_eq!(per_for(24, 1), 24);
+        assert_eq!(per_for(24, 2), 6);
+        assert_eq!(per_for(24, 3), 4);
+        assert_eq!(per_for(25, 3), 5);
+        // Never zero, also with more Workers than frames or none known.
+        assert_eq!(per_for(3, 10), 1);
+        assert_eq!(per_for(24, 0), 24);
+        assert_eq!(per_for(0, 1), 1);
+    }
 }

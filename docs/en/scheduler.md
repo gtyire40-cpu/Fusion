@@ -113,6 +113,7 @@ On the Master, in the dispatcher that sends connected Workers their jobs every 5
 
 - The Worker relaunches itself in its systemd scope with `CPUWeight=20` (the default is 100): with the CPU full, the computer's owner comes before the jobs, which share what is left. It is changed with `--cpu-weight <1-10000>`. If systemd does not accept the weight, the Worker starts without it and says so.
 - **Affinity:** `fusion worker join --cpu-affinity 2-3` (or `0,2,4`) pins the Worker, all its threads, its jobs and its compilation units to those CPUs; the others are left to the owner. Without `--max-job-cpus`, the budget becomes those CPUs (not "all but one"). It works with and without cgroups (it is `sched_setaffinity`, which child processes inherit).
+- **Worker on the Master's machine (5e.7, 13-12-2026):** if the Master address given to `fusion worker join` belongs to this same machine (`127.0.0.1` or one of its addresses), the default budget is **all** the CPUs, not "all but one": jobs are only submitted on the Master, so there they are always launched by that machine's owner, as if they ran the program themselves (a 24-frame render: +6.4 % over Blender alone with the reserve, +2.2 % without it). Compilation units of other nodes' builds still leave the owner a thread (15 of 16). `--max-job-cpus`, `--cpu-affinity` and `fusion worker budget` take precedence. *Shortcut:* a Master found through mDNS is not checked; that Worker keeps the reserve.
 
 ### Changing the budget without a restart
 

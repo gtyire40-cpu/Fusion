@@ -16,7 +16,7 @@ use std::{
 use fusion_build::{cache::Cache, calibration, toolchain};
 use fusion_network::protocol;
 use fusion_proto::v1::{
-    CapacityReply, CapacityRequest, CompileHere, PlaceMessage, PlaceReply, PlaceRequest,
+    CapacityReply, CapacityRequest, CompileHere, PlaceMessage, PlaceReply, PlaceRequest, SendUnit,
     ToolchainRequest, ToolchainUpload, UnitRequest, UnitResult,
     build_service_server::{BuildService, BuildServiceServer},
     place_message, place_reply,
@@ -142,6 +142,9 @@ struct Costs {
     /// Size against a reference over size alone.
     ratio: Option<f64>,
     units: u64,
+    /// Size alone of the last unit weighed, standing for the next one
+    /// when it is asked about before it is preprocessed (part 5e.6).
+    last_bytes: usize,
 }
 
 fn average(old: Option<f64>, new: f64) -> f64 {
@@ -185,22 +188,36 @@ impl Costs {
     /// [`PROBE_EVERY`] one goes anyway, alone on the link, so the speed
     /// stays measured. Not measured yet: sent.
     fn worth_sending(&mut self, alone_bytes: usize, local_seconds: f64, now: Instant) -> bool {
-        let Some(bandwidth) = self.bandwidth.filter(|bandwidth| *bandwidth > 0.0) else {
-            return true;
-        };
-        let bytes = alone_bytes as f64 * self.ratio.unwrap_or(1.0).min(1.0);
-        let arrival = (self.pending as f64 + bytes) / bandwidth;
-        if arrival <= local_seconds {
+        self.last_bytes = alone_bytes;
+        if self.arrives_in_time(alone_bytes, local_seconds) {
             return true;
         }
-        let probe = self.pending == 0
-            && self
-                .last_probe
-                .is_none_or(|last| now.saturating_duration_since(last) >= PROBE_EVERY);
+        let probe = self.probe_due(now);
         if probe {
             self.last_probe = Some(now);
         }
         probe
+    }
+
+    /// Whether [`Self::worth_sending`] would send a unit like the last
+    /// one, asked before the unit is preprocessed (part 5e.6).
+    fn looks_worth(&self, local_seconds: f64, now: Instant) -> bool {
+        self.arrives_in_time(self.last_bytes, local_seconds) || self.probe_due(now)
+    }
+
+    fn arrives_in_time(&self, alone_bytes: usize, local_seconds: f64) -> bool {
+        let Some(bandwidth) = self.bandwidth.filter(|bandwidth| *bandwidth > 0.0) else {
+            return true;
+        };
+        let bytes = alone_bytes as f64 * self.ratio.unwrap_or(1.0).min(1.0);
+        (self.pending as f64 + bytes) / bandwidth <= local_seconds
+    }
+
+    fn probe_due(&self, now: Instant) -> bool {
+        self.pending == 0
+            && self
+                .last_probe
+                .is_none_or(|last| now.saturating_duration_since(last) >= PROBE_EVERY)
     }
 
     /// The Master's measure of the link.
@@ -238,6 +255,11 @@ struct Prepared {
 #[derive(Default)]
 struct Link {
     channel: Option<Channel>,
+    /// The Master's last answer about the Workers for builds (`None`
+    /// inside: it did not answer in time). Part 5e.6: a build gets it at
+    /// once while a new one is asked for, instead of waiting a round
+    /// trip that on a bad link takes seconds.
+    capacity: Option<Option<CapacityReply>>,
     /// Packages the Master of this connection is known to have.
     on_master: HashSet<String>,
     /// A refusal from the Master was already shown for this connection.
@@ -260,9 +282,15 @@ struct Inner {
     /// Per compiler identity (packing is slow and its result does not
     /// change; a compiler that cannot be packed stays so).
     prepared: tokio::sync::Mutex<HashMap<String, Result<Prepared, String>>>,
-    /// Held while a package is checked or sent, so that the units of a
-    /// starting build send it once.
-    upload: tokio::sync::Mutex<()>,
+    /// Held while a package is checked or sent, so that it goes once.
+    upload: Arc<tokio::sync::Mutex<()>>,
+    /// When the first package sent started.
+    upload_started: Mutex<Option<Instant>>,
+    /// Part 5e.6: units this Worker tells to compile on this machine wait
+    /// for one of its threads (as the Master's own builds do): a build
+    /// launched with a high -j on a slow link would otherwise run all of
+    /// them at once and fight for the CPU.
+    turns: Arc<tokio::sync::Semaphore>,
 }
 
 /// Relays builds to the Master while the Worker is connected.
@@ -275,7 +303,9 @@ impl Relay {
             data_dir,
             link: Mutex::new(Link::default()),
             prepared: tokio::sync::Mutex::new(HashMap::new()),
-            upload: tokio::sync::Mutex::new(()),
+            upload: Arc::new(tokio::sync::Mutex::new(())),
+            upload_started: Mutex::new(None),
+            turns: Arc::new(tokio::sync::Semaphore::new(cpus_here())),
         }))
     }
 
@@ -402,17 +432,55 @@ impl Relay {
         }
     }
 
-    /// Makes sure the Master has the package, sending it if not.
+    /// `Ok` once the Master has the package. It goes in the background and
+    /// units wait for it at most UPLOAD_WAIT from its start, then compile
+    /// here: on a slow link it can take minutes (part 5e.6).
     async fn ensure_on_master(&self, channel: &Channel, id: &str) -> Result<(), String> {
-        let _upload = self.0.upload.lock().await;
-        if self
-            .0
+        const UPLOAD_WAIT: Duration = Duration::from_secs(5);
+        if self.on_master(id) {
+            return Ok(());
+        }
+        if let Ok(guard) = Arc::clone(&self.0.upload).try_lock_owned() {
+            // Only the first try is waited for: after a failed one, a
+            // slow link would make every retry stall the build again.
+            self.0
+                .upload_started
+                .lock()
+                .expect("upload lock")
+                .get_or_insert_with(Instant::now);
+            let relay = self.clone();
+            let channel = channel.clone();
+            let id = id.to_owned();
+            tokio::spawn(async move {
+                let _upload = guard;
+                if let Err(reason) = relay.upload(&channel, &id).await {
+                    say!("The compiler package did not reach the Master: {reason}");
+                }
+            });
+        }
+        let started = *self.0.upload_started.lock().expect("upload lock");
+        let wait = started.map_or(Duration::ZERO, |at| {
+            (at + UPLOAD_WAIT).saturating_duration_since(Instant::now())
+        });
+        let _ = tokio::time::timeout(wait, self.0.upload.lock()).await;
+        if self.on_master(id) {
+            return Ok(());
+        }
+        Err("the compiler package is still on its way to the Master".to_owned())
+    }
+
+    fn on_master(&self, id: &str) -> bool {
+        self.0
             .link
             .lock()
             .expect("link lock")
             .on_master
             .contains(id)
-        {
+    }
+
+    /// Sends the package unless the Master has it already.
+    async fn upload(&self, channel: &Channel, id: &str) -> Result<(), String> {
+        if self.on_master(id) {
             return Ok(());
         }
         let mut client = RemoteBuildServiceClient::new(channel.clone())
@@ -489,25 +557,49 @@ impl Relay {
 
     /// Relays one unit. `Err` (a reason to compile here) only before the
     /// client got anything from the Master.
+    /// The channel and the compiler package, once the Master has it.
+    async fn ready(&self, request: &PlaceRequest) -> Result<(Channel, Prepared), String> {
+        let channel = self
+            .channel()
+            .ok_or_else(|| "this Worker is not connected to its Master".to_owned())?;
+        let prepared = self
+            .prepare(&request.compiler, &request.compiler_identity)
+            .await?;
+        self.ensure_on_master(&channel, &prepared.toolchain_id)
+            .await?;
+        Ok((channel, prepared))
+    }
+
+    /// Part 5e.6: asked before the client preprocesses the unit. `Err` (a
+    /// reason to compile there from the source) when it would not be sent
+    /// anyway: on a slow link, preprocessing it for nothing costs a third
+    /// more than compiling it.
+    async fn worth_asking(&self, request: &PlaceRequest) -> Result<(), String> {
+        let (_, prepared) = self.ready(request).await?;
+        let worth = self.bases().is_none_or(|(_, link_costs)| {
+            link_costs
+                .lock()
+                .expect("costs lock")
+                .looks_worth(prepared.local_seconds, Instant::now())
+        });
+        if !worth {
+            return Err("the link to the Master is slower than compiling here".to_owned());
+        }
+        Ok(())
+    }
+
     async fn relay(
         &self,
         mut request: PlaceRequest,
-        inbound: Streaming<PlaceMessage>,
+        inbound: &mut Option<Streaming<PlaceMessage>>,
         out: &mpsc::Sender<Result<PlaceReply, Status>>,
         in_flight: InFlight,
     ) -> Result<(), String> {
         let window = Arc::clone(&in_flight.0);
         // Held while the unit uses the link: until the Master answers.
         let mut in_flight = Some(in_flight);
-        let channel = self
-            .channel()
-            .ok_or_else(|| "this Worker is not connected to its Master".to_owned())?;
+        let (channel, prepared) = self.ready(&request).await?;
         let identity = request.compiler_identity.clone();
-        let prepared = self
-            .prepare(&request.compiler, &request.compiler_identity)
-            .await?;
-        self.ensure_on_master(&channel, &prepared.toolchain_id)
-            .await?;
         // A link that would take longer to carry the unit than this
         // machine takes to compile it.
         if let (Some((_, link_costs)), Some(unit)) = (self.bases(), request.unit.as_ref()) {
@@ -577,8 +669,12 @@ impl Relay {
             kind: Some(place_message::Kind::Request(request)),
         };
         // What the client sends next (its LocalDone) follows the unit; a
-        // broken client stream simply ends it.
-        let outbound = tokio_stream::once(first).chain(inbound.map_while(Result::ok));
+        // broken client stream simply ends it. The client's stream is
+        // taken only once the Master took the call: before, a refusal
+        // leaves it here for a turn of this machine.
+        let (to_master, outbound) = mpsc::channel(2);
+        let _ = to_master.try_send(first);
+        let outbound = tokio_stream::wrappers::ReceiverStream::new(outbound);
         let mut client = RemoteBuildServiceClient::new(channel)
             .max_decoding_message_size(protocol::MAX_MESSAGE_BYTES)
             .max_encoding_message_size(protocol::MAX_MESSAGE_BYTES);
@@ -604,6 +700,16 @@ impl Relay {
                     .and_then(|value| value.parse::<f64>().ok());
                 if let (Some(costs), Some(bandwidth)) = (&costs, measured) {
                     costs.lock().expect("costs lock").link(bandwidth);
+                }
+                if let Some(inbound) = inbound.take() {
+                    tokio::spawn(async move {
+                        let mut inbound = inbound.map_while(Result::ok);
+                        while let Some(message) = inbound.next().await {
+                            if to_master.send(message).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
                 }
                 replies.into_inner()
             }
@@ -702,14 +808,34 @@ impl BuildService for Relay {
             trees: false,
         };
         if let Some(channel) = self.channel() {
-            let mut client = RemoteBuildServiceClient::new(channel);
-            let asked =
-                tokio::time::timeout(Duration::from_secs(3), client.capacity(CapacityRequest {}))
-                    .await;
+            let relay = self.clone();
             // A Master from before protocol 5, or one that does not answer:
-            // only this machine is counted.
-            if let Ok(Ok(remote)) = asked {
-                let remote = remote.into_inner();
+            // only this machine is counted. A second at most: a link that
+            // takes longer (3 s on a bad Wi-Fi busy with the compiler
+            // package) would not carry the units anyway.
+            let ask = async move {
+                let mut client = RemoteBuildServiceClient::new(channel);
+                let asked = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    client.capacity(CapacityRequest {}),
+                )
+                .await;
+                let remote = match asked {
+                    Ok(Ok(remote)) => Some(remote.into_inner()),
+                    _ => None,
+                };
+                relay.0.link.lock().expect("link lock").capacity = Some(remote);
+                remote
+            };
+            let known = self.0.link.lock().expect("link lock").capacity;
+            let remote = match known {
+                Some(remote) => {
+                    tokio::spawn(ask);
+                    remote
+                }
+                None => ask.await,
+            };
+            if let Some(remote) = remote {
                 reply.slots = reply.slots.saturating_add(remote.slots);
                 reply.workers = remote.workers;
                 reply.trees = remote.trees;
@@ -729,54 +855,120 @@ impl BuildService for Relay {
             .message()
             .await?
             .ok_or_else(|| Status::invalid_argument("no unit"))?;
-        let Some(place_message::Kind::Request(request)) = first.kind else {
-            return Err(Status::invalid_argument(
-                "the first message must be the unit",
-            ));
+        let (request, asking) = match first.kind {
+            Some(place_message::Kind::Request(request)) => (request, false),
+            Some(place_message::Kind::Ask(request)) => (request, true),
+            _ => {
+                return Err(Status::invalid_argument(
+                    "the first message must be the unit",
+                ));
+            }
         };
         let (out, replies) = mpsc::channel(2);
+        let relay = self.clone();
         if self.alone_now(&request.compiler_identity) {
-            let here = PlaceReply {
-                kind: Some(place_reply::Kind::Here(CompileHere {
-                    reason: "no other machine can take units of this build".to_owned(),
-                    alone: true,
-                })),
-            };
-            let _ = out.send(Ok(here)).await;
+            tokio::spawn(async move {
+                let reason = "no other machine can take units of this build".to_owned();
+                relay.here(reason, true, Some(inbound), &out).await;
+            });
             return Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
                 replies,
             )));
         }
-        // The link carries as many units as it takes in good time; the
-        // rest compile here at once.
-        let Some(in_flight) = self.admit() else {
-            let here = PlaceReply {
-                kind: Some(place_reply::Kind::Here(CompileHere {
-                    reason: "the link to the Master is busy or slow".to_owned(),
-                    alone: false,
-                })),
-            };
-            let _ = out.send(Ok(here)).await;
-            return Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
-                replies,
-            )));
-        };
-        let relay = self.clone();
-        tokio::spawn(async move {
-            if let Err(reason) = relay.relay(request, inbound, &out, in_flight).await {
-                let here = PlaceReply {
-                    kind: Some(place_reply::Kind::Here(CompileHere {
-                        reason,
-                        alone: false,
-                    })),
+        if asking {
+            tokio::spawn(async move {
+                if let Err(reason) = relay.worth_asking(&request).await {
+                    relay.here(reason, false, Some(inbound), &out).await;
+                    return;
+                }
+                let send = PlaceReply {
+                    kind: Some(place_reply::Kind::Send(SendUnit {})),
                 };
-                let _ = out.send(Ok(here)).await;
-            }
-        });
+                if out.send(Ok(send)).await.is_err() {
+                    return;
+                }
+                // The unit's code follows the question.
+                if let Ok(Some(PlaceMessage {
+                    kind: Some(place_message::Kind::Unit(unit)),
+                })) = inbound.message().await
+                {
+                    let mut request = request;
+                    request.unit = Some(unit);
+                    relay.forward(request, inbound, out).await;
+                }
+            });
+        } else {
+            tokio::spawn(async move { relay.forward(request, inbound, out).await });
+        }
         Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
             replies,
         )))
     }
+}
+
+impl Relay {
+    /// Relays the unit, or tells the client to compile it there.
+    async fn forward(
+        &self,
+        request: PlaceRequest,
+        inbound: Streaming<PlaceMessage>,
+        out: mpsc::Sender<Result<PlaceReply, Status>>,
+    ) {
+        let mut inbound = Some(inbound);
+        // The link carries as many units as it takes in good time; the
+        // rest compile here.
+        let reason = match self.admit() {
+            None => "the link to the Master is busy or slow".to_owned(),
+            Some(in_flight) => match self.relay(request, &mut inbound, &out, in_flight).await {
+                Ok(()) => return,
+                Err(reason) => reason,
+            },
+        };
+        self.here(reason, false, inbound, &out).await;
+    }
+
+    /// Tells the client to compile the unit there, once one of this
+    /// machine's turns is free, and keeps the turn until the client says
+    /// it is done or goes away.
+    // shortcut: without the client's stream (the Master failed after it
+    // took the call) no turn is kept; rare, fine until it shows.
+    async fn here(
+        &self,
+        reason: String,
+        alone: bool,
+        inbound: Option<Streaming<PlaceMessage>>,
+        out: &mpsc::Sender<Result<PlaceReply, Status>>,
+    ) {
+        let turn = match &inbound {
+            Some(_) => Arc::clone(&self.0.turns).acquire_owned().await.ok(),
+            None => None,
+        };
+        let here = PlaceReply {
+            kind: Some(place_reply::Kind::Here(CompileHere { reason, alone })),
+        };
+        if out.send(Ok(here)).await.is_err() {
+            return;
+        }
+        if let Some(mut inbound) = inbound {
+            let _ = inbound.message().await;
+        }
+        drop(turn);
+    }
+}
+
+/// The threads this process may run on, as `nproc` counts them: what
+/// `make -j$(nproc)` would use without Fusion. (The standard library's
+/// count also rounds a CPU quota down: 1 on a box limited to 1.4 CPUs.)
+fn cpus_here() -> usize {
+    use nix::sched::{CpuSet, sched_getaffinity};
+    sched_getaffinity(nix::unistd::Pid::from_raw(0))
+        .map(|set| {
+            (0..CpuSet::count())
+                .filter(|&cpu| set.is_set(cpu).unwrap_or(false))
+                .count()
+        })
+        .unwrap_or(0)
+        .max(1)
 }
 
 /// Recompresses a unit from `fusion cc` (alone) against what the Master
@@ -937,6 +1129,11 @@ mod window_tests {
     }
 
     #[test]
+    fn this_machine_has_at_least_one_thread() {
+        assert!(cpus_here() >= 1);
+    }
+
+    #[test]
     fn a_unit_stays_here_when_the_link_would_carry_it_slower_than_compiling_it() {
         let now = Instant::now();
         // Not measured yet: sent.
@@ -962,6 +1159,14 @@ mod window_tests {
         assert!(poor.worth_sending(640_000, 0.5, now + PROBE_EVERY));
         // A slower machine (3 s per unit) still sends them.
         assert!(poor.worth_sending(640_000, 3.5, now + Duration::from_secs(6)));
+        // Asked before preprocessing, the last unit stands for the next
+        // one; asking does not use up the probe.
+        poor.pending = 0;
+        let later = now + Duration::from_secs(7);
+        assert!(!poor.looks_worth(0.5, later));
+        assert!(poor.looks_worth(3.5, later));
+        assert!(poor.looks_worth(0.5, now + 2 * PROBE_EVERY));
+        assert!(poor.looks_worth(0.5, now + 2 * PROBE_EVERY));
         // Bytes counted while on their way, given back however it ends.
         let shared = Arc::new(Mutex::new(Costs::default()));
         {

@@ -343,8 +343,8 @@ fn es(en: &str) -> Option<&'static str> {
         "Frames to render, e.g. 1-250. Default: the scene's own range" => {
             "Fotogramas a renderizar, p. ej. 1-250. Por defecto: el rango de la escena"
         }
-        "Frames per piece: each free Worker takes the next piece" => {
-            "Fotogramas por trozo: cada Worker libre coge el siguiente trozo"
+        "Frames per piece: each free Worker takes the next piece. Default: two pieces per connected Worker (one piece with one Worker)" => {
+            "Fotogramas por trozo: cada Worker libre coge el siguiente trozo. Por defecto: dos trozos por Worker conectado (un trozo con un solo Worker)"
         }
         "The Blender on this machine that checks the scene first" => {
             "El Blender de este equipo que comprueba antes la escena"

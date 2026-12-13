@@ -52,6 +52,19 @@ pub struct LimitOptions {
     /// these CPUs. Default: any CPU.
     #[arg(long, value_name = "LIST")]
     pub cpu_affinity: Option<String>,
+    /// Part 5e.7: the Master runs on this machine (from its address, not
+    /// an option). Every job then comes from this machine's owner (jobs
+    /// are only submitted on the Master), so the budget defaults to every
+    /// CPU, as the owner's program alone would use: keeping one back made
+    /// a render 6 % slower than Blender alone. Units of other nodes'
+    /// builds stay within the unit slots.
+    #[arg(skip)]
+    pub master_here: bool,
+}
+
+/// Whether `ip` is one of this machine's addresses (binding to it works).
+pub fn is_this_machine(ip: std::net::IpAddr) -> bool {
+    ip.is_loopback() || std::net::UdpSocket::bind((ip, 0)).is_ok()
 }
 
 /// The CPUs of a list such as `0-3,6`, in order and without repeats.
@@ -267,6 +280,8 @@ pub fn budget(options: &LimitOptions) -> Result<Budget> {
         );
         let count = u32::try_from(cpus.len()).unwrap_or(u32::MAX);
         budget.cpu_millicores = count.saturating_mul(1000);
+    } else if options.master_here {
+        budget.cpu_millicores = fusion_resources::machine_size()?.1.saturating_mul(1000);
     }
     if let Some(pids) = options.max_job_pids {
         anyhow::ensure!(pids > 0, "--max-job-pids must be greater than zero");
@@ -445,6 +460,21 @@ mod tests {
             ..options
         };
         assert_eq!(budget(&options).unwrap().cpu_millicores, 1500);
+        // Beside its Master the default is every CPU; an option still wins.
+        let here = LimitOptions {
+            master_here: true,
+            ..LimitOptions::default()
+        };
+        let all = fusion_resources::machine_size().unwrap().1 * 1000;
+        assert_eq!(budget(&here).unwrap().cpu_millicores, all);
+        let chosen = LimitOptions {
+            max_job_cpus: Some("1.5".to_owned()),
+            master_here: true,
+            ..LimitOptions::default()
+        };
+        assert_eq!(budget(&chosen).unwrap().cpu_millicores, 1500);
+        assert!(is_this_machine("127.0.0.1".parse().unwrap()));
+        assert!(!is_this_machine("192.0.2.1".parse().unwrap()));
     }
 
     #[test]

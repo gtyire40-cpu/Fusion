@@ -1009,9 +1009,11 @@ fn the_build_is_told_how_many_units_can_compile_at_once() {
         "e2e-builder",
         &["--allow-unlimited", "--no-systemd-scope", "--compile-units"],
     );
-    // With a Worker that compiles as many at once as it has processors;
-    // it preprocesses trees (part 4g), so half as many again are in flight.
-    let slots = 2 * threads;
+    // With a Worker that compiles as many at once as it has processors,
+    // but one (it runs beside its Master: part 5e.7 leaves the owner a
+    // thread against other nodes' units); it preprocesses trees (part 4g),
+    // so half as many again are in flight.
+    let slots = threads + threads.saturating_sub(1).max(1);
     let in_flight = slots + slots / 2;
     let (report, both) = jobs(data_dir.path());
     assert_eq!(both, in_flight, "{report}");

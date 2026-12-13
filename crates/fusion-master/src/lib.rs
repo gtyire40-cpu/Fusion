@@ -47,7 +47,7 @@ use tonic::{
 };
 use x509_parser::prelude::*;
 
-const OFFLINE_AFTER_MS: i64 = 15_000;
+pub(crate) const OFFLINE_AFTER_MS: i64 = 15_000;
 /// Pairing requests accepted at most this often across the whole Master.
 const PAIRING_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
 /// Pending pairing requests kept at once; more are refused until the

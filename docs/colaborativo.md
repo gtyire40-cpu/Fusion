@@ -199,6 +199,8 @@ Hubo dos cambios más: el Master reparte el siguiente trozo en cuanto acaba uno,
 
 Todas las tandas, 24 de 24 fotogramas, y los del ASUS idénticos al render local. Ahora repartir ya no es más lento que el ASUS solo con Fusion, pero tampoco más rápido: con equipos 12 veces más lentos, el máximo teórico de los tres juntos es un 12 % (unos 45 s).
 
+**Tamaño de los trozos (5e.5, 13-12-2026).** Cada trozo arranca Blender y carga la escena otra vez. En el ASUS solo (24 fotogramas, Blender solo 44,2 s): un fotograma por trozo 56 s (+26 %), 4 por trozo 48,5 s, 12 por trozo 47,0 s, un solo trozo 46,5 s (+5 %). Lo que queda con un trozo es la reserva para el dueño (el trabajo usa 15 de los 16 hilos, unos +2,3 %), repartir y recoger (0,8 s) y comprobar la escena (0,3 s). Por eso `fusion render` sin `--per` hace ahora **dos trozos por Worker conectado**: ASUS solo 49,6 s frente a 47,9 s de Blender (**+3,5 %**); con los tres equipos 51,7-52,2 s frente a 54,4-54,6 s con `--per 2` en la misma tanda (Blender solo 47,6 s). `fusion render` también mira cada 0,2 s si el lote acabó. *Actualizado en la 5e.7 (13-12-2026):* con un solo Worker se hace **un solo trozo** (nadie puede hacer copias de un trozo lento, y dos costaban un arranque de Blender más: +8,6 % frente a +6,4 %), y un Worker en el equipo del Master usa por defecto todas las CPUs (ver [planificador](planificador.md)). En el ASUS solo: Blender 42,3 s, `fusion render` 43,2 s (**+2,0 a +2,4 %**).
+
 **Con dos equipos parecidos (11-12-2026): repartir sí acelera.** El T410 y el X280 tardan parecido (38,0 y 27,8 s por fotograma dentro de Fusion). Con el ASUS drenado y `--per 1`:
 
 | Cómo | Tiempo |

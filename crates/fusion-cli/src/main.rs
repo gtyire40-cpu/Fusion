@@ -46,9 +46,9 @@ enum Command {
         /// Frames to render, e.g. 1-250. Default: the scene's own range.
         #[arg(long, value_name = "FIRST-LAST")]
         frames: Option<String>,
-        /// Frames per piece: each free Worker takes the next piece.
-        #[arg(long, default_value_t = 1, value_name = "N")]
-        per: u64,
+        /// Frames per piece: each free Worker takes the next piece. Default: two pieces per connected Worker (one piece with one Worker).
+        #[arg(long, value_name = "N")]
+        per: Option<u64>,
         /// The Blender on this machine that checks the scene first.
         #[arg(long, default_value = "blender", value_name = "PATH")]
         blender: std::path::PathBuf,

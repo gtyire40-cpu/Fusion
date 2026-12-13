@@ -199,6 +199,8 @@ Two more changes: the Master hands out the next piece as soon as one ends, inste
 
 Every run, 24 of 24 frames, and the ASUS's identical to the local render. Distributing is no longer slower than the ASUS alone through Fusion, but not faster either: with machines 12 times slower, the most the three together could gain is 12 % (about 45 s).
 
+**Piece size (5e.5, 13-12-2026).** Each piece starts Blender and loads the scene again. On the ASUS alone (24 frames, Blender alone 44.2 s): one frame per piece 56 s (+26 %), 4 per piece 48.5 s, 12 per piece 47.0 s, one single piece 46.5 s (+5 %). What remains with one piece is the owner's reserve (the job uses 15 of the 16 threads, about +2.3 %), handing out and collecting (0.8 s) and checking the scene (0.3 s). So `fusion render` without `--per` now makes **two pieces per connected Worker**: ASUS alone 49.6 s against 47.9 s for Blender (**+3.5 %**); with the three machines 51.7-52.2 s against 54.4-54.6 s with `--per 2` in the same run (Blender alone 47.6 s). `fusion render` also checks every 0.2 s whether the batch finished. *Updated in 5e.7 (13-12-2026):* with one Worker it makes **one single piece** (nobody can copy a slow piece, and two cost one more Blender start: +8.6 % against +6.4 %), and a Worker on the Master's machine uses all CPUs by default (see [scheduler](scheduler.md)). On the ASUS alone: Blender 42.3 s, `fusion render` 43.2 s (**+2.0 to +2.4 %**).
+
 **With two similar machines (2026-12-11): distributing does speed it up.** The T410 and the X280 take a similar time (38.0 and 27.8 s per frame inside Fusion). With the ASUS drained and `--per 1`:
 
 | How | Time |

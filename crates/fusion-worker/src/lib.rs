@@ -430,6 +430,12 @@ pub async fn run(command: WorkerCommand) -> Result<()> {
                 Some(path) => path,
                 None => default_data_dir()?,
             };
+            // shortcut: a Master found through mDNS is not checked; its
+            // Worker keeps one CPU back until it is started with the address.
+            let mut limits = limits;
+            limits.master_here = master_ip
+                .as_ref()
+                .is_some_and(|address| limits::is_this_machine(address.ip));
             let policy = limits::prepare(&limits, &data_dir)?;
             join(JoinOptions {
                 base_budget: limits::budget(&limits)?,
@@ -1154,8 +1160,7 @@ fn store_new_identity(
 
 /// How many units this Worker compiles at once: its processors, or fewer
 /// when the CPU budget of its jobs is smaller (more would only share it).
-fn unit_slots(policy: &ExecutionPolicy) -> u32 {
-    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+fn unit_slots(policy: &ExecutionPolicy, threads: usize) -> u32 {
     let cpu_limited = policy
         .cgroups
         .as_ref()
@@ -1563,7 +1568,21 @@ async fn join(options: JoinOptions) -> Result<()> {
     }
     let mut compile_support = compile_support;
     let session_compile_units = bwrap.is_some();
-    compile_support.slots = unit_slots(&options.policy);
+    // Beside its Master the jobs' budget is every CPU (its owner launched
+    // them); units of other nodes' builds still leave the owner a thread.
+    let unit_threads = {
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        let master_here = options
+            .master_ip
+            .as_ref()
+            .is_some_and(|address| limits::is_this_machine(address.ip));
+        if master_here {
+            threads.saturating_sub(1).max(1)
+        } else {
+            threads
+        }
+    };
+    compile_support.slots = unit_slots(&options.policy, unit_threads);
     let job_support = JobSupport {
         types: registry.announced(),
         cpu_millicores: options.policy.budget.cpu_millicores,
@@ -1643,6 +1662,7 @@ async fn join(options: JoinOptions) -> Result<()> {
         paused,
         budget,
         cpu_limited,
+        unit_threads,
         events: Arc::new(tokio::sync::Mutex::new(event_rx)),
         generation: Arc::new(AtomicU64::new(0)),
         first_addresses,
@@ -1754,6 +1774,8 @@ struct Session {
     /// Whether its CPU budget is enforced (then it compiles at most that
     /// many units at once).
     cpu_limited: bool,
+    /// Threads units may use: one fewer beside its Master.
+    unit_threads: usize,
     /// Events of the jobs, forwarded to whichever job channel is open.
     events: Arc<tokio::sync::Mutex<mpsc::Receiver<WorkerJobEvent>>>,
     /// Counts job channels; a grace period ends only if no new one opened.
@@ -1788,7 +1810,7 @@ impl Session {
     /// Units it compiles at once within its budget now.
     fn unit_slots(&self, budget: &tokio::sync::watch::Receiver<fusion_resources::Budget>) -> u32 {
         slots_within(
-            std::thread::available_parallelism().map_or(1, usize::from),
+            self.unit_threads,
             self.cpu_limited.then_some(budget.borrow().cpu_millicores),
         )
     }

@@ -1602,10 +1602,11 @@ impl fusion_build::cc::Placer for SocketPlacer {
         })
     }
 
-    /// Only the Master on this machine: a Worker that relays the build
-    /// sends units as before.
+    /// The Master on this machine and, since part 5e.6, a Worker that
+    /// relays the build (an older one refuses the question: the unit is
+    /// then preprocessed and sent as before).
     fn asks_first(&self) -> bool {
-        self.socket.file_name() == Some(std::ffi::OsStr::new("build.sock"))
+        true
     }
 }
 

@@ -4,7 +4,7 @@
 #
 #   bench/bench.sh [git|aws-lc] [work directory]
 #
-# Builds the reference project at a fixed version, RUNS times each (median):
+# Builds the reference project at a fixed version, RUNS times each, the cases alternated run by run (median):
 #   1. without Fusion:                 make clean; make -jLOCAL_JOBS
 #   2. Fusion, this machine, empty cache
 #   3. Fusion, this machine, full cache (after make clean)
@@ -110,20 +110,19 @@ timed() {
         'BEGIN { printf "%.2f %.1f\n", b - a, d - c }'
 }
 
-# A table row with the medians of RUNS runs; "$prepare" runs before each.
-measure() {
-    label=$1
+# One run of a case, after "$prepare", appended to $work/$file.
+once() {
+    file=$1
     prepare=$2
     shift 2
-    : >"$work/times"
-    run=1
-    while [ "$run" -le "$runs" ]; do
-        eval "$prepare"
-        timed "$@" >>"$work/times"
-        run=$((run + 1))
-    done
-    printf '| %s | %s s | %s s |\n' "$label" \
-        "$(cut -d' ' -f1 "$work/times" | median)" "$(cut -d' ' -f2 "$work/times" | median)"
+    eval "$prepare"
+    timed "$@" >>"$work/$file"
+}
+
+# A table row with the medians of a case's runs.
+row() {
+    printf '| %s | %s s | %s s |\n' "$1" \
+        "$(cut -d' ' -f1 "$work/$2" | median)" "$(cut -d' ' -f2 "$work/$2" | median)"
 }
 
 say "Machine:"
@@ -135,20 +134,41 @@ say "  Fusion: $("$fusion" --version 2>/dev/null || echo "$fusion")"
 say "Project: $project, $runs runs per case, -j$local_jobs on this machine alone, -j$jobs distributed"
 
 cache=$work/cache
-printf '| Case | Time (median) | CPU of this machine (median) |\n|---|---|---|\n'
-clean=$plain_clean check=$plain_check
-measure "Without Fusion" ":" sh -c "$plain_build"
-clean=$fusion_clean check=$fusion_check
-measure "Fusion here, empty cache" "rm -rf '$cache'" \
-    env FUSION_CACHE_DIR="$cache" "$fusion" build --local -- sh -c "$fusion_build"
-measure "Fusion here, full cache" ":" \
-    env FUSION_CACHE_DIR="$cache" "$fusion" build --local -- sh -c "$fusion_build"
-
 # Distributed only if this machine's Master (or Worker) answers.
+distributed=false
 if "$fusion" build -- true 2>&1 | grep -q "distributes\|sends the build"; then
-    J=$jobs
-    measure "Fusion distributed, empty cache" "rm -rf '$cache'; fresh" \
-        env FUSION_CACHE_DIR="$cache" "$fusion" build -- sh -c "$fusion_build"
+    distributed=true
+fi
+# The cases alternate run by run: a machine that heats up (a laptop slows
+# down at 89 °C) makes the later runs slower, and all the runs of one case
+# after all of another would charge that to Fusion (+17 % instead of +4 %
+# on the T410).
+: >"$work/t-plain"
+: >"$work/t-empty"
+: >"$work/t-full"
+: >"$work/t-dist"
+run=1
+while [ "$run" -le "$runs" ]; do
+    J=$local_jobs clean=$plain_clean check=$plain_check
+    once t-plain ":" sh -c "$plain_build"
+    clean=$fusion_clean check=$fusion_check
+    once t-empty "rm -rf '$cache'" \
+        env FUSION_CACHE_DIR="$cache" "$fusion" build --local -- sh -c "$fusion_build"
+    once t-full ":" \
+        env FUSION_CACHE_DIR="$cache" "$fusion" build --local -- sh -c "$fusion_build"
+    if $distributed; then
+        J=$jobs
+        once t-dist "rm -rf '$cache'; fresh" \
+            env FUSION_CACHE_DIR="$cache" "$fusion" build -- sh -c "$fusion_build"
+    fi
+    run=$((run + 1))
+done
+printf '| Case | Time (median) | CPU of this machine (median) |\n|---|---|---|\n'
+row "Without Fusion" t-plain
+row "Fusion here, empty cache" t-empty
+row "Fusion here, full cache" t-full
+if $distributed; then
+    row "Fusion distributed, empty cache" t-dist
     say "Where the time went in one more distributed run (E1):"
     rm -rf "$cache"
     fresh

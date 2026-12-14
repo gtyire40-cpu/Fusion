@@ -35,7 +35,7 @@ pub struct Summary {
     /// trees a Worker could not preprocess (preprocessed here instead).
     pub trees: u64,
     pub trees_unusable: u64,
-    /// Pulso part 1: units from other nodes compiled here too and compared;
+    /// Sample check: units from other nodes compiled here too and compared;
     /// and those whose objects differed, per node.
     pub verified: u64,
     pub mismatches: std::collections::BTreeMap<String, u64>,

@@ -2,6 +2,8 @@
 
 *Español: [../planificador.md](../planificador.md)*
 
+**Status (2026-12-13): Phase 5 done** and tested on the three machines (5a-5d on 2026-12-11, 5e on 2026-12-13; details in the [ROADMAP](../../ROADMAP.md#fase-5-scheduler-y-resource-manager), in Spanish).
+
 Goal of the phase (see the [ROADMAP](../../ROADMAP.md#fase-5-scheduler-y-resource-manager), in Spanish): the Master decides where each job runs and nobody goes over a Worker's budget. Deliverable: `fusion job submit` no longer needs `--node`. Completion criterion: with several jobs at once, placement respects the budgets and no Worker goes over its limit.
 
 This document covers **jobs** (`fusion job`). Phase 4's compilation units have their own scheduler (`fusion-scheduler`, see [distributed-compilation.md](distributed-compilation.md)).

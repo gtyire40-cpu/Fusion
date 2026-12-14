@@ -976,7 +976,7 @@ fn compile_distributed(
     Ok(0)
 }
 
-/// Pulso part 1: one in this many units compiled on another node (or taken
+/// Sample check: one in this many units compiled on another node (or taken
 /// from the Master's cache) is compiled here too and the objects compared;
 /// `FUSION_VERIFY` changes it (0: never, 1: every unit).
 const VERIFY_ENV: &str = "FUSION_VERIFY";

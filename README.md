@@ -221,6 +221,8 @@ La estructura puede cambiar a medida que avance el diseño.
 
 ## 9. Uso
 
+**¿Primera vez?** Sigue el [inicio rápido](docs/inicio-rapido.md): instalar, emparejar un segundo equipo y comprobarlo en unos 10 minutos, con una tabla de problemas frecuentes.
+
 ### Instalar (Fase 6)
 
 `sh packaging/build.sh` crea en `target/packages` dos paquetes con `fusion` y la ventana `fusion-app` (con su icono y su entrada en el menú):

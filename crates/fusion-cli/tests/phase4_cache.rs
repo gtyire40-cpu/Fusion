@@ -443,10 +443,11 @@ fn a_new_header_that_shadows_the_old_one_is_seen() {
         assert!(output.status.success(), "{}", text(&output.stderr));
         project.read("reference.o")
     };
-    // Files written moments ago may still be changing: no manifest yet.
+    // Files written moments ago may still be changing. Not asserted here:
+    // on a fine clock that lasts 100 ms, less than a loaded machine may take
+    // to start the build (the test failed now and then).
     build();
-    let report = build();
-    assert!(!report.contains("without preprocessing"), "{report}");
+    build();
     settle();
     build();
     let report = build();

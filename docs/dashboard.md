@@ -1,6 +1,6 @@
 # Dashboard de Fusion: diseño
 
-*Borrador del 08-12-2026, para revisar antes de escribir código. Versión en inglés: [docs/en/dashboard.md](en/dashboard.md).*
+*Estado (14-12-2026): hecho y en uso.* Las nueve secciones, Administrar equipos, el panel de cada Worker y la aplicación de escritorio `fusion-app` (sección 8b), que se instala con el paquete. Falta: probarlo en el móvil, el acceso remoto (B1) y más tests. Este documento empezó como diseño (08-12-2026); las secciones describen lo que hay. Versión en inglés: [docs/en/dashboard.md](en/dashboard.md).*
 
 ## 1. Qué es y qué no es
 
@@ -354,7 +354,7 @@ El dueño prefirió una aplicación a una pestaña del navegador. `fusion-app` e
 1. Acceso remoto con token y guía VPN (B1).
 2. Pestaña «Comandos de terminal»: los que solo se pueden hacer en cada equipo (`worker join`, `pause`, `resume`, `budget`, `build`…), con un formulario que da la línea exacta para copiar.
 3. Registros del Master y los Workers (journal de systemd, tras el `.deb`).
-4. GPU, disco, batería e IdleHint en la telemetría (Fusion Pulso parte 3, Fase 8 para GPU).
+4. GPU, disco, batería e IdleHint en la telemetría (GPU en la Fase 8).
 5. Historial de builds guardado (cada build manda su informe al Master).
 6. Histórico más largo guardado en disco, si hace falta.
 7. Tema claro y Server-Sent Events.

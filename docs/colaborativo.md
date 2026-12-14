@@ -2,7 +2,7 @@
 
 *English: [en/collaborative.md](en/collaborative.md)*
 
-**Estado (11-12-2026): 1a terminada.** Los pasos 1 a 4 de la sección 8 están hechos, con pruebas automáticas que cubren los casos de 5.1, y la 5.2 pasó en el ASUS y el T410 con Blender de verdad (resultados en la sección 5.2: entre equipos muy distintos ya no es más lento que el más rápido solo, y entre dos parecidos, el T410 y el X280, fue 1,68 veces más rápido). Empieza cuando se cierre la 4c (ver [ROADMAP](../ROADMAP.md#alfa-1-computación-colaborativa)). La parte 1a se puede adelantar en el laboratorio de Docker, pero ninguna parte se da por hecha sin probarla en los equipos.
+**Estado (11-12-2026): 1a terminada; 1b y 1c sin empezar.** 1a (archivos de los trabajos, lotes, adaptador Blender y `fusion render`) pasó la 5.2 en el ASUS y el T410 con Blender de verdad (resultados en la sección 5.2: entre equipos muy distintos ya no es más lento que el más rápido solo, y entre dos parecidos, el T410 y el X280, fue 1,68 veces más rápido). Con un solo equipo, en la Fase 5e (13-12-2026) el render quedó a un +2 % de Blender solo.
 
 ## 1. Qué es
 

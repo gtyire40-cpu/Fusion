@@ -2,7 +2,7 @@
 
 *Español: [../compilacion-distribuida.md](../compilacion-distribuida.md)*
 
-Status (2026-12-07): **all parts (4a–4g) implemented and tested automatically**, also on six distributions; protocol 5 (version 6, from Phase 5d, only changes job output). On the machines, over Wi-Fi, Git launched from the X280 takes 24.2 s distributed against 97.5 s without Fusion ([results](compilation-results.md)). Nothing is considered closed until it is tested over a cable and with the T410.
+**Status (2026-12-11): Phase 4 done** and validated on the three machines (results in [compilation-results.md](compilation-results.md)); in Phase 5e (2026-12-13) the relay's slowdowns were removed. *Earlier status (2026-12-07):* all parts (4a–4g) implemented and tested automatically, also on six distributions.
 
 Goal of the phase (see the [ROADMAP](../../ROADMAP.md#fase-4-compilación-distribuida), in Spanish): show with a real case that Fusion speeds up a task, or document with data why not and what to change.
 

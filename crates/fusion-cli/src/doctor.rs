@@ -84,8 +84,8 @@ pub fn run(data_dir: Option<PathBuf>) -> Result<()> {
             Mark::Ok,
             t!("no Worker set up here", "aquí no hay ningún Worker"),
             Some(t!(
-                "to lend this machine: fusion worker join, approve it on the Master, then fusion worker install",
-                "para prestar este equipo: fusion worker join, apruébalo en el Master y luego fusion worker install"
+                "to lend this machine: fusion master pair on the Master, fusion worker join here, then fusion worker install",
+                "para prestar este equipo: fusion master pair en el Master, fusion worker join aquí y luego fusion worker install"
             )),
         );
     }
@@ -196,7 +196,12 @@ fn machine(report: &mut Report, worker_here: bool) {
         (Ok(bwrap), Ok(_)) => report.line(Mark::Ok, format!("bubblewrap ({})", bwrap.display()), None),
         (Err(why), _) | (_, Err(why)) => report.line(
             Mark::Warn,
-            t!("no sandbox: {}", "sin sandbox: {}", why),
+            // The probe's reasons are in English (they also go to the Master); the usual one is translated here.
+            if why.contains("not installed") {
+                t!("bubblewrap is not installed", "bubblewrap no está instalado")
+            } else {
+                t!("no sandbox: {}", "sin sandbox: {}", why)
+            },
             Some(t!(
                 "only needed to compile for others and for sandboxed job types: install the bubblewrap package",
                 "solo hace falta para compilar para otros y para tipos con sandbox: instala el paquete bubblewrap"

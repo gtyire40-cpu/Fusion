@@ -2,7 +2,7 @@
 
 *Español: [../colaborativo.md](../colaborativo.md)*
 
-**Status (11-12-2026): 1a done.** Steps 1 to 4 of section 8 are done, with automated tests covering the cases of 5.1, and 5.2 passed on the ASUS and the T410 with real Blender (results in section 5.2: across very different machines it is no longer slower than the fastest alone, and across two similar ones, the T410 and the X280, it was 1.68 times faster). It starts once 4c is closed (see the ROADMAP, in Spanish). Part 1a can be started early in the Docker lab, but no part counts as done until it is tested on the real machines.
+**Status (2026-12-11): 1a done; 1b and 1c not started.** 1a (job files, batches, the Blender adapter and `fusion render`) passed 5.2 on the ASUS and the T410 with real Blender (results in section 5.2: across very different machines it is no longer slower than the fastest alone, and across two similar ones, the T410 and the X280, it was 1.68 times faster). On a single machine, in Phase 5e (2026-12-13) rendering ended within +2 % of Blender alone.
 
 ## 1. What it is
 

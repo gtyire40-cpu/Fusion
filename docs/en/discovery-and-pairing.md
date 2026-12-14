@@ -2,7 +2,7 @@
 
 *Español: [../descubrimiento-y-emparejamiento.md](../descubrimiento-y-emparejamiento.md)*
 
-Status: **completion criterion met on the machines on 2026-12-01**, with one test still pending on the machines (Phase 3.5, an early part of Phase 6). Implemented: every section (3.1 stable identity, 3.2 mDNS, 3.3 code with SPAKE2, 3.4 reconnection, 3.5 revocation, and also `master forget`). Also D1: the Worker and the Master negotiate the protocol version when registering (see `crates/fusion-network/src/protocol.rs`). mDNS validated on the machines on 2026-12-01, and D1 with an earlier binary on 2026-12-07; connecting only over `fe80::` is still missing on the machines. Differences from the design: the SPAKE2 exchange is two gRPC calls (`StartCodePairing` and `FinishCodePairing`) and the Master keeps the session in memory for 10 s at most; a paired Worker only searches with mDNS when no known address answers (the remembered ones are tried first, because it is faster).
+**Status (2026-12-11): done.** Everything implemented and tested on the machines, including a connection over `fe80::` only between the ASUS and the T410 by cable. How to use it: [README](../../README.en.md#pairing-with-a-code-recommended) and the [quick start](quickstart.md). Section 1 describes how things were before the phase and is kept as design reference.
 
 ## 1. Starting point (before Phase 3.5)
 

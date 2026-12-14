@@ -138,8 +138,8 @@ fn a_build_is_shared_between_this_machine_and_a_worker() {
         }
     };
 
-    // Every unit from the Worker is compiled here too and compared (Pulso
-    // part 1): the same objects, so nothing is replaced.
+    // Every unit from the Worker is compiled here too and compared (the
+    // sample check): the same objects, so nothing is replaced.
     let report = fusion_build_with(
         project.path(),
         data_dir.path(),

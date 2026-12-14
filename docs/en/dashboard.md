@@ -1,6 +1,6 @@
 # Fusion dashboard: design
 
-*Draft of 2026-12-08, for review before any code is written. Spanish version: [docs/dashboard.md](../dashboard.md).*
+*Status (2026-12-14): done and in use.* The nine sections, Manage machines, the panel of each Worker and the `fusion-app` desktop application (section 8b), installed with the package. Still to do: test it on a phone, remote access (B1) and more tests. This document started as a design (2026-12-08); the sections describe what exists. Spanish version: [docs/dashboard.md](../dashboard.md).*
 
 ## 1. What it is and what it is not
 
@@ -354,7 +354,7 @@ The owner preferred an application to a browser tab. `fusion-app` is a separate 
 1. Remote access with a token and the VPN guide (B1).
 2. A «Terminal commands» tab: those that can only run on each machine (`worker join`, `pause`, `resume`, `budget`, `build`…), with a form that gives the exact line to copy.
 3. Master and Worker logs (systemd journal, after the `.deb`).
-4. GPU, disk, battery and IdleHint in the telemetry (Fusion Pulso part 3, Phase 8 for GPU).
+4. GPU, disk, battery and IdleHint in the telemetry (GPU in Phase 8).
 5. Stored build history (each build sends its report to the Master).
 6. Longer history stored on disk, if needed.
 7. Light theme and Server-Sent Events.

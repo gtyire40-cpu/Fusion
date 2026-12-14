@@ -2,6 +2,8 @@
 
 *English: [en/scheduler.md](en/scheduler.md)*
 
+**Estado (13-12-2026): Fase 5 terminada** y probada en los tres equipos (5a-5d el 11-12-2026, 5e el 13-12-2026; detalle en el [ROADMAP](../ROADMAP.md#fase-5-scheduler-y-resource-manager)).
+
 Objetivo de la fase (ver [ROADMAP](../ROADMAP.md#fase-5-scheduler-y-resource-manager)): que el Master decida dónde se ejecuta cada trabajo y que nadie supere el presupuesto de un Worker. Entregable: `fusion job submit` ya no necesita `--node`. Criterio de finalización: con varios trabajos a la vez, el reparto respeta los presupuestos y ningún Worker supera su límite.
 
 Este documento trata los **trabajos** (`fusion job`). Las unidades de compilación de la Fase 4 tienen su propio planificador (`fusion-scheduler`, ver [compilacion-distribuida.md](compilacion-distribuida.md)).

@@ -222,6 +222,8 @@ The layout may change as the design moves on.
 
 ## 9. Usage
 
+**First time?** Follow the [quick start](docs/en/quickstart.md): install, pair a second machine and check it in about 10 minutes, with a table of common problems.
+
 ### Installing (Phase 6)
 
 `sh packaging/build.sh` makes two packages in `target/packages` with `fusion` and the `fusion-app` window (with its icon and menu entry):

@@ -8,6 +8,7 @@ pub mod jobs;
 pub mod placement;
 pub mod render;
 pub mod shared_cache;
+pub mod upkeep;
 
 use std::{
     fs,
@@ -53,6 +54,43 @@ const PAIRING_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
 /// Pending pairing requests kept at once; more are refused until the
 /// operator approves or rejects some.
 const MAX_PENDING_PAIRING_REQUESTS: i64 = 32;
+
+/// `fusion master offsite`.
+#[derive(Debug, Subcommand)]
+pub enum OffsiteCommand {
+    /// Send the copies to this Worker (ID or name). The first time it makes
+    /// the recovery key and shows it: write it down away from this machine.
+    Enable {
+        node: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Stop sending copies (the Worker keeps the ones it has).
+    Disable {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Where the copies go and when the last one was kept.
+    Status {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Show the recovery key again.
+    Key {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Put a copy back (database and CA) with its recovery key. The Master
+    /// must be stopped; what it replaces is kept next to it.
+    Restore {
+        /// The copy, from the Worker's master-copies folder.
+        copy: PathBuf,
+        #[arg(long)]
+        key: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+}
 
 #[derive(Debug, Subcommand)]
 pub enum MasterCommand {
@@ -168,6 +206,25 @@ pub enum MasterCommand {
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
+    /// Keep an encrypted copy of this Master (database and CA) on a Worker,
+    /// once a day, to get it back if this machine breaks (S2).
+    Offsite {
+        #[command(subcommand)]
+        command: OffsiteCommand,
+    },
+    /// Give the Workers a new Fusion program, signed by this Master, one at
+    /// a time: drain, update, wait until it is back, undrain (D4). Stops at
+    /// the first that fails. The Master must be running.
+    UpdateWorkers {
+        /// The program to give them. Default: this one.
+        #[arg(long)]
+        program: Option<PathBuf>,
+        /// Only these Workers (ID or name; repeatable). Default: all.
+        #[arg(long = "node")]
+        nodes: Vec<String>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
     /// Show detailed capabilities for a paired worker.
     Show {
         node_id: String,
@@ -256,6 +313,30 @@ pub async fn run(command: MasterCommand) -> Result<()> {
             );
             Ok(())
         }
+        MasterCommand::Offsite { command } => match command {
+            OffsiteCommand::Enable { node, data_dir } => {
+                upkeep::offsite_enable(&resolve_data_dir(data_dir)?, &node)
+            }
+            OffsiteCommand::Disable { data_dir } => {
+                upkeep::offsite_disable(&resolve_data_dir(data_dir)?)
+            }
+            OffsiteCommand::Status { data_dir } => {
+                upkeep::offsite_status(&resolve_data_dir(data_dir)?)
+            }
+            OffsiteCommand::Key { data_dir } => {
+                upkeep::offsite_show_key(&resolve_data_dir(data_dir)?)
+            }
+            OffsiteCommand::Restore {
+                copy,
+                key,
+                data_dir,
+            } => upkeep::offsite_restore(&resolve_data_dir(data_dir)?, &copy, &key),
+        },
+        MasterCommand::UpdateWorkers {
+            program,
+            nodes,
+            data_dir,
+        } => upkeep::update_workers(&resolve_data_dir(data_dir)?, program, nodes),
         MasterCommand::Restore { backup, data_dir } => {
             let data_dir = resolve_data_dir(data_dir)?;
             let kept = backup::restore(&data_dir, &backup)?;
@@ -1115,6 +1196,11 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
     let daily_backups = tokio::spawn(backup::run_daily(data_dir.clone()));
     tokio::spawn(jobs::expire_after_restart(data_dir.clone(), earlier_jobs));
     tokio::spawn(jobs::clean_files_hourly(data_dir.clone()));
+    tokio::spawn(upkeep::run(
+        data_dir.clone(),
+        Arc::clone(&hub),
+        workers.clone(),
+    ));
 
     let pair_server = Server::builder()
         .tls_config(pair_tls)?
@@ -1443,7 +1529,7 @@ impl NodeService for NodeApi {
                     |row| row.get::<_, bool>(0),
                 )
                 .map_err(|error| Status::internal(format!("checking the job: {error}")))?;
-            if !allowed {
+            if !allowed && !self.hub.is_offered(&node_id, &sha256) {
                 return Err(Status::permission_denied(
                     "no active job of this Worker has that file",
                 ));

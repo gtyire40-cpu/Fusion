@@ -381,6 +381,9 @@ fn es(en: &str) -> Option<&'static str> {
             "Memoria que pueden usar entre todos los trabajos (por ejemplo 4G). Por defecto: la mitad de la RAM"
         }
         "Worker node ID or name" => "ID o nombre del Worker",
+        "Also show the result as a desktop notification (for the menu)" => {
+            "Muestra además el resultado como aviso en el escritorio (para el menú)"
+        }
         "Check this machine and say what stops Fusion from working here and how to fix it. Changes nothing" => {
             "Revisa este equipo y dice qué impide que Fusion funcione aquí y cómo arreglarlo. No cambia nada"
         }
@@ -413,6 +416,37 @@ fn es(en: &str) -> Option<&'static str> {
         }
         "en (English) or es (Español). Without it, shows the current one" => {
             "en (English) o es (Español). Sin él, muestra el actual"
+        }
+        "Give the Workers a new Fusion program, signed by this Master, one at a time: drain, update, wait until it is back, undrain (D4). Stops at the first that fails. The Master must be running" => {
+            "Da a los Workers un programa Fusion nuevo, firmado por este Master, de uno en uno: vaciar, actualizar, esperar a que vuelva, reactivar (D4). Para en el primero que falle. El Master debe estar en marcha"
+        }
+        "Go back to the program kept by the last update from the Master (and keep the current one, to go forward again)" => {
+            "Vuelve al programa que guardó la última actualización del Master (y guarda el actual, para volver a avanzar)"
+        }
+        "Keep an encrypted copy of this Master (database and CA) on a Worker, once a day, to get it back if this machine breaks (S2)" => {
+            "Guarda una copia cifrada de este Master (base de datos y CA) en un Worker, una vez al día, para recuperarlo si este equipo se rompe (S2)"
+        }
+        "Only these Workers (ID or name; repeatable). Default: all" => {
+            "Solo estos Workers (ID o nombre; se puede repetir). Por defecto: todos"
+        }
+        "Put a copy back (database and CA) with its recovery key. The Master must be stopped; what it replaces is kept next to it" => {
+            "Recupera una copia (base de datos y CA) con su clave de recuperación. El Master debe estar parado; lo que sustituye se guarda al lado"
+        }
+        "Send the copies to this Worker (ID or name). The first time it makes the recovery key and shows it: write it down away from this machine" => {
+            "Envía las copias a este Worker (ID o nombre). La primera vez crea la clave de recuperación y la muestra: apúntala fuera de este equipo"
+        }
+        "Show the recovery key again" => "Muestra otra vez la clave de recuperación",
+        "Stop sending copies (the Worker keeps the ones it has)" => {
+            "Deja de enviar copias (el Worker guarda las que ya tiene)"
+        }
+        "The copy, from the Worker's master-copies folder" => {
+            "La copia, de la carpeta master-copies del Worker"
+        }
+        "The program to give them. Default: this one" => {
+            "El programa que se les da. Por defecto: este"
+        }
+        "Where the copies go and when the last one was kept" => {
+            "Adónde van las copias y cuándo se guardó la última"
         }
         _ => return None,
     })

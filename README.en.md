@@ -250,6 +250,8 @@ A mistake in the options is reported before anything is installed. Updating with
 
 If something does not work, `fusion doctor` checks the machine without changing anything and says what is wrong and how to fix it: systemd user services, cgroups to limit jobs, bubblewrap, whether services keep running after you log out, whether the Worker is paired and reaches its Master, whether the Master answers, the firewall, and whether a service runs another `fusion` than the one you run. It reads the data folder of the installed services (`--data-dir` for another one). It ends with an error if anything is marked ✘.
 
+`fusion master update-workers` updates the Workers from the Master, one at a time and with the program signed by its CA (`fusion worker rollback` goes back on a Worker), and `fusion master offsite enable <worker>` keeps an encrypted copy of the Master on a Worker every day, to get it back with `fusion master offsite restore` if its machine breaks. Both are explained in the [quickstart guide](docs/en/quickstart.md).
+
 ### First steps
 
 Build with `cargo build --release`, or use `cargo run -p fusion-cli -- <command>` as in the examples. Start the Master:
@@ -462,7 +464,7 @@ printf '[Service]\nDelegate=cpu cpuset io memory pids\n' | sudo tee /etc/systemd
 sudo systemctl daemon-reload   # then log out and back in
 ```
 
-**Draining and pausing (Phase 5c).** On the Master, `fusion nodes drain <node>` stops sending it jobs and compilation units and waits for it to finish what it has (to update it or turn it off); `fusion nodes undrain <node>` brings it back. On the Worker's computer, its owner can use `fusion worker pause`: it freezes the jobs (without killing them, and the paused time does not count toward the timeout) and the Master sends it nothing new until `fusion worker resume`. Also, the Worker runs with less CPU weight than the rest of the computer (`CPUWeight=20`, changeable with `--cpu-weight`), so the owner comes first when the CPU is full. With `--cpu-affinity 2-3`, the Worker and its jobs only use those CPUs.
+**Draining and pausing (Phase 5c).** On the Master, `fusion nodes drain <node>` stops sending it jobs and compilation units and waits for it to finish what it has (to update it or turn it off); `fusion nodes undrain <node>` brings it back. On the Worker's computer, its owner can use `fusion worker pause`: it freezes the jobs (without killing them, and the paused time does not count toward the timeout) and the Master sends it nothing new until `fusion worker resume`. **Game mode:** with the package installed, right-clicking the Fusion icon offers "Game mode (pause this machine)" and "Resume this machine", which do the same and say so on the desktop (`--notify`). Without `--data-dir`, `pause`, `resume`, `budget` and `types` act on the Worker installed as a service. Also, the Worker runs with less CPU weight than the rest of the computer (`CPUWeight=20`, changeable with `--cpu-weight`), so the owner comes first when the CPU is full. With `--cpu-affinity 2-3`, the Worker and its jobs only use those CPUs.
 
 The test with real cgroups cannot run inside sandboxes (for example, VS Code in Flatpak). From a normal terminal:
 

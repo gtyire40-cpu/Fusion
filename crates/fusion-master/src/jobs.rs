@@ -2818,6 +2818,7 @@ fn record_event_in(
         Event::Complete(e) => &e.job_id,
         Event::Failed(e) => &e.job_id,
         Event::Resume(_) => bail!("JobResume only opens a job channel"),
+        Event::BackupKept(_) | Event::UpdateFailed(_) => bail!("not a job event"),
     }
     .clone();
     let owned: Option<i64> = connection
@@ -3046,7 +3047,7 @@ fn record_event_in(
             }
         }
         // Rejected above.
-        Event::Resume(_) => {}
+        Event::Resume(_) | Event::BackupKept(_) | Event::UpdateFailed(_) => {}
     }
     Ok(())
 }
@@ -3723,6 +3724,7 @@ mod tests {
             memory_max_bytes: 4 << 30,
             can_freeze: true,
             master_budget: false,
+            ..Default::default()
         }
     }
 

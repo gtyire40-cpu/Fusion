@@ -222,6 +222,37 @@ pub(crate) fn installed(role: Role) -> Option<Vec<String>> {
     Some(words(line))
 }
 
+/// The value of `--name VALUE` or `--name=VALUE` among the words.
+pub(crate) fn option(words: &[String], name: &str) -> Option<String> {
+    words.iter().enumerate().find_map(|(i, word)| {
+        if word == name {
+            words.get(i + 1).cloned()
+        } else {
+            word.strip_prefix(name)?
+                .strip_prefix('=')
+                .map(str::to_owned)
+        }
+    })
+}
+
+/// `fusion worker pause|resume|budget|types` without --data-dir act on the
+/// installed Worker service, whose folder may not be the default one (the
+/// Worker beside its Master has its own).
+pub(crate) fn default_worker_dir(command: &mut fusion_worker::WorkerCommand) {
+    use fusion_worker::WorkerCommand::{Budget, Pause, Resume, Types};
+    if let Pause { data_dir, .. }
+    | Resume { data_dir, .. }
+    | Types { data_dir }
+    | Budget { data_dir, .. } = command
+    {
+        if data_dir.is_none() {
+            *data_dir = installed(Role::Worker)
+                .and_then(|words| option(&words, "--data-dir"))
+                .map(PathBuf::from);
+        }
+    }
+}
+
 /// Undoes [`quote`]; bare words are taken as they are.
 fn words(line: &str) -> Vec<String> {
     let mut words = Vec::new();

@@ -158,7 +158,7 @@ impl Panel {
     fn act(&self, action: &str, asked: &Asked) -> Result<Value> {
         let data_dir = self.data_dir.clone();
         match action {
-            "pause" | "resume" => crate::set_pause_mark(Some(data_dir), action == "pause")?,
+            "pause" | "resume" => crate::set_pause_mark(Some(data_dir), action == "pause", false)?,
             "budget" => {
                 // One value per line in the budget file: no line breaks in one.
                 let value = |text: &str| -> Result<Option<String>> {

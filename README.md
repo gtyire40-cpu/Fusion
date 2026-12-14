@@ -249,6 +249,8 @@ Un error en las opciones se avisa antes de instalar nada. Al actualizar con `ins
 
 Si algo no funciona, `fusion doctor` revisa el equipo sin cambiar nada y dice qué falla y cómo arreglarlo: servicios de usuario de systemd, cgroups para limitar los trabajos, bubblewrap, si los servicios siguen al cerrar la sesión, si el Worker está emparejado y llega a su Master, si el Master contesta, el cortafuegos, y si un servicio usa otro `fusion` que el que ejecutas. Lee la carpeta de datos de los servicios instalados (`--data-dir` para otra). Termina con error si hay algo marcado con ✘.
 
+`fusion master update-workers` actualiza los Workers desde el Master, de uno en uno y con el programa firmado por su CA (`fusion worker rollback` vuelve atrás en un Worker), y `fusion master offsite enable <worker>` guarda cada día una copia cifrada del Master en un Worker, para recuperarlo con `fusion master offsite restore` si su equipo se rompe. Los dos se explican en la [guía de inicio rápido](docs/inicio-rapido.md).
+
 ### Primeros pasos
 
 Compila con `cargo build --release` o usa `cargo run -p fusion-cli -- <orden>` como en los ejemplos. Arranca el Master:
@@ -461,7 +463,7 @@ printf '[Service]\nDelegate=cpu cpuset io memory pids\n' | sudo tee /etc/systemd
 sudo systemctl daemon-reload   # y cierra y vuelve a abrir la sesión
 ```
 
-**Drenar y pausar (Fase 5c).** En el Master, `fusion nodes drain <nodo>` deja de enviarle trabajos y unidades de compilación y espera a que termine los que tiene (para actualizarlo o apagarlo); `fusion nodes undrain <nodo>` lo devuelve. En el equipo del Worker, su dueño puede usar `fusion worker pause`: congela los trabajos (sin matarlos, y el tiempo en pausa no cuenta para el timeout) y el Master no le envía nada nuevo hasta `fusion worker resume`. Además, el Worker corre con menos peso de CPU que el resto del equipo (`CPUWeight=20`, cambiable con `--cpu-weight`), así que el dueño tiene preferencia cuando la CPU está llena. Con `--cpu-affinity 2-3`, el Worker y sus trabajos solo usan esas CPUs.
+**Drenar y pausar (Fase 5c).** En el Master, `fusion nodes drain <nodo>` deja de enviarle trabajos y unidades de compilación y espera a que termine los que tiene (para actualizarlo o apagarlo); `fusion nodes undrain <nodo>` lo devuelve. En el equipo del Worker, su dueño puede usar `fusion worker pause`: congela los trabajos (sin matarlos, y el tiempo en pausa no cuenta para el timeout) y el Master no le envía nada nuevo hasta `fusion worker resume`. **Modo juego:** con el paquete instalado, al hacer clic derecho en el icono de Fusion salen «Modo juego (pausar este equipo)» y «Reanudar este equipo», que hacen lo mismo y lo avisan en el escritorio (`--notify`). Sin `--data-dir`, `pause`, `resume`, `budget` y `types` actúan sobre el Worker instalado como servicio. Además, el Worker corre con menos peso de CPU que el resto del equipo (`CPUWeight=20`, cambiable con `--cpu-weight`), así que el dueño tiene preferencia cuando la CPU está llena. Con `--cpu-affinity 2-3`, el Worker y sus trabajos solo usan esas CPUs.
 
 La prueba con cgroups reales no puede ejecutarse dentro de sandboxes (por ejemplo, VS Code en Flatpak). Desde una terminal normal:
 

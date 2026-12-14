@@ -114,6 +114,12 @@ pub struct UnitHub {
     /// Phase 6 dashboard: a budget asked for each Worker, sent with its
     /// next commands (only the latest counts).
     budget_requests: Mutex<HashMap<String, fusion_proto::v1::JobBudget>>,
+    /// S2 and D4: files offered to one Worker outside its jobs (node, sha256).
+    offered: Mutex<std::collections::HashSet<(String, String)>>,
+    /// S2: the last copy each Worker said it kept.
+    backups_kept: Mutex<HashMap<String, String>>,
+    /// D4: updates a Worker refused or could not apply: sha256 and why.
+    updates_failed: Mutex<HashMap<String, (String, String)>>,
 }
 
 /// The units one node that launches builds asked this Master to place.
@@ -230,9 +236,50 @@ impl UnitHub {
         }
     }
 
-    /// Handles a job event if it belongs to a unit. Returns whether it did.
+    /// Lets `node_id` download `sha256` from the store (S2, D4).
+    pub(crate) fn offer(&self, node_id: &str, sha256: &str) {
+        self.offered
+            .lock()
+            .expect("offered lock")
+            .insert((node_id.to_owned(), sha256.to_owned()));
+    }
+
+    pub(crate) fn is_offered(&self, node_id: &str, sha256: &str) -> bool {
+        self.offered
+            .lock()
+            .expect("offered lock")
+            .contains(&(node_id.to_owned(), sha256.to_owned()))
+    }
+
+    pub(crate) fn take_backup_kept(&self, node_id: &str) -> Option<String> {
+        self.backups_kept.lock().expect("kept lock").remove(node_id)
+    }
+
+    pub(crate) fn take_update_failed(&self, node_id: &str) -> Option<(String, String)> {
+        self.updates_failed
+            .lock()
+            .expect("failed lock")
+            .remove(node_id)
+    }
+
+    /// Handles a job event if it belongs to a unit, or is an answer to a
+    /// copy (S2) or an update (D4). Returns whether it did.
     pub fn take_event(&self, node_id: &str, event: &Event) -> bool {
         let job_id = match event {
+            Event::BackupKept(kept) => {
+                self.backups_kept
+                    .lock()
+                    .expect("kept lock")
+                    .insert(node_id.to_owned(), kept.sha256.clone());
+                return true;
+            }
+            Event::UpdateFailed(failed) => {
+                self.updates_failed.lock().expect("failed lock").insert(
+                    node_id.to_owned(),
+                    (failed.sha256.clone(), failed.reason.clone()),
+                );
+                return true;
+            }
             Event::Accept(e) => &e.job_id,
             Event::Start(e) => &e.job_id,
             Event::Progress(e) => &e.job_id,

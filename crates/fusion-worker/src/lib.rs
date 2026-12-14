@@ -25,6 +25,7 @@ pub mod executor;
 pub mod job_types;
 pub mod limits;
 pub mod sandbox;
+pub mod upkeep;
 
 use std::{
     fmt, fs,
@@ -236,6 +237,9 @@ pub enum WorkerCommand {
     Pause {
         #[arg(long)]
         data_dir: Option<PathBuf>,
+        /// Also show the result as a desktop notification (for the menu).
+        #[arg(long)]
+        notify: bool,
     },
     /// Check this Worker's job types (job-types.json) as it would start them: whether each is ready or off and why, its sandbox, version and risks.
     Types {
@@ -246,6 +250,9 @@ pub enum WorkerCommand {
     Resume {
         #[arg(long)]
         data_dir: Option<PathBuf>,
+        /// Also show the result as a desktop notification (for the menu).
+        #[arg(long)]
+        notify: bool,
     },
     /// Change this machine's budget for jobs without restarting the Worker
     /// (over its --max-job-* options; it stays after a restart). Running
@@ -281,6 +288,9 @@ pub enum WorkerCommand {
     },
     /// Stop and remove the service of `fusion worker install`.
     Uninstall,
+    /// Go back to the program kept by the last update from the Master (and
+    /// keep the current one, to go forward again).
+    Rollback,
     /// List the Fusion Masters announced on the local network (mDNS).
     Discover {
         /// Seconds to listen for announcements.
@@ -434,6 +444,7 @@ pub async fn run(command: WorkerCommand) -> Result<()> {
         WorkerCommand::Install { .. } | WorkerCommand::Uninstall => {
             bail!("`fusion worker install` and `uninstall` are run by the fusion command")
         }
+        WorkerCommand::Rollback => upkeep::rollback(),
         WorkerCommand::Join {
             master_ip,
             fingerprint,
@@ -466,6 +477,15 @@ pub async fn run(command: WorkerCommand) -> Result<()> {
                 Some(path) => path,
                 None => default_data_dir()?,
             };
+            // Both keep artifacts/, toolchains/ and calibration/ there, and the
+            // Worker trims its copies: it would delete the Master's files.
+            if data_dir.join("fusion.sqlite3").exists() {
+                bail!(t!(
+                    "{} is a Master's data folder: a Worker there could delete the Master's files. Give this Worker its own, e.g. --data-dir ~/.local/share/fusion-worker",
+                    "{} es la carpeta de datos de un Master: un Worker ahí podría borrar archivos del Master. Dale a este Worker la suya, por ejemplo --data-dir ~/.local/share/fusion-worker",
+                    data_dir.display()
+                ));
+            }
             // shortcut: a Master found through mDNS is not checked; its
             // Worker keeps one CPU back until it is started with the address.
             let mut limits = limits;
@@ -505,8 +525,8 @@ pub async fn run(command: WorkerCommand) -> Result<()> {
             Some(path) => path,
             None => default_data_dir()?,
         }),
-        WorkerCommand::Pause { data_dir } => set_pause_mark(data_dir, true),
-        WorkerCommand::Resume { data_dir } => set_pause_mark(data_dir, false),
+        WorkerCommand::Pause { data_dir, notify } => set_pause_mark(data_dir, true, notify),
+        WorkerCommand::Resume { data_dir, notify } => set_pause_mark(data_dir, false, notify),
         WorkerCommand::Budget {
             cpus,
             memory,
@@ -1220,7 +1240,7 @@ const PAUSE_CHECK: Duration = Duration::from_secs(1);
 
 /// `fusion worker pause` / `resume`: the running Worker follows the mark
 /// within [`PAUSE_CHECK`]; one started later starts paused.
-fn set_pause_mark(data_dir: Option<PathBuf>, paused: bool) -> Result<()> {
+fn set_pause_mark(data_dir: Option<PathBuf>, paused: bool, notify: bool) -> Result<()> {
     let data_dir = match data_dir {
         Some(path) => path,
         None => default_data_dir()?,
@@ -1234,12 +1254,12 @@ fn set_pause_mark(data_dir: Option<PathBuf>, paused: bool) -> Result<()> {
         match fs::remove_file(&mark) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                say!(
-                    "{}",
-                    t!(
+                tell(
+                    &t!(
                         "The Worker was not paused.",
                         "El Worker no estaba en pausa."
-                    )
+                    ),
+                    notify,
                 );
                 return Ok(());
             }
@@ -1250,37 +1270,37 @@ fn set_pause_mark(data_dir: Option<PathBuf>, paused: bool) -> Result<()> {
     }
     // Taking the lock only to look: a running Worker holds it.
     let running = hold_instance_lock(&data_dir).is_err();
-    match (paused, running) {
-        (true, true) => say!(
-            "{}",
-            t!(
-                "The Worker pauses within a second: its jobs are frozen and the Master sends it nothing new. `fusion worker resume` to go on.",
-                "El Worker se pausa en un segundo: sus trabajos se congelan y el Master no le manda nada nuevo. `fusion worker resume` para seguir."
-            )
+    let message = match (paused, running) {
+        (true, true) => t!(
+            "The Worker pauses within a second: its jobs are frozen and the Master sends it nothing new. `fusion worker resume` to go on.",
+            "El Worker se pausa en un segundo: sus trabajos se congelan y el Master no le manda nada nuevo. `fusion worker resume` para seguir."
         ),
-        (true, false) => say!(
-            "{}",
-            t!(
-                "No Worker is running here; it will start paused.",
-                "Aquí no hay ningún Worker en marcha; arrancará en pausa."
-            )
+        (true, false) => t!(
+            "No Worker is running here; it will start paused.",
+            "Aquí no hay ningún Worker en marcha; arrancará en pausa."
         ),
-        (false, true) => say!(
-            "{}",
-            t!(
-                "The Worker resumes within a second.",
-                "El Worker sigue en un segundo."
-            )
+        (false, true) => t!(
+            "The Worker resumes within a second.",
+            "El Worker sigue en un segundo."
         ),
-        (false, false) => say!(
-            "{}",
-            t!(
-                "No Worker is running here; it will start normally.",
-                "Aquí no hay ningún Worker en marcha; arrancará con normalidad."
-            )
+        (false, false) => t!(
+            "No Worker is running here; it will start normally.",
+            "Aquí no hay ningún Worker en marcha; arrancará con normalidad."
         ),
-    }
+    };
+    tell(&message, notify);
     Ok(())
+}
+
+/// Prints the message and, with `notify`, also shows it on the desktop
+/// (notify-send; nothing if it is missing).
+fn tell(message: &str, notify: bool) {
+    say!("{message}");
+    if notify {
+        let _ = std::process::Command::new("notify-send")
+            .args(["--app-name=Fusion", "--icon=fusion", "Fusion", message])
+            .status();
+    }
 }
 
 /// `fusion worker budget`: writes what changes over the options (keeping
@@ -1619,15 +1639,21 @@ async fn join(options: JoinOptions) -> Result<()> {
         }
     };
     compile_support.slots = unit_slots(&options.policy, unit_threads);
+    let (update_blocked, binary_sha256) = upkeep::program_state();
     let job_support = JobSupport {
         types: registry.announced(),
         cpu_millicores: options.policy.budget.cpu_millicores,
         memory_max_bytes: options.policy.budget.memory_max_bytes,
         can_freeze: options.policy.cgroups.is_some(),
         master_budget: options.allow_master_budget,
+        keeps_backups: true,
+        self_update: update_blocked.is_empty(),
+        self_update_blocked: update_blocked,
+        binary_sha256,
     };
     let policy = Arc::new(options.policy);
     let (event_tx, event_rx) = mpsc::channel(256);
+    let answers = event_tx.clone();
     let executor = Executor::new(
         Arc::clone(&registry),
         event_tx,
@@ -1700,6 +1726,7 @@ async fn join(options: JoinOptions) -> Result<()> {
         cpu_limited,
         unit_threads,
         events: Arc::new(tokio::sync::Mutex::new(event_rx)),
+        answers,
         generation: Arc::new(AtomicU64::new(0)),
         first_addresses,
         mdns: options.mdns,
@@ -1814,6 +1841,8 @@ struct Session {
     unit_threads: usize,
     /// Events of the jobs, forwarded to whichever job channel is open.
     events: Arc<tokio::sync::Mutex<mpsc::Receiver<WorkerJobEvent>>>,
+    /// For answers to the Master that are not job events (S2, D4).
+    answers: mpsc::Sender<WorkerJobEvent>,
     /// Counts job channels; a grace period ends only if no new one opened.
     generation: Arc<AtomicU64>,
     /// Addresses tried first on every attempt: the one given on the command
@@ -2313,6 +2342,36 @@ impl Session {
                                 Err(error) => say_err!("{}", t!("Budget from the Master refused: {error:#}", "Presupuesto del Master rechazado: {error:#}")),
                             }
                         }
+                        Some(MasterJobCommand { command: Some(Command::KeepBackup(keep)) }) => {
+                            let (files, dir, answers) = (Arc::clone(&self.files), self.data_dir.clone(), self.answers.clone());
+                            tokio::spawn(async move {
+                                let Some(entry) = keep.file else { return };
+                                match upkeep::keep_copy(&files, &dir, &entry).await {
+                                    Ok(sha256) => {
+                                        say!("{}", t!("Kept a copy of the Master (encrypted).", "Guardada una copia del Master (cifrada)."));
+                                        let event = JobEvent::BackupKept(fusion_proto::v1::BackupKept { sha256 });
+                                        let _ = answers.send(WorkerJobEvent { event: Some(event) }).await;
+                                    }
+                                    Err(error) => say_err!("{}", t!("Could not keep the Master's copy: {error:#}", "No se pudo guardar la copia del Master: {error:#}")),
+                                }
+                            });
+                        }
+                        Some(MasterJobCommand { command: Some(Command::SelfUpdate(update)) }) => {
+                            let (files, ca_pem, answers) = (Arc::clone(&self.files), self.ca_pem.clone(), self.answers.clone());
+                            tokio::spawn(async move {
+                                let Some(entry) = update.file else { return };
+                                let error = match upkeep::apply_update(&files, &ca_pem, &entry, &update.signature).await {
+                                    Ok(()) => return,
+                                    Err(error) => error,
+                                };
+                                say_err!("{}", t!("Update from the Master refused: {error:#}", "Actualización del Master rechazada: {error:#}"));
+                                let event = JobEvent::UpdateFailed(fusion_proto::v1::UpdateFailed {
+                                    sha256: entry.sha256,
+                                    reason: format!("{error:#}"),
+                                });
+                                let _ = answers.send(WorkerJobEvent { event: Some(event) }).await;
+                            });
+                        }
                         Some(command) => executor.lock().await.handle(command).await,
                         None => bail!("{}", fusion_i18n::t!("the Master closed the job channel", "el Master cerró el canal de trabajos")),
                     }
@@ -2800,12 +2859,26 @@ async fn download_ca(address: SocketAddr) -> Result<String> {
     Ok(body.to_owned())
 }
 
+/// The machine's name. Not $HOSTNAME: shells do not export it, so every
+/// Worker started from a script or service was called "fusion-worker".
 fn default_node_name() -> String {
-    std::env::var("HOSTNAME").unwrap_or_else(|_| "fusion-worker".to_owned())
+    fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "fusion-worker".to_owned())
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_default_name_is_the_machine_name() {
+        let name = super::default_node_name();
+        let machine = std::fs::read_to_string("/proc/sys/kernel/hostname").expect("hostname");
+        assert_eq!(name, machine.trim());
+        assert!(!name.is_empty() && !name.contains('\n'));
+    }
+
     use super::{
         DiscoveredMaster, MasterAddress, WorkerIdentity, hold_instance_lock, load_worker_identity,
         master_candidates, remember_master_address, save_worker_identity, select_master,

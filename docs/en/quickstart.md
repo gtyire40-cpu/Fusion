@@ -95,8 +95,17 @@ fusion worker install                   # or: fusion worker install 192.168.1.13
 ```
 
 Use the same options you gave `worker join` (the IP, if you gave one).
-Repeat this step on each Worker. For the Master to work too, do the same on
-the Master itself with `fusion worker join 127.0.0.1`.
+Repeat this step on each Worker. Each one is named after its machine;
+`--name` gives it another name (only when pairing).
+
+For the Master to work too, do the same on the Master itself, with a
+separate data folder (the Master's one is refused, so that no Master files
+get deleted):
+
+```bash
+fusion worker join 127.0.0.1 --data-dir ~/.local/share/fusion-worker
+fusion worker install 127.0.0.1 --data-dir ~/.local/share/fusion-worker
+```
 
 ## 4. Check that it works
 
@@ -131,12 +140,46 @@ Blender (`fusion render`) or register your own programs. It is all in the
   `install.sh`, services restart on the new version by themselves; with the
   `.deb`, restart them: `systemctl --user restart fusion-master fusion-worker`.
   Update the Master first, then the Workers.
+- **Update the Workers from the Master:** with the Master already updated,
+  `fusion master update-workers` gives them its program, signed with the
+  Master's CA, one at a time: it stops sending work to one, waits for its jobs
+  to finish, updates it, checks it comes back and goes on with the next. If
+  one fails, it stops there. It only works for Workers installed with
+  `install.sh` (the `.deb` lives in `/usr/bin`, which the user cannot change:
+  it says so and skips them). On a Worker, `fusion worker rollback` goes back
+  to the previous program.
 - **Go back:** `install.sh --rollback` returns to the version you had before
   the last update. With the `.deb`, install the previous `.deb`.
 - **Uninstall:** first the services (`fusion worker uninstall`,
   `fusion master uninstall`), then the programs (`install.sh --uninstall` or
   `sudo apt remove fusion`). Your data stays in `~/.local/share/fusion`;
   delete it by hand if you no longer want it.
+
+## A copy of the Master on another machine
+
+If the Master's machine breaks, its database and its CA are lost (without the
+CA, every Worker has to be paired again). To keep an encrypted copy on a
+Worker, once a day:
+
+```bash
+fusion master offsite enable t410    # the Worker's name or ID
+```
+
+The first time it shows the **recovery key**: write it down away from the
+Master (in a password manager, for example). Without it nobody can open the
+copies, not even the Worker that keeps them. `fusion master offsite status`
+says when the last one was kept; `fusion master offsite key` shows the key
+again. The Worker keeps the last three in
+`~/.local/share/fusion/master-copies` (or in its `--data-dir`).
+
+To get the Master back on a new machine: install Fusion, copy the latest copy
+there and, with the Master stopped:
+
+```bash
+fusion master offsite restore fusion-master-….s2 --key THE-KEY
+```
+
+Then start the Master: the Workers connect to it as before.
 
 ## If something does not work
 

@@ -59,7 +59,7 @@ case "${1:-}" in
         put "$here/bin/$p" "$bin/$p"
     done
     # Absolute path: the menu does not always see ~/.local/bin in PATH.
-    sed "s|^Exec=fusion-app|Exec=$bin/fusion-app|" "$here/share/applications/fusion.desktop" >"$apps/fusion.desktop"
+    sed -e "s|^Exec=fusion-app|Exec=$bin/fusion-app|" -e "s|^Exec=fusion worker|Exec=$bin/fusion worker|" "$here/share/applications/fusion.desktop" >"$apps/fusion.desktop"
     cp -f "$here/share/icons/hicolor/scalable/apps/fusion.svg" "$icons/fusion.svg"
     restart_services
     echo "Installed / instalado: $("$bin/fusion" --version) in / en $bin"

@@ -93,8 +93,17 @@ fusion worker install                   # o: fusion worker install 192.168.1.13
 ```
 
 Usa las mismas opciones que le diste a `worker join` (la IP, si la pusiste).
-Repite este paso en cada Worker. Para que el Master también trabaje, haz lo
-mismo en el propio Master con `fusion worker join 127.0.0.1`.
+Repite este paso en cada Worker. Cada uno sale con el nombre de su equipo;
+`--name` le pone otro (solo al emparejar).
+
+Para que el Master también trabaje, haz lo mismo en el propio Master, con una
+carpeta de datos aparte (la del Master no vale: se niega, para no borrar
+archivos del Master):
+
+```bash
+fusion worker join 127.0.0.1 --data-dir ~/.local/share/fusion-worker
+fusion worker install 127.0.0.1 --data-dir ~/.local/share/fusion-worker
+```
 
 ## 4. Comprueba que funciona
 
@@ -129,12 +138,45 @@ Lo tienes todo en el [README](../README.md#9-uso).
   `install.sh`, los servicios se reinician solos con la versión nueva; con el
   `.deb`, reinícialos: `systemctl --user restart fusion-master fusion-worker`.
   Actualiza primero el Master y después los Workers.
+- **Actualizar los Workers desde el Master:** con el Master ya actualizado,
+  `fusion master update-workers` les da su programa, firmado con la CA del
+  Master, de uno en uno: deja de mandarle trabajo, espera a que acabe lo que
+  tiene, lo actualiza, comprueba que vuelve y sigue con el siguiente. Si uno
+  falla, para ahí. Solo vale para Workers instalados con `install.sh` (el
+  `.deb` está en `/usr/bin`, que el usuario no puede cambiar: lo dice y lo
+  salta). En un Worker, `fusion worker rollback` vuelve al programa anterior.
 - **Volver atrás:** `install.sh --rollback` vuelve a la versión que había
   antes de la última actualización. Con el `.deb`, instala el `.deb` anterior.
 - **Desinstalar:** primero los servicios (`fusion worker uninstall`,
   `fusion master uninstall`), después los programas (`install.sh --uninstall`
   o `sudo apt remove fusion`). Tus datos quedan en `~/.local/share/fusion`;
   bórralos a mano si ya no los quieres.
+
+## Una copia del Master en otro equipo
+
+Si el equipo del Master se rompe, se pierde su base de datos y su CA (sin
+ella, hay que volver a emparejar todos los Workers). Para guardar una copia
+cifrada en un Worker, una vez al día:
+
+```bash
+fusion master offsite enable t410    # el nombre o el ID del Worker
+```
+
+La primera vez muestra la **clave de recuperación**: apúntala fuera del
+Master (por ejemplo, en un gestor de contraseñas). Sin ella nadie puede abrir
+las copias, tampoco el Worker que las guarda. `fusion master offsite status`
+dice cuándo se guardó la última; `fusion master offsite key` vuelve a mostrar
+la clave. El Worker guarda las tres últimas en
+`~/.local/share/fusion/master-copies` (o en su `--data-dir`).
+
+Para recuperar el Master en un equipo nuevo: instala Fusion, copia allí la
+última copia y, con el Master parado:
+
+```bash
+fusion master offsite restore fusion-master-….s2 --key LA-CLAVE
+```
+
+Después arranca el Master: los Workers se conectan a él como antes.
 
 ## Si algo no funciona
 

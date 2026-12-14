@@ -678,10 +678,26 @@ impl Dashboard {
     /// The Resources screen: every machine of the last 2 h, one value per
     /// sample (null where it sent nothing), aligned with `ms`.
     fn history_series(&self) -> Value {
+        // A Worker forgotten or revoked since leaves the charts at once,
+        // not 2 h later (if the database cannot be read, all are shown).
+        let current = crate::open_database(&self.data_dir)
+            .and_then(|connection| {
+                let mut statement = connection.prepare(
+                    "SELECT node_id FROM nodes WHERE node_id NOT IN (SELECT node_id FROM revoked_nodes)",
+                )?;
+                let ids = statement
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<String>>>()?;
+                Ok(ids)
+            })
+            .ok();
         let history = self.history.lock().expect("history lock");
         let mut ids: Vec<&str> = Vec::new();
         for point in history.iter().flat_map(|sample| &sample.per_node) {
-            if !ids.contains(&point.id.as_str()) {
+            let still_here = current
+                .as_ref()
+                .is_none_or(|current| current.contains(&point.id));
+            if still_here && !ids.contains(&point.id.as_str()) {
                 ids.push(&point.id);
             }
         }
@@ -1949,8 +1965,23 @@ mod tests {
                     ..NodePoint::default()
                 }],
             ),
-            sample(2, Vec::new()),
+            sample(
+                2,
+                vec![NodePoint {
+                    id: "gone".into(),
+                    cpu_cores: Some(1.0),
+                    ..NodePoint::default()
+                }],
+            ),
         ]);
+        // "a" is paired; "gone" was forgotten after it sent its sample.
+        crate::open_database(dir.path())
+            .expect("database")
+            .execute(
+                "INSERT INTO nodes (node_id, node_name, protocol_version, last_seen_ms, software_version) VALUES ('a', 'a', '7', 1, '0.1.0')",
+                [],
+            )
+            .expect("node");
         let chart = page.node_history("a");
         assert_eq!(chart["history"][0]["cpu_percent"], 40.0);
         assert!(chart["history"][1]["cpu_percent"].is_null(), "{chart}");

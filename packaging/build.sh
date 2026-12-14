@@ -15,6 +15,9 @@ version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/fusion-cli/Cargo.toml | hea
 arch=$(uname -m)
 case "$arch" in x86_64) debarch=amd64 ;; aarch64) debarch=arm64 ;; *) debarch=$arch ;; esac
 out=$root/target/packages
+# The build time in the .deb's version: apt only updates to a newer one,
+# and the program's own version changes less often than the packages.
+stamp=$(date -u +%Y%m%d%H%M)
 
 CARGO_TARGET_DIR=target/host cargo build --release -p fusion-cli
 (cd apps/fusion-app && CARGO_TARGET_DIR=../../target/host-app cargo build --release)
@@ -39,7 +42,7 @@ tree "$deb/usr"
 mkdir -p "$deb/DEBIAN"
 cat >"$deb/DEBIAN/control" <<CONTROL
 Package: fusion
-Version: $version
+Version: $version+$stamp
 Architecture: $debarch
 Maintainer: Fusion <noreply@localhost>
 Depends: libc6

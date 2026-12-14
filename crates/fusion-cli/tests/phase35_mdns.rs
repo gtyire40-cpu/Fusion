@@ -37,6 +37,23 @@ fn a_new_worker_without_ip_or_mdns_says_what_is_missing() {
     );
 }
 
+/// A Worker refuses a Master's data folder: it would trim the Master's files.
+#[test]
+fn a_worker_refuses_the_masters_data_folder() {
+    let shared = tempfile::tempdir().expect("tempdir");
+    std::fs::write(shared.path().join("fusion.sqlite3"), b"").expect("database");
+    let output = Command::new(BINARY)
+        .args(["worker", "join", "127.0.0.1", "--code", "123-456"])
+        .args(["--allow-unlimited", "--no-systemd-scope", "--data-dir"])
+        .arg(shared.path())
+        .stdin(Stdio::null())
+        .output()
+        .expect("run Worker");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("is a Master's data folder"), "{stderr}");
+}
+
 /// A new Worker finds the Master with mDNS, pairs with the code (no IP, no
 /// fingerprint) and, with its remembered addresses removed, finds it again.
 #[test]

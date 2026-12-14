@@ -161,6 +161,14 @@ message JobSupport {
   // Phase 6: its owner lets the Master change its budget (the dashboard's
   // marks; `worker join --allow-master-budget`). False in Workers from before.
   bool master_budget = 5;
+  // S2: it keeps the Master's encrypted copies (KeepBackup). False before.
+  bool keeps_backups = 6;
+  // D4: the Master may replace its program (SelfUpdate). False before, and
+  // where its program cannot be replaced (self_update_blocked says why).
+  bool self_update = 7;
+  string self_update_blocked = 8;
+  // D4: SHA-256 of the program it runs, to tell when an update arrived.
+  string binary_sha256 = 9;
 }
 
 message JobTypeInfo {
@@ -472,7 +480,21 @@ message MasterJobCommand {
     // Phase 6: a new budget for its jobs, from the dashboard. Only sent to
     // Workers whose JobSupport says master_budget; older ones ignore it.
     JobBudget budget = 4;
+    // S2: keep this encrypted copy of the Master. Only to keeps_backups.
+    KeepBackup keep_backup = 5;
+    // D4: replace your program with this one. Only to self_update.
+    SelfUpdate self_update = 6;
   }
+}
+
+message KeepBackup {
+  ArtifactEntry file = 1;
+}
+
+message SelfUpdate {
+  ArtifactEntry file = 1;
+  // ECDSA signature by the Master's CA key of "fusion-update:" + sha256.
+  bytes signature = 2;
 }
 
 message JobSubmit {
@@ -532,7 +554,20 @@ message WorkerJobEvent {
     JobFailed failed = 5;
     // Protocol 4: first message of a job channel after a reconnection.
     JobResume resume = 6;
+    // S2: a KeepBackup was stored.
+    BackupKept backup_kept = 7;
+    // D4: a SelfUpdate was refused or failed; it goes on with its program.
+    UpdateFailed update_failed = 8;
   }
+}
+
+message BackupKept {
+  string sha256 = 1;
+}
+
+message UpdateFailed {
+  string sha256 = 1;
+  string reason = 2;
 }
 
 // The jobs this Worker still runs, or finished while it was disconnected

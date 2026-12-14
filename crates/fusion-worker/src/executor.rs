@@ -496,7 +496,8 @@ impl Executor {
             Some(Command::Cancel(cancel)) => self.cancel(cancel),
             Some(Command::Freeze(freeze)) => self.freeze(&freeze.job_id, freeze.frozen),
             // The Session writes it to the budget file (it needs the data directory).
-            Some(Command::Budget(_)) | None => {}
+            // The Session handles these (they need the data directory).
+            Some(Command::Budget(_) | Command::KeepBackup(_) | Command::SelfUpdate(_)) | None => {}
         }
     }
 

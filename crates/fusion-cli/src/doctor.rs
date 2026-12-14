@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::Result;
 use fusion_i18n::t;
 
-use crate::service::{self, Role};
+use crate::service::{self, Role, option};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mark {
@@ -415,19 +415,6 @@ fn service_state(report: &mut Report, role: Role, service: Option<&[String]>, ex
             )),
         );
     }
-}
-
-/// The value of `--name VALUE` or `--name=VALUE` among the words.
-fn option(words: &[String], name: &str) -> Option<String> {
-    words.iter().enumerate().find_map(|(i, word)| {
-        if word == name {
-            words.get(i + 1).cloned()
-        } else {
-            word.strip_prefix(name)?
-                .strip_prefix('=')
-                .map(str::to_owned)
-        }
-    })
 }
 
 fn data_dir_of(words: &[String]) -> Option<PathBuf> {

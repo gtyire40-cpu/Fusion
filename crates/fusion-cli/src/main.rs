@@ -572,7 +572,10 @@ async fn run() -> Result<()> {
             command: WorkerCommand::Uninstall,
         } => service::uninstall(service::Role::Worker),
         Command::Master { command } => fusion_master::run(command).await,
-        Command::Worker { command } => fusion_worker::run(command).await,
+        Command::Worker { mut command } => {
+            service::default_worker_dir(&mut command);
+            fusion_worker::run(command).await
+        }
         Command::Nodes {
             command: NodesCommand::AllowBuild { node, data_dir },
         } => fusion_master::build::set_build_permission(

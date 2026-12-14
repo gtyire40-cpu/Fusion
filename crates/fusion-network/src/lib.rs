@@ -1,5 +1,6 @@
 pub mod code_pairing;
 pub mod protocol;
+pub mod seal;
 
 use std::{
     fs::{self, OpenOptions},

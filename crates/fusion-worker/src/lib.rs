@@ -216,12 +216,15 @@ pub enum WorkerCommand {
         /// Most disk for the copies of job files this Worker keeps (e.g. 2G). Default: the lower of 5 GiB and 10 % of the free disk.
         #[arg(long, value_name = "SIZE")]
         files_cache: Option<String>,
-        /// Serve this Worker's own panel, a web page on this machine with its
-        /// state, pause, budget, recent jobs and local cache. Without an
-        /// address it listens at 127.0.0.1:50056; another one goes after
-        /// `=` (--dashboard=127.0.0.1:8080).
+        /// Where this Worker serves its own panel, a web page on this machine
+        /// with its state, pause, budget, recent jobs and local cache. It is
+        /// on by default at 127.0.0.1:50056; another address goes after `=`
+        /// (--dashboard=127.0.0.1:8080)
         #[arg(long, value_name = "ADDRESS", num_args = 0..=1, require_equals = true, default_missing_value = dashboard::DEFAULT_BIND)]
         dashboard: Option<std::net::SocketAddr>,
+        /// Do not serve this Worker's panel
+        #[arg(long, conflicts_with = "dashboard")]
+        no_dashboard: bool,
         /// Testing only: announce other protocol versions ("MIN-MAX") or
         /// register like a Worker from before the version negotiation
         /// ("legacy").
@@ -325,6 +328,9 @@ struct JoinOptions {
     /// `--files-cache`: the owner's limit for the job files kept.
     files_cache: Option<u64>,
     dashboard: Option<std::net::SocketAddr>,
+    /// No `--dashboard` nor `--no-dashboard`: the panel at its usual address,
+    /// and a port in use is only a warning (another Worker on this machine).
+    panel_by_default: bool,
 }
 
 /// The protocol versions this Worker announces when it registers.
@@ -465,6 +471,7 @@ pub async fn run(command: WorkerCommand) -> Result<()> {
             allow_master_budget,
             files_cache,
             dashboard,
+            no_dashboard,
             limits,
         } => {
             if nix::unistd::geteuid().is_root() && !allow_root {
@@ -517,6 +524,7 @@ pub async fn run(command: WorkerCommand) -> Result<()> {
                     .map(fusion_resources::parse_size)
                     .transpose()
                     .context("--files-cache")?,
+                panel_by_default: dashboard.is_none() && !no_dashboard,
                 dashboard,
             })
             .await
@@ -1545,7 +1553,25 @@ async fn join(options: JoinOptions) -> Result<()> {
     // and, starting, delete the directories of the first one's jobs.
     let _instance = hold_instance_lock(&options.data_dir)?;
     // Bound now, so a port in use is told before pairing.
-    let panel_listener = options.dashboard.map(dashboard::bind).transpose()?;
+    let panel_listener = match options.dashboard {
+        Some(address) => Some(dashboard::bind(address)?),
+        None if options.panel_by_default => {
+            match dashboard::bind(dashboard::DEFAULT_BIND.parse()?) {
+                Ok(listener) => Some(listener),
+                Err(error) => {
+                    say!(
+                        "{}",
+                        t!(
+                            "No panel for this Worker: {error:#}",
+                            "Este Worker no tiene panel: {error:#}"
+                        )
+                    );
+                    None
+                }
+            }
+        }
+        None => None,
+    };
     // A Worker that was already paired keeps trying until its Master is
     // reachable (for example after both machines restart); a new one stops
     // at the first error so a mistyped address is reported at once.

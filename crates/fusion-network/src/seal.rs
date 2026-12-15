@@ -114,9 +114,42 @@ pub fn verify_update(ca_pem: &str, sha256: &str, signature: &[u8]) -> Result<()>
         .map_err(|_| anyhow::anyhow!("the signature is not from this Worker's Master"))
 }
 
+/// The public half of the key that signs Fusion's releases on GitHub (its
+/// private half is the repository secret FUSION_RELEASE_KEY).
+pub const RELEASE_KEY: &str = "5cf4004452d6e8a4da3f6552238a8aa04c12098b2e796589b1bb1011de30addc";
+
+/// Checks a release's SHA256SUMS against its signature (Ed25519).
+pub fn verify_release(sums: &[u8], signature: &[u8]) -> Result<()> {
+    verify_ed25519(&hex::decode(RELEASE_KEY)?, sums, signature)
+}
+
+fn verify_ed25519(public: &[u8], message: &[u8], signature: &[u8]) -> Result<()> {
+    UnparsedPublicKey::new(&ring::signature::ED25519, public)
+        .verify(message, signature)
+        .map_err(|_| {
+            anyhow::anyhow!(fusion_i18n::t!(
+                "the release is not signed by Fusion's release key",
+                "la versión no está firmada con la clave de las versiones de Fusion"
+            ))
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_release_signature_is_checked_against_its_key() {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).expect("key");
+        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("key");
+        let signature = pair.sign(b"sums");
+        let public = pair.public_key().as_ref();
+        assert!(verify_ed25519(public, b"sums", signature.as_ref()).is_ok());
+        assert!(verify_ed25519(public, b"other", signature.as_ref()).is_err());
+        assert!(verify_release(b"sums", signature.as_ref()).is_err());
+        assert_eq!(hex::decode(RELEASE_KEY).expect("hex").len(), 32);
+    }
 
     #[test]
     fn a_sealed_copy_opens_only_with_its_key_and_unchanged() {

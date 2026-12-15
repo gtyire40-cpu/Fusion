@@ -21,6 +21,7 @@
   <symbol id="i-fold" viewBox="0 0 16 16"><path d="M3 7h10v2H3Z" fill="currentColor"/></symbol>
   <symbol id="i-unfold" viewBox="0 0 16 16"><path d="M3 7h10v2H3Zm4-4h2v10H7Z" fill="currentColor"/></symbol>
   <symbol id="i-penguin" viewBox="0 0 16 18" shape-rendering="crispEdges"><path d="M5 0h6v1h1v2h1v3h1v4h1v4h-1v1H2v-1H1v-4h1V6h1V3h1V1h1Z" fill="#1b1b1f"/><path d="M5 6h6v1h1v3h1v3h-1v1H4v-1H3v-3h1V7h1Z" fill="#f4f4f0"/><path d="M5 2h2v2H5Zm4 0h2v2H9Z" fill="#f4f4f0"/><path d="M6 3h1v1H6Zm3 0h1v1H9Z" fill="#1b1b1f"/><path d="M6 5h4v1H9v1H7V6H6Z" fill="#f5b800"/><path d="M1 15h5v2H0v-1h1Zm9 0h5v1h1v1h-6Z" fill="#f5b800"/></symbol>
+<symbol id="i-gear" viewBox="0 0 24 24"><path d="M10 1h4l.6 3.2 2.3 1 2.7-1.9 2.9 2.9-1.9 2.7 1 2.3L23 10v4l-3.2.6-1 2.3 1.9 2.7-2.9 2.9-2.7-1.9-2.3 1L14 23h-4l-.6-3.2-2.3-1-2.7 1.9-2.9-2.9 1.9-2.7-1-2.3L1 14v-4l3.2-.6 1-2.3-1.9-2.7 2.9-2.9 2.7 1.9 2.3-1Zm2 7a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z" fill="currentColor" fill-rule="evenodd"/></symbol>
   <symbol id="i-trash" viewBox="0 0 24 24"><path d="M9 1h6v3H9Z" fill="currentColor"/><path d="M2.5 4h19v3h-19Z" fill="currentColor"/><path d="M4.5 8h15L18 23H6Z" fill="currentColor"/><path d="M8.5 11h1.8v9H8.5Zm5.2 0h1.8v9h-1.8Z" fill="var(--icon-ink, #0b1220)" opacity=".6"/></symbol>
   <symbol id="i-check" viewBox="0 0 24 24"><path d="m1.5 12.5 3.2-3.2 4.8 4.8L19.3 4.3l3.2 3.2L9.5 20.5Z" fill="currentColor"/></symbol>
   <symbol id="i-copy" viewBox="0 0 24 24"><path d="M8 1h14v16H8Z" fill="currentColor" opacity=".55"/><path d="M2 7h14v16H2Z" fill="currentColor"/><path d="M5 11h8v2H5Zm0 4h8v2H5Zm0 4h5v2H5Z" fill="var(--icon-ink, #0b1220)" opacity=".6"/></symbol>
@@ -130,6 +131,20 @@
             <pre id="wk-args"></pre>
             <dl class="facts" id="wk-options"></dl>
             <p class="legend muted" data-i18n="start_about">Start options change only with a restart, which is done in its terminal.</p>
+          </div>
+        </section>
+        <section class="win wk-settings" aria-labelledby="t-wk-settings">
+          <header class="win-title"><svg class="icon c-muted" aria-hidden="true"><use href="#i-gear"/></svg><h2 id="t-wk-settings" data-i18n="settings_title">Settings</h2><button type="button" class="fold" aria-controls="b-wk-settings" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-wk-settings">
+            <div class="field">
+              <label for="pref-open" data-i18n="pref_open">Open Fusion from the menu</label>
+              <select id="pref-open">
+                <option value="ask" data-i18n="open_ask">Ask each time</option>
+                <option value="window" data-i18n="open_window">In its window (~500 MB)</option>
+                <option value="browser" data-i18n="open_browser">In the browser (~50 MB)</option>
+              </select>
+            </div>
+            <p class="legend muted" data-i18n="open_about">Its own window carries a browser inside and uses much more memory than a tab of your usual browser.</p>
           </div>
         </section>
       </div>

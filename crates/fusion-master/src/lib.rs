@@ -225,6 +225,14 @@ pub enum MasterCommand {
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
+    /// Install new releases from GitHub by itself, then give them to the
+    /// Workers. Without on or off, shows how it is and the last look
+    AutoUpdate {
+        #[arg(value_parser = ["on", "off"])]
+        turn: Option<String>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
     /// Show detailed capabilities for a paired worker.
     Show {
         node_id: String,
@@ -337,6 +345,9 @@ pub async fn run(command: MasterCommand) -> Result<()> {
             nodes,
             data_dir,
         } => upkeep::update_workers(&resolve_data_dir(data_dir)?, program, nodes),
+        MasterCommand::AutoUpdate { turn, data_dir } => {
+            upkeep::auto_update(&resolve_data_dir(data_dir)?, turn.map(|turn| turn == "on"))
+        }
         MasterCommand::Restore { backup, data_dir } => {
             let data_dir = resolve_data_dir(data_dir)?;
             let kept = backup::restore(&data_dir, &backup)?;

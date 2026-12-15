@@ -252,7 +252,7 @@ Fuente: `/api/v1/admin`, `/api/v1/admin/caches` y `POST /api/v1/admin/{acción}`
 Hecho. Cada Worker puede servir su propio panel pequeño, para el equipo donde corre (también los que no tienen Master):
 
 ```bash
-fusion worker join … --dashboard              # en 127.0.0.1:50056
+fusion worker join …                          # en 127.0.0.1:50056, siempre (--no-dashboard lo apaga)
 fusion worker join … --dashboard=127.0.0.1:8080
 ```
 
@@ -331,6 +331,7 @@ El número de versión (`v1`) deja cambiar la API sin romper una página abierta
 
 El dueño prefirió una aplicación a una pestaña del navegador. `fusion-app` es un programa aparte ([apps/fusion-app](../apps/fusion-app)) que abre una ventana «Fusion» con esta misma página dentro (WebKitGTK, con `wry` y `tao`), así que todo lo de este documento vale igual. Está fuera del workspace: para compilarla hace falta `libwebkit2gtk-4.1-dev` (en Debian/Ubuntu/Pop!_OS), y `fusion` y los Workers sin escritorio no la necesitan.
 
+- Al abrirse pregunta dónde mostrarlo: en la ventana (unos 500 MB de memoria, por el WebKit que lleva dentro) o en el navegador de siempre (una pestaña más, unos 50 MB; abre el panel con `xdg-open` y la ventana se cierra), solo por esta vez o de manera persistente. La elección persistente se guarda en `~/.config/fusion/open-in` y se cambia en Ajustes del panel del Master («Esta página») o del Worker; «Preguntar cada vez» la borra. Medido en el ASUS el 15-12-2026: ventana ~500 MB, Master 33 MB, Worker 8 MB.
 - `fusion-app` busca el dashboard del Master de este equipo (`127.0.0.1:50055`) y, si no hay, el panel del Worker (`127.0.0.1:50056`); `fusion-app URL` abre otra dirección.
 - Si no contesta ninguno, dice cómo encenderlo y sigue buscando cada 2 s.
 - La barra de título va en oscuro (`GTK_THEME=Adwaita:dark`, salvo que el usuario tenga otro tema puesto): en COSMIC, GTK no hacía caso de la preferencia de tema oscuro.

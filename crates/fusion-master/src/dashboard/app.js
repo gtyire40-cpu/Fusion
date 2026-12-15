@@ -62,7 +62,8 @@ const T = {
     unknown_name: "(no name yet)",
     pref_lang: "Language", lang_auto: "Same as the Master", pref_poll: "Refresh", poll_2: "Every 2 s", poll_5: "Every 5 s",
     poll_10: "Every 10 s", poll_off: "Paused (refresh button only)", pref_clock: "Clock", clock_24: "24 hours", clock_12: "12 hours",
-    pref_windows: "Windows", unfold_all: "Unfold every window", pref_note: "Saved in this browser only. Nothing here changes the cluster.",
+    pref_windows: "Windows", unfold_all: "Unfold every window", pref_note: "Saved in this browser only, except where Fusion opens (saved on this machine). Nothing here changes the cluster.",
+    pref_open: "Open Fusion from the menu", open_ask: "Ask each time", open_window: "In its window (~500 MB)", open_browser: "In the browser (~50 MB)",
     nav_overview: "Overview", nav_nodes: "Nodes", nav_resources: "Resources", nav_jobs: "Jobs",
     nav_builds: "Builds & cache", nav_logs: "Logs", nav_settings: "Settings", nav_bench: "Benchmarks",
     bn_compare_title: "Compare the machines", bn_hist_title: "Every run", bn_run: "Run the test on every machine",
@@ -277,7 +278,8 @@ const T = {
     unknown_name: "(todavía sin nombre)",
     pref_lang: "Idioma", lang_auto: "El del Master", pref_poll: "Actualizar", poll_2: "Cada 2 s", poll_5: "Cada 5 s",
     poll_10: "Cada 10 s", poll_off: "En pausa (solo con el botón)", pref_clock: "Reloj", clock_24: "24 horas", clock_12: "12 horas",
-    pref_windows: "Ventanas", unfold_all: "Desplegar todas las ventanas", pref_note: "Se guarda solo en este navegador. Nada de aquí cambia el clúster.",
+    pref_windows: "Ventanas", unfold_all: "Desplegar todas las ventanas", pref_note: "Se guarda solo en este navegador, salvo dónde se abre Fusion (se guarda en este equipo). Nada de aquí cambia el clúster.",
+    pref_open: "Abrir Fusion desde el menú", open_ask: "Preguntar cada vez", open_window: "En su ventana (~500 MB)", open_browser: "En el navegador (~50 MB)",
     nav_overview: "Resumen", nav_nodes: "Equipos", nav_resources: "Recursos", nav_jobs: "Trabajos",
     nav_builds: "Builds y caché", nav_logs: "Registros", nav_settings: "Ajustes", nav_bench: "Pruebas de rendimiento",
     bn_compare_title: "Comparar los equipos", bn_hist_title: "Todas las pruebas", bn_run: "Lanzar la prueba en todos los equipos",
@@ -2383,6 +2385,7 @@ function drawNode(data, node) {
 
 function drawSettings(data) {
   const m = data.master;
+  if (data.open_in && document.activeElement !== $("pref-open")) $("pref-open").value = data.open_in;
   const master = $("set-master");
   master.replaceChildren();
   fact(master, "f_name", m.name);
@@ -2753,6 +2756,10 @@ choose("pref-lang", (value) => {
 choose("pref-poll", (value) => {
   pollMs = Number(value);
   schedule();
+});
+// Where fusion-app opens is saved on this machine, by the Master.
+$("pref-open").addEventListener("change", (event) => {
+  act(`open-${event.target.value}`).catch((error) => alert(error.message));
 });
 choose("pref-clock", (value) => { hour12 = value === "12"; });
 choose("pref-sound", (value) => {

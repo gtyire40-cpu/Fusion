@@ -228,8 +228,8 @@ La estructura puede cambiar a medida que avance el diseño.
 `sh packaging/build.sh` crea en `target/packages` dos paquetes con `fusion` y la ventana `fusion-app` (con su icono y su entrada en el menú):
 
 ```bash
-sudo apt install ./fusion_0.1.0_amd64.deb      # Debian, Ubuntu, Pop!_OS, Mint
-tar xzf fusion-0.1.0-x86_64.tar.gz && fusion-0.1.0-x86_64/install.sh   # cualquier distribución, en ~/.local
+sudo apt install ./fusion_0.1.1_amd64.deb      # Debian, Ubuntu, Pop!_OS, Mint
+tar xzf fusion-0.1.1-x86_64.tar.gz && fusion-0.1.1-x86_64/install.sh   # cualquier distribución, en ~/.local
 ```
 
 `install.sh` guarda la versión que sustituye: `install.sh --rollback` vuelve a ella y `install.sh --uninstall` quita los programas (no tus datos). Con el `.deb`, se vuelve atrás instalando el `.deb` anterior. Los programas necesitan una glibc igual o más nueva que la del equipo donde se crearon; `sh packaging/build-old.sh` los crea dentro de Debian 12 (con Docker) y así valen desde glibc 2.34 (Ubuntu 22.04, Debian 12, Fedora 35).
@@ -249,7 +249,7 @@ Un error en las opciones se avisa antes de instalar nada. Al actualizar con `ins
 
 Si algo no funciona, `fusion doctor` revisa el equipo sin cambiar nada y dice qué falla y cómo arreglarlo: servicios de usuario de systemd, cgroups para limitar los trabajos, bubblewrap, si los servicios siguen al cerrar la sesión, si el Worker está emparejado y llega a su Master, si el Master contesta, el cortafuegos, y si un servicio usa otro `fusion` que el que ejecutas. Lee la carpeta de datos de los servicios instalados (`--data-dir` para otra). Termina con error si hay algo marcado con ✘.
 
-`fusion master update-workers` actualiza los Workers desde el Master, de uno en uno y con el programa firmado por su CA (`fusion worker rollback` vuelve atrás en un Worker), y `fusion master offsite enable <worker>` guarda cada día una copia cifrada del Master en un Worker, para recuperarlo con `fusion master offsite restore` si su equipo se rompe. Los dos se explican en la [guía de inicio rápido](docs/inicio-rapido.md).
+`fusion master auto-update on` hace que el Master instale solo las versiones nuevas que se publican en GitHub con una etiqueta (`git tag v0.1.2 && git push --tags`), firmadas, y que después se las dé a los Workers. `fusion master update-workers` actualiza los Workers desde el Master, de uno en uno y con el programa firmado por su CA (`fusion worker rollback` vuelve atrás en un Worker), y `fusion master offsite enable <worker>` guarda cada día una copia cifrada del Master en un Worker, para recuperarlo con `fusion master offsite restore` si su equipo se rompe. Los dos se explican en la [guía de inicio rápido](docs/inicio-rapido.md).
 
 ### Primeros pasos
 
@@ -597,7 +597,7 @@ Abre esa dirección en el navegador del equipo del Master. La pantalla Resumen m
 Cada Worker puede tener también su propio panel, en el equipo donde corre (sirve también en equipos sin Master):
 
 ```bash
-fusion worker join … --dashboard          # Panel del Worker: http://127.0.0.1:50056/
+fusion worker join …                     # Panel del Worker, encendido siempre: http://127.0.0.1:50056/ (--no-dashboard lo apaga)
 ```
 
 Enseña su estado y su Master, lo pausa o reanuda, cambia su presupuesto, lista sus últimos trabajos con su salida, vacía su caché local y dice cómo se arrancó. Abajo en la barra lateral, el selector **Panel** cambia entre la dashboard del Master («Administración») y la del Worker cuando las dos están en el mismo equipo. Más en [docs/dashboard.md](docs/dashboard.md#510-panel-del-worker).

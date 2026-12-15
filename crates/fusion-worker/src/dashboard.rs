@@ -133,6 +133,7 @@ impl Panel {
             "args": self.args,
             "master": master.map(|(address, since)| json!({ "address": address, "since_ms": since })),
             "paused": *self.paused.borrow(),
+            "open_in": fusion_i18n::open_in().unwrap_or("ask"),
             "budget": budget_json(&self.budget.borrow()),
             "base": budget_json(&self.base),
             "set": set,
@@ -177,6 +178,8 @@ impl Panel {
                 }
                 crate::set_budget_file(&data_dir, cpus, memory, pids, false)?;
             }
+            // Where fusion-app opens: this machine's setting.
+            "open-ask" | "open-window" | "open-browser" => fusion_i18n::set_open_in(&action[5..])?,
             "budget-reset" => crate::set_budget_file(&data_dir, None, None, None, true)?,
             "cache-clear" => {
                 fusion_build::cache::Cache::open(fusion_build::cache::Cache::default_root()?)

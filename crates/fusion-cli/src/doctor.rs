@@ -209,33 +209,26 @@ fn machine(report: &mut Report, worker_here: bool) {
         ),
     }
 
-    if let Some(uid) = uid() {
-        match output(
-            "loginctl",
-            &["show-user", &uid.to_string(), "-p", "Linger", "--value"],
-        )
-        .as_deref()
-        {
-            Some("yes") => report.line(
-                Mark::Ok,
-                t!(
-                    "services keep running after you log out (linger)",
-                    "los servicios siguen al cerrar la sesión (linger)"
-                ),
-                None,
+    match linger() {
+        Some(true) => report.line(
+            Mark::Ok,
+            t!(
+                "services keep running after you log out (linger)",
+                "los servicios siguen al cerrar la sesión (linger)"
             ),
-            _ => report.line(
-                Mark::Warn,
-                t!(
-                    "Fusion services stop when you log out and start when you log in",
-                    "los servicios de Fusion se paran al cerrar la sesión y arrancan al abrirla"
-                ),
-                Some(t!(
-                    "to keep them on: loginctl enable-linger $USER",
-                    "para que sigan: loginctl enable-linger $USER"
-                )),
+            None,
+        ),
+        _ => report.line(
+            Mark::Warn,
+            t!(
+                "Fusion services stop when you log out and start when you log in",
+                "los servicios de Fusion se paran al cerrar la sesión y arrancan al abrirla"
             ),
-        }
+            Some(t!(
+                "to keep them on: loginctl enable-linger $USER",
+                "para que sigan: loginctl enable-linger $USER"
+            )),
+        ),
     }
 }
 
@@ -451,6 +444,16 @@ fn output(program: &str, args: &[&str]) -> Option<String> {
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     (!text.is_empty()).then_some(text)
+}
+
+/// Whether this user's services keep running without a session (None: unknown).
+pub(crate) fn linger() -> Option<bool> {
+    let uid = uid()?;
+    let value = output(
+        "loginctl",
+        &["show-user", &uid.to_string(), "-p", "Linger", "--value"],
+    )?;
+    Some(value == "yes")
 }
 
 #[cfg(test)]

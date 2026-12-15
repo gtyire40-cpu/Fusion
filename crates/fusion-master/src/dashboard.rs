@@ -750,6 +750,7 @@ impl Dashboard {
         let count =
             |sql: &str| -> Result<i64> { Ok(connection.query_row(sql, [], |row| row.get(0))?) };
         Ok(json!({
+            "open_in": fusion_i18n::open_in().unwrap_or("ask"),
             "master": {
                 "name": self.name,
                 "version": env!("CARGO_PKG_VERSION"),
@@ -1096,6 +1097,21 @@ impl Dashboard {
                 Ok(body) => body.to_bytes(),
                 Err(_) => return fail(StatusCode::BAD_REQUEST, "e_request"),
             };
+            // Where fusion-app opens: this machine's setting, not the cluster's.
+            if let Some(choice @ ("ask" | "window" | "browser")) = action.strip_prefix("open-") {
+                return match fusion_i18n::set_open_in(choice) {
+                    Ok(()) => reply(
+                        StatusCode::OK,
+                        "application/json",
+                        json!({ "ok": true }).to_string(),
+                    ),
+                    Err(error) => reply(
+                        StatusCode::BAD_REQUEST,
+                        "application/json",
+                        json!({ "error": format!("{error:#}") }).to_string(),
+                    ),
+                };
+            }
             let Ok(asked) = serde_json::from_slice::<admin::Asked>(&body) else {
                 return fail(StatusCode::BAD_REQUEST, "e_request");
             };

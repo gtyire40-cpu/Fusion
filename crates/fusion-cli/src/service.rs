@@ -74,8 +74,8 @@ pub fn install(role: Role, options: Vec<String>, print: bool) -> Result<()> {
     println!(
         "{}",
         t!(
-            "Installed {} ({}): it starts with your session and restarts if it stops.\n  State and messages: systemctl --user status {} / journalctl --user -u {} -f\n  To start it at boot without logging in: loginctl enable-linger $USER\n  To remove it: fusion {} uninstall",
-            "Instalado {} ({}): arranca con tu sesión y se reinicia si se para.\n  Estado y mensajes: systemctl --user status {} / journalctl --user -u {} -f\n  Para que arranque al encender sin iniciar sesión: loginctl enable-linger $USER\n  Para quitarlo: fusion {} uninstall",
+            "Installed {} ({}): it starts with your session and restarts if it stops.\n  State and messages: systemctl --user status {} / journalctl --user -u {} -f\n  To remove it: fusion {} uninstall",
+            "Instalado {} ({}): arranca con tu sesión y se reinicia si se para.\n  Estado y mensajes: systemctl --user status {} / journalctl --user -u {} -f\n  Para quitarlo: fusion {} uninstall",
             role.unit(),
             path.display(),
             role.unit(),
@@ -83,6 +83,15 @@ pub fn install(role: Role, options: Vec<String>, print: bool) -> Result<()> {
             role.subcommand()[0]
         )
     );
+    if crate::doctor::linger() != Some(true) {
+        println!(
+            "{}",
+            t!(
+                "  To start it at boot without logging in: loginctl enable-linger $USER",
+                "  Para que arranque al encender sin iniciar sesión: loginctl enable-linger $USER"
+            )
+        );
+    }
     Ok(())
 }
 

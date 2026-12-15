@@ -30,6 +30,9 @@ const T = {
     done_budget: "Budget changed: it applies within a second. Running jobs go on.", done_reset: "Budget back to its options within a second.",
     done_cache: "Local build cache emptied.", e_request: "That request is not valid.", e_origin: "Refused: the request did not come from this page.",
     e_budget_empty: "Write at least one value.",
+    settings_title: "Settings", pref_open: "Open Fusion from the menu", open_ask: "Ask each time", open_window: "In its window (~500 MB)",
+    open_browser: "In the browser (~50 MB)", done_open: "Saved: Fusion opens like that from now on.",
+    open_about: "Its own window carries a browser inside and uses much more memory than a tab of your usual browser.",
   },
   es: {
     skip: "Saltar al contenido", worker: "Worker", nav_worker: "Este Worker", panel: "Panel", panel_master: "Administración", panel_worker: "Worker",
@@ -58,6 +61,9 @@ const T = {
     done_budget: "Presupuesto cambiado: se aplica en un segundo. Los trabajos en marcha siguen.", done_reset: "El presupuesto vuelve a sus opciones en un segundo.",
     done_cache: "Caché local de compilación vaciada.", e_request: "Esa petición no es válida.", e_origin: "Rechazado: la petición no venía de esta página.",
     e_budget_empty: "Escribe al menos un valor.",
+    settings_title: "Ajustes", pref_open: "Abrir Fusion desde el menú", open_ask: "Preguntar cada vez", open_window: "En su ventana (~500 MB)",
+    open_browser: "En el navegador (~50 MB)", done_open: "Guardado: Fusion se abre así a partir de ahora.",
+    open_about: "Su propia ventana lleva un navegador dentro y usa mucha más memoria que una pestaña de tu navegador de siempre.",
   },
 };
 
@@ -261,11 +267,14 @@ function translatePage() {
   }
 }
 
+$("pref-open").addEventListener("change", (event) => act(event.target, `open-${event.target.value}`, {}, "done_open"));
+
 async function poll() {
   try {
     const answer = await fetch("/api/v1/worker", { cache: "no-store" });
     if (!answer.ok) throw new Error(String(answer.status));
     data = await answer.json();
+    if (document.activeElement !== $("pref-open")) $("pref-open").value = data.open_in ?? "ask";
     if (Date.now() - cacheMs > 30000) {
       cacheMs = Date.now();
       const listed = await fetch("/api/v1/worker/cache", { cache: "no-store" });

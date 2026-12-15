@@ -273,6 +273,7 @@ tbody th { font-weight: 400; white-space: nowrap; font-variant-numeric: tabular-
 /* The Worker's own panel (fusion-worker/src/dashboard/) */
 .wk-state, .wk-cache { grid-column: span 5; }
 .wk-budget, .wk-start { grid-column: span 7; }
+.wk-settings { grid-column: 1 / -1; }
 .wk-jobs { grid-column: span 12; }
 .wk-start pre, .wk-out { font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
 .wk-out { max-height: 20rem; overflow: auto; }

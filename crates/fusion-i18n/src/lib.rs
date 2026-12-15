@@ -66,6 +66,43 @@ pub fn save(lang: Lang) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
+/// Where `fusion-app` opens the dashboard when that was chosen for good:
+/// `window` or `browser`. Without the file it asks each time.
+pub fn open_in_path() -> Option<PathBuf> {
+    Some(config_path()?.with_file_name("open-in"))
+}
+
+pub fn open_in() -> Option<&'static str> {
+    choice(&std::fs::read_to_string(open_in_path()?).ok()?)
+}
+
+fn choice(text: &str) -> Option<&'static str> {
+    match text.trim() {
+        "window" => Some("window"),
+        "browser" => Some("browser"),
+        _ => None,
+    }
+}
+
+/// Saves where `fusion-app` opens (`window` or `browser`); anything else
+/// (`ask`) removes the choice, so it asks again.
+pub fn set_open_in(value: &str) -> std::io::Result<()> {
+    let path = open_in_path()
+        .ok_or_else(|| std::io::Error::other("neither XDG_CONFIG_HOME nor HOME is set"))?;
+    let Some(value) = choice(value) else {
+        return match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        };
+    };
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, format!("{value}\n"))?;
+    std::fs::rename(&tmp, &path)
+}
+
 fn from_env() -> Option<Lang> {
     Lang::parse(&std::env::var(ENV).ok()?)
 }
@@ -146,6 +183,14 @@ macro_rules! t {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_window_and_browser_are_kept_choices() {
+        assert_eq!(choice("window\n"), Some("window"));
+        assert_eq!(choice("browser"), Some("browser"));
+        assert_eq!(choice("ask"), None);
+        assert_eq!(choice(""), None);
+    }
 
     #[test]
     fn parses_codes_names_and_locales() {

@@ -21,15 +21,15 @@ Each machine needs 64-bit Linux (x86_64) with glibc 2.34 or newer: Ubuntu
 With the `.deb` (Debian, Ubuntu, Pop!_OS, Mint):
 
 ```bash
-sudo apt install ./fusion_0.1.0_amd64.deb
+sudo apt install ./fusion_0.1.1_amd64.deb
 ```
 
 On any other distribution, with the `.tar.gz` (installs in `~/.local`, no
 `sudo`):
 
 ```bash
-tar xzf fusion-0.1.0-x86_64.tar.gz
-fusion-0.1.0-x86_64/install.sh
+tar xzf fusion-0.1.1-x86_64.tar.gz
+fusion-0.1.1-x86_64/install.sh
 ```
 
 If it ends by asking you to add `~/.local/bin` to `PATH`, do it (or open a
@@ -155,6 +155,25 @@ Blender (`fusion render`) or register your own programs. It is all in the
   `sudo apt remove fusion`). Your data stays in `~/.local/share/fusion`;
   delete it by hand if you no longer want it.
 
+## Letting the Master update itself
+
+If the Master is installed with `install.sh` (in `~/.local`, not with the
+`.deb`) and as a service, it can install every new version published on
+GitHub by itself:
+
+```bash
+fusion master auto-update on      # off turns it off; alone it says how it is
+```
+
+It looks 2 minutes after it starts and then every 3 hours. It only installs a
+version signed with Fusion's release key: it checks the signature and each
+package's sum before touching anything. It installs it with its `install.sh`
+(which keeps the previous one for `install.sh --rollback`), restarts and then
+gives it to the Workers one at a time, like `fusion master update-workers`.
+
+To publish a version: raise the number in the `Cargo.toml` files, commit and
+`git tag v0.1.2 && git push --tags`. GitHub builds the packages and the release.
+
 ## A copy of the Master on another machine
 
 If the Master's machine breaks, its database and its CA are lost (without the
@@ -200,7 +219,7 @@ journalctl --user -u fusion-worker -n 50       # or fusion-master
 | The Worker refuses every job | It cannot limit what jobs use (cgroups). `fusion doctor` on that Worker says what is missing. |
 | A job stays in the queue | No connected Worker has that job type or room in its budget. `fusion job show <ID>` says why. |
 | Workers disappear when you log out | Step 5 is missing (`loginctl enable-linger $USER`). |
-| The Fusion window says "Looking for Fusion on this machine…" | No dashboard is on on that machine. On the Master: `fusion master install --dashboard`. On a machine with only a Worker, add `--dashboard` to its options and run `fusion worker install` again. |
+| The Fusion window says "Looking for Fusion on this machine…" | No dashboard is on on that machine. On the Master: `fusion master install --dashboard`. On a machine with only a Worker, the panel turns on by itself; if not, remove `--no-dashboard` from its options or check whether another program uses port 50056 (`journalctl --user -u fusion-worker`). |
 | `fusion doctor` says the service runs another `fusion` | There are two installs (for example, the `.deb` and the `.tar.gz`). Run `fusion worker install` (or `master install`) again with the `fusion` you want to keep and uninstall the other. |
 | After an update, a Worker does not connect | Update the Master first: a new Worker does not understand an old Master. |
 | `revoked` | The Master expelled that Worker. To use it again, pair it as a new one (README, "Expelling a Worker"). |

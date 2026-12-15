@@ -37,6 +37,18 @@ const CA_FILES: [&str; 2] = ["ca.pem", "ca-key.pem"];
 const DATABASE: &str = "fusion.sqlite3";
 
 const UPDATE_REQUEST: &str = "update-request.json";
+/// Its presence turns the updates from GitHub on (`fusion master auto-update on`).
+const AUTO_UPDATE: &str = "auto-update";
+const AUTO_STATUS: &str = "auto-update.json";
+/// Left by a self-update: the new Master gives its program to the Workers.
+const AUTO_WORKERS: &str = "auto-update-workers";
+/// Where the releases are. `FUSION_RELEASES_URL` replaces it (tests).
+const RELEASES: &str = "https://api.github.com/repos/gtyire40-cpu/Fusion/releases/latest";
+/// Rounds of 2 s: the first look 2 minutes after starting, then every 3 hours.
+const AUTO_FIRST: u64 = 60;
+const AUTO_EVERY: u64 = 5400;
+/// Rounds of 2 s for the Workers to reconnect after the Master restarts.
+const AUTO_WORKERS_AFTER: u64 = 45;
 const UPDATE_STATUS: &str = "update-status.json";
 /// How long a drained Worker may take to finish its jobs, and to come back
 /// with the new program.
@@ -332,6 +344,48 @@ pub async fn run(data_dir: PathBuf, hub: Arc<UnitHub>, workers: ConnectedWorkers
                 );
             }
         }
+        if rounds % AUTO_EVERY == AUTO_FIRST && data_dir.join(AUTO_UPDATE).is_file() {
+            let dir = data_dir.clone();
+            let result = tokio::task::spawn_blocking(move || check_release(&dir)).await;
+            let text = match result {
+                Ok(Ok(text)) => text,
+                Ok(Err(error)) => t!("failed: {error:#}", "falló: {error:#}"),
+                Err(_) => "stopped".to_owned(),
+            };
+            println!(
+                "{}",
+                t!(
+                    "Updates from GitHub: {text}",
+                    "Actualizaciones de GitHub: {text}"
+                )
+            );
+            let _ = write_json(
+                &data_dir.join(AUTO_STATUS),
+                &AutoStatus {
+                    checked_ms: now_unix_ms().unwrap_or(0),
+                    result: text,
+                },
+            );
+        }
+        if rounds == AUTO_WORKERS_AFTER
+            && fs::remove_file(data_dir.join(AUTO_WORKERS)).is_ok()
+            && !data_dir.join(UPDATE_REQUEST).exists()
+        {
+            let dir = data_dir.clone();
+            let asked = tokio::task::spawn_blocking(move || {
+                request_update(&dir, &std::env::current_exe()?, Vec::new())
+            })
+            .await;
+            if let Ok(Err(error)) = asked {
+                eprintln!(
+                    "{}",
+                    t!(
+                        "Updating the Workers: {error:#}",
+                        "Actualizando los Workers: {error:#}"
+                    )
+                );
+            }
+        }
         if data_dir.join(UPDATE_REQUEST).is_file() {
             if let Err(error) = update_round(&data_dir, &hub, &workers).await {
                 status(
@@ -426,6 +480,191 @@ fn status(data_dir: &Path, node: &str, text: &str, finished: Option<bool>) {
     let _ = write_json(&path, &current);
 }
 
+#[derive(Serialize, Deserialize)]
+struct AutoStatus {
+    checked_ms: i64,
+    result: String,
+}
+
+/// `fusion master auto-update [on|off]`: without a word, how it is.
+pub fn auto_update(data_dir: &Path, turn: Option<bool>) -> Result<()> {
+    let flag = data_dir.join(AUTO_UPDATE);
+    match turn {
+        Some(true) => {
+            fs::create_dir_all(data_dir)?;
+            fs::write(&flag, "")?;
+            println!(
+                "{}",
+                t!(
+                    "On: this Master looks for a new release on GitHub 2 minutes after it starts and every 3 hours, installs it and then gives it to the Workers. It needs a Master installed with install.sh (in ~/.local) and running as a service.",
+                    "Activado: este Master busca una versión nueva en GitHub 2 minutos después de arrancar y cada 3 horas, la instala y después se la da a los Workers. Necesita un Master instalado con install.sh (en ~/.local) y en marcha como servicio."
+                )
+            );
+            if let Some(reason) = cannot_replace(&std::env::current_exe()?) {
+                println!("{}", t!("Warning: {reason}", "Aviso: {reason}"));
+            }
+        }
+        Some(false) => {
+            let _ = fs::remove_file(&flag);
+            println!("{}", t!("Off.", "Desactivado."));
+        }
+        None => {
+            println!(
+                "{}",
+                if flag.is_file() {
+                    t!("On.", "Activado.")
+                } else {
+                    t!("Off.", "Desactivado.")
+                }
+            );
+            if let Some(last) = read_json::<AutoStatus>(&data_dir.join(AUTO_STATUS)) {
+                let ago = (now_unix_ms()? - last.checked_ms) / 60_000;
+                println!(
+                    "{}",
+                    t!(
+                        "Last look: {ago} min ago: {}",
+                        "Última búsqueda: hace {ago} min: {}",
+                        last.result
+                    )
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Why this program cannot be replaced by its own user, if it cannot.
+fn cannot_replace(program: &Path) -> Option<String> {
+    let dir = program.parent()?;
+    nix::unistd::access(dir, nix::unistd::AccessFlags::W_OK)
+        .is_err()
+        .then(|| {
+            t!(
+                "{} cannot be changed by this user (installed with the .deb?): install Fusion with install.sh to update it by itself",
+                "{} no lo puede cambiar este usuario (¿instalado con el .deb?): instala Fusion con install.sh para que se actualice solo",
+                dir.display()
+            )
+        })
+}
+
+/// `a.b.c` (anything after `+` or `-` aside) newer than `than`.
+fn newer(version: &str, than: &str) -> bool {
+    let parts = |text: &str| -> Vec<u64> {
+        text.trim_start_matches('v')
+            .split(['+', '-'])
+            .next()
+            .unwrap_or("")
+            .split('.')
+            .map(|part| part.parse().unwrap_or(0))
+            .collect()
+    };
+    parts(version) > parts(than)
+}
+
+fn curl(args: &[&str]) -> Result<Vec<u8>> {
+    let output = std::process::Command::new("curl")
+        .args(["-fsSL", "--max-time", "300"])
+        .args(args)
+        .output()
+        .context("running curl")?;
+    ensure!(
+        output.status.success(),
+        "curl: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(output.stdout)
+}
+
+/// One look at GitHub: installs a newer release, checked against its
+/// signature, with its install.sh. What happened, for the log.
+fn check_release(data_dir: &Path) -> Result<String> {
+    let url = std::env::var("FUSION_RELEASES_URL").unwrap_or_else(|_| RELEASES.to_owned());
+    let release: serde_json::Value =
+        serde_json::from_slice(&curl(&["-H", "Accept: application/vnd.github+json", &url])?)
+            .context("reading the release")?;
+    let tag = release["tag_name"]
+        .as_str()
+        .context("the release has no tag")?;
+    let version = tag.trim_start_matches('v');
+    let current = fusion_network::protocol::SOFTWARE_VERSION;
+    if !newer(version, current) {
+        return Ok(t!("{current} is the newest", "{current} es la más nueva"));
+    }
+    ensure!(
+        std::env::consts::ARCH == "x86_64",
+        "the releases are only for x86_64"
+    );
+    let program = std::env::current_exe()?;
+    if let Some(reason) = cannot_replace(&program) {
+        bail!(reason);
+    }
+    let package = format!("fusion-{version}-x86_64.tar.gz");
+    let asset = |name: &str| -> Result<String> {
+        release["assets"]
+            .as_array()
+            .and_then(|assets| {
+                assets
+                    .iter()
+                    .find(|asset| asset["name"] == name)
+                    .and_then(|asset| asset["browser_download_url"].as_str())
+            })
+            .map(str::to_owned)
+            .with_context(|| format!("the release has no {name}"))
+    };
+    let dir = tempfile::tempdir_in(data_dir)?;
+    let sums = curl(&[&asset("SHA256SUMS")?])?;
+    let signature = curl(&[&asset("SHA256SUMS.sig")?])?;
+    fusion_network::seal::verify_release(&sums, &signature)?;
+    let tarball = dir.path().join(&package);
+    curl(&["-o", &tarball.to_string_lossy(), &asset(&package)?])?;
+    let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(fs::read(&tarball)?));
+    let listed = String::from_utf8_lossy(&sums).lines().any(|line| {
+        line.split_whitespace().collect::<Vec<_>>() == [digest.as_str(), package.as_str()]
+    });
+    ensure!(listed, "{package} does not match the signed SHA256SUMS");
+    let unpacked = std::process::Command::new("tar")
+        .arg("xzf")
+        .arg(&tarball)
+        .arg("-C")
+        .arg(dir.path())
+        .status()?;
+    ensure!(unpacked.success(), "unpacking {package}");
+    let folder = dir.path().join(package.trim_end_matches(".tar.gz"));
+    let runs = std::process::Command::new(folder.join("bin/fusion"))
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success());
+    ensure!(runs, "the new program does not run here");
+    // The new Master gives its program to the Workers once they are back.
+    fs::write(data_dir.join(AUTO_WORKERS), version)?;
+    println!(
+        "{}",
+        t!(
+            "Updates from GitHub: installing {version}; the Master restarts.",
+            "Actualizaciones de GitHub: instalando {version}; el Master se reinicia."
+        )
+    );
+    // Outside this service's processes: install.sh restarts it.
+    let mut install = if which("systemd-run") {
+        let mut command = std::process::Command::new("systemd-run");
+        command.args(["--user", "--wait", "--collect", "--quiet", "sh"]);
+        command
+    } else {
+        std::process::Command::new("sh")
+    };
+    let installed = install.arg(folder.join("install.sh")).status()?;
+    ensure!(installed.success(), "install.sh failed");
+    Ok(t!(
+        "{version} installed; restart the Master to use it",
+        "{version} instalada; reinicia el Master para usarla"
+    ))
+}
+
+fn which(program: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
+}
+
 /// `fusion master update-workers`: stores and signs `program`, asks the
 /// running Master to roll it out and follows it until it ends.
 pub fn update_workers(data_dir: &Path, program: Option<PathBuf>, nodes: Vec<String>) -> Result<()> {
@@ -447,8 +686,40 @@ pub fn update_workers(data_dir: &Path, program: Option<PathBuf>, nodes: Vec<Stri
         Some(path) => path,
         None => std::env::current_exe()?,
     };
+    let (version, sha256) = request_update(data_dir, &program, nodes)?;
+    println!(
+        "{}",
+        t!(
+            "Updating the Workers to {version} ({}, {}…), one at a time:",
+            "Actualizando los Workers a {version} ({}, {}…), de uno en uno:",
+            program.display(),
+            &sha256[..12]
+        )
+    );
+    let mut shown = 0;
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let current: UpdateStatus = read_json(&data_dir.join(UPDATE_STATUS)).unwrap_or_default();
+        for line in &current.lines[shown.min(current.lines.len())..] {
+            println!("  {line}");
+        }
+        shown = current.lines.len();
+        match current.finished {
+            Some(true) => return Ok(()),
+            Some(false) => bail!(t!(
+                "some Workers were not updated (see above)",
+                "algunos Workers no se actualizaron (mira arriba)"
+            )),
+            None => {}
+        }
+    }
+}
+
+/// Stores and signs `program` and asks the running Master (the loop in
+/// [`run`]) to give it to `nodes` (empty: every Worker).
+fn request_update(data_dir: &Path, program: &Path, nodes: Vec<String>) -> Result<(String, String)> {
     let program =
-        fs::canonicalize(&program).with_context(|| format!("finding {}", program.display()))?;
+        fs::canonicalize(program).with_context(|| format!("finding {}", program.display()))?;
     let output = std::process::Command::new(&program)
         .arg("--version")
         .output()
@@ -476,32 +747,7 @@ pub fn update_workers(data_dir: &Path, program: Option<PathBuf>, nodes: Vec<Stri
             nodes,
         },
     )?;
-    println!(
-        "{}",
-        t!(
-            "Updating the Workers to {version} ({}, {}…), one at a time:",
-            "Actualizando los Workers a {version} ({}, {}…), de uno en uno:",
-            program.display(),
-            &sha256[..12]
-        )
-    );
-    let mut shown = 0;
-    loop {
-        std::thread::sleep(Duration::from_secs(1));
-        let current: UpdateStatus = read_json(&data_dir.join(UPDATE_STATUS)).unwrap_or_default();
-        for line in &current.lines[shown.min(current.lines.len())..] {
-            println!("  {line}");
-        }
-        shown = current.lines.len();
-        match current.finished {
-            Some(true) => return Ok(()),
-            Some(false) => bail!(t!(
-                "some Workers were not updated (see above)",
-                "algunos Workers no se actualizaron (mira arriba)"
-            )),
-            None => {}
-        }
-    }
+    Ok((version, sha256))
 }
 
 async fn update_round(data_dir: &Path, hub: &UnitHub, workers: &ConnectedWorkers) -> Result<()> {
@@ -682,6 +928,16 @@ async fn update_one(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_higher_version_is_newer() {
+        assert!(newer("v0.1.2", "0.1.1"));
+        assert!(newer("0.2.0", "0.1.9"));
+        assert!(newer("0.1.10", "0.1.9"));
+        assert!(!newer("v0.1.1", "0.1.1"));
+        assert!(!newer("0.1.0", "0.1.1"));
+        assert!(!newer("0.1.1+202612", "0.1.1"));
+    }
 
     #[test]
     fn a_copy_bundles_and_unbundles_its_files() {

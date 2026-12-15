@@ -1,0 +1,41 @@
+name: Release
+
+# `git tag v0.1.2 && git push --tags` publishes Fusion 0.1.2: the packages
+# (built in Debian 12, so they run from glibc 2.34) and SHA256SUMS signed
+# with the release key. Masters with `fusion master auto-update on` install
+# it by themselves.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: The tag is the version in Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/fusion-cli/Cargo.toml | head -1)
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME but Cargo.toml says $version"; exit 1; }
+      - name: Build the packages
+        run: sh packaging/build-old.sh
+      - name: Sign
+        env:
+          FUSION_RELEASE_KEY: ${{ secrets.FUSION_RELEASE_KEY }}
+        run: |
+          cd target/packages
+          sha256sum fusion_*.deb fusion-*.tar.gz > SHA256SUMS
+          umask 077
+          printf '%s\n' "$FUSION_RELEASE_KEY" > "$RUNNER_TEMP/key.pem"
+          openssl pkeyutl -sign -inkey "$RUNNER_TEMP/key.pem" -rawin -in SHA256SUMS -out SHA256SUMS.sig
+          rm -f "$RUNNER_TEMP/key.pem"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" --title "Fusion $GITHUB_REF_NAME" --generate-notes
+          target/packages/fusion_*.deb target/packages/fusion-*.tar.gz
+          target/packages/SHA256SUMS target/packages/SHA256SUMS.sig

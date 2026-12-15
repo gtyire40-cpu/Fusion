@@ -20,15 +20,15 @@ Ubuntu 22.04, Debian 12, Fedora 35 o cualquiera más reciente.
 Con el `.deb` (Debian, Ubuntu, Pop!_OS, Mint):
 
 ```bash
-sudo apt install ./fusion_0.1.2_amd64.deb
+sudo apt install ./fusion_0.1.3_amd64.deb
 ```
 
 En cualquier otra distribución, con el `.tar.gz` (se instala en `~/.local`,
 sin `sudo`):
 
 ```bash
-tar xzf fusion-0.1.2-x86_64.tar.gz
-fusion-0.1.2-x86_64/install.sh
+tar xzf fusion-0.1.3-x86_64.tar.gz
+fusion-0.1.3-x86_64/install.sh
 ```
 
 Si al final te dice que añadas `~/.local/bin` al `PATH`, hazlo (o abre una
@@ -165,8 +165,10 @@ fusion master auto-update on      # off lo apaga; sin nada dice cómo está
 Busca 2 minutos después de arrancar y luego cada 3 horas. Solo instala una
 versión firmada con la clave de las versiones de Fusion: comprueba la firma y
 la suma de cada paquete antes de tocar nada. La instala con su `install.sh`
-(que guarda la anterior para `install.sh --rollback`), se reinicia y después
-se la da a los Workers de uno en uno, como `fusion master update-workers`.
+(que guarda la anterior para `install.sh --rollback`) y se reinicia. Cada 5
+minutos da su versión, de uno en uno como `fusion master update-workers`, a
+los Workers conectados que tengan una más vieja; uno que estaba apagado se
+actualiza al volver.
 
 Para publicar una versión: sube el número en los `Cargo.toml`, haz commit y
 `git tag v0.1.2 && git push --tags`. GitHub crea los paquetes y la release.

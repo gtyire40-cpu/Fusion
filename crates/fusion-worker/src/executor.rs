@@ -1164,7 +1164,20 @@ async fn run_job(
             }
             let real = std::fs::canonicalize(&program).unwrap_or_else(|_| program.clone());
             let mut wrapped = crate::sandbox::sandbox_args(&real, work_dir, job_id);
-            wrapped.push(real.into_os_string());
+            // Called by its own name: a multi-call program (busybox as
+            // /bin/sh) acts on it. In a hidden folder the real file is
+            // mounted there (bubblewrap cannot mount on a visible link).
+            let called = crate::sandbox::called_as(&program, &real);
+            if called != real && crate::sandbox::hidden(&called) {
+                let end = wrapped.pop();
+                wrapped.extend([
+                    "--ro-bind".into(),
+                    real.into_os_string(),
+                    called.clone().into_os_string(),
+                ]);
+                wrapped.extend(end);
+            }
+            wrapped.push(called.into_os_string());
             wrapped.extend(args);
             (program, wrapped, bwrap.clone())
         }

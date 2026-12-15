@@ -121,9 +121,40 @@ pub fn sandbox_args(program: &Path, work_dir: &Path, job_id: &str) -> Vec<OsStri
     args
 }
 
+/// Whether `path` is in a folder the sandbox empties.
+pub fn hidden(path: &Path) -> bool {
+    HIDDEN.iter().any(|hidden| path.starts_with(hidden))
+}
+
+/// The path to call `program` by inside the sandbox: its own file name in
+/// its folder's real path (`real` is where the links lead).
+pub fn called_as(program: &Path, real: &Path) -> PathBuf {
+    program
+        .parent()
+        .and_then(|folder| std::fs::canonicalize(folder).ok())
+        .zip(program.file_name())
+        .map_or_else(|| real.to_owned(), |(folder, name)| folder.join(name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_is_called_by_its_own_name() {
+        let dir = tempfile::tempdir().expect("dir");
+        let real = dir.path().join("busybox");
+        std::fs::write(&real, "").expect("real");
+        let link = dir.path().join("sh");
+        std::os::unix::fs::symlink(&real, &link).expect("link");
+        let real = std::fs::canonicalize(&real).expect("real");
+        let called = called_as(&link, &real);
+        assert_eq!(called.file_name().unwrap(), "sh");
+        assert_eq!(called.parent(), real.parent());
+        assert_eq!(called_as(&real, &real), real);
+        assert!(hidden(Path::new("/home/ana/bin/blender")));
+        assert!(!hidden(Path::new("/bin/sh")));
+    }
 
     #[test]
     fn the_sandbox_hides_the_owner_and_has_no_network() {

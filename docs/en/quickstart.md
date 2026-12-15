@@ -21,15 +21,15 @@ Each machine needs 64-bit Linux (x86_64) with glibc 2.34 or newer: Ubuntu
 With the `.deb` (Debian, Ubuntu, Pop!_OS, Mint):
 
 ```bash
-sudo apt install ./fusion_0.1.2_amd64.deb
+sudo apt install ./fusion_0.1.3_amd64.deb
 ```
 
 On any other distribution, with the `.tar.gz` (installs in `~/.local`, no
 `sudo`):
 
 ```bash
-tar xzf fusion-0.1.2-x86_64.tar.gz
-fusion-0.1.2-x86_64/install.sh
+tar xzf fusion-0.1.3-x86_64.tar.gz
+fusion-0.1.3-x86_64/install.sh
 ```
 
 If it ends by asking you to add `~/.local/bin` to `PATH`, do it (or open a
@@ -168,8 +168,10 @@ fusion master auto-update on      # off turns it off; alone it says how it is
 It looks 2 minutes after it starts and then every 3 hours. It only installs a
 version signed with Fusion's release key: it checks the signature and each
 package's sum before touching anything. It installs it with its `install.sh`
-(which keeps the previous one for `install.sh --rollback`), restarts and then
-gives it to the Workers one at a time, like `fusion master update-workers`.
+(which keeps the previous one for `install.sh --rollback`) and restarts. Every
+5 minutes it gives its version, one at a time like `fusion master
+update-workers`, to the connected Workers with an older one; one that was off
+is updated when it comes back.
 
 To publish a version: raise the number in the `Cargo.toml` files, commit and
 `git tag v0.1.2 && git push --tags`. GitHub builds the packages and the release.

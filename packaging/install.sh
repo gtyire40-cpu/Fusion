@@ -61,6 +61,10 @@ case "${1:-}" in
     # Absolute path: the menu does not always see ~/.local/bin in PATH.
     sed -e "s|^Exec=fusion-app|Exec=$bin/fusion-app|" -e "s|^Exec=fusion worker|Exec=$bin/fusion worker|" "$here/share/applications/fusion.desktop" >"$apps/fusion.desktop"
     cp -f "$here/share/icons/hicolor/scalable/apps/fusion.svg" "$icons/fusion.svg"
+    # A stale icon cache (left by another program) would hide the new icon.
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -q -f -t "$prefix/share/icons/hicolor" 2>/dev/null || true
+    fi
     restart_services
     echo "Installed / instalado: $("$bin/fusion" --version) in / en $bin"
     case ":$PATH:" in *":$bin:"*) ;; *) echo "Add $bin to PATH / Añade $bin al PATH" ;; esac

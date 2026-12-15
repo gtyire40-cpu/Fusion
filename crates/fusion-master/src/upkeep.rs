@@ -9,6 +9,7 @@
 //!   first that fails.
 
 use std::{
+    collections::HashSet,
     fs,
     io::{Read, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
@@ -40,15 +41,15 @@ const UPDATE_REQUEST: &str = "update-request.json";
 /// Its presence turns the updates from GitHub on (`fusion master auto-update on`).
 const AUTO_UPDATE: &str = "auto-update";
 const AUTO_STATUS: &str = "auto-update.json";
-/// Left by a self-update: the new Master gives its program to the Workers.
-const AUTO_WORKERS: &str = "auto-update-workers";
 /// Where the releases are. `FUSION_RELEASES_URL` replaces it (tests).
 const RELEASES: &str = "https://api.github.com/repos/gtyire40-cpu/Fusion/releases/latest";
 /// Rounds of 2 s: the first look 2 minutes after starting, then every 3 hours.
 const AUTO_FIRST: u64 = 60;
 const AUTO_EVERY: u64 = 5400;
-/// Rounds of 2 s for the Workers to reconnect after the Master restarts.
-const AUTO_WORKERS_AFTER: u64 = 45;
+/// Rounds of 2 s: Workers behind this Master are looked for 90 s after it
+/// starts (they reconnect) and then every 5 minutes.
+const BEHIND_FIRST: u64 = 45;
+const BEHIND_EVERY: u64 = 150;
 const UPDATE_STATUS: &str = "update-status.json";
 /// How long a drained Worker may take to finish its jobs, and to come back
 /// with the new program.
@@ -330,6 +331,8 @@ async fn give(
 pub async fn run(data_dir: PathBuf, hub: Arc<UnitHub>, workers: ConnectedWorkers) {
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     let mut rounds = 0u64;
+    // Workers already given this Master's program: one try each.
+    let mut tried = HashSet::new();
     loop {
         tick.tick().await;
         rounds += 1;
@@ -367,23 +370,35 @@ pub async fn run(data_dir: PathBuf, hub: Arc<UnitHub>, workers: ConnectedWorkers
                 },
             );
         }
-        if rounds == AUTO_WORKERS_AFTER
-            && fs::remove_file(data_dir.join(AUTO_WORKERS)).is_ok()
+        if rounds % BEHIND_EVERY == BEHIND_FIRST
+            && data_dir.join(AUTO_UPDATE).is_file()
             && !data_dir.join(UPDATE_REQUEST).exists()
         {
-            let dir = data_dir.clone();
-            let asked = tokio::task::spawn_blocking(move || {
-                request_update(&dir, &std::env::current_exe()?, Vec::new())
-            })
-            .await;
-            if let Ok(Err(error)) = asked {
-                eprintln!(
+            match behind(&data_dir, &hub, &workers, &mut tried) {
+                Ok(nodes) if nodes.is_empty() => {}
+                Ok(nodes) => {
+                    let dir = data_dir.clone();
+                    let asked = tokio::task::spawn_blocking(move || {
+                        request_update(&dir, &std::env::current_exe()?, nodes)
+                    })
+                    .await;
+                    if let Ok(Err(error)) = asked {
+                        eprintln!(
+                            "{}",
+                            t!(
+                                "Updating the Workers: {error:#}",
+                                "Actualizando los Workers: {error:#}"
+                            )
+                        );
+                    }
+                }
+                Err(error) => eprintln!(
                     "{}",
                     t!(
                         "Updating the Workers: {error:#}",
                         "Actualizando los Workers: {error:#}"
                     )
-                );
+                ),
             }
         }
         if data_dir.join(UPDATE_REQUEST).is_file() {
@@ -496,8 +511,8 @@ pub fn auto_update(data_dir: &Path, turn: Option<bool>) -> Result<()> {
             println!(
                 "{}",
                 t!(
-                    "On: this Master looks for a new release on GitHub 2 minutes after it starts and every 3 hours, installs it and then gives it to the Workers. It needs a Master installed with install.sh (in ~/.local) and running as a service.",
-                    "Activado: este Master busca una versión nueva en GitHub 2 minutos después de arrancar y cada 3 horas, la instala y después se la da a los Workers. Necesita un Master instalado con install.sh (en ~/.local) y en marcha como servicio."
+                    "On: this Master looks for a new release on GitHub 2 minutes after it starts and every 3 hours and installs it, and gives its version to every Worker that connects with an older one. It needs a Master installed with install.sh (in ~/.local) and running as a service.",
+                    "Activado: este Master busca una versión nueva en GitHub 2 minutos después de arrancar y cada 3 horas y la instala, y da su versión a cada Worker que se conecte con una más vieja. Necesita un Master instalado con install.sh (en ~/.local) y en marcha como servicio."
                 )
             );
             if let Some(reason) = cannot_replace(&std::env::current_exe()?) {
@@ -579,9 +594,18 @@ fn curl(args: &[&str]) -> Result<Vec<u8>> {
 /// signature, with its install.sh. What happened, for the log.
 fn check_release(data_dir: &Path) -> Result<String> {
     let url = std::env::var("FUSION_RELEASES_URL").unwrap_or_else(|_| RELEASES.to_owned());
+    let answer = match curl(&["-H", "Accept: application/vnd.github+json", &url]) {
+        // GitHub answers 404 while no release is published.
+        Err(error) if format!("{error:#}").contains("404") => {
+            return Ok(t!(
+                "no release published yet",
+                "aún no hay ninguna versión publicada"
+            ));
+        }
+        answer => answer?,
+    };
     let release: serde_json::Value =
-        serde_json::from_slice(&curl(&["-H", "Accept: application/vnd.github+json", &url])?)
-            .context("reading the release")?;
+        serde_json::from_slice(&answer).context("reading the release")?;
     let tag = release["tag_name"]
         .as_str()
         .context("the release has no tag")?;
@@ -635,14 +659,20 @@ fn check_release(data_dir: &Path) -> Result<String> {
         .output()
         .is_ok_and(|output| output.status.success());
     ensure!(runs, "the new program does not run here");
-    // The new Master gives its program to the Workers once they are back.
-    fs::write(data_dir.join(AUTO_WORKERS), version)?;
     println!(
         "{}",
         t!(
             "Updates from GitHub: installing {version}; the Master restarts.",
             "Actualizaciones de GitHub: instalando {version}; el Master se reinicia."
         )
+    );
+    // Written now: the restart ends this process before the loop could.
+    let _ = write_json(
+        &data_dir.join(AUTO_STATUS),
+        &AutoStatus {
+            checked_ms: now_unix_ms().unwrap_or(0),
+            result: t!("{version} installed", "{version} instalada"),
+        },
     );
     // Outside this service's processes: install.sh restarts it.
     let mut install = if which("systemd-run") {
@@ -663,6 +693,39 @@ fn check_release(data_dir: &Path) -> Result<String> {
 fn which(program: &str) -> bool {
     std::env::var_os("PATH")
         .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
+}
+
+/// Connected Workers with an older Fusion than this Master that can update
+/// themselves and were not tried yet (a failed one waits for a restart).
+fn behind(
+    data_dir: &Path,
+    hub: &UnitHub,
+    workers: &ConnectedWorkers,
+    tried: &mut HashSet<String>,
+) -> Result<Vec<String>> {
+    let connection = open_database(data_dir)?;
+    let mut statement = connection.prepare(
+        "SELECT node_id, COALESCE(software_version, '') FROM nodes WHERE node_id NOT IN (SELECT node_id FROM revoked_nodes)",
+    )?;
+    let nodes: Vec<(String, String)> = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mine = fusion_network::protocol::SOFTWARE_VERSION;
+    let due: Vec<String> = nodes
+        .into_iter()
+        .filter(|(node_id, version)| {
+            newer(mine, version)
+                && !tried.contains(node_id)
+                && workers.sender(node_id).is_some()
+                && hub
+                    .features(node_id)
+                    .and_then(|features| features.jobs)
+                    .is_some_and(|jobs| jobs.self_update)
+        })
+        .map(|(node_id, _)| node_id)
+        .collect();
+    tried.extend(due.iter().cloned());
+    Ok(due)
 }
 
 /// `fusion master update-workers`: stores and signs `program`, asks the

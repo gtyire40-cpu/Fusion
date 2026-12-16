@@ -50,6 +50,12 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 3600;
 /// reconnects. A little longer here, so a Worker that comes back at the
 /// last moment still finds them.
 const RESUME_GRACE: Duration = Duration::from_secs(150);
+/// Alfa 1c: how long a group member waits for its Worker to come back. Its
+/// group cannot go on without it (an MPI program would hang), so it is
+/// given up sooner, which stops or starts again the whole group.
+const GROUP_GRACE: Duration = Duration::from_secs(15);
+/// The jobs [`GROUP_GRACE`] is for (SQL).
+const GROUP_MEMBERS: &str = "group_hold IS NOT NULL";
 /// Most job IDs taken from one `JobResume`.
 const MAX_RESUMED_JOBS: usize = 1024;
 
@@ -59,6 +65,11 @@ pub(crate) const ACTIVE_STATES: &str = "('dispatched', 'running')";
 const UNCHOSEN: &str = "";
 /// `placement` of such a job while it waits for that choice.
 pub(crate) const CHOOSING: &str = "waiting for the Master to choose a Worker";
+/// Alfa 1c: a group member queued again waits held for its whole group,
+/// with its `after` waits back (SQL for an UPDATE of jobs).
+pub(crate) const GROUP_HOLD: &str =
+    "group_hold = CASE WHEN group_hold IS NULL THEN NULL ELSE 1 END,
+     wait_members = CASE WHEN group_hold IS NULL THEN wait_members ELSE group_waits END";
 /// Failure causes `--retry-on` accepts.
 pub const RETRY_CAUSES: [&str; 6] = ["disconnect", "error", "exit", "timeout", "oom", "rejected"];
 /// Longest wait before retrying a job that failed.
@@ -166,6 +177,25 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
         // A second run of a slow batch piece (the job it copies): the
         // first of the two to complete counts, the other is cancelled.
         ("copy_of", "TEXT"),
+        // Alfa 1b: the private network it runs in, and its address there.
+        ("run_id", "TEXT"),
+        ("net_address", "TEXT"),
+        // Alfa 1b: its name in a service (head-0); the members it waits
+        // for to be running ("head-0,head-1", NULL once they are), and
+        // "name:port" of those whose port must answer before it starts.
+        ("member_name", "TEXT"),
+        ("wait_members", "TEXT"),
+        ("wait_ports", "TEXT"),
+        // Alfa 1b: when it ends for good, its whole service stops.
+        ("member_critical", "INTEGER"),
+        // Alfa 1c groups (NULL outside one): 1 while the group waits to be
+        // placed all at once, 0 once placed; the restarts of the whole
+        // group left; its `after` waits, set again when it starts again;
+        // how long it may wait for room.
+        ("group_hold", "INTEGER"),
+        ("group_restarts", "INTEGER"),
+        ("group_waits", "TEXT"),
+        ("group_wait_secs", "INTEGER"),
     ] {
         if !columns.iter().any(|existing| existing == column) {
             connection.execute(
@@ -187,6 +217,27 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
     )?;
     connection.execute(
         "CREATE INDEX IF NOT EXISTS jobs_by_copy ON jobs (copy_of) WHERE copy_of IS NOT NULL",
+        [],
+    )?;
+    // The relay reads the jobs in networks every second, and the
+    // dispatcher the waiting and critical service members twice a second
+    // (Alfa 1b).
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS jobs_by_run ON jobs (run_id, state) WHERE run_id IS NOT NULL",
+        [],
+    )?;
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS jobs_waiting_members ON jobs (state)
+         WHERE wait_members IS NOT NULL",
+        [],
+    )?;
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS jobs_critical_members ON jobs (state)
+         WHERE member_critical = 1",
+        [],
+    )?;
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS jobs_held_groups ON jobs (state) WHERE group_hold = 1",
         [],
     )?;
     // R6: the attempt each output chunk belongs to (NULL: from before).
@@ -232,6 +283,9 @@ pub struct SubmitOptions {
     pub files: Vec<(PathBuf, String)>,
     /// Alfa 1a: only Workers whose job type declares this version.
     pub type_version: Option<String>,
+    /// Alfa 1b: the private network it joins, shared with the other jobs
+    /// submitted with the same name while they run.
+    pub network: Option<String>,
 }
 
 pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
@@ -274,7 +328,14 @@ pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
 /// Checks and queues a job: its ID and the name of its Worker (empty
 /// when the Master chooses).
 pub(crate) fn queue_job(data_dir: &Path, options: SubmitOptions) -> Result<(String, String)> {
-    queue_piece(data_dir, &open_database(data_dir)?, options, None)
+    let mut connection = open_database(data_dir)?;
+    // Immediate: two jobs sent at once to one --network never take the
+    // same free address.
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let queued = queue_piece(data_dir, &transaction, options, None)?;
+    transaction.commit()?;
+    Ok(queued)
 }
 
 /// One piece of a batch (Alfa 1a): its batch, its range, and the batch's
@@ -395,15 +456,20 @@ pub(crate) fn queue_piece(
         Some(piece) => piece.inputs.to_vec(),
         None => store_inputs(data_dir, &options.files)?,
     };
+    let net_address = match &options.network {
+        Some(run) => Some(network_address(connection, run)?),
+        None => None,
+    };
     let job_id = uuid::Uuid::new_v4().to_string();
     connection.execute(
         "INSERT INTO jobs (job_id, node_id, job_type, args_json, timeout_secs, state, max_attempts,
                            created_ms, memory_max_bytes, cpu_millicores, pids_max,
                            req_min_cpus, req_min_memory_bytes, req_architectures,
                            timeout_default, placement, priority, retry_on, inputs_json,
-                           batch_id, batch_first, batch_last, req_type_version)
+                           batch_id, batch_first, batch_last, req_type_version,
+                           run_id, net_address)
          VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                 ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                 ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
         params![
             job_id,
             node_id,
@@ -448,9 +514,63 @@ pub(crate) fn queue_piece(
                 .map(|piece| i64::try_from(piece.last))
                 .transpose()?,
             options.type_version,
+            options.network,
+            net_address,
         ],
     )?;
     Ok((job_id, node_name))
+}
+
+/// "address name" for each named member of `run` that waits or runs.
+fn run_hosts(connection: &Connection, run: &str) -> Result<Vec<String>> {
+    Ok(connection
+        .prepare_cached(
+            "SELECT net_address, member_name FROM jobs WHERE run_id = ?1
+             AND member_name IS NOT NULL AND state IN ('queued', 'dispatched', 'running')
+             ORDER BY member_name",
+        )?
+        .query_map([run], |row| {
+            let address: String = row.get(0)?;
+            let name: String = row.get(1)?;
+            let address = address.split('/').next().unwrap_or_default().to_owned();
+            Ok(format!("{address} {name}"))
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// The first free address of the private network `run`: one not taken by
+/// a job of it that waits or runs.
+fn network_address(connection: &Connection, run: &str) -> Result<String> {
+    if run.is_empty()
+        || run.len() > 64
+        || !run
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        bail!(
+            "{}",
+            fusion_i18n::t!(
+                "--network: use 1 to 64 letters, digits, - or _",
+                "--network: usa de 1 a 64 letras, cifras, - o _"
+            )
+        );
+    }
+    let taken = connection
+        .prepare_cached(
+            "SELECT net_address FROM jobs WHERE run_id = ?1
+             AND state IN ('queued', 'dispatched', 'running')",
+        )?
+        .query_map([run], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    (1..=254)
+        .map(|host| format!("10.77.0.{host}/24"))
+        .find(|address| !taken.contains(address))
+        .with_context(|| {
+            fusion_i18n::t!(
+                "network {run} already has 254 jobs",
+                "la red {run} ya tiene 254 trabajos"
+            )
+        })
 }
 
 /// Job files are kept this long after their job ends (Alfa 1a).
@@ -1437,6 +1557,17 @@ pub fn retry_job(data_dir: &Path, job: &str) -> Result<()> {
 pub(crate) fn retry(data_dir: &Path, job: &str) -> Result<String> {
     let connection = open_database(data_dir)?;
     let job_id = resolve_job_id(&connection, job)?;
+    let grouped: bool = connection.query_row(
+        "SELECT group_hold IS NOT NULL FROM jobs WHERE job_id = ?1",
+        [&job_id],
+        |row| row.get(0),
+    )?;
+    if grouped {
+        bail!(t!(
+            "job {job_id} is a member of a group, which starts only whole: start the service again",
+            "el trabajo {job_id} es miembro de un grupo, que solo arranca entero: arranca el servicio de nuevo"
+        ));
+    }
     let changed = connection.execute(
         &format!(
             "UPDATE jobs SET state = 'queued', max_attempts = attempts + 1, dispatch_session = NULL,
@@ -1458,6 +1589,29 @@ pub(crate) fn retry(data_dir: &Path, job: &str) -> Result<String> {
             "job {job_id} is {state}; only a job that ended without completing can be retried",
             "el trabajo {job_id} está {state}; solo se puede reintentar uno que terminó sin completarse"
         ));
+    }
+    // In a private network its address may have gone to another job.
+    let network: Option<(String, String)> = connection
+        .query_row(
+            "SELECT run_id, net_address FROM jobs WHERE job_id = ?1 AND run_id IS NOT NULL",
+            [&job_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((run, address)) = network {
+        let taken: bool = connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM jobs WHERE run_id = ?1 AND net_address = ?2
+                 AND job_id != ?3 AND state IN ('queued', 'dispatched', 'running'))",
+            params![run, address, job_id],
+            |row| row.get(0),
+        )?;
+        if taken {
+            let free = network_address(&connection, &run)?;
+            connection.execute(
+                "UPDATE jobs SET net_address = ?2 WHERE job_id = ?1",
+                params![job_id, free],
+            )?;
+        }
     }
     append_system_log(
         &connection,
@@ -1900,7 +2054,19 @@ impl JobService for JobApi {
                 );
             }
             drop(connection);
-            tokio::time::sleep(RESUME_GRACE).await;
+            tokio::time::sleep(GROUP_GRACE).await;
+            let result = open_database(&data_dir)
+                .and_then(|connection| interrupt_where(&connection, &session, GROUP_MEMBERS));
+            if let Err(error) = result {
+                eprintln!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "Failed to recover jobs of {node_name}: {error:#}",
+                        "Falló la recuperación de los trabajos de {node_name}: {error:#}"
+                    )
+                );
+            }
+            tokio::time::sleep(RESUME_GRACE - GROUP_GRACE).await;
             let result = open_database(&data_dir)
                 .and_then(|connection| interrupt_session(&connection, &session, false));
             if let Err(error) = result {
@@ -1938,7 +2104,18 @@ pub async fn run_dispatcher(
             .map(|(node_id, _, _)| node_id)
             .collect();
         match held_nodes(&connection) {
-            Ok(held) => hub.set_held(held),
+            Ok(held) => {
+                if let Err(error) = crate::service::move_off_held(&connection, &held) {
+                    eprintln!(
+                        "{}",
+                        fusion_i18n::t!(
+                            "Moving service members off held nodes failed: {error:#}",
+                            "Falló el traslado de miembros de servicios desde nodos retenidos: {error:#}"
+                        )
+                    );
+                }
+                hub.set_held(held);
+            }
             Err(error) => eprintln!(
                 "{}",
                 fusion_i18n::t!(
@@ -1957,12 +2134,39 @@ pub async fn run_dispatcher(
                 )
             );
         }
+        if let Err(error) = crate::service::stop_after_critical(&connection) {
+            eprintln!(
+                "{}",
+                fusion_i18n::t!(
+                    "Stopping services that lost a critical member failed: {error:#}",
+                    "Falló la parada de servicios que perdieron un miembro crítico: {error:#}"
+                )
+            );
+        }
+        if let Err(error) = crate::service::release(&connection) {
+            eprintln!(
+                "{}",
+                fusion_i18n::t!(
+                    "Starting waiting service members failed: {error:#}",
+                    "Falló el arranque de miembros de servicios en espera: {error:#}"
+                )
+            );
+        }
         if let Err(error) = copy_slow_pieces(&connection) {
             eprintln!(
                 "{}",
                 fusion_i18n::t!(
                     "Copying slow batch pieces failed: {error:#}",
                     "Falló la copia de trozos lentos de los lotes: {error:#}"
+                )
+            );
+        }
+        if let Err(error) = place_groups(&connection, &connected, support) {
+            eprintln!(
+                "{}",
+                fusion_i18n::t!(
+                    "Choosing Workers for groups failed: {error:#}",
+                    "Falló la elección de Workers para los grupos: {error:#}"
                 )
             );
         }
@@ -2040,6 +2244,80 @@ pub async fn run_dispatcher(
     }
 }
 
+/// The columns [`waiting_job`] reads, for a SELECT of jobs.
+const WAITING: &str = "job_id, job_type, timeout_secs, COALESCE(timeout_default, 0), cpu_millicores,
+                    memory_max_bytes, req_min_cpus, req_min_memory_bytes, req_architectures,
+                    placement, COALESCE(priority, 0), inputs_json,
+                    req_type_version, batch_id, copy_of IS NOT NULL,
+                    (SELECT original.node_id FROM jobs AS original
+                     WHERE original.job_id = jobs.copy_of AND original.state IN ('dispatched', 'running')),
+                    run_id IS NOT NULL";
+
+type WaitingJob = (
+    String,
+    crate::assign::Wanted,
+    Option<String>,
+    i64,
+    Option<String>,
+    bool,
+);
+
+/// A job waiting for a Worker: its ID, what it asks for, its placement,
+/// priority, batch, and whether it is a copy of a slow piece.
+fn waiting_job(row: &rusqlite::Row) -> rusqlite::Result<WaitingJob> {
+    use crate::assign::Wanted;
+    let inputs = row.get::<_, Option<String>>(11)?;
+    let wanted = Wanted {
+        network: row.get(16)?,
+        files: inputs.is_some(),
+        input_bytes: inputs
+            .and_then(|json| serde_json::from_str::<Vec<artifact::Entry>>(&json).ok())
+            .map_or(0, |entries| entries.iter().map(|entry| entry.size).sum()),
+        type_version: row.get(12)?,
+        job_type: row.get(1)?,
+        timeout_secs: (!row.get::<_, bool>(3)?)
+            .then(|| row.get::<_, i64>(2))
+            .transpose()?
+            .and_then(|value| u64::try_from(value).ok()),
+        cpu_millicores: row.get(4)?,
+        memory_max_bytes: row
+            .get::<_, Option<i64>>(5)?
+            .and_then(|value| u64::try_from(value).ok()),
+        min_cpus: row.get(6)?,
+        min_memory_bytes: row
+            .get::<_, Option<i64>>(7)?
+            .and_then(|value| u64::try_from(value).ok()),
+        architectures: row
+            .get::<_, Option<String>>(8)?
+            .map(|value| {
+                value
+                    .split(',')
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        avoid: row
+            .get::<_, Option<String>>(15)?
+            .map(|node| {
+                (
+                    node,
+                    "it already runs this piece (this is its copy)".to_owned(),
+                )
+            })
+            .into_iter()
+            .collect(),
+    };
+    Ok((
+        row.get::<_, String>(0)?,
+        wanted,
+        row.get::<_, Option<String>>(9)?,
+        row.get::<_, i64>(10)?,
+        row.get::<_, Option<String>>(13)?,
+        row.get::<_, bool>(14)?,
+    ))
+}
+
 /// Phase 5a: gives the jobs sent without `--node` a Worker among the
 /// `connected` ones, by priority and then oldest first, and records why
 /// (or why they wait).
@@ -2051,65 +2329,15 @@ fn assign_waiting(
     connected: &[String],
     support: impl Fn(&str) -> Option<fusion_proto::v1::JobSupport>,
 ) -> Result<()> {
-    use crate::assign::{Choice, Wanted, choose, preempt, taken};
+    use crate::assign::{Choice, choose, preempt};
     let waiting = connection
-        .prepare_cached(
-            "SELECT job_id, job_type, timeout_secs, COALESCE(timeout_default, 0), cpu_millicores,
-                    memory_max_bytes, req_min_cpus, req_min_memory_bytes, req_architectures,
-                    placement, COALESCE(priority, 0), inputs_json,
-                    req_type_version, batch_id, copy_of IS NOT NULL,
-                    (SELECT original.node_id FROM jobs AS original
-                     WHERE original.job_id = jobs.copy_of AND original.state IN ('dispatched', 'running'))
-             FROM jobs WHERE node_id = '' AND state = 'queued' AND cancel_requested = 0
-                  AND COALESCE(not_before_ms, 0) <= ?1
-             ORDER BY COALESCE(priority, 0) DESC, created_ms LIMIT 64",
-        )?
-        .query_map([now_unix_ms()?], |row| {
-            let inputs = row.get::<_, Option<String>>(11)?;
-            let wanted = Wanted {
-                files: inputs.is_some(),
-                input_bytes: inputs
-                    .and_then(|json| serde_json::from_str::<Vec<artifact::Entry>>(&json).ok())
-                    .map_or(0, |entries| entries.iter().map(|entry| entry.size).sum()),
-                type_version: row.get(12)?,
-                job_type: row.get(1)?,
-                timeout_secs: (!row.get::<_, bool>(3)?)
-                    .then(|| row.get::<_, i64>(2))
-                    .transpose()?
-                    .and_then(|value| u64::try_from(value).ok()),
-                cpu_millicores: row.get(4)?,
-                memory_max_bytes: row
-                    .get::<_, Option<i64>>(5)?
-                    .and_then(|value| u64::try_from(value).ok()),
-                min_cpus: row.get(6)?,
-                min_memory_bytes: row
-                    .get::<_, Option<i64>>(7)?
-                    .and_then(|value| u64::try_from(value).ok()),
-                architectures: row
-                    .get::<_, Option<String>>(8)?
-                    .map(|value| {
-                        value
-                            .split(',')
-                            .filter(|name| !name.is_empty())
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                avoid: row
-                    .get::<_, Option<String>>(15)?
-                    .map(|node| (node, "it already runs this piece (this is its copy)".to_owned()))
-                    .into_iter()
-                    .collect(),
-            };
-            Ok((
-                row.get::<_, String>(0)?,
-                wanted,
-                row.get::<_, Option<String>>(9)?,
-                row.get::<_, i64>(10)?,
-                row.get::<_, Option<String>>(13)?,
-                row.get::<_, bool>(14)?,
-            ))
-        })?
+        .prepare_cached(&format!(
+            "SELECT {WAITING} FROM jobs WHERE node_id = '' AND state = 'queued' AND cancel_requested = 0
+                  AND COALESCE(not_before_ms, 0) <= ?1 AND wait_members IS NULL
+                  AND group_hold IS NULL
+             ORDER BY COALESCE(priority, 0) DESC, created_ms LIMIT 64"
+        ))?
+        .query_map([now_unix_ms()?], waiting_job)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if waiting.is_empty() {
         return Ok(());
@@ -2188,18 +2416,7 @@ fn assign_waiting(
                 if let Some((_, left)) = batch_id.as_ref().and_then(|id| paces.get_mut(id)) {
                     *left = left.saturating_sub(1);
                 }
-                // Taken from now on, for the jobs after it.
-                if let Some(worker) = candidates.iter_mut().find(|c| c.node_id == node_id) {
-                    if let Some(budget) = &worker.jobs {
-                        worker.used_millicores += taken(
-                            wanted.cpu_millicores.map(u64::from),
-                            u64::from(budget.cpu_millicores),
-                        );
-                        let memory = taken(wanted.memory_max_bytes, budget.memory_max_bytes);
-                        worker.used_memory_bytes += memory;
-                        worker.pending_memory_bytes += memory;
-                    }
-                }
+                reserve(&mut candidates, &node_id, &wanted);
             }
             Choice::Wait(why) if placement.as_deref() != Some(why.as_str()) => {
                 connection.execute(
@@ -2210,6 +2427,143 @@ fn assign_waiting(
             }
             Choice::Wait(_) => {}
         }
+    }
+    Ok(())
+}
+
+/// Takes from `node_id` in `candidates` what `wanted` asks for, for the
+/// jobs chosen after it.
+fn reserve(
+    candidates: &mut [crate::assign::Candidate],
+    node_id: &str,
+    wanted: &crate::assign::Wanted,
+) {
+    use crate::assign::taken;
+    if let Some(worker) = candidates.iter_mut().find(|c| c.node_id == node_id) {
+        if let Some(budget) = &worker.jobs {
+            worker.used_millicores += taken(
+                wanted.cpu_millicores.map(u64::from),
+                u64::from(budget.cpu_millicores),
+            );
+            let memory = taken(wanted.memory_max_bytes, budget.memory_max_bytes);
+            worker.used_memory_bytes += memory;
+            worker.pending_memory_bytes += memory;
+        }
+    }
+}
+
+/// Alfa 1c: a group whose members all wait held (none still running or
+/// waiting out a restart's pause) gets a Worker for each of them, all at
+/// once, or none: each waits with the reason, and after its
+/// `group_wait_secs` they all fail with it. A member sent with a Worker
+/// (`nodes`) fits only there.
+// shortcut: a group never freezes or stops lower-priority jobs to make
+// room; add that if groups wait behind long low-priority jobs.
+// shortcut: group_wait_secs counts from when the group was queued, so a
+// group that starts again later may fail at once; count from its restart
+// if that bites.
+fn place_groups(
+    connection: &Connection,
+    connected: &[String],
+    support: impl Fn(&str) -> Option<fusion_proto::v1::JobSupport>,
+) -> Result<()> {
+    use crate::assign::{Choice, choose};
+    let now = now_unix_ms()?;
+    let runs = connection
+        .prepare_cached(
+            "SELECT run_id FROM (SELECT DISTINCT run_id FROM jobs
+                                 WHERE group_hold = 1 AND state = 'queued') AS held
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM jobs WHERE jobs.run_id = held.run_id
+                 AND (state IN ('dispatched', 'running')
+                      OR (state = 'queued' AND (cancel_requested = 1 OR group_hold != 1
+                                                OR COALESCE(not_before_ms, 0) > ?1))))",
+        )?
+        .query_map([now], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if runs.is_empty() {
+        return Ok(());
+    }
+    let candidates = load_candidates(connection, connected, support)?;
+    for run in runs {
+        let members = connection
+            .prepare_cached(&format!(
+                "SELECT {WAITING}, member_name, node_id, placement IS NULL,
+                        created_ms + 1000 * group_wait_secs
+                 FROM jobs WHERE run_id = ?1 AND state = 'queued' ORDER BY member_name"
+            ))?
+            .query_map([&run], |row| {
+                Ok((
+                    waiting_job(row)?,
+                    row.get::<_, String>(17)?,
+                    row.get::<_, String>(18)?,
+                    row.get::<_, bool>(19)?,
+                    row.get::<_, Option<i64>>(20)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut trial = candidates.clone();
+        let mut chosen = Vec::new();
+        let mut short = None;
+        for ((job_id, wanted, ..), name, node, pinned, _) in &members {
+            let pool = if *pinned {
+                trial
+                    .iter()
+                    .position(|c| &c.node_id == node)
+                    .map_or(&[][..], |at| std::slice::from_ref(&trial[at]))
+            } else {
+                &trial[..]
+            };
+            match choose(wanted, pool) {
+                Choice::Chosen(node_id, why) => {
+                    reserve(&mut trial, &node_id, wanted);
+                    chosen.push((job_id, node_id, why));
+                }
+                Choice::Wait(why) => {
+                    short = Some(format!(
+                        "the group waits until all its {} members fit at once; {name}: {why}",
+                        members.len()
+                    ));
+                    break;
+                }
+            }
+        }
+        let Some(why) = short else {
+            let placed = connection.unchecked_transaction()?;
+            for (job_id, node_id, why) in chosen {
+                placed.execute(
+                    "UPDATE jobs SET node_id = ?2, group_hold = 0,
+                            placement = CASE WHEN placement IS NULL THEN NULL ELSE ?3 END,
+                            message = CASE WHEN message LIKE 'the group waits%' THEN NULL
+                                           ELSE message END
+                     WHERE job_id = ?1 AND state = 'queued' AND group_hold = 1",
+                    params![job_id, node_id, why],
+                )?;
+            }
+            placed.commit()?;
+            continue;
+        };
+        let deadline = members.iter().filter_map(|member| member.4).min();
+        if deadline.is_some_and(|deadline| now >= deadline) {
+            connection.execute(
+                "UPDATE jobs SET state = 'failed', finished_ms = ?2, message = ?3
+                 WHERE run_id = ?1 AND state = 'queued'",
+                params![run, now, format!("no room in time: {why}")],
+            )?;
+            continue;
+        }
+        // The reason goes where `service run` reads it; a member sent with
+        // a Worker keeps no placement (that marks it pinned).
+        connection.execute(
+            "UPDATE jobs SET
+                 placement = CASE WHEN placement IS NULL THEN NULL ELSE ?2 END,
+                 message = CASE WHEN placement IS NULL
+                                 AND (message IS NULL OR message LIKE 'the group waits%')
+                                THEN ?2 ELSE message END
+             WHERE run_id = ?1 AND state = 'queued' AND group_hold = 1
+               AND COALESCE(placement, message, '') != ?2",
+            params![run, why],
+        )?;
     }
     Ok(())
 }
@@ -2403,7 +2757,8 @@ fn load_candidates(
         if let Some(budget) = &jobs {
             let mut taking = connection.prepare_cached(
                 "SELECT cpu_millicores, memory_max_bytes, state != 'running' FROM jobs
-                 WHERE node_id = ?1 AND state IN ('queued', 'dispatched', 'running')",
+                 WHERE node_id = ?1 AND state IN ('queued', 'dispatched', 'running')
+                   AND COALESCE(group_hold, 0) = 0",
             )?;
             let rows = taking.query_map([node_id], |row| {
                 Ok((
@@ -2628,26 +2983,40 @@ fn collect_commands_for(
     if !files {
         // Sent with --node to a Worker too old for files: say why it waits.
         connection.execute(
-            "UPDATE jobs SET placement = ?2 WHERE node_id = ?1 AND state = 'queued'
-             AND inputs_json IS NOT NULL AND placement IS NULL",
+            "UPDATE jobs SET message = ?2 WHERE node_id = ?1 AND state = 'queued'
+             AND inputs_json IS NOT NULL AND message IS NULL",
             params![
                 node_id,
                 "waiting: this Worker's Fusion is too old for job files (it needs protocol 7)"
             ],
         )?;
     }
+    let networks = protocol >= protocol::NETWORKS;
+    if !networks {
+        connection.execute(
+            "UPDATE jobs SET message = ?2 WHERE node_id = ?1 AND state = 'queued'
+             AND run_id IS NOT NULL AND message IS NULL",
+            params![
+                node_id,
+                "waiting: this Worker's Fusion is too old for private networks (it needs protocol 8)"
+            ],
+        )?;
+    }
     let mut queued = connection.prepare_cached(
         "SELECT job_id, job_type, args_json, timeout_secs, memory_max_bytes, cpu_millicores,
                 pids_max, req_min_cpus, req_min_memory_bytes, req_architectures,
-                COALESCE(timeout_default, 0), inputs_json
+                COALESCE(timeout_default, 0), inputs_json, run_id, net_address,
+                member_name, wait_ports
          FROM jobs WHERE node_id = ?1 AND state = 'queued' AND cancel_requested = 0
               AND COALESCE(not_before_ms, 0) <= ?2 AND (?3 OR inputs_json IS NULL)
+              AND (?4 OR run_id IS NULL) AND wait_members IS NULL
+              AND COALESCE(group_hold, 0) = 0
               AND NOT EXISTS (SELECT 1 FROM nodes WHERE nodes.node_id = ?1
                               AND (drained = 1 OR paused = 1))
          ORDER BY COALESCE(priority, 0) DESC, created_ms LIMIT 16",
     )?;
     let jobs = queued
-        .query_map(params![node_id, now_unix_ms()?, files], |row| {
+        .query_map(params![node_id, now_unix_ms()?, files, networks], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -2674,6 +3043,10 @@ fn collect_commands_for(
                 },
                 row.get::<_, bool>(10)?,
                 row.get::<_, Option<String>>(11)?,
+                row.get::<_, Option<String>>(12)?.unwrap_or_default(),
+                row.get::<_, Option<String>>(13)?.unwrap_or_default(),
+                row.get::<_, Option<String>>(14)?.unwrap_or_default(),
+                row.get::<_, Option<String>>(15)?.unwrap_or_default(),
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2688,6 +3061,10 @@ fn collect_commands_for(
         requirements,
         timeout_default,
         inputs_json,
+        run_id,
+        net_address,
+        member_name,
+        wait_ports,
     ) in jobs
     {
         let inputs: Vec<artifact::Entry> = match &inputs_json {
@@ -2696,13 +3073,20 @@ fn collect_commands_for(
         };
         let changed = connection.execute(
             "UPDATE jobs SET state = 'dispatched', dispatch_session = ?2, attempts = attempts + 1,
-                    cancel_sent = 0, freeze_wanted = 0, freeze_sent = 0
+                    cancel_sent = 0, freeze_wanted = 0, freeze_sent = 0,
+                    message = CASE WHEN message LIKE 'waiting: this Worker''s Fusion is too old%'
+                                   THEN NULL ELSE message END
              WHERE job_id = ?1 AND state = 'queued' AND cancel_requested = 0",
             params![job_id, session],
         )?;
         if changed != 1 {
             continue;
         }
+        let hosts = if run_id.is_empty() {
+            Vec::new()
+        } else {
+            run_hosts(connection, &run_id)?
+        };
         commands.push(MasterJobCommand {
             command: Some(Command::Submit(JobSubmit {
                 job_id,
@@ -2718,6 +3102,11 @@ fn collect_commands_for(
                 compile: None,
                 timeout_default,
                 inputs: inputs.into_iter().map(to_proto).collect(),
+                run_id,
+                net_address,
+                member_name,
+                hosts,
+                wait_for: wait_ports.split_whitespace().map(str::to_owned).collect(),
             })),
         });
     }
@@ -2726,7 +3115,8 @@ fn collect_commands_for(
         "SELECT job_id, COALESCE(preempted, 0),
                 EXISTS (SELECT 1 FROM jobs AS twin WHERE twin.batch_id = jobs.batch_id
                         AND twin.batch_first = jobs.batch_first AND twin.job_id != jobs.job_id
-                        AND twin.state = 'completed')
+                        AND twin.state = 'completed'),
+                member_name IS NOT NULL
          FROM jobs WHERE dispatch_session = ?1
          AND cancel_requested = 1 AND cancel_sent = 0 AND state IN {ACTIVE_STATES}"
     ))?;
@@ -2736,10 +3126,11 @@ fn collect_commands_for(
                 row.get::<_, String>(0)?,
                 row.get::<_, bool>(1)?,
                 row.get::<_, bool>(2)?,
+                row.get::<_, bool>(3)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (job_id, preempted, twin_done) in job_ids {
+    for (job_id, preempted, twin_done, member) in job_ids {
         connection.execute(
             "UPDATE jobs SET cancel_sent = 1 WHERE job_id = ?1",
             [&job_id],
@@ -2747,7 +3138,10 @@ fn collect_commands_for(
         commands.push(MasterJobCommand {
             command: Some(Command::Cancel(JobCancel {
                 job_id,
-                reason: if preempted {
+                reason: if preempted && member {
+                    // Moved off a held Worker, or stopped with its group.
+                    "stopped to be queued again".to_owned()
+                } else if preempted {
                     "stopped for a higher-priority job".to_owned()
                 } else if twin_done {
                     "not needed: another run of this piece completed first".to_owned()
@@ -3156,14 +3550,22 @@ pub async fn expire_after_restart(data_dir: PathBuf, earlier: Vec<(String, Optio
 /// are gone on the Worker. With `cancelled_only`, only the jobs the user
 /// cancelled (the others may still come back).
 fn interrupt_session(connection: &Connection, session: &str, cancelled_only: bool) -> Result<()> {
+    let which = if cancelled_only {
+        "cancel_requested = 1"
+    } else {
+        "1"
+    };
+    interrupt_where(connection, session, which)
+}
+
+/// The active jobs of `session` that match `which` (SQL) are gone.
+fn interrupt_where(connection: &Connection, session: &str, which: &str) -> Result<()> {
     let jobs = connection
         .prepare(&format!(
             "SELECT job_id FROM jobs WHERE dispatch_session = ?1 AND state IN {ACTIVE_STATES}
-             AND (?2 = 0 OR cancel_requested = 1)"
+             AND ({which})"
         ))?
-        .query_map(params![session, cancelled_only], |row| {
-            row.get::<_, String>(0)
-        })?
+        .query_map([session], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for job_id in jobs {
         interrupt_job(connection, &job_id, "Worker disconnected")?;
@@ -3285,16 +3687,17 @@ fn interrupt_job(connection: &Connection, job_id: &str, reason: &str) -> Result<
 /// before 1, 2, 4… s (at most 60). Logs each retry, and why not when the
 /// job had retries. Returns whether it was queued again.
 fn requeue(connection: &Connection, job_id: &str, cause: &str, reason: &str) -> Result<bool> {
-    let (attempts, max_attempts, cancel_requested, retry_on, not_idempotent, preempted): (
-        i64,
-        i64,
-        bool,
-        Option<String>,
-        bool,
-        bool,
-    ) = connection.query_row(
+    let (
+        attempts,
+        max_attempts,
+        cancel_requested,
+        retry_on,
+        not_idempotent,
+        preempted,
+        group_restarts,
+    ): (i64, i64, bool, Option<String>, bool, bool, i64) = connection.query_row(
         "SELECT attempts, max_attempts, cancel_requested, retry_on,
-                COALESCE(not_idempotent, 0), COALESCE(preempted, 0)
+                COALESCE(not_idempotent, 0), COALESCE(preempted, 0), COALESCE(group_restarts, 0)
          FROM jobs WHERE job_id = ?1",
         [job_id],
         |row| {
@@ -3305,6 +3708,7 @@ fn requeue(connection: &Connection, job_id: &str, cause: &str, reason: &str) -> 
                 row.get(3)?,
                 row.get(4)?,
                 row.get(5)?,
+                row.get(6)?,
             ))
         },
     )?;
@@ -3315,7 +3719,8 @@ fn requeue(connection: &Connection, job_id: &str, cause: &str, reason: &str) -> 
             &format!(
                 "UPDATE jobs SET state = 'queued', dispatch_session = NULL, cancel_requested = 0,
                         cancel_sent = 0, preempted = 0, not_before_ms = NULL,
-                        max_attempts = max_attempts + 1, node_id = '', placement = '{CHOOSING}'
+                        max_attempts = max_attempts + 1, node_id = '', placement = '{CHOOSING}',
+                        {GROUP_HOLD}
                  WHERE job_id = ?1 AND state IN {ACTIVE_STATES}"
             ),
             [job_id],
@@ -3334,6 +3739,38 @@ fn requeue(connection: &Connection, job_id: &str, cause: &str, reason: &str) -> 
         .any(|listed| listed == cause);
     if cancel_requested {
         return Ok(false);
+    }
+    if listed && group_restarts > 0 {
+        // Alfa 1c: in a group the whole group starts again. This member
+        // waits held; service::hold_groups then stops the others, which
+        // are queued again held too, without using attempts.
+        let wait_ms = (1000_i64 << (attempts - 1).clamp(0, 6)).min(MAX_RETRY_WAIT_MS);
+        connection.execute(
+            "UPDATE jobs SET group_restarts = group_restarts - 1
+             WHERE run_id = (SELECT run_id FROM jobs WHERE job_id = ?1)",
+            [job_id],
+        )?;
+        connection.execute(
+            &format!(
+                "UPDATE jobs SET state = 'queued', dispatch_session = NULL, cancel_sent = 0,
+                        not_before_ms = ?2, max_attempts = max_attempts + 1,
+                        node_id = CASE WHEN placement IS NULL THEN node_id ELSE '' END,
+                        placement = CASE WHEN placement IS NULL THEN NULL ELSE '{CHOOSING}' END,
+                        {GROUP_HOLD}
+                 WHERE job_id = ?1 AND state IN {ACTIVE_STATES}"
+            ),
+            params![job_id, now_unix_ms()? + wait_ms],
+        )?;
+        append_system_log(
+            connection,
+            job_id,
+            &format!(
+                "{reason}; its whole group starts again in {} s ({} restart(s) of the group left)",
+                wait_ms / 1000,
+                group_restarts - 1
+            ),
+        )?;
+        return Ok(true);
     }
     let why_not = if !listed {
         format!("not retried: --retry-on does not include {cause}")
@@ -3386,7 +3823,11 @@ fn requeue(connection: &Connection, job_id: &str, cause: &str, reason: &str) -> 
     Ok(false)
 }
 
-fn append_system_log(connection: &Connection, job_id: &str, message: &str) -> Result<()> {
+pub(crate) fn append_system_log(
+    connection: &Connection,
+    job_id: &str,
+    message: &str,
+) -> Result<()> {
     connection.execute(
         "INSERT INTO job_logs (job_id, stream, data, received_ms, attempt)
          VALUES (?1, 'system', ?2, ?3, (SELECT attempts FROM jobs WHERE job_id = ?1))",
@@ -3415,6 +3856,7 @@ mod tests {
         SubmitOptions {
             files: Vec::new(),
             type_version: None,
+            network: None,
             node: Some("worker-a".to_owned()),
             job_type: "echo".to_owned(),
             args: vec!["hi".to_owned()],
@@ -3490,6 +3932,55 @@ mod tests {
     }
 
     #[test]
+    fn jobs_sent_at_once_to_a_network_get_different_addresses() -> Result<()> {
+        let (dir, connection) = setup()?;
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let options = SubmitOptions {
+                        network: Some("x".to_owned()),
+                        ..options(0)
+                    };
+                    queue_job(dir.path(), options).expect("queued");
+                });
+            }
+        });
+        let distinct: i64 = connection.query_row(
+            "SELECT COUNT(DISTINCT net_address) FROM jobs WHERE run_id = 'x'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(distinct, 8);
+        Ok(())
+    }
+
+    #[test]
+    fn a_retried_network_job_never_shares_an_address() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let in_net = || SubmitOptions {
+            network: Some("x".to_owned()),
+            ..options(0)
+        };
+        let first = submit_job(dir.path(), in_net())?;
+        connection.execute(
+            "UPDATE jobs SET state = 'failed' WHERE job_id = ?1",
+            [&first],
+        )?;
+        let second = submit_job(dir.path(), in_net())?;
+        retry(dir.path(), &first)?;
+        let address = |job: &str| -> Result<String> {
+            Ok(connection.query_row(
+                "SELECT net_address FROM jobs WHERE job_id = ?1",
+                [job],
+                |row| row.get(0),
+            )?)
+        };
+        assert_eq!(address(&second)?, "10.77.0.1/24");
+        assert_eq!(address(&first)?, "10.77.0.2/24");
+        Ok(())
+    }
+
+    #[test]
     fn job_files_wait_for_a_worker_that_speaks_them() -> Result<()> {
         let (dir, connection) = setup()?;
         let input = dir.path().join("a=b.txt");
@@ -3510,13 +4001,30 @@ mod tests {
         // Not to a Worker before protocol 7, which is told why it waits.
         let old = collect_commands_for(&connection, "node-a", "s1", protocol::OUTPUT_OFFSETS)?;
         assert!(dispatched(&old).is_empty());
-        let placement: String = connection.query_row(
-            "SELECT placement FROM jobs WHERE job_id = ?1",
-            [&job],
-            |row| row.get(0),
-        )?;
-        assert!(placement.contains("too old for job files"), "{placement}");
+        let read = || {
+            connection.query_row(
+                "SELECT message, placement FROM jobs WHERE job_id = ?1",
+                [&job],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                    ))
+                },
+            )
+        };
+        let (message, placement) = read()?;
+        assert!(
+            message
+                .as_deref()
+                .unwrap_or("")
+                .contains("too old for job files"),
+            "{message:?}"
+        );
+        // Still sent with --node: a later requeue keeps it there.
+        assert_eq!(placement, None);
         let sent = dispatched(&collect_commands(&connection, "node-a", "s1")?);
+        assert_eq!(read()?.0, None, "the reason it waited went once it left");
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].inputs[0].path, "in.txt");
         assert_eq!(sent[0].inputs[0].size, 1);
@@ -4827,6 +5335,185 @@ mod tests {
         assert_eq!(left, 1);
         assert_eq!(seconds.len(), 1, "{seconds:?}");
         assert_eq!(seconds[0].0, "node-a");
+        Ok(())
+    }
+
+    #[test]
+    fn a_group_starts_only_whole_and_starts_again_whole() -> Result<()> {
+        let (dir, connection) = setup()?;
+        connection.execute(
+            "INSERT INTO nodes (node_id, node_name, protocol_version, last_seen_ms)
+             VALUES ('node-c', 'worker-c', '2', 0)",
+            [],
+        )?;
+        let run = crate::service::start(
+            dir.path(),
+            r#"{ "name": "g", "group": true, "restart": 1,
+                 "roles": { "rank": { "type": "echo", "count": 3 } } }"#,
+            &[],
+            &[],
+        )?;
+        let members = || -> Result<Vec<(String, String, String, String)>> {
+            Ok(connection
+                .prepare(
+                    "SELECT job_id, node_id, state, COALESCE(placement, '') FROM jobs
+                     WHERE run_id = ?1 ORDER BY member_name",
+                )?
+                .query_map([&run], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?)
+        };
+        let support = |_: &str| {
+            Some(fusion_proto::v1::JobSupport {
+                networks: true,
+                ..budget()
+            })
+        };
+        // Each member takes a whole Worker: 3 do not fit in 2, so none goes.
+        let two = ["node-a".to_owned(), "node-b".to_owned()];
+        place_groups(&connection, &two, support)?;
+        assign_waiting(&connection, &two, support)?;
+        for (_, node, _, why) in members()? {
+            assert_eq!(node, "");
+            assert!(
+                why.contains("the group waits until all its 3 members fit at once"),
+                "{why}"
+            );
+        }
+        assert!(dispatched(&collect_commands(&connection, "node-a", "sa")?).is_empty());
+        // With a third Worker all go at once, one on each.
+        let three = [
+            "node-a".to_owned(),
+            "node-b".to_owned(),
+            "node-c".to_owned(),
+        ];
+        place_groups(&connection, &three, support)?;
+        let mut nodes = members()?.into_iter().map(|m| m.1).collect::<Vec<_>>();
+        nodes.sort();
+        assert_eq!(nodes, ["node-a", "node-b", "node-c"]);
+        for (node, session) in [("node-a", "sa"), ("node-b", "sb"), ("node-c", "sc")] {
+            run_on(&connection, node, session, 0)?;
+        }
+        // One fails: it waits to start again, and the others are stopped.
+        let (broken, node, ..) = members()?.remove(1);
+        let session = |node: &str| format!("s{}", &node[5..]);
+        record_event(
+            &connection,
+            &node,
+            &session(&node),
+            fail(&broken, JobFailureKind::NonzeroExit),
+        )?;
+        assert!(system_log(&connection, &broken).contains("its whole group starts again"));
+        crate::service::stop_after_critical(&connection)?;
+        for (job_id, node, state, _) in members()? {
+            if job_id == broken {
+                assert_eq!(state, "queued");
+                continue;
+            }
+            assert!(system_log(&connection, &job_id).contains("another member of its group"));
+            record_event(
+                &connection,
+                &node,
+                &session(&node),
+                fail(&job_id, JobFailureKind::Cancelled),
+            )?;
+        }
+        // All wait again, none sent until the pause ends; then all go.
+        assert!(members()?.iter().all(|m| m.1.is_empty() && m.2 == "queued"));
+        place_groups(&connection, &three, support)?;
+        assert!(members()?.iter().all(|m| m.1.is_empty()));
+        connection.execute(
+            "UPDATE jobs SET not_before_ms = NULL WHERE run_id = ?1",
+            [&run],
+        )?;
+        place_groups(&connection, &three, support)?;
+        assert!(members()?.iter().all(|m| !m.1.is_empty()));
+        for (node, session) in [("node-a", "sa"), ("node-b", "sb"), ("node-c", "sc")] {
+            run_on(&connection, node, session, 0)?;
+        }
+        // No restart left: the next failure stops the whole service.
+        let (broken, node, ..) = members()?.remove(0);
+        record_event(
+            &connection,
+            &node,
+            &session(&node),
+            fail(&broken, JobFailureKind::NonzeroExit),
+        )?;
+        assert_eq!(state(&connection, &broken), "failed");
+        crate::service::stop_after_critical(&connection)?;
+        let left = connection.query_row(
+            "SELECT COUNT(*) FROM jobs WHERE run_id = ?1 AND cancel_requested = 0
+             AND state IN ('queued', 'dispatched', 'running')",
+            [&run],
+            |row| row.get::<_, i64>(0),
+        )?;
+        assert_eq!(left, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_group_that_finds_no_room_in_time_fails() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let run = crate::service::start(
+            dir.path(),
+            r#"{ "name": "g", "group": true, "group_wait_secs": 0,
+                 "roles": { "rank": { "type": "echo", "count": 3 } } }"#,
+            &[],
+            &[],
+        )?;
+        let support = |_: &str| {
+            Some(fusion_proto::v1::JobSupport {
+                networks: true,
+                ..budget()
+            })
+        };
+        place_groups(&connection, &["node-a".to_owned()], support)?;
+        let failed: Vec<String> = connection
+            .prepare("SELECT message FROM jobs WHERE run_id = ?1 AND state = 'failed'")?
+            .query_map([&run], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(failed.len(), 3);
+        assert!(
+            failed[0].starts_with("no room in time: the group waits"),
+            "{}",
+            failed[0]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_group_member_is_given_up_sooner_than_other_jobs() -> Result<()> {
+        let (dir, connection) = setup()?;
+        crate::service::start(
+            dir.path(),
+            r#"{ "name": "g", "group": true, "restart": 1,
+                 "roles": { "rank": { "type": "echo", "nodes": ["worker-a"] } } }"#,
+            &[],
+            &[],
+        )?;
+        let support = |_: &str| {
+            Some(fusion_proto::v1::JobSupport {
+                networks: true,
+                ..budget()
+            })
+        };
+        place_groups(&connection, &["node-a".to_owned()], support)?;
+        let plain = submit(dir.path(), 0)?;
+        run_on(&connection, "node-a", "sa", 0)?;
+        let member: String = connection.query_row(
+            "SELECT job_id FROM jobs WHERE member_name = 'rank-0'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(state(&connection, &member), "running");
+        interrupt_where(&connection, "sa", GROUP_MEMBERS)?;
+        // The member is given up (its group starts again); the plain job
+        // still waits for its Worker.
+        assert_eq!(state(&connection, &member), "queued");
+        assert!(system_log(&connection, &member).contains("its whole group starts again"));
+        assert_ne!(state(&connection, &plain), "queued");
+        assert_ne!(state(&connection, &plain), "interrupted");
         Ok(())
     }
 }

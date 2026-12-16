@@ -152,6 +152,9 @@ pub struct Executor {
     compile: Option<Arc<CompileContext>>,
     /// Job files (Alfa 1a): set when connected to a Master that speaks them.
     files: Option<Arc<Transfer>>,
+    /// Private networks (Alfa 1b): set when connected to a Master that
+    /// speaks them.
+    net: Option<Arc<crate::net::Net>>,
     /// Final events of recent jobs (not units), by job ID.
     finished: Arc<Mutex<HashMap<String, (Instant, WorkerJobEvent)>>>,
     /// Paused by its owner (Phase 5c): jobs frozen, their timeouts stopped.
@@ -176,6 +179,20 @@ struct RunningJob {
     held: watch::Sender<bool>,
 }
 
+/// A job's private network (Alfa 1b).
+struct Network {
+    net: Arc<crate::net::Net>,
+    run: String,
+    /// With its prefix: 10.77.0.2/24.
+    address: String,
+    /// Its name there, in a service (head-0); empty otherwise.
+    name: String,
+    /// "address name" of each member of its service.
+    hosts: Vec<String>,
+    /// "name:port" that must answer before its program starts.
+    wait_for: Vec<String>,
+}
+
 struct PreparedJob {
     program: PathBuf,
     args: Vec<OsString>,
@@ -185,6 +202,10 @@ struct PreparedJob {
     files: Option<(Arc<Transfer>, Vec<ArtifactEntry>)>,
     /// Run inside this bubblewrap (`"sandbox": true` or an adapter).
     sandbox: Option<PathBuf>,
+    /// Folders shown read-only in the sandbox.
+    read_only: Vec<PathBuf>,
+    /// Alfa 1b: its private network.
+    network: Option<Network>,
     timeout: Duration,
     limits: Limits,
     cgroup: Option<JobCgroup>,
@@ -215,6 +236,7 @@ impl Executor {
             running: HashMap::new(),
             compile: None,
             files: None,
+            net: None,
             finished: Arc::default(),
             paused: watch::channel(false).0,
             outputs: HashMap::new(),
@@ -345,6 +367,11 @@ impl Executor {
     /// Accept jobs with files from now on (or not).
     pub fn set_files(&mut self, transfer: Option<Arc<Transfer>>) {
         self.files = transfer;
+    }
+
+    /// Accept jobs in private networks from now on (or not).
+    pub fn set_net(&mut self, net: Option<Arc<crate::net::Net>>) {
+        self.net = net;
     }
 
     /// The jobs a reconnecting Worker tells the Master it still has: the
@@ -539,6 +566,7 @@ impl Executor {
                 files: false,
                 sandbox: None,
                 required_input: None,
+                read_only: Vec::new(),
             },
             None => self
                 .registry
@@ -572,6 +600,39 @@ impl Executor {
         } else {
             None
         };
+        let network = if submit.run_id.is_empty() {
+            None
+        } else {
+            let net = self.net.as_ref().ok_or_else(|| {
+                "this Worker cannot run private networks (fusion doctor says why), \
+                 or its Master connection does not carry them"
+                    .to_owned()
+            })?;
+            if resolved.sandbox.is_none() {
+                return Err(format!(
+                    "job type {:?} cannot join a private network: it needs \"sandbox\": true in its job-types.json",
+                    submit.job_type
+                ));
+            }
+            if crate::net::parse_address(&submit.net_address).is_none() {
+                return Err(format!("invalid network address {:?}", submit.net_address));
+            }
+            Some(Network {
+                net: Arc::clone(net),
+                run: submit.run_id.clone(),
+                address: submit.net_address.clone(),
+                name: submit.member_name.clone(),
+                hosts: submit.hosts.clone(),
+                wait_for: submit.wait_for.clone(),
+            })
+        };
+        // The mpi adapter runs Fusion's own binary, there only in a network.
+        if resolved.program == Path::new(crate::net::SHIM) && network.is_none() {
+            return Err(format!(
+                "job type {:?} runs only as a member of a group (fusion mpi run)",
+                submit.job_type
+            ));
+        }
         // Requirements are checked before anything is created or run, with
         // values read now (not the capabilities the Master last saw).
         if let Some(requirements) = submit.requirements.as_ref().filter(|r| has_requirements(r)) {
@@ -652,6 +713,8 @@ impl Executor {
             compile,
             files,
             sandbox: resolved.sandbox,
+            read_only: resolved.read_only,
+            network,
             timeout: Duration::from_secs(resolved.timeout_secs),
             limits,
             cgroup,
@@ -1044,6 +1107,72 @@ async fn sha256_file(path: &Path) -> Option<String> {
     .flatten()
 }
 
+/// Adds to the sandbox arguments what the job's private network needs:
+/// its own root with the right to set up its interface (only inside its
+/// namespaces), /dev/net/tun, this binary as [`crate::net::NET_SHIM_ARG`]
+/// and the socket it hands the interface over. Returns its membership.
+fn join_network(
+    network: &Network,
+    work_dir: &Path,
+    wrapped: &mut Vec<OsString>,
+) -> anyhow::Result<crate::net::Member> {
+    use crate::net::{NET_SHIM_ARG, SHIM, SOCKET};
+    use anyhow::Context as _;
+    let address = network.address.as_str();
+    let (ip, _) = crate::net::parse_address(address).context("invalid address")?;
+    let (hosts, names) = crate::net::hosts_file(&network.hosts);
+    let hosts_path = work_dir.join("hosts");
+    std::fs::write(&hosts_path, hosts).context("writing its hosts file")?;
+    let socket = work_dir.join("net.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).context("opening its socket")?;
+    let data_dir = work_dir
+        .parent()
+        .and_then(Path::parent)
+        .context("the job folder is not in a data folder")?;
+    let binary = crate::net::shim_binary(data_dir).context("copying the Fusion binary")?;
+    let end = wrapped.pop();
+    wrapped.extend(
+        [
+            "--uid",
+            "0",
+            "--gid",
+            "0",
+            "--cap-add",
+            "CAP_NET_ADMIN",
+            "--dev-bind",
+            "/dev/net/tun",
+            "/dev/net/tun",
+            "--setenv",
+            "FUSION_NET_ADDRESS",
+            address,
+            "--setenv",
+            "FUSION_NAME",
+            &network.name,
+            "--setenv",
+            "FUSION_PEERS",
+            &names.join(" "),
+            "--setenv",
+            crate::net::WAIT_FOR,
+            &network.wait_for.join(" "),
+        ]
+        .map(OsString::from),
+    );
+    // Its name as the machine's (MPI tells nodes apart by it).
+    if names.contains(&network.name) {
+        wrapped.extend(["--hostname", network.name.as_str()].map(OsString::from));
+    }
+    for (from, to) in [
+        (binary, PathBuf::from(SHIM)),
+        (hosts_path, PathBuf::from("/etc/hosts")),
+    ] {
+        wrapped.extend(["--ro-bind".into(), from.into(), to.into()]);
+    }
+    wrapped.extend(["--bind".into(), socket.into(), OsString::from(SOCKET)]);
+    wrapped.extend(end);
+    wrapped.extend([SHIM, NET_SHIM_ARG, SOCKET, address].map(OsString::from));
+    Ok(network.net.attach(network.run.clone(), ip, listener))
+}
+
 async fn run_job(
     job_id: &str,
     prepared: PreparedJob,
@@ -1057,6 +1186,8 @@ async fn run_job(
         compile,
         files,
         sandbox,
+        read_only,
+        network,
         timeout,
         limits,
         cgroup,
@@ -1065,6 +1196,8 @@ async fn run_job(
         paused,
         output,
     } = prepared;
+    // Alfa 1b: its place in its private network, while it runs.
+    let mut _member = None;
     let enforced = cgroup.is_some();
     let reported = enforced_limits(&limits, controllers);
     let cgroup = CgroupGuard(cgroup);
@@ -1163,12 +1296,20 @@ async fn run_job(
                 }
             }
             let real = std::fs::canonicalize(&program).unwrap_or_else(|_| program.clone());
-            let mut wrapped = crate::sandbox::sandbox_args(&real, work_dir, job_id);
+            // Fusion's own binary is mounted by join_network: no folder of
+            // this machine to show for it ("/" has none).
+            let ours = program == Path::new(crate::net::SHIM);
+            let shown_program = if ours { Path::new("/") } else { real.as_path() };
+            let mut wrapped =
+                crate::sandbox::sandbox_args(shown_program, work_dir, job_id, &read_only);
             // Called by its own name: a multi-call program (busybox as
             // /bin/sh) acts on it. In a hidden folder the real file is
             // mounted there (bubblewrap cannot mount on a visible link).
             let called = crate::sandbox::called_as(&program, &real);
-            if called != real && crate::sandbox::hidden(&called) {
+            // A link inside a read_only folder (a venv's python) already
+            // shows, and bubblewrap cannot mount through it.
+            let shown = read_only.iter().any(|folder| called.starts_with(folder));
+            if called != real && crate::sandbox::hidden(&called) && !shown {
                 let end = wrapped.pop();
                 wrapped.extend([
                     "--ro-bind".into(),
@@ -1176,6 +1317,19 @@ async fn run_job(
                     called.clone().into_os_string(),
                 ]);
                 wrapped.extend(end);
+            }
+            if let Some(network) = &network {
+                match join_network(network, work_dir, &mut wrapped) {
+                    Ok(member) => _member = Some(member),
+                    Err(error) => {
+                        return failed(
+                            job_id,
+                            JobFailureKind::Error,
+                            format!("setting up its private network: {error:#}"),
+                            None,
+                        );
+                    }
+                }
             }
             wrapped.push(called.into_os_string());
             wrapped.extend(args);
@@ -1610,6 +1764,11 @@ mod tests {
                 compile: None,
                 timeout_default: false,
                 inputs: Vec::new(),
+                run_id: String::new(),
+                net_address: String::new(),
+                member_name: String::new(),
+                hosts: Vec::new(),
+                wait_for: Vec::new(),
             })),
         }
     }

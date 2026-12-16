@@ -53,12 +53,25 @@ pub struct JobTypeSpec {
     /// out/ writable (see crate::sandbox). Always on with an adapter.
     #[serde(default)]
     pub sandbox: Option<bool>,
+    /// Alfa 1b: folders shown read-only inside its sandbox, at the same
+    /// path (e.g. a Python environment in a home folder). Never one that
+    /// holds the Worker's own data.
+    #[serde(default)]
+    pub read_only: Vec<PathBuf>,
 }
 
 impl JobTypeSpec {
     /// It runs inside bubblewrap.
     fn sandboxed(&self) -> bool {
         self.sandbox == Some(true) || self.adapter.is_some()
+    }
+
+    /// The version of its adapter's program, which it announces.
+    fn adapter_version(&self) -> Result<String> {
+        match self.adapter.as_deref() {
+            Some("mpi") => crate::mpi::version(&self.program),
+            _ => fusion_build::blender::version(&self.program),
+        }
     }
 }
 
@@ -81,6 +94,8 @@ pub struct ResolvedJob {
     pub sandbox: Option<PathBuf>,
     /// The input file it cannot run without (the Blender adapter's scene).
     pub required_input: Option<String>,
+    /// Folders shown read-only in its sandbox.
+    pub read_only: Vec<PathBuf>,
 }
 
 impl JobRegistry {
@@ -100,6 +115,20 @@ impl JobRegistry {
         // there unless job-types.json names that type itself.
         if let Ok(program) = std::env::current_exe() {
             registry.add_benchmark(program);
+        }
+        let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        let data = real(data_dir);
+        for (name, spec) in &registry.types {
+            if let Some(shown) = spec.read_only.iter().find(|shown| {
+                let shown = real(shown);
+                data.starts_with(&shown) || shown.starts_with(&data)
+            }) {
+                bail!(
+                    "job type {name:?}: read_only {} shows this Worker's own data ({})",
+                    shown.display(),
+                    data_dir.display()
+                );
+            }
         }
         registry.prepare_sandbox();
         Ok(registry)
@@ -128,7 +157,7 @@ impl JobRegistry {
                     .and_then(|_| match &spec.version {
                         Some(_) => Ok(()),
                         None if spec.adapter.is_none() => Ok(()),
-                        None => fusion_build::blender::version(&spec.program).map(|version| {
+                        None => spec.adapter_version().map(|version| {
                             spec.version = Some(version);
                         }),
                     });
@@ -160,6 +189,7 @@ impl JobRegistry {
                 files: None,
                 adapter: None,
                 sandbox: None,
+                read_only: Vec::new(),
             });
     }
 
@@ -178,6 +208,7 @@ impl JobRegistry {
                     files: None,
                     adapter: None,
                     sandbox: None,
+                    read_only: Vec::new(),
                 },
             );
         }
@@ -194,6 +225,19 @@ impl JobRegistry {
             if spec.fixed_args.len() > MAX_ARGS {
                 bail!("job type {name:?}: too many fixed arguments");
             }
+            if spec.read_only.len() > 16
+                || spec
+                    .read_only
+                    .iter()
+                    .any(|path| !path.is_absolute() || path.parent().is_none())
+            {
+                bail!(
+                    "job type {name:?}: read_only takes at most 16 absolute folders, not / itself"
+                );
+            }
+            if !spec.read_only.is_empty() && !spec.sandboxed() {
+                bail!("job type {name:?}: read_only is for a type with \"sandbox\": true");
+            }
             for argument in &spec.fixed_args {
                 validate_argument(argument)
                     .with_context(|| format!("job type {name:?}: invalid fixed argument"))?;
@@ -208,15 +252,17 @@ impl JobRegistry {
             }
             match spec.adapter.as_deref() {
                 None => {}
-                Some("blender") => {
+                Some("blender" | "mpi") => {
                     if !spec.fixed_args.is_empty() || spec.files == Some(false) {
                         bail!(
-                            "job type {name:?}: the Blender adapter builds its own command and takes files (no fixed_args, no \"files\": false)"
+                            "job type {name:?}: an adapter builds its own command and takes files (no fixed_args, no \"files\": false)"
                         );
                     }
                 }
                 Some(other) => {
-                    bail!("job type {name:?}: unknown adapter {other:?} (use \"blender\")")
+                    bail!(
+                        "job type {name:?}: unknown adapter {other:?} (use \"blender\" or \"mpi\")"
+                    )
                 }
             }
         }
@@ -294,6 +340,20 @@ impl JobRegistry {
         } else {
             None
         };
+        if spec.adapter.as_deref() == Some("mpi") {
+            // Fusion itself inside the sandbox (see crate::mpi).
+            let (args, required_input) = crate::mpi::adapter_args(&spec.program, args)?;
+            return Ok(ResolvedJob {
+                program: PathBuf::from(crate::net::SHIM),
+                args,
+                timeout_secs,
+                version: spec.version.clone(),
+                files: true,
+                sandbox,
+                required_input,
+                read_only: spec.read_only.clone(),
+            });
+        }
         if spec.adapter.is_some() {
             let (scene, first, last) = fusion_build::blender::check_args(args)?;
             return Ok(ResolvedJob {
@@ -310,6 +370,7 @@ impl JobRegistry {
                 files: true,
                 sandbox,
                 required_input: Some(scene.to_owned()),
+                read_only: Vec::new(),
             });
         }
         Ok(ResolvedJob {
@@ -320,6 +381,7 @@ impl JobRegistry {
             files: spec.files == Some(true),
             sandbox,
             required_input: None,
+            read_only: spec.read_only.clone(),
         })
     }
 }
@@ -398,7 +460,7 @@ impl JobRegistry {
             }
             let mut version = spec.version.clone();
             if spec.adapter.is_some() && version.is_none() && report.problems.is_empty() {
-                match fusion_build::blender::version(&spec.program) {
+                match spec.adapter_version() {
                     Ok(found) => version = Some(found),
                     Err(error) => report.problems.push(format!("{error:#}")),
                 }
@@ -662,6 +724,19 @@ mod tests {
             JobRegistry::from_json(r#"{ "x": { "program": "/bin/echo", "shell": true } }"#)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn read_only_takes_absolute_folders_and_needs_the_sandbox() {
+        let with = |extra: &str| {
+            JobRegistry::from_json(&format!(
+                r#"{{ "x": {{ "program": "/bin/echo", {extra} }} }}"#
+            ))
+        };
+        assert!(with(r#""sandbox": true, "read_only": ["/opt/venv"]"#).is_ok());
+        assert!(with(r#""sandbox": true, "read_only": ["venv"]"#).is_err());
+        assert!(with(r#""sandbox": true, "read_only": ["/"]"#).is_err());
+        assert!(with(r#""read_only": ["/opt/venv"]"#).is_err());
     }
 
     #[test]

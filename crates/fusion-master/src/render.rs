@@ -101,6 +101,7 @@ pub fn render(data_dir: &Path, options: RenderOptions) -> Result<()> {
         architectures: Vec::new(),
         files: vec![(scene.clone(), name.clone())],
         type_version: Some(version),
+        network: None,
     };
     let per = match options.per {
         Some(per) => per,

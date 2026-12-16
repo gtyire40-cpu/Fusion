@@ -27,6 +27,8 @@ pub(crate) struct Wanted {
     pub type_version: Option<String>,
     /// The size of its input files, to send to its Worker.
     pub input_bytes: u64,
+    /// It runs in a private network (Alfa 1b): only on a Worker that can.
+    pub network: bool,
     /// Workers it must not go to, and why: the one already running the
     /// piece it copies, and those too slow for its batch (see [`too_slow`]).
     pub avoid: Vec<(String, String)>,
@@ -323,6 +325,14 @@ fn check(job: &Wanted, worker: &Candidate) -> Result<Option<f64>, String> {
         .ok_or_else(|| format!("does not run {:?}", job.job_type))?;
     if job.files && !kind.files {
         return Err(format!("its {:?} does not take files", job.job_type));
+    }
+    if job.network && !support.networks {
+        let why = &support.networks_blocked;
+        return Err(if why.is_empty() {
+            "an older Fusion without private networks".to_owned()
+        } else {
+            format!("no private networks: {why}")
+        });
     }
     if let Some(wanted) = &job.type_version {
         if &kind.version != wanted {
@@ -667,6 +677,31 @@ mod tests {
         Wanted {
             job_type: kind.to_owned(),
             ..Wanted::default()
+        }
+    }
+
+    #[test]
+    fn network_jobs_only_go_where_networks_work() {
+        let mut able = worker("able", &[("py", 0)], 4, 8, (0, 0));
+        able.jobs.as_mut().unwrap().networks = true;
+        let mut blocked = worker("blocked", &[("py", 0)], 16, 32, (0, 0));
+        blocked.jobs.as_mut().unwrap().networks_blocked = "AppArmor".into();
+        let networked = Wanted {
+            network: true,
+            ..job("py")
+        };
+        // The bigger Worker would win, but it cannot.
+        assert_eq!(
+            chosen(&choose(&networked, &[blocked.clone(), able])),
+            "id-able"
+        );
+        assert_eq!(
+            chosen(&choose(&job("py"), &[blocked.clone()])),
+            "id-blocked"
+        );
+        match choose(&networked, &[blocked]) {
+            Choice::Wait(why) => assert!(why.contains("no private networks: AppArmor"), "{why}"),
+            other => panic!("{other:?}"),
         }
     }
 

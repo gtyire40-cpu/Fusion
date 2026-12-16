@@ -209,6 +209,29 @@ fn machine(report: &mut Report, worker_here: bool) {
         ),
     }
 
+    match fusion_worker::net::probe() {
+        Ok(()) => report.line(
+            Mark::Ok,
+            t!(
+                "private networks for services",
+                "redes privadas para servicios"
+            ),
+            None,
+        ),
+        Err(why) => report.line(
+            Mark::Warn,
+            t!(
+                "no private networks: {}",
+                "sin redes privadas: {}",
+                why
+            ),
+            Some(t!(
+                "only needed for services (fusion service): they need bubblewrap, /dev/net/tun and user namespaces without root (on Ubuntu 24.04, AppArmor may block them)",
+                "solo hace falta para servicios (fusion service): necesitan bubblewrap, /dev/net/tun y espacios de usuario sin root (en Ubuntu 24.04, AppArmor puede bloquearlos)"
+            )),
+        ),
+    }
+
     match linger() {
         Some(true) => report.line(
             Mark::Ok,

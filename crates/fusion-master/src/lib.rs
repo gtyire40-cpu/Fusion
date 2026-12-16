@@ -6,7 +6,9 @@ pub mod code_pairing;
 pub mod dashboard;
 pub mod jobs;
 pub mod placement;
+mod relay;
 pub mod render;
+pub mod service;
 pub mod shared_cache;
 pub mod upkeep;
 
@@ -1168,7 +1170,9 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
     let nodes = NodeApi {
         data_dir: data_dir.clone(),
         hub: Arc::clone(&hub),
+        relay: Arc::default(),
     };
+    relay::follow_runs(data_dir.clone(), Arc::clone(&nodes.relay));
     let workers = jobs::ConnectedWorkers::default();
     let job_api = jobs::JobApi {
         data_dir: data_dir.clone(),
@@ -1458,6 +1462,7 @@ impl PairingService for PairingApi {
 struct NodeApi {
     data_dir: PathBuf,
     hub: Arc<build::UnitHub>,
+    relay: Arc<relay::Relay>,
 }
 
 #[tonic::async_trait]
@@ -1507,6 +1512,41 @@ impl NodeService for NodeApi {
         });
         Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
             receiver,
+        )))
+    }
+
+    type PeerLinkStream =
+        tokio_stream::wrappers::ReceiverStream<Result<fusion_proto::v1::PeerFrame, Status>>;
+
+    /// Alfa 1b: this Worker's frames for the private networks of its runs.
+    async fn peer_link(
+        &self,
+        request: Request<tonic::Streaming<fusion_proto::v1::PeerFrame>>,
+    ) -> Result<Response<Self::PeerLinkStream>, Status> {
+        let node_id = peer_node_id(&request)?;
+        {
+            let connection = open_database(&self.data_dir)
+                .map_err(|error| Status::internal(format!("opening node database: {error}")))?;
+            reject_revoked(&connection, &node_id)?;
+            connection
+                .query_row("SELECT 1 FROM nodes WHERE node_id = ?1", [&node_id], |_| {
+                    Ok(())
+                })
+                .optional()
+                .map_err(|error| Status::internal(format!("checking registered worker: {error}")))?
+                .ok_or_else(|| Status::permission_denied("worker is not registered"))?;
+        }
+        let (link, frames) = self.relay.open(&node_id);
+        let relay = Arc::clone(&self.relay);
+        let mut sent = request.into_inner();
+        tokio::spawn(async move {
+            while let Ok(Some(frame)) = sent.message().await {
+                relay.forward(&node_id, frame);
+            }
+            relay.close(&node_id, &link);
+        });
+        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
+            frames,
         )))
     }
 
@@ -2063,7 +2103,8 @@ fn node_status(node_id: String, node_name: String, last_seen: i64) -> NodeStatus
 /// 3: the job columns `inputs_json` and `outputs_json` (Alfa 1a), the
 /// batch and type-version columns, `preempted` (Phase 5d without cgroups)
 /// and the node column `download_bps` (Phase 5).
-const SCHEMA_VERSION: i64 = 3;
+/// 4: the job columns `run_id` and `net_address` (Alfa 1b).
+const SCHEMA_VERSION: i64 = 4;
 
 /// Copies a database with data before its schema changes.
 fn backup_before_migration(connection: &Connection, data_dir: &Path) -> Result<()> {
@@ -2436,6 +2477,7 @@ mod tests {
                 jobs::SubmitOptions {
                     files: Vec::new(),
                     type_version: None,
+                    network: None,
                     node: Some(node.to_owned()),
                     job_type: "echo".to_owned(),
                     args: Vec::new(),
@@ -2579,6 +2621,7 @@ mod tests {
                 jobs::SubmitOptions {
                     files: Vec::new(),
                     type_version: None,
+                    network: None,
                     node: Some(node.to_owned()),
                     job_type: "echo".to_owned(),
                     args: Vec::new(),

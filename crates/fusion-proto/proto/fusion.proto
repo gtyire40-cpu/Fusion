@@ -27,6 +27,18 @@ service NodeService {
   // Protocol 7: a result file of a job running on this Worker. The first
   // message names the job and the file; the data follows in chunks.
   rpc PutArtifact(stream ArtifactUpload) returns (ArtifactStored);
+  // Alfa 1b: the packets of the private networks of service runs. The
+  // Master forwards a frame only between two Workers of the same run; it
+  // arrives with node_id set to the Worker that sent it.
+  rpc PeerLink(stream PeerFrame) returns (stream PeerFrame);
+}
+
+message PeerFrame {
+  string run_id = 1;
+  // Sent: the Worker it is for. Received: the Worker it comes from.
+  string node_id = 2;
+  // IP packets, several per frame so each costs less.
+  repeated bytes packets = 3;
 }
 
 // Protocol 3 (Phase 4b): compilation requests from the Master's own machine,
@@ -169,6 +181,9 @@ message JobSupport {
   string self_update_blocked = 8;
   // D4: SHA-256 of the program it runs, to tell when an update arrived.
   string binary_sha256 = 9;
+  // Alfa 1b: it can run jobs in private networks; why not, when it cannot.
+  bool networks = 10;
+  string networks_blocked = 11;
 }
 
 message JobTypeInfo {
@@ -514,6 +529,17 @@ message JobSubmit {
   bool timeout_default = 8;
   // Protocol 7 (Alfa 1a): its input files, placed read-only in in/.
   repeated ArtifactEntry inputs = 9;
+  // Protocol 8 (Alfa 1b): the private network it runs in, and its address
+  // there with its prefix (10.77.0.2/24). Empty: none.
+  string run_id = 10;
+  string net_address = 11;
+  // A service member: its name there (head-0), and "address name" for each
+  // member of its run, for its /etc/hosts.
+  string member_name = 12;
+  repeated string hosts = 13;
+  // "name:port" of the members whose port must answer before its program
+  // starts (the "ready" of the role it comes after).
+  repeated string wait_for = 14;
 }
 
 // Minimum hardware a job needs, unlike JobLimits (the most it may use).

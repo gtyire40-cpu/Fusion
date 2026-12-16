@@ -44,7 +44,8 @@ El Worker lee el archivo al arrancar: tras cambiarlo, hay que reiniciarlo. Antes
 | `idempotent` | `false` si repetirlo tras un fallo no es seguro: el Master no lo reintenta solo. |
 | `files` | `true`: recibe archivos en `in/` (solo lectura) y devuelve lo que deje en `out/`. |
 | `sandbox` | `true`: corre en una caja de bubblewrap (sección 5). |
-| `adapter` | Un adaptador de Fusion para un programa concreto. Hoy, `"blender"` (ver el README). |
+| `read_only` | Con `sandbox`: carpetas que se ven dentro de la caja, en solo lectura y en la misma ruta (por ejemplo un entorno de Python en tu carpeta personal). Hasta 16; nunca una que contenga los datos del Worker. |
+| `adapter` | Un adaptador de Fusion para un programa concreto. Hoy, `"blender"` (ver el README) y `"mpi"` (ver [servicios.md](servicios.md)). |
 
 ## 4. Cómo llegan los argumentos
 
@@ -63,7 +64,7 @@ El programa corre con bubblewrap:
 
 Su carpeta de instalación se ve en solo lectura (si el programa está suelto en una carpeta personal, solo el archivo). Los límites de CPU, memoria y procesos del Worker siguen aplicándose dentro. Si el equipo no tiene bubblewrap, el tipo queda apagado y el Worker avisa al arrancar.
 
-Úsala siempre que el programa reciba archivos de otros o no sea del todo de confianza. No la uses si el programa necesita red o archivos del equipo fuera de su carpeta de instalación.
+Úsala siempre que el programa reciba archivos de otros o no sea del todo de confianza. No la uses si el programa necesita red. Si necesita archivos de fuera de su carpeta de instalación, enséñaselos con `read_only`.
 
 ## 6. Enviar trabajos (en el Master)
 
@@ -122,3 +123,5 @@ ffmpeg -f concat -safe 0 -i lista.txt -c copy junto.mp4
 - **Todos los trozos de un lote reciben todos sus archivos.** Para muchos archivos grandes, cada Worker se baja todos (una vez: luego los tiene en su caché). Repartir archivos distintos a cada trozo, más adelante.
 - 2 GiB por archivo y 4 GiB por trabajo; el Master guarda los archivos 7 días después de que acabe el trabajo.
 - Solo CPU; la GPU llega en la Fase 8.
+
+Para programas que se reparten ellos mismos entre varios equipos (un servidor y sus clientes, Ray, Dask…), mira los [servicios](servicios.md).

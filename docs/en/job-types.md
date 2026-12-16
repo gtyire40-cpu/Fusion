@@ -44,7 +44,8 @@ The Worker reads the file when it starts: restart it after changing it. First, c
 | `idempotent` | `false` if repeating it after a failure is not safe: the Master does not retry it by itself. |
 | `files` | `true`: it receives files in `in/` (read-only) and returns what it leaves in `out/`. |
 | `sandbox` | `true`: it runs in a bubblewrap sandbox (section 5). |
-| `adapter` | A Fusion adapter for one program. Today, `"blender"` (see the README). |
+| `read_only` | With `sandbox`: folders shown inside the sandbox, read-only and at the same path (for example a Python environment in your home). Up to 16; never one that holds the Worker's data. |
+| `adapter` | A Fusion adapter for one program. Today, `"blender"` (see the README) and `"mpi"` (see [services.md](services.md)). |
 
 ## 4. How arguments arrive
 
@@ -122,3 +123,5 @@ ffmpeg -f concat -safe 0 -i list.txt -c copy joined.mp4
 - **Every piece of a batch receives all its files.** With many large files, each Worker downloads all of them (once: then they are in its cache). Sending each piece only its own files comes later.
 - 2 GiB per file and 4 GiB per job; the Master keeps the files 7 days after the job ends.
 - CPU only; GPUs come in Phase 8.
+
+For programs that spread themselves over several machines (a server and its clients, Ray, Dask...), see [services](services.md).

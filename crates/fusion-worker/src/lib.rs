@@ -24,6 +24,8 @@ pub mod dashboard;
 pub mod executor;
 pub mod job_types;
 pub mod limits;
+pub mod mpi;
+pub mod net;
 pub mod sandbox;
 pub mod upkeep;
 
@@ -1666,6 +1668,16 @@ async fn join(options: JoinOptions) -> Result<()> {
     };
     compile_support.slots = unit_slots(&options.policy, unit_threads);
     let (update_blocked, binary_sha256) = upkeep::program_state();
+    let networks = net::probe();
+    if let Err(why) = &networks {
+        say!(
+            "{}",
+            t!(
+                "Private networks (services): not available here: {why}",
+                "Redes privadas (servicios): no disponibles aquí: {why}"
+            )
+        );
+    }
     let job_support = JobSupport {
         types: registry.announced(),
         cpu_millicores: options.policy.budget.cpu_millicores,
@@ -1676,6 +1688,8 @@ async fn join(options: JoinOptions) -> Result<()> {
         self_update: update_blocked.is_empty(),
         self_update_blocked: update_blocked,
         binary_sha256,
+        networks: networks.is_ok(),
+        networks_blocked: networks.err().unwrap_or_default(),
     };
     let policy = Arc::new(options.policy);
     let (event_tx, event_rx) = mpsc::channel(256);
@@ -1773,6 +1787,7 @@ async fn join(options: JoinOptions) -> Result<()> {
             options.data_dir.join("artifacts"),
             options.files_cache,
         )),
+        net: Arc::default(),
     };
 
     let mut connected_once = false;
@@ -1895,6 +1910,8 @@ struct Session {
     /// Job files (Alfa 1a): kept across connections, so a download cut by
     /// a disconnection goes on over the next one.
     files: Arc<artifacts::Transfer>,
+    /// Alfa 1b: its jobs in private networks.
+    net: Arc<net::Net>,
 }
 
 impl Session {
@@ -2049,6 +2066,13 @@ impl Session {
                 executor.set_files(Some(Arc::clone(&self.files)));
             } else {
                 executor.set_files(None);
+            }
+            // Private networks too (Alfa 1b), if this machine can make them.
+            if negotiated >= protocol::NETWORKS && self.jobs.networks {
+                self.net.connect(node_channel.clone());
+                executor.set_net(Some(Arc::clone(&self.net)));
+            } else {
+                executor.set_net(None);
             }
         }
         let result = self

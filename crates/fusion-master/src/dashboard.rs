@@ -1330,6 +1330,7 @@ impl Dashboard {
                     crate::jobs::SubmitOptions {
                         files: Vec::new(),
                         type_version: None,
+                        network: None,
                         node: Some(id),
                         job_type: BENCHMARK_TYPE.to_owned(),
                         args: Vec::new(),

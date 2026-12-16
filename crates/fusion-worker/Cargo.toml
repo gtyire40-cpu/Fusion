@@ -24,7 +24,7 @@ sha2.workspace = true
 tokio.workspace = true
 tonic.workspace = true
 uuid.workspace = true
-nix = { workspace = true, features = ["fs", "sched"] }
+nix = { workspace = true, features = ["fs", "sched", "socket", "uio", "poll"] }
 tokio-stream.workspace = true
 hyper-util.workspace = true
 hyper.workspace = true

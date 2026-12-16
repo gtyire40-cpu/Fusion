@@ -29,7 +29,7 @@ pub fn parse_version(stdout: &str) -> Option<String> {
 }
 
 /// Runs `program args`, killed after `limit`: its standard output.
-fn run(program: &Path, args: &[&str], limit: Duration) -> Result<String> {
+pub fn run(program: &Path, args: &[&str], limit: Duration) -> Result<String> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())

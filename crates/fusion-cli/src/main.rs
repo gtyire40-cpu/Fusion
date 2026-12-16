@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
 mod doctor;
@@ -40,6 +40,21 @@ enum Command {
     Batch {
         #[command(subcommand)]
         command: BatchCommand,
+    },
+    /// Services: several processes of a program started together in one private network, each with its name there (run on the Master).
+    Service {
+        #[command(subcommand)]
+        command: ServiceCommand,
+    },
+    /// MPI programs on the Workers, as a group (run on the Master).
+    Mpi {
+        #[command(subcommand)]
+        command: MpiCommand,
+    },
+    /// Ray programs on the Workers, as a service (run on the Master).
+    Ray {
+        #[command(subcommand)]
+        command: RayCommand,
     },
     /// Render a Blender scene on the Workers (run on the Master): its resources must be packed in the .blend. Waits and copies the frames to a folder.
     Render {
@@ -248,6 +263,9 @@ enum JobCommand {
         /// Numbers per piece of a --range batch.
         #[arg(long, default_value_t = 1, requires = "range")]
         per: u64,
+        /// Run it in the private network NAME, with the other jobs submitted with the same NAME while they run: each gets its own address there (10.77.0.x, in FUSION_NET_ADDRESS) and reaches nothing else. Its type must have "sandbox": true.
+        #[arg(long, value_name = "NAME", conflicts_with = "range")]
+        network: Option<String>,
         /// Job type registered on the Worker (for example: echo, sleep).
         job_type: String,
         /// Arguments for the job type.
@@ -347,6 +365,92 @@ enum BatchCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum RayCommand {
+    /// Run a Ray script on a Ray cluster started for it on the Workers (their `ray` job type: a Python with Ray). Shows its output, copies its results (its out/ folder) to a folder named after the service and exits with its exit code.
+    Run {
+        /// The Python script; its ray.init() joins the cluster.
+        script: std::path::PathBuf,
+        /// Ray nodes besides the script's own, its head. Each takes a whole Worker.
+        #[arg(long, default_value_t = 1)]
+        workers: u32,
+        /// Input file for main, placed read-only in its in/ folder: PATH, or PATH=NAME. Repeat it for more files.
+        #[arg(long = "file", value_name = "PATH[=NAME]")]
+        files: Vec<String>,
+        /// Arguments for the script.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MpiCommand {
+    /// Run an MPI program with mpirun on a group of Workers (their `mpi` job type: Open MPI's mpirun with "adapter": "mpi"), all started at once. Shows its output, copies its results (rank 0's out/ folder) to a folder named after the service and exits with its exit code.
+    Run {
+        /// The program: an executable built with Open MPI, or a Python script (.py). Every Worker of the group gets it.
+        program: std::path::PathBuf,
+        /// MPI processes, one per Worker: rank 0 runs mpirun. Each takes a whole Worker.
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(1..=65))]
+        ranks: u32,
+        /// Input file for every process, placed read-only in its in/ folder: PATH, or PATH=NAME. Repeat it for more files.
+        #[arg(long = "file", value_name = "PATH[=NAME]")]
+        files: Vec<String>,
+        /// The Open MPI every Worker must have (default: this machine's, from mpirun --version), e.g. "Open MPI 4.1.6".
+        #[arg(long)]
+        mpi_version: Option<String>,
+        /// Arguments for the program.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ServiceCommand {
+    /// Start every member of a service template (a JSON file with its name and roles).
+    Start {
+        /// The template file.
+        template: std::path::PathBuf,
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
+    /// Run a service template with a main: start it, show main's output, copy its results (its out/ folder) to a folder named after the service, stop everything when main ends and exit with its exit code. Ctrl+C stops the service.
+    Run {
+        /// The template file.
+        template: std::path::PathBuf,
+        /// Input file for main, placed read-only in its in/ folder: PATH, or PATH=NAME. Repeat it for more files.
+        #[arg(long = "file", value_name = "PATH[=NAME]")]
+        files: Vec<String>,
+        /// Arguments added to main's.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
+    /// List the latest services.
+    List {
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
+    /// Each member of a service: its name, address, Worker and state.
+    Show {
+        /// Service ID or a unique start of it.
+        service: String,
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
+    /// Stop every member of a service.
+    Stop {
+        /// Service ID or a unique start of it.
+        service: String,
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum NodesCommand {
     /// Let a paired node launch builds that the Master distributes
     /// (`fusion build` on that machine, with its Worker running).
@@ -405,6 +509,8 @@ fn main() -> Result<()> {
     }
     // Must run before the async runtime starts: it may exec a job program.
     fusion_worker::maybe_run_job_exec_shim();
+    fusion_worker::net::maybe_run_net_shim();
+    fusion_worker::mpi::maybe_run_mpi();
     fusion_worker::benchmark::maybe_run_benchmark();
     run()
 }
@@ -654,6 +760,100 @@ async fn run() -> Result<()> {
                 } => batch::cancel_batch(&resolve_data_dir(data_dir)?, &id).map(|_| ()),
             }
         }
+        Command::Service { command } => {
+            use fusion_master::{resolve_data_dir, service};
+            match command {
+                ServiceCommand::Start { template, data_dir } => service::start(
+                    &resolve_data_dir(data_dir)?,
+                    &read_template(&template)?,
+                    &[],
+                    &[],
+                )
+                .map(drop),
+                ServiceCommand::Run {
+                    template,
+                    files,
+                    args,
+                    data_dir,
+                } => {
+                    let files: Vec<_> = files
+                        .iter()
+                        .map(|file| fusion_master::jobs::file_argument(file))
+                        .collect();
+                    let text = read_template(&template)?;
+                    let code =
+                        service::run(&resolve_data_dir(data_dir)?, &text, &args, &files).await?;
+                    std::process::exit(code)
+                }
+                ServiceCommand::List { data_dir } => service::list(&resolve_data_dir(data_dir)?),
+                ServiceCommand::Show {
+                    service: id,
+                    data_dir,
+                } => service::show(&resolve_data_dir(data_dir)?, &id),
+                ServiceCommand::Stop {
+                    service: id,
+                    data_dir,
+                } => service::stop(&resolve_data_dir(data_dir)?, &id),
+            }
+        }
+        Command::Ray {
+            command:
+                RayCommand::Run {
+                    script,
+                    workers,
+                    files,
+                    args,
+                    data_dir,
+                },
+        } => {
+            use fusion_master::{jobs::file_argument, resolve_data_dir, service};
+            let name = script
+                .file_name()
+                .and_then(|name| name.to_str())
+                .context("the script needs a file name")?
+                .to_owned();
+            let mut inputs = vec![(script, name.clone())];
+            inputs.extend(files.iter().map(|file| file_argument(file)));
+            let text = service::ray_template(workers, &name);
+            let code = service::run(&resolve_data_dir(data_dir)?, &text, &args, &inputs).await?;
+            std::process::exit(code)
+        }
+        Command::Mpi {
+            command:
+                MpiCommand::Run {
+                    program,
+                    ranks,
+                    files,
+                    mpi_version,
+                    args,
+                    data_dir,
+                },
+        } => {
+            use fusion_master::{jobs::file_argument, resolve_data_dir, service};
+            let name = program
+                .file_name()
+                .and_then(|name| name.to_str())
+                .context("the program needs a file name")?
+                .to_owned();
+            let version = match mpi_version {
+                Some(version) => version,
+                None => fusion_worker::mpi::version(std::path::Path::new("mpirun")).context(
+                    "every Worker needs the same Open MPI: give it with --mpi-version, or install Open MPI here",
+                )?,
+            };
+            println!(
+                "{}",
+                fusion_i18n::t!(
+                    "{ranks} MPI process(es), {version} on every Worker.",
+                    "{ranks} proceso(s) MPI, {version} en todos los Workers."
+                )
+            );
+            let mut inputs = vec![(program, name.clone())];
+            inputs.extend(files.iter().map(|file| file_argument(file)));
+            let text = service::mpi_template(ranks, &name, &version);
+            let code = service::run(&resolve_data_dir(data_dir)?, &text, &args, &inputs).await?;
+            std::process::exit(code)
+        }
         Command::Build {
             local,
             data_dir,
@@ -762,6 +962,7 @@ async fn run_job_command(command: JobCommand) -> Result<()> {
             files,
             range,
             per,
+            network,
             job_type,
             args,
             data_dir,
@@ -798,6 +999,7 @@ async fn run_job_command(command: JobCommand) -> Result<()> {
                 architectures,
                 files: files.iter().map(|file| jobs::file_argument(file)).collect(),
                 type_version: None,
+                network,
             };
             match range {
                 Some(range) => fusion_master::batch::submit_batch(
@@ -862,4 +1064,8 @@ fn language(lang: Option<String>) -> Result<()> {
         }
     );
     Ok(())
+}
+
+fn read_template(path: &std::path::Path) -> Result<String> {
+    std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
 }

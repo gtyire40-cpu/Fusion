@@ -324,6 +324,9 @@ fn es(en: &str) -> Option<&'static str> {
             "Hacerlo un lote: un trabajo por cada trozo de este rango (por ejemplo 1-100), con {first} y {last} de sus argumentos cambiados por su trozo. Síguelo con fusion batch show"
         }
         "Numbers per piece of a --range batch" => "Números por trozo de un lote --range",
+        "Run it in the private network NAME, with the other jobs submitted with the same NAME while they run: each gets its own address there (10.77.0.x, in FUSION_NET_ADDRESS) and reaches nothing else. Its type must have \"sandbox\": true" => {
+            "Ejecutarlo en la red privada NOMBRE, con los demás trabajos enviados con el mismo NOMBRE mientras corren: cada uno tiene allí su propia dirección (10.77.0.x, en FUSION_NET_ADDRESS) y no llega a nada más. Su tipo debe tener \"sandbox\": true"
+        }
         "Follow and collect batches: jobs split into pieces (job submit --range)" => {
             "Seguir y recoger lotes: trabajos partidos en trozos (job submit --range)"
         }
@@ -334,6 +337,58 @@ fn es(en: &str) -> Option<&'static str> {
             "Copiar a una carpeta los resultados de todos los trozos de un lote terminado"
         }
         "Batch ID or a unique prefix" => "ID del lote o un prefijo único",
+        "Services: several processes of a program started together in one private network, each with its name there (run on the Master)" => {
+            "Servicios: varios procesos de un programa arrancados juntos en una red privada, cada uno con su nombre en ella (en el Master)"
+        }
+        "Start every member of a service template (a JSON file with its name and roles)" => {
+            "Arrancar todos los miembros de una plantilla de servicio (un archivo JSON con su nombre y sus roles)"
+        }
+        "The template file" => "El archivo de la plantilla",
+        "Run a service template with a main: start it, show main's output, copy its results (its out/ folder) to a folder named after the service, stop everything when main ends and exit with its exit code. Ctrl+C stops the service" => {
+            "Ejecutar una plantilla de servicio con main: arrancarla, mostrar la salida de main, copiar sus resultados (su carpeta out/) a una carpeta con el nombre del servicio, parar todo cuando main termina y salir con su código de salida. Ctrl+C para el servicio"
+        }
+        "Input file for main, placed read-only in its in/ folder: PATH, or PATH=NAME. Repeat it for more files" => {
+            "Archivo de entrada para main, puesto de solo lectura en su carpeta in/: RUTA, o RUTA=NOMBRE. Repítelo para más archivos"
+        }
+        "Arguments added to main's" => "Argumentos añadidos a los de main",
+        "List the latest services" => "Listar los últimos servicios",
+        "Ray programs on the Workers, as a service (run on the Master)" => {
+            "Programas de Ray en los Workers, como un servicio (en el Master)"
+        }
+        "Run a Ray script on a Ray cluster started for it on the Workers (their `ray` job type: a Python with Ray). Shows its output, copies its results (its out/ folder) to a folder named after the service and exits with its exit code" => {
+            "Ejecutar un script de Ray en un clúster de Ray arrancado para él en los Workers (su tipo de trabajo `ray`: un Python con Ray). Muestra su salida, copia sus resultados (su carpeta out/) a una carpeta con el nombre del servicio y sale con su código de salida"
+        }
+        "The Python script; its ray.init() joins the cluster" => {
+            "El script de Python; su ray.init() se une al clúster"
+        }
+        "Ray nodes besides the script's own, its head. Each takes a whole Worker" => {
+            "Nodos de Ray además del propio del script, su cabeza. Cada uno ocupa un Worker entero"
+        }
+        "Arguments for the script" => "Argumentos para el script",
+        "MPI programs on the Workers, as a group (run on the Master)" => {
+            "Programas MPI en los Workers, como un grupo (en el Master)"
+        }
+        "Run an MPI program with mpirun on a group of Workers (their `mpi` job type: Open MPI's mpirun with \"adapter\": \"mpi\"), all started at once. Shows its output, copies its results (rank 0's out/ folder) to a folder named after the service and exits with its exit code" => {
+            "Ejecutar un programa MPI con mpirun en un grupo de Workers (su tipo de trabajo `mpi`: el mpirun de Open MPI con \"adapter\": \"mpi\"), todos arrancados a la vez. Muestra su salida, copia sus resultados (la carpeta out/ del proceso 0) a una carpeta con el nombre del servicio y sale con su código de salida"
+        }
+        "The program: an executable built with Open MPI, or a Python script (.py). Every Worker of the group gets it" => {
+            "El programa: un ejecutable compilado con Open MPI, o un script de Python (.py). Lo recibe cada Worker del grupo"
+        }
+        "MPI processes, one per Worker: rank 0 runs mpirun. Each takes a whole Worker" => {
+            "Procesos MPI, uno por Worker: el proceso 0 ejecuta mpirun. Cada uno ocupa un Worker entero"
+        }
+        "Input file for every process, placed read-only in its in/ folder: PATH, or PATH=NAME. Repeat it for more files" => {
+            "Archivo de entrada para cada proceso, puesto de solo lectura en su carpeta in/: RUTA, o RUTA=NOMBRE. Repítelo para más archivos"
+        }
+        "The Open MPI every Worker must have (default: this machine's, from mpirun --version), e.g. \"Open MPI 4.1.6\"" => {
+            "El Open MPI que debe tener cada Worker (por defecto: el de este equipo, según mpirun --version), p. ej. \"Open MPI 4.1.6\""
+        }
+        "Arguments for the program" => "Argumentos para el programa",
+        "Each member of a service: its name, address, Worker and state" => {
+            "Cada miembro de un servicio: su nombre, dirección, Worker y estado"
+        }
+        "Service ID or a unique start of it" => "ID del servicio o un comienzo único de él",
+        "Stop every member of a service" => "Parar todos los miembros de un servicio",
         "Check this Worker's job types (job-types.json) as it would start them: whether each is ready or off and why, its sandbox, version and risks" => {
             "Comprobar los tipos de trabajo de este Worker (job-types.json) como los arrancaría: si cada uno está listo o apagado y por qué, su caja, versión y riesgos"
         }

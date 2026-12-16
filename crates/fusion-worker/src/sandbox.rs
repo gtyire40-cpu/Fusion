@@ -48,7 +48,13 @@ pub fn probe() -> Result<PathBuf, String> {
 /// The bubblewrap arguments, up to and including `--`, to run `program`
 /// (already resolved) for the job in `work_dir`, which is inside the
 /// Worker's data folder.
-pub fn sandbox_args(program: &Path, work_dir: &Path, job_id: &str) -> Vec<OsString> {
+/// `read_only`: more folders shown read-only (the job type's `read_only`).
+pub fn sandbox_args(
+    program: &Path,
+    work_dir: &Path,
+    job_id: &str,
+    read_only: &[PathBuf],
+) -> Vec<OsString> {
     let mut args: Vec<OsString> = [
         "--unshare-all",
         "--die-with-parent",
@@ -103,6 +109,9 @@ pub fn sandbox_args(program: &Path, work_dir: &Path, job_id: &str) -> Vec<OsStri
             || HIDDEN.iter().any(|hidden| install == Path::new(hidden))
             || install.parent() == Some(Path::new("/home"));
         let shown = if broad { program } else { install };
+        args.extend(["--ro-bind".into(), shown.into(), shown.into()]);
+    }
+    for shown in read_only {
         args.extend(["--ro-bind".into(), shown.into(), shown.into()]);
     }
     for (flag, from, to) in [
@@ -162,6 +171,7 @@ mod tests {
             Path::new("/opt/blender/blender"),
             Path::new("/home/ana/.local/share/fusion/jobs/1234"),
             "1234",
+            &[PathBuf::from("/home/ana/venv")],
         );
         let text: Vec<String> = args
             .iter()
@@ -174,6 +184,7 @@ mod tests {
             assert!(joined.contains("--tmpfs /home"), "{joined}");
         }
         assert!(joined.contains("--ro-bind /opt/blender /opt/blender"));
+        assert!(joined.contains("--ro-bind /home/ana/venv /home/ana/venv"));
         assert!(joined.contains(&format!(
             "--ro-bind /home/ana/.local/share/fusion/jobs/1234/in {INPUT}"
         )));
@@ -188,7 +199,7 @@ mod tests {
     #[test]
     fn a_program_right_in_a_home_does_not_show_the_home() {
         let joined = |program: &str| {
-            sandbox_args(Path::new(program), Path::new("/data/jobs/1"), "1")
+            sandbox_args(Path::new(program), Path::new("/data/jobs/1"), "1", &[])
                 .iter()
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()

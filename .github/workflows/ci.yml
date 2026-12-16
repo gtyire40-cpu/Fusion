@@ -10,6 +10,8 @@ permissions:
 jobs:
   build-test-lint:
     runs-on: ubuntu-latest
+    # A hung test should fail the run, not hold it for GitHub's 6 hours.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.85.0
@@ -39,6 +41,7 @@ jobs:
           - opensuse/tumbleweed:latest
           - alpine:latest
     name: distro (${{ matrix.image }})
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
       # The compilation sandbox (bubblewrap) needs unprivileged user

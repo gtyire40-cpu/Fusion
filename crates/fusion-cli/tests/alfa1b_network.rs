@@ -10,33 +10,6 @@ use std::process::Command;
 use common::{BINARY, fusion, start_master, start_named_worker, wait_for_state};
 
 /// Why this machine cannot run the test, if it cannot.
-fn unavailable() -> Option<String> {
-    let python = Command::new("python3").arg("--version").output();
-    if !python.is_ok_and(|output| output.status.success()) {
-        return Some("python3 is not installed".into());
-    }
-    let sandbox = Command::new("bwrap")
-        .args(["--unshare-all", "--uid", "0", "--gid", "0"])
-        .args(["--cap-add", "CAP_NET_ADMIN", "--ro-bind", "/", "/"])
-        .args([
-            "--dev",
-            "/dev",
-            "--dev-bind",
-            "/dev/net/tun",
-            "/dev/net/tun",
-        ])
-        .args(["ip", "tuntap", "add", "t0", "mode", "tun"])
-        .output();
-    match sandbox {
-        Ok(output) if output.status.success() => None,
-        Ok(output) => Some(format!(
-            "no private networks in a sandbox here: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )),
-        Err(error) => Some(format!("bubblewrap: {error}")),
-    }
-}
-
 const SERVER: &str = r#"
 import os, socket, sys, time
 time.sleep(float(sys.argv[1]) if len(sys.argv) > 1 else 0)
@@ -71,7 +44,7 @@ except OSError:
 
 #[test]
 fn jobs_of_a_network_talk_across_workers_and_nothing_else() {
-    if let Some(reason) = unavailable() {
+    if let Some(reason) = common::no_private_network() {
         assert!(
             std::env::var_os("FUSION_REQUIRE_SANDBOX").is_none(),
             "FUSION_REQUIRE_SANDBOX is set but: {reason}"

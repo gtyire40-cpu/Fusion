@@ -228,8 +228,8 @@ La estructura puede cambiar a medida que avance el diseño.
 `sh packaging/build.sh` crea en `target/packages` dos paquetes con `fusion` y la ventana `fusion-app` (con su icono y su entrada en el menú):
 
 ```bash
-sudo apt install ./fusion_0.1.3_amd64.deb      # Debian, Ubuntu, Pop!_OS, Mint
-tar xzf fusion-0.1.3-x86_64.tar.gz && fusion-0.1.3-x86_64/install.sh   # cualquier distribución, en ~/.local
+sudo apt install ./fusion_0.1.4_amd64.deb      # Debian, Ubuntu, Pop!_OS, Mint
+tar xzf fusion-0.1.4-x86_64.tar.gz && fusion-0.1.4-x86_64/install.sh   # cualquier distribución, en ~/.local
 ```
 
 `install.sh` guarda la versión que sustituye: `install.sh --rollback` vuelve a ella y `install.sh --uninstall` quita los programas (no tus datos). Con el `.deb`, se vuelve atrás instalando el `.deb` anterior. Los programas necesitan una glibc igual o más nueva que la del equipo donde se crearon; `sh packaging/build-old.sh` los crea dentro de Debian 12 (con Docker) y así valen desde glibc 2.34 (Ubuntu 22.04, Debian 12, Fedora 35).

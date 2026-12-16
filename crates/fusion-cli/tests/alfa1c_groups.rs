@@ -9,16 +9,12 @@ use common::{BINARY, fusion, fusion_output, start_master, start_named_worker};
 
 #[test]
 fn a_group_starts_whole_or_not_at_all() {
-    let bwrap = Command::new("bwrap")
-        .args(["--ro-bind", "/", "/", "true"])
-        .output();
-    let tun = std::path::Path::new("/dev/net/tun").exists();
-    if !bwrap.is_ok_and(|output| output.status.success()) || !tun {
+    if let Some(reason) = common::no_private_network() {
         assert!(
             std::env::var_os("FUSION_REQUIRE_SANDBOX").is_none(),
-            "FUSION_REQUIRE_SANDBOX is set but there is no bubblewrap or /dev/net/tun"
+            "FUSION_REQUIRE_SANDBOX is set but: {reason}"
         );
-        eprintln!("skipped: no bubblewrap or /dev/net/tun");
+        eprintln!("skipped: {reason}");
         return;
     }
     let data_dir = tempfile::tempdir().expect("tempdir");

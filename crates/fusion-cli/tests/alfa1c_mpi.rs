@@ -37,12 +37,13 @@ fn mpirun_starts_ranks_through_fusion_without_ssh() {
             .output()
             .is_ok_and(|output| output.status.success())
     });
-    if !tools || !std::path::Path::new("/dev/net/tun").exists() {
+    let reason = common::no_private_network();
+    if !tools || reason.is_some() {
         assert!(
             std::env::var_os("FUSION_REQUIRE_MPI").is_none(),
-            "FUSION_REQUIRE_MPI is set but there is no Open MPI, bubblewrap or /dev/net/tun"
+            "FUSION_REQUIRE_MPI is set but there is no Open MPI or private network: {reason:?}"
         );
-        eprintln!("skipped: no Open MPI, bubblewrap or /dev/net/tun");
+        eprintln!("skipped: no Open MPI or private network: {reason:?}");
         return;
     }
     let data_dir = tempfile::tempdir().expect("tempdir");

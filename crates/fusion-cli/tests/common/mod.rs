@@ -540,3 +540,32 @@ fn pump(
     let _ = from.shutdown(std::net::Shutdown::Both);
     let _ = to.shutdown(std::net::Shutdown::Both);
 }
+
+/// Why jobs here cannot get a private network (python3 and bubblewrap able
+/// to make a tun device), or None when they can.
+pub fn no_private_network() -> Option<String> {
+    let python = Command::new("python3").arg("--version").output();
+    if !python.is_ok_and(|output| output.status.success()) {
+        return Some("python3 is not installed".into());
+    }
+    let sandbox = Command::new("bwrap")
+        .args(["--unshare-all", "--uid", "0", "--gid", "0"])
+        .args(["--cap-add", "CAP_NET_ADMIN", "--ro-bind", "/", "/"])
+        .args([
+            "--dev",
+            "/dev",
+            "--dev-bind",
+            "/dev/net/tun",
+            "/dev/net/tun",
+        ])
+        .args(["ip", "tuntap", "add", "t0", "mode", "tun"])
+        .output();
+    match sandbox {
+        Ok(output) if output.status.success() => None,
+        Ok(output) => Some(format!(
+            "no private networks in a sandbox here: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+        Err(error) => Some(format!("bubblewrap: {error}")),
+    }
+}

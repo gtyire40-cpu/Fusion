@@ -1174,19 +1174,22 @@ impl Planner {
                                     self.name_of(&on)
                                 };
                                 let result = UnitResult { node_id, ..result };
-                                // Kept for the next build that has it, once
-                                // the client has its answer.
-                                let keep = shared_key.clone().map(|key| (key, result.clone()));
+                                // Kept for the next build that has it. Started
+                                // before the reply, so a client that ends at
+                                // once and builds again finds it there.
+                                let keep = shared_key.clone().map(|key| {
+                                    let (shared, result) =
+                                        (Arc::clone(&self.shared), result.clone());
+                                    tokio::task::spawn_blocking(move || {
+                                        shared.store(&key, &result);
+                                    })
+                                });
                                 let reply = PlaceReply {
                                     kind: Some(place_reply::Kind::Result(result)),
                                 };
                                 let _ = out.send(Ok(reply)).await;
-                                if let Some((key, result)) = keep {
-                                    let shared = Arc::clone(&self.shared);
-                                    let _ = tokio::task::spawn_blocking(move || {
-                                        shared.store(&key, &result);
-                                    })
-                                    .await;
+                                if let Some(store) = keep {
+                                    let _ = store.await;
                                 }
                                 return;
                             }

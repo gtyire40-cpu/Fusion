@@ -953,10 +953,18 @@ fn units_compiled_once_come_from_the_masters_cache() {
         .unwrap_or_else(|| panic!("nothing compiled on the Worker: {first}"));
     assert!(on_builder > 0, "{first}");
     assert!(!first.contains("from the Master's cache"), "{first}");
-    // The units the Worker compiled come back from the Master's cache.
+    // The units the Worker compiled come back from the Master's cache, but
+    // only those not placed here: since part 5e.3 a unit this machine
+    // compiles is asked for without its code, so the Master cannot look it
+    // up. How many stay here depends on timing (slow CI machines keep more).
     let second = build();
+    let from_master: u64 = second
+        .find(" from the Master's cache")
+        .and_then(|at| second[..at].rsplit(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(0);
     assert!(
-        second.contains(&format!("{on_builder} from the Master's cache")),
+        (1..=on_builder).contains(&from_master),
         "first: {first}\nsecond: {second}"
     );
 }

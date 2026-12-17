@@ -225,7 +225,9 @@ fn interface_request(name: &str) -> [u8; 40] {
 }
 
 #[allow(unsafe_code)]
-fn ioctl(fd: RawFd, what: libc::Ioctl, request: &mut [u8; 40]) -> Result<()> {
+// `what` as c_ulong, the type of the SIOC* constants in glibc and musl:
+// musl's ioctl itself takes a c_int.
+fn ioctl(fd: RawFd, what: libc::c_ulong, request: &mut [u8; 40]) -> Result<()> {
     // SAFETY: every request used here reads and writes one ifreq, which
     // fits in `request`, borrowed for the whole call.
     if unsafe { libc::ioctl(fd, what as _, request.as_mut_ptr()) } < 0 {

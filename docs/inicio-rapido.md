@@ -132,6 +132,8 @@ Y ya está. Lo siguiente: compilar con Fusion (`fusion build -- make`),
 renderizar con Blender (`fusion render`) o registrar tus propios programas.
 Lo tienes todo en el [README](../README.md#9-uso).
 
+Para cambiar después una opción (memoria, CPUs, panel…), mira los [ajustes](configuracion.md).
+
 ## Actualizar, volver atrás y desinstalar
 
 - **Actualizar:** instala el paquete nuevo igual que el primero. Con

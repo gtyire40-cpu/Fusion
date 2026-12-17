@@ -32,7 +32,7 @@ pub struct LimitOptions {
     /// Total CPUs all jobs may use together (e.g. 2.5). Default: all but one.
     #[arg(long, value_name = "CPUS")]
     pub max_job_cpus: Option<String>,
-    /// Maximum number of processes across all jobs.
+    /// Maximum number of processes across all jobs. Default: 1024.
     #[arg(long, value_name = "N")]
     pub max_job_pids: Option<u64>,
     /// Run jobs without limits if cgroups v2 cannot be used (not recommended).

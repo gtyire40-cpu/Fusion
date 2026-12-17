@@ -222,7 +222,7 @@ The layout may change as the design moves on.
 
 ## 9. Usage
 
-**First time?** Follow the [quick start](docs/en/quickstart.md): install, pair a second machine and check it in about 10 minutes, with a table of common problems.
+**First time?** Follow the [quick start](docs/en/quickstart.md): install, pair a second machine and check it in about 10 minutes, with a table of common problems. Every option, its default and how to change it: [settings](docs/en/configuration.md).
 
 ### Installing (Phase 6)
 

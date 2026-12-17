@@ -221,7 +221,7 @@ La estructura puede cambiar a medida que avance el diseño.
 
 ## 9. Uso
 
-**¿Primera vez?** Sigue el [inicio rápido](docs/inicio-rapido.md): instalar, emparejar un segundo equipo y comprobarlo en unos 10 minutos, con una tabla de problemas frecuentes.
+**¿Primera vez?** Sigue el [inicio rápido](docs/inicio-rapido.md): instalar, emparejar un segundo equipo y comprobarlo en unos 10 minutos, con una tabla de problemas frecuentes. Todas las opciones, sus valores por defecto y cómo cambiarlas: [ajustes](docs/configuracion.md).
 
 ### Instalar (Fase 6)
 

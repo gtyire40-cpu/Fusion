@@ -195,6 +195,9 @@ fn es(en: &str) -> Option<&'static str> {
         "Maximum number of processes across all jobs" => {
             "Número máximo de procesos entre todos los trabajos"
         }
+        "Maximum number of processes across all jobs. Default: 1024" => {
+            "Número máximo de procesos entre todos los trabajos. Por defecto: 1024"
+        }
         "Maximum number of processes for the job. Default: the Worker budget" => {
             "Número máximo de procesos del trabajo. Por defecto: el presupuesto del Worker"
         }

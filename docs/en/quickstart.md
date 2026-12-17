@@ -134,6 +134,8 @@ That's it. Next: compile with Fusion (`fusion build -- make`), render with
 Blender (`fusion render`) or register your own programs. It is all in the
 [README](../../README.en.md#9-usage).
 
+To change an option later (memory, CPUs, panel…), see the [settings](configuration.md).
+
 ## Updating, going back and uninstalling
 
 - **Update:** install the new package like the first one. With

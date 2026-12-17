@@ -352,21 +352,27 @@ pub async fn run(data_dir: PathBuf, hub: Arc<UnitHub>, workers: ConnectedWorkers
             let result = tokio::task::spawn_blocking(move || check_release(&dir)).await;
             let text = match result {
                 Ok(Ok(text)) => text,
-                Ok(Err(error)) => t!("failed: {error:#}", "falló: {error:#}"),
-                Err(_) => "stopped".to_owned(),
+                Ok(Err(error)) => said(format!("failed: {error:#}"), format!("falló: {error:#}")),
+                Err(_) => said("stopped".to_owned(), "parada".to_owned()),
+            };
+            let shown = if fusion_i18n::is_es() {
+                &text.es
+            } else {
+                &text.en
             };
             println!(
                 "{}",
                 t!(
-                    "Updates from GitHub: {text}",
-                    "Actualizaciones de GitHub: {text}"
+                    "Updates from GitHub: {shown}",
+                    "Actualizaciones de GitHub: {shown}"
                 )
             );
             let _ = write_json(
                 &data_dir.join(AUTO_STATUS),
                 &AutoStatus {
                     checked_ms: now_unix_ms().unwrap_or(0),
-                    result: text,
+                    result: text.en,
+                    result_es: text.es,
                 },
             );
         }
@@ -498,7 +504,21 @@ fn status(data_dir: &Path, node: &str, text: &str, finished: Option<bool>) {
 #[derive(Serialize, Deserialize)]
 struct AutoStatus {
     checked_ms: i64,
+    /// In English; `result_es` in Spanish: the reader picks its own
+    /// language, not the Master's (empty in files from before 0.1.5).
     result: String,
+    #[serde(default)]
+    result_es: String,
+}
+
+/// A result of one look at GitHub, in both languages.
+struct Said {
+    en: String,
+    es: String,
+}
+
+fn said(en: String, es: String) -> Said {
+    Said { en, es }
 }
 
 /// `fusion master auto-update [on|off]`: without a word, how it is.
@@ -534,12 +554,17 @@ pub fn auto_update(data_dir: &Path, turn: Option<bool>) -> Result<()> {
             );
             if let Some(last) = read_json::<AutoStatus>(&data_dir.join(AUTO_STATUS)) {
                 let ago = (now_unix_ms()? - last.checked_ms) / 60_000;
+                let result = if fusion_i18n::is_es() && !last.result_es.is_empty() {
+                    &last.result_es
+                } else {
+                    &last.result
+                };
                 println!(
                     "{}",
                     t!(
                         "Last look: {ago} min ago: {}",
                         "Última búsqueda: hace {ago} min: {}",
-                        last.result
+                        result
                     )
                 );
             }
@@ -592,14 +617,14 @@ fn curl(args: &[&str]) -> Result<Vec<u8>> {
 
 /// One look at GitHub: installs a newer release, checked against its
 /// signature, with its install.sh. What happened, for the log.
-fn check_release(data_dir: &Path) -> Result<String> {
+fn check_release(data_dir: &Path) -> Result<Said> {
     let url = std::env::var("FUSION_RELEASES_URL").unwrap_or_else(|_| RELEASES.to_owned());
     let answer = match curl(&["-H", "Accept: application/vnd.github+json", &url]) {
         // GitHub answers 404 while no release is published.
         Err(error) if format!("{error:#}").contains("404") => {
-            return Ok(t!(
-                "no release published yet",
-                "aún no hay ninguna versión publicada"
+            return Ok(said(
+                "no release published yet".to_owned(),
+                "aún no hay ninguna versión publicada".to_owned(),
             ));
         }
         answer => answer?,
@@ -612,7 +637,10 @@ fn check_release(data_dir: &Path) -> Result<String> {
     let version = tag.trim_start_matches('v');
     let current = fusion_network::protocol::SOFTWARE_VERSION;
     if !newer(version, current) {
-        return Ok(t!("{current} is the newest", "{current} es la más nueva"));
+        return Ok(said(
+            format!("{current} is the newest"),
+            format!("{current} es la más nueva"),
+        ));
     }
     ensure!(
         std::env::consts::ARCH == "x86_64",
@@ -671,7 +699,8 @@ fn check_release(data_dir: &Path) -> Result<String> {
         &data_dir.join(AUTO_STATUS),
         &AutoStatus {
             checked_ms: now_unix_ms().unwrap_or(0),
-            result: t!("{version} installed", "{version} instalada"),
+            result: format!("{version} installed"),
+            result_es: format!("{version} instalada"),
         },
     );
     // Outside this service's processes: install.sh restarts it.
@@ -684,9 +713,9 @@ fn check_release(data_dir: &Path) -> Result<String> {
     };
     let installed = install.arg(folder.join("install.sh")).status()?;
     ensure!(installed.success(), "install.sh failed");
-    Ok(t!(
-        "{version} installed; restart the Master to use it",
-        "{version} instalada; reinicia el Master para usarla"
+    Ok(said(
+        format!("{version} installed; restart the Master to use it"),
+        format!("{version} instalada; reinicia el Master para usarla"),
     ))
 }
 

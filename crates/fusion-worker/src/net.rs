@@ -4,7 +4,7 @@
 //! The job runs in its sandbox (no network of its own, see crate::sandbox),
 //! started through [`NET_SHIM_ARG`]: inside the sandbox, this binary creates
 //! the interface `fusion0` with the job's address, hands the Worker the
-//! interface's file over a socket and then becomes the job's program. The
+//! interface's file over a socket and then runs the job's program. The
 //! Worker reads the packets the job writes there and sends each to the job
 //! of its destination: on this Worker directly, else through the Master
 //! (crates/fusion-master/src/relay.rs), which only lets packets travel
@@ -50,10 +50,10 @@ const QUEUE: usize = 256;
 
 /// Must be called first in `main`. When started as `<binary> __fusion-net
 /// <socket> <address/prefix> <program> [args...]` (inside the sandbox),
-/// sets up the job's interface, hands it to the Worker and execs the
+/// sets up the job's interface, hands it to the Worker and runs the
 /// program; otherwise returns at once.
 pub fn maybe_run_net_shim() {
-    use std::os::unix::process::CommandExt;
+    use std::os::unix::process::ExitStatusExt;
 
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() != Some(OsStr::new(NET_SHIM_ARG)) {
@@ -75,12 +75,63 @@ pub fn maybe_run_net_shim() {
         eprintln!("fusion: {error:#}");
         std::process::exit(126);
     }
-    let error = std::process::Command::new(&program).args(args).exec();
-    eprintln!(
-        "fusion: could not start {}: {error}",
-        Path::new(&program).display()
+    // A child, not an exec: when the program ends, the sandbox and its
+    // network go with this process, so it first lets the program's last
+    // bytes reach the other members (else a member waiting for them and for
+    // the close sent after them would wait forever).
+    let status = match std::process::Command::new(&program).args(args).status() {
+        Ok(status) => status,
+        Err(error) => {
+            eprintln!(
+                "fusion: could not start {}: {error}",
+                Path::new(&program).display()
+            );
+            std::process::exit(127);
+        }
+    };
+    let deadline = std::time::Instant::now() + LINGER;
+    if sending() {
+        while sending() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // The close went out with the last bytes: time for the Worker to
+        // read it from fusion0.
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::process::exit(
+        status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
     );
-    std::process::exit(127);
+}
+
+/// The longest a finished program's sandbox stays for its connections (a
+/// gone peer never acknowledges; the Master's relay resets those sooner).
+const LINGER: Duration = Duration::from_secs(5);
+
+/// Whether a TCP connection of this network namespace still has bytes to
+/// deliver (see [`unsent`]).
+fn sending() -> bool {
+    ["/proc/net/tcp", "/proc/net/tcp6"]
+        .iter()
+        .any(|path| std::fs::read_to_string(path).is_ok_and(|table| unsent(&table)))
+}
+
+/// In a /proc/net/tcp table: a connection with bytes not yet acknowledged
+/// (tx_queue). Not one whose close alone waits (tx_queue counts the FIN as
+/// 1 in FIN_WAIT1, CLOSING and LAST_ACK): its peer may be gone, and the
+/// close already left with the last bytes.
+fn unsent(table: &str) -> bool {
+    table.lines().skip(1).any(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let closing = matches!(fields.get(3), Some(&("04" | "0B" | "09")));
+        let queued = fields
+            .get(4)
+            .and_then(|queues| queues.split(':').next())
+            .and_then(|tx| u32::from_str_radix(tx, 16).ok())
+            .unwrap_or(0);
+        queued > u32::from(closing)
+    })
 }
 
 /// Waits until each "name:port" of `list` accepts a connection (the
@@ -467,6 +518,46 @@ mod tests {
         let running = std::fs::read("/proc/self/exe").unwrap();
         assert_eq!(std::fs::read(&shim).unwrap(), running);
         assert!(!dir.path().join("net-shim.part").exists());
+    }
+
+    #[test]
+    fn a_connection_still_sending_keeps_the_sandbox() {
+        let head = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+        let row = |state: &str, tx: &str| {
+            format!(
+                "   0: 0100000A:2328 0200000A:A1B2 {state} {tx}:00000000 00:00000000 00000000     0        0 1\n"
+            )
+        };
+        assert!(!unsent(head));
+        assert!(
+            !unsent(&(head.to_owned() + &row("0A", "00000000"))),
+            "listening"
+        );
+        assert!(
+            !unsent(&(head.to_owned() + &row("06", "00000000"))),
+            "time wait"
+        );
+        assert!(!unsent(&(head.to_owned() + &row("01", "00000000"))), "idle");
+        assert!(
+            unsent(&(head.to_owned() + &row("01", "0000F000"))),
+            "bytes queued"
+        );
+        assert!(
+            unsent(&(head.to_owned() + &row("04", "00000A00"))),
+            "closing with bytes"
+        );
+        assert!(
+            !unsent(&(head.to_owned() + &row("04", "00000001"))),
+            "only the close"
+        );
+        assert!(
+            !unsent(&(head.to_owned() + &row("09", "00000001"))),
+            "only the close, last ack"
+        );
+        assert!(
+            unsent(&(head.to_owned() + &row("01", "00000001"))),
+            "one byte"
+        );
     }
 
     #[test]

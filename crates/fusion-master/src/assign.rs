@@ -424,9 +424,15 @@ fn check(job: &Wanted, worker: &Candidate) -> Result<Option<f64>, String> {
             .memory_max_bytes
             .map_or(fusion_resources::MIN_JOB_MEMORY_BYTES, |_| need_memory);
         if need > room {
+            // Kept for jobs given to it and not started yet: also a group's
+            // other members, while the Master tries to place them all.
+            let rest = if worker.pending_memory_bytes > 0 {
+                "the rest is used by its owner's programs or kept for jobs just given to it"
+            } else {
+                "its owner's programs use the rest"
+            };
             return Err(format!(
-                "only {} of memory is free there now for jobs (its owner's programs use the rest); \
-                 a smaller --memory may fit",
+                "only {} of memory is free there now for jobs ({rest}); a smaller --memory may fit",
                 format_bytes(room)
             ));
         }
@@ -751,18 +757,19 @@ mod tests {
             ),
             Choice::Chosen(..)
         ));
-        // Jobs given to it that have not started yet count as used.
+        // Jobs given to it that have not started yet count as used, and
+        // the reason does not blame the owner alone.
         busy.pending_memory_bytes = 2 * GIB;
-        assert!(matches!(
-            choose(
-                &Wanted {
-                    memory_max_bytes: Some(GIB),
-                    ..job_cpus(1)
-                },
-                &[busy.clone()]
-            ),
-            Choice::Wait(_)
-        ));
+        match choose(
+            &Wanted {
+                memory_max_bytes: Some(GIB),
+                ..job_cpus(1)
+            },
+            &[busy.clone()],
+        ) {
+            Choice::Wait(why) => assert!(why.contains("kept for jobs just given to it"), "{why}"),
+            Choice::Chosen(..) => panic!("chosen with its memory kept for other jobs"),
+        }
         // The reserve is 5 % of a big machine.
         busy.pending_memory_bytes = 0;
         let hardware = busy.hardware.as_mut().unwrap();

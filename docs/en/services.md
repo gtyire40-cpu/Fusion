@@ -77,6 +77,7 @@ fusion job logs <a member's ID>
 - **A role ends before it is ready:** the members waiting for it (`after`) are cancelled and `service show` says why.
 - **A Worker's owner pauses it, or you drain it:** its members are stopped and placed on another free Worker, without using starts. The others still find them: they keep their names and IPs.
 - **A Worker shuts down:** as with any job; with `restart`, the member starts again.
+- **A member ends right after sending something:** its network stays up to 5 s longer, until the other side confirms the last bytes arrived; so it gets them whole and sees the connection close.
 
 ### Groups: all at once or none
 

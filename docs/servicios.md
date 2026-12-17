@@ -77,6 +77,7 @@ fusion job logs <ID de un miembro>
 - **Un rol termina antes de estar listo:** los miembros que lo esperaban (`after`) se cancelan y `service show` dice por qué.
 - **El dueño de un Worker lo pausa, o lo drenas:** sus miembros se paran y se ponen en otro Worker libre, sin gastar arranques. Los demás los encuentran igual: conservan nombre e IP.
 - **Se apaga un Worker:** como con cualquier trabajo; con `restart`, el miembro vuelve a arrancar.
+- **Un miembro termina justo después de enviar algo:** su red sigue hasta 5 s más, hasta que el otro confirma que le han llegado los últimos datos; así los recibe enteros y ve que la conexión se cierra.
 
 ### Grupos: todos a la vez o ninguno
 

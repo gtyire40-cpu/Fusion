@@ -382,6 +382,45 @@ sys.exit(int(sys.argv[2]))
         wait_for_state(data_dir.path(), &job, "cancelled");
     }
 
+    // A member that sends and ends at once: its last bytes and its close
+    // still reach the other member, which neither loses them nor waits
+    // forever (the sandbox outlives the program while it delivers them).
+    let mut head = role(
+        "import socket\ns = socket.create_server(('0.0.0.0', 9000))\n\
+         while True:\n    c, _ = s.accept()\n    if c.recv(1):\n        c.sendall(b'x' * (8 << 20))\n        break",
+        &[],
+        "net-a",
+    );
+    head["ready"] = serde_json::json!({ "port": 9000 });
+    let template_json = serde_json::json!({
+        "name": "tail",
+        "roles": { "head": head },
+        "main": { "type": "py", "after": "head", "nodes": ["net-b"], "args": ["-c",
+            "import socket\nc = socket.create_connection(('head-0', 9000))\nc.sendall(b'g')\n\
+             got = 0\nwhile (b := c.recv(1 << 16)):\n    got += len(b)\nprint('got', got, flush=True)"] },
+    });
+    std::fs::write(&template, template_json.to_string()).expect("template");
+    let mut child = Command::new(BINARY)
+        .current_dir(work.path())
+        .args(["service", "run", "--data-dir"])
+        .arg(data_dir.path())
+        .arg(&template)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("service run");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while child.try_wait().expect("service run").is_none() {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("main never saw the end of head's data");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let mut stdout = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take().expect("stdout"), &mut stdout)
+        .expect("stdout");
+    assert!(stdout.contains(&format!("got {}", 8 << 20)), "{stdout}");
+
     // A member on a drained Worker moves to another one; when the owner of
     // that one pauses it, it moves again. No restart is used: it has none.
     let template_json = serde_json::json!({

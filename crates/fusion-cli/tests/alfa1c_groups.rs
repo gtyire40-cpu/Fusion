@@ -11,8 +11,9 @@ use common::{BINARY, fusion, fusion_output, start_master, start_named_worker};
 fn a_group_starts_whole_or_not_at_all() {
     if let Some(reason) = common::no_private_network() {
         assert!(
-            std::env::var_os("FUSION_REQUIRE_SANDBOX").is_none(),
-            "FUSION_REQUIRE_SANDBOX is set but: {reason}"
+            // Not FUSION_REQUIRE_SANDBOX: CI containers have a sandbox but no tun.
+            std::env::var_os("FUSION_REQUIRE_NETWORK").is_none(),
+            "FUSION_REQUIRE_NETWORK is set but: {reason}"
         );
         eprintln!("skipped: {reason}");
         return;

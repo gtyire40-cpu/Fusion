@@ -46,8 +46,9 @@ except OSError:
 fn jobs_of_a_network_talk_across_workers_and_nothing_else() {
     if let Some(reason) = common::no_private_network() {
         assert!(
-            std::env::var_os("FUSION_REQUIRE_SANDBOX").is_none(),
-            "FUSION_REQUIRE_SANDBOX is set but: {reason}"
+            // Not FUSION_REQUIRE_SANDBOX: CI containers have a sandbox but no tun.
+            std::env::var_os("FUSION_REQUIRE_NETWORK").is_none(),
+            "FUSION_REQUIRE_NETWORK is set but: {reason}"
         );
         eprintln!("skipped: {reason}");
         return;

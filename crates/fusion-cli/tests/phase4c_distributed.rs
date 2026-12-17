@@ -478,7 +478,16 @@ fn another_node_launches_builds_once_allowed() {
 
     let allowed = common::fusion(data_dir.path(), &["nodes", "allow-build", "e2e-client"]);
     assert!(allowed.contains("may launch builds"), "{allowed}");
-    let report = rebuild("allowed");
+    // The first build sends the client's compiler and the builder is
+    // calibrated with it in the background: on a slow machine the few units
+    // can all finish here before that, so it may take another build.
+    let mut report = rebuild("allowed");
+    for again in 1..3 {
+        if report.contains("on e2e-builder") {
+            break;
+        }
+        report = rebuild(&format!("allowed, again {again}"));
+    }
     assert!(report.contains("on e2e-builder"), "{report}");
     assert!(!report.contains("on e2e-client"), "{report}");
     // The client sent its compiler, which the Master keeps apart from its

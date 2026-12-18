@@ -35,6 +35,24 @@ const UPLOAD_PATIENCE: Duration = Duration::from_secs(150);
 const DEFAULT_CACHE_BYTES: u64 = 5 << 30;
 /// Leftovers of a cut download are kept this long to resume it.
 const KEEP_PARTS: Duration = Duration::from_secs(24 * 3600);
+/// How often out/ is looked at while the job runs.
+const EARLY_SCAN: Duration = Duration::from_secs(1);
+/// A result sent while the job ran counts at its end only if sent less
+/// than this ago: the Master deletes a file no job names after an hour.
+const REUSE_SENT: Duration = Duration::from_secs(30 * 60);
+
+/// A result's size and change time: if both are the same, so is the file.
+type Stamp = (u64, std::time::SystemTime);
+
+/// Results sent while their job ran, by name: the file's stamp when it was
+/// read, when it was sent, and its entry.
+pub type Sent =
+    Arc<std::sync::Mutex<HashMap<String, (Stamp, tokio::time::Instant, ArtifactEntry)>>>;
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
 
 pub struct Transfer {
     cache: PathBuf,
@@ -390,15 +408,63 @@ pub async fn collect(
     transfer: &Transfer,
     job_id: &str,
     work_dir: &Path,
+    sent: &Sent,
 ) -> Result<Vec<ArtifactEntry>> {
     let out = work_dir.join("out");
     let found = tokio::task::spawn_blocking(move || list_results(&out)).await??;
     let mut entries = Vec::new();
     for (name, path) in found {
-        entries.push(transfer.upload(job_id, &path, name).await?);
+        let early = sent.lock().expect("sent results").remove(&name);
+        entries.push(
+            match early
+                .filter(|(was, at, _)| stamp(&path) == Some(*was) && at.elapsed() < REUSE_SENT)
+            {
+                Some((_, _, entry)) => entry,
+                None => transfer.upload(job_id, &path, name).await?,
+            },
+        );
     }
     check_inputs(&entries).map_err(anyhow::Error::msg)?;
     Ok(entries)
+}
+
+/// Sends, while the job runs, each result that stayed the same for a
+/// scan, so at its end only the last ones are left (a render's frames).
+/// Runs until aborted; what fails here is sent again by [`collect`].
+pub async fn send_early(transfer: Arc<Transfer>, job_id: String, work_dir: PathBuf, sent: Sent) {
+    let out = work_dir.join("out");
+    let mut seen: HashMap<String, Stamp> = HashMap::new();
+    loop {
+        tokio::time::sleep(EARLY_SCAN).await;
+        let dir = out.clone();
+        let Ok(Ok(found)) = tokio::task::spawn_blocking(move || list_results(&dir)).await else {
+            continue;
+        };
+        let mut now = HashMap::new();
+        for (name, path) in found {
+            let Some(before) = stamp(&path) else { continue };
+            let steady = seen.get(&name) == Some(&before);
+            now.insert(name.clone(), before);
+            let done = sent
+                .lock()
+                .expect("sent results")
+                .get(&name)
+                .is_some_and(|(was, _, _)| *was == before);
+            if !steady || done {
+                continue;
+            }
+            let Ok(entry) = transfer.upload(&job_id, &path, name.clone()).await else {
+                continue;
+            };
+            // Changed while it was read: sent again later.
+            if stamp(&path) == Some(before) {
+                sent.lock()
+                    .expect("sent results")
+                    .insert(name, (before, tokio::time::Instant::now(), entry));
+            }
+        }
+        seen = now;
+    }
 }
 
 /// Regular files under `out`, with their paths relative to it. A link or
@@ -481,6 +547,36 @@ mod tests {
         assert!(list_results(&swapped).is_err());
         // No out/ at all: no results.
         assert!(list_results(&dir.path().join("none"))?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_result_sent_while_the_job_ran_is_not_sent_again() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out)?;
+        let frame = out.join("0001.png");
+        std::fs::write(&frame, b"png")?;
+        let entry = ArtifactEntry {
+            path: "0001.png".to_owned(),
+            sha256: "a".repeat(64),
+            size: 3,
+            executable: false,
+        };
+        let sent = Sent::default();
+        let was = stamp(&frame).context("stamp")?;
+        sent.lock().unwrap().insert(
+            "0001.png".to_owned(),
+            (was, tokio::time::Instant::now(), entry.clone()),
+        );
+        // No Master at all: only the entry sent before can make this pass.
+        let transfer = Transfer::new(dir.path().join("cache"), None);
+        let entries = collect(&transfer, "job", dir.path(), &sent).await?;
+        assert_eq!(entries, [entry]);
+        // Written again after it was sent: its stamp no longer matches.
+        std::thread::sleep(Duration::from_millis(10));
+        std::fs::write(&frame, b"png2")?;
+        assert_ne!(stamp(&frame), Some(was));
         Ok(())
     }
 

@@ -14,7 +14,7 @@ How the Master decides where each job (`fusion job`) runs without any Worker goi
 
 ### When it is chosen
 
-On the Master, in the dispatcher that every 500 ms sends the Workers their jobs. A job without `--node` waits in the queue until a Worker can take it. So it waits instead of failing, and if it is retried a Worker is chosen again.
+On the Master, in the dispatcher that sends the Workers their jobs: every 500 ms, and at once when a new job arrives or one ends. A job without `--node` waits in the queue until a Worker can take it. So it waits instead of failing, and if it is retried a Worker is chosen again.
 
 ### How it is chosen
 
@@ -25,7 +25,7 @@ On the Master, in the dispatcher that every 500 ms sends the Workers their jobs.
 5. **Score:**
    - If the job carries files, first the Worker where they arrive soonest (latency plus size over the measured network speed).
    - Then, the most free CPU in proportion to its budget; then, the most available memory; last, by name.
-6. **Batches on machines of different speeds:** for each batch, the Master measures how long each Worker takes on a piece of that batch. It does not give a piece to a Worker that would finish it after the fast ones finish all those left. A Worker without a measurement does get pieces (that is how it is measured).
+6. **Batches on machines of different speeds:** for each batch, the Master measures how long each Worker takes on a piece of that batch. It does not give a piece to a Worker that would finish it after the fast ones finish all those left, counting what they still have of the piece they are on. A Worker without a measurement does get pieces (that is how it is measured).
 7. **Copy of the slow piece:** when no pieces are left in the queue and one has run for more than twice the average, the Master starts a copy on another Worker. The first to finish counts; the other is cancelled without using up retries. Non-repeatable types and batches with `--node` are not copied.
 8. **Record:** the job keeps why that Worker was chosen and why not the others, or why it waits. `fusion job show` shows it.
 

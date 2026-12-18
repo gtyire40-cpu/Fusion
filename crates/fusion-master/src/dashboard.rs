@@ -1353,6 +1353,43 @@ impl Dashboard {
     }
 }
 
+/// Each node's `field` in its latest completed benchmark that has it
+/// (`fusion render` uses it to leave out Workers too slow to help).
+pub(crate) fn benchmark_speeds(
+    connection: &Connection,
+    field: &str,
+) -> Result<HashMap<String, f64>> {
+    let mut finished = connection.prepare(
+        "SELECT job_id, node_id FROM jobs WHERE job_type = ?1 AND state = 'completed'
+         ORDER BY finished_ms DESC LIMIT ?2",
+    )?;
+    let rows = finished
+        .query_map(params![BENCHMARK_TYPE, BENCHMARK_RUNS], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut output = connection.prepare(
+        "SELECT data FROM job_logs WHERE job_id = ?1 AND stream = 'stdout' ORDER BY seq",
+    )?;
+    let mut speeds = HashMap::new();
+    for (job_id, node_id) in rows {
+        if speeds.contains_key(&node_id) {
+            continue;
+        }
+        let bytes: Vec<u8> = output
+            .query_map([&job_id], |row| row.get::<_, Vec<u8>>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .concat();
+        if let Some(speed) = benchmark_result(&String::from_utf8_lossy(&bytes))
+            .and_then(|result| result.get(field).and_then(Value::as_f64))
+            .filter(|speed| *speed > 0.0)
+        {
+            speeds.insert(node_id, speed);
+        }
+    }
+    Ok(speeds)
+}
+
 /// The result line a benchmark job printed, if it finished well.
 fn benchmark_result(output: &str) -> Option<Value> {
     output

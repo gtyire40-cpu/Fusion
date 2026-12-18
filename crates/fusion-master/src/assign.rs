@@ -271,23 +271,29 @@ pub(crate) fn thaw(worker: &Candidate) -> Vec<String> {
     thawed
 }
 
+/// A Worker, its seconds per piece of a batch, and the seconds left of the
+/// piece it runs now.
+pub(crate) type Pace = (String, f64, f64);
+
 /// A batch's pieces on Workers of very different speed: the Workers that
 /// would end a piece after the faster ones end all `pieces_left` (this one
-/// included), from each Worker's seconds per piece in this batch. A Worker
-/// with no measure yet takes pieces: that is how it is measured. Returns
-/// each such Worker with its seconds and those of the faster ones.
-// shortcut: the faster Workers are counted as free, even if busy with
-// other jobs; count only their share for this batch if that misleads.
-pub(crate) fn too_slow(seconds: &[(String, f64)], pieces_left: u64) -> Vec<(String, f64, f64)> {
-    seconds
-        .iter()
-        .filter_map(|(node, mine)| {
-            let rate: f64 = seconds
-                .iter()
-                .filter(|(_, other)| other < mine && *other > 0.0)
-                .map(|(_, other)| 1.0 / other)
-                .sum();
-            let others = pieces_left as f64 / rate;
+/// included), from each Worker's seconds per piece in this batch and the
+/// seconds left of the piece it runs now. A Worker with no measure yet
+/// takes pieces: that is how it is measured. Returns each such Worker with
+/// its seconds and those of the faster ones.
+// shortcut: the faster Workers are counted as free of other batches' and
+// jobs' work; count that too if it misleads.
+pub(crate) fn too_slow(pace: &[Pace], pieces_left: u64) -> Vec<(String, f64, f64)> {
+    pace.iter()
+        .filter_map(|(node, mine, _)| {
+            let faster = || {
+                pace.iter()
+                    .filter(|(_, other, _)| other < mine && *other > 0.0)
+            };
+            let rate: f64 = faster().map(|(_, other, _)| 1.0 / other).sum();
+            // What they still run counts as part of a piece more each.
+            let busy: f64 = faster().map(|(_, other, left)| left / other).sum();
+            let others = (pieces_left as f64 + busy) / rate;
             (rate > 0.0 && others < *mine).then(|| (node.clone(), *mine, others))
         })
         .collect()
@@ -792,7 +798,7 @@ mod tests {
         let pace = |pairs: &[(&str, f64)]| {
             pairs
                 .iter()
-                .map(|(node, secs)| ((*node).to_owned(), *secs))
+                .map(|(node, secs)| ((*node).to_owned(), *secs, 0.0))
                 .collect::<Vec<_>>()
         };
         // The ASUS and the T410 of the 11-12-2026 render: 4.3 s and 74 s.
@@ -807,6 +813,13 @@ mod tests {
         let three = pace(&[("a", 4.0), ("b", 4.0), ("slow", 30.0)]);
         assert_eq!(too_slow(&three, 14).len(), 1);
         assert!(too_slow(&three, 16).is_empty());
+        // The X280 and the T410 of the 18-12-2026 render: the X280 still
+        // had 130 s of its piece, so the T410 (173 s) ends the last one first.
+        let busy = vec![
+            ("x280".to_owned(), 151.0, 130.0),
+            ("t410".to_owned(), 173.0, 0.0),
+        ];
+        assert!(too_slow(&busy, 1).is_empty());
         // Equal Workers never rule each other out.
         assert!(too_slow(&pace(&[("a", 4.0), ("b", 4.0)]), 1).is_empty());
         // The job then avoids it, and says why.

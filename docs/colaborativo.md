@@ -33,7 +33,7 @@ Un **artefacto** es un archivo que entra en un trabajo o sale de él. Todas las 
 - **Trozos de 1 MiB:** tras un corte, la descarga sigue desde donde quedó. El archivo entero se comprueba al terminar.
 - **Carpeta aislada:** entradas en `in/` en solo lectura, resultados en `out/`; la carpeta se borra al terminar.
 - **Rutas seguras:** solo rutas relativas, sin `..`, sin rutas absolutas y sin enlaces que salgan de la carpeta. Se comprueba en el Master y en el Worker.
-- **Resultados:** al terminar, el Worker sube lo que dejó en `out/`. El Master comprueba su SHA-256 y solo cuenta si el trabajo terminó bien.
+- **Resultados:** el Worker sube cada archivo de `out/` en cuanto deja de cambiar, sin esperar al final; al terminar solo sube lo que falta o cambió. El Master comprueba su SHA-256 y solo cuenta si el trabajo terminó bien.
 - **Límites por defecto:** 2 GiB por archivo, 4 GiB por trabajo, caché del Worker de lo menor entre 5 GiB y el 10 % del disco libre (`--files-cache`), y siempre una reserva de disco para el dueño (5 %, al menos 1 GiB).
 - **Limpieza:** el Master borra cada hora los archivos de trabajos terminados hace más de 7 días y los restos de subidas cortadas.
 
@@ -62,7 +62,7 @@ Lo específico de cada programa, y nada más:
 fusion render escena.blend --frames 1-250
 ```
 
-El Master parte el lote y cada Worker libre coge el siguiente trozo, así que uno rápido hace más trozos que uno lento. Sin `--per`, se hacen dos trozos por Worker conectado (uno solo si hay un único Worker). Al terminar, los fotogramas bajan a una carpeta del equipo que lanzó el render. Si ese equipo se apaga, el lote sigue.
+El Master parte el lote y cada Worker libre coge el siguiente trozo, así que uno rápido hace más trozos que uno lento. Sin `--per`, se hacen dos trozos por Worker que ayuda (uno solo si solo ayuda uno). Un Worker tan lento que su trozo no acabaría a tiempo (según su última prueba de rendimiento) no recibe ninguno, y `fusion render` lo dice; con `--per` sí recibe. Al terminar, los fotogramas bajan a una carpeta del equipo que lanzó el render. Si ese equipo se apaga, el lote sigue.
 
 ### 3.1 Dependencias
 
@@ -89,9 +89,10 @@ Cada Worker anuncia su versión de Blender y el lote exige la misma a todos sus 
 Escena de prueba `orbita.blend` (Cycles en CPU, 64 muestras, 640×360, 24 fotogramas), Blender 4.5 LTS.
 
 - **Calidad:** los fotogramas que hizo el ASUS por Fusion son idénticos píxel a píxel al render local. Entre el ASUS y el T410, PSNR 83-86 dB (máx. 7 de 255); entre el ASUS y el X280, 97-98 dB.
-- **Un solo equipo:** `fusion render` tarda un 2 % más que Blender solo (43,2 s frente a 42,3 s).
-- **Equipos muy distintos** (ASUS más T410 y X280, unas 12 veces más lentos): repartir no es más lento que el ASUS solo (50-51 s), porque el Master no da a un Worker lento trozos que acabaría tarde y copia el trozo lento al final. El máximo teórico con los tres sería un 12 % mejor.
-- **Dos equipos parecidos** (T410 y X280): **1,68 veces más rápido** que el X280 solo (406,5 s frente a 681,8 s), el 95 % de lo máximo posible.
+- **Un solo equipo:** `fusion render` tarda un 2-3 % más que Blender solo (43,2 s frente a 42,3 s; el 18-12-2026, unos 1,3 s más sobre 45,6 s). Ese segundo y pico es comprobar la escena, arrancar Blender en la caja y bajar los fotogramas.
+- **Equipos muy distintos** (ASUS y X280, 7-8 veces más lento): el X280 no recibe trozos y el render tarda un 5 % más que Blender solo (44,4 s frente a 42,3 s), en vez del 9,6 % de cuando se le daban. El máximo teórico con los dos sería un 12 % mejor.
+- **Dos equipos parecidos** (T410 con 4 CPUs y X280 con 3): **1,71 veces más rápido** que el X280 solo (354 s frente a 606 s; el T410 solo, 725 s), el 93 % de lo máximo posible. Antes de contar el trozo que ya hace el Worker rápido, el T410 se quedaba parado y tardaba 460 s.
+- **Presupuesto del Worker:** con 1,2 CPUs, el T410 tardaba 2147 s en vez de 725 s, y juntos solo ganaban un 14 %. Si un equipo ayuda poco, mira su presupuesto (`fusion worker budget`).
 - **Un Worker que muere a mitad:** su trozo se repite en otro, sin esperar los 150 s, y el lote acaba con los 24 fotogramas, ninguno repetido.
 
 ## 4. Servicios y red privada

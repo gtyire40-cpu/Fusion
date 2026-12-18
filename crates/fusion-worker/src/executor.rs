@@ -1446,6 +1446,16 @@ async fn run_job(
         TimedOut,
         Cancelled(String),
     }
+    // Alfa 1a: results go to the Master as they appear, not all at the end.
+    let sent = artifacts::Sent::default();
+    let early = files.as_ref().map(|(transfer, _)| {
+        tokio::spawn(artifacts::send_early(
+            transfer.clone(),
+            job_id.to_owned(),
+            work_dir.to_owned(),
+            sent.clone(),
+        ))
+    });
     let ending = tokio::select! {
         status = child.wait() => Ending::Exited(status),
         () = active_sleep(timeout, paused) => Ending::TimedOut,
@@ -1468,6 +1478,10 @@ async fn run_job(
             other
         }
     };
+    if let Some(early) = early {
+        early.abort();
+        let _ = early.await;
+    }
     // Remove any processes the job left behind, in its group and cgroup.
     drop(group);
     cgroup.kill_all();
@@ -1543,21 +1557,23 @@ async fn run_job(
             },
             (Some(0), _) => match &files {
                 // Its results count only once they are all on the Master.
-                Some((transfer, _)) => match artifacts::collect(transfer, job_id, work_dir).await {
-                    Ok(outputs) => Event::Complete(JobComplete {
-                        job_id: job_id.to_owned(),
-                        exit_code: 0,
-                        finished_unix_ms: now_unix_ms(),
-                        outputs,
-                        ..JobComplete::default()
-                    }),
-                    Err(error) => failed(
-                        job_id,
-                        JobFailureKind::Error,
-                        format!("sending the job's results: {error:#}"),
-                        None,
-                    ),
-                },
+                Some((transfer, _)) => {
+                    match artifacts::collect(transfer, job_id, work_dir, &sent).await {
+                        Ok(outputs) => Event::Complete(JobComplete {
+                            job_id: job_id.to_owned(),
+                            exit_code: 0,
+                            finished_unix_ms: now_unix_ms(),
+                            outputs,
+                            ..JobComplete::default()
+                        }),
+                        Err(error) => failed(
+                            job_id,
+                            JobFailureKind::Error,
+                            format!("sending the job's results: {error:#}"),
+                            None,
+                        ),
+                    }
+                }
                 None => Event::Complete(JobComplete {
                     job_id: job_id.to_owned(),
                     exit_code: 0,

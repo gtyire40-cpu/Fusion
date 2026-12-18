@@ -14,7 +14,7 @@ Cómo decide el Master dónde se ejecuta cada trabajo (`fusion job`) sin que nin
 
 ### Cuándo se elige
 
-En el Master, en el repartidor que cada 500 ms envía a los Workers sus trabajos. Un trabajo sin `--node` queda en la cola hasta que hay un Worker que puede con él. Así espera en vez de fallar, y si se reintenta se vuelve a elegir Worker.
+En el Master, en el repartidor que envía a los Workers sus trabajos: cada 500 ms, y al momento cuando llega un trabajo nuevo o acaba uno. Un trabajo sin `--node` queda en la cola hasta que hay un Worker que puede con él. Así espera en vez de fallar, y si se reintenta se vuelve a elegir Worker.
 
 ### Cómo se elige
 
@@ -25,7 +25,7 @@ En el Master, en el repartidor que cada 500 ms envía a los Workers sus trabajos
 5. **Puntuación:**
    - Si el trabajo lleva archivos, primero el Worker donde llegan antes (latencia más tamaño entre la velocidad medida de la red).
    - Después, el de más CPU libre en proporción a su presupuesto; luego, más memoria disponible; y por último, por nombre.
-6. **Lotes con equipos de distinta velocidad:** para cada lote, el Master mide cuánto tarda cada Worker en un trozo de ese lote. No da un trozo a un Worker que lo acabaría después de que los rápidos acaben todos los que quedan. Un Worker sin medida sí recibe trozos (así se mide).
+6. **Lotes con equipos de distinta velocidad:** para cada lote, el Master mide cuánto tarda cada Worker en un trozo de ese lote. No da un trozo a un Worker que lo acabaría después de que los rápidos acaben todos los que quedan, contando lo que les falta del trozo que ya hacen. Un Worker sin medida sí recibe trozos (así se mide).
 7. **Copia del trozo lento:** cuando no quedan trozos en cola y uno lleva más del doble de la media, el Master lanza una copia en otro Worker. Vale la que acaba primero; la otra se cancela sin gastar reintentos. No se copian los tipos no repetibles ni los lotes con `--node`.
 8. **Registro:** el trabajo guarda por qué se eligió ese Worker y por qué no los demás, o por qué espera. `fusion job show` lo enseña.
 

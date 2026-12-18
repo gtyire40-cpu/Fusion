@@ -482,10 +482,12 @@ pub async fn run(command: WorkerCommand) -> Result<()> {
                      Run it as an unprivileged user (or pass --allow-root)"
                 );
             }
-            let data_dir = match data_dir {
+            // Absolute: the sandbox mounts job folders by path, and a relative
+            // one is not found from inside bubblewrap.
+            let data_dir = std::path::absolute(match data_dir {
                 Some(path) => path,
                 None => default_data_dir()?,
-            };
+            })?;
             // Both keep artifacts/, toolchains/ and calibration/ there, and the
             // Worker trims its copies: it would delete the Master's files.
             if data_dir.join("fusion.sqlite3").exists() {

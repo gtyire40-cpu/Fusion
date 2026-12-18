@@ -42,6 +42,9 @@ const DISPATCH_INTERVAL: Duration = Duration::from_millis(500);
 /// A job ended: the dispatcher runs now instead of at its next tick, so a
 /// batch's next piece does not wait up to DISPATCH_INTERVAL.
 static JOB_ENDED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// How often the dispatcher looks for a job added by another process
+/// (`fusion render` writes its batch straight into the database).
+const NEW_JOB_CHECK: Duration = Duration::from_millis(50);
 const MAX_LOG_BYTES_PER_JOB: i64 = 8 * 1024 * 1024;
 const MAX_PROGRESS_CHUNK: usize = 64 * 1024;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 3600;
@@ -2093,11 +2096,28 @@ pub async fn run_dispatcher(
     let connection = open_database(&data_dir)?;
     let mut interval = tokio::time::interval(DISPATCH_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut watch = tokio::time::interval(NEW_JOB_CHECK);
+    watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let newest_job = |connection: &Connection| {
+        connection
+            .query_row("SELECT MAX(rowid) FROM jobs", [], |row| {
+                row.get::<_, Option<i64>>(0)
+            })
+            .ok()
+            .flatten()
+    };
+    let mut newest = newest_job(&connection);
     loop {
         tokio::select! {
             _ = interval.tick() => {}
             () = JOB_ENDED.notified() => {}
+            _ = watch.tick() => {
+                if newest_job(&connection) == newest {
+                    continue;
+                }
+            }
         }
+        newest = newest_job(&connection);
         let connected: Vec<String> = workers
             .snapshot()
             .into_iter()
@@ -2344,7 +2364,7 @@ fn assign_waiting(
     }
     let mut candidates = load_candidates(connection, connected, support)?;
     // Per batch: each Worker's seconds per piece, and the pieces not given yet.
-    let mut paces: HashMap<String, (Vec<(String, f64)>, u64)> = HashMap::new();
+    let mut paces: HashMap<String, (Vec<crate::assign::Pace>, u64)> = HashMap::new();
     for (job_id, mut wanted, placement, priority, batch_id, copy) in waiting {
         if let Some(batch_id) = &batch_id {
             if !paces.contains_key(batch_id) {
@@ -2570,21 +2590,23 @@ fn place_groups(
 
 /// A batch's pace: each usable Worker's seconds per piece in it (the mean
 /// of its completed pieces, or at least how long its piece has run, or ran
-/// before it was cancelled), and its pieces not given to a Worker yet. A
+/// before it was cancelled) and the seconds its running piece still needs,
+/// and its pieces not given to a Worker yet. A
 /// piece that failed says nothing: a Worker whose program breaks at once
 /// must not look like the fastest.
 fn batch_pace(
     connection: &Connection,
     batch_id: &str,
     candidates: &[crate::assign::Candidate],
-) -> Result<(Vec<(String, f64)>, u64)> {
+) -> Result<(Vec<crate::assign::Pace>, u64)> {
     let now = now_unix_ms()?;
     let seconds = connection
         .prepare_cached(
             "SELECT node_id,
                     AVG(CASE WHEN state = 'completed' THEN finished_ms - started_ms END),
                     MAX(CASE WHEN state = 'running' THEN ?2 - started_ms
-                             WHEN state = 'cancelled' THEN finished_ms - started_ms END)
+                             WHEN state = 'cancelled' THEN finished_ms - started_ms END),
+                    MAX(CASE WHEN state = 'running' THEN ?2 - started_ms END)
              FROM jobs WHERE batch_id = ?1 AND node_id != '' AND started_ms IS NOT NULL
              GROUP BY node_id",
         )?
@@ -2593,15 +2615,17 @@ fn batch_pace(
                 row.get::<_, String>(0)?,
                 row.get::<_, Option<f64>>(1)?,
                 row.get::<_, Option<i64>>(2)?,
+                row.get::<_, Option<i64>>(3)?,
             ))
         })?
         .filter_map(|row| match row {
-            Ok((node, mean, running)) => {
+            Ok((node, mean, running, now_running)) => {
                 let ms = mean.unwrap_or(0.0).max(running.unwrap_or(0) as f64);
+                let left = now_running.map_or(0.0, |run| (ms - run as f64).max(0.0));
                 let usable = candidates
                     .iter()
                     .any(|c| c.node_id == node && c.held.is_none() && c.jobs.is_some());
-                (usable && ms > 0.0).then(|| Ok((node, ms / 1000.0)))
+                (usable && ms > 0.0).then(|| Ok((node, ms / 1000.0, left / 1000.0)))
             }
             Err(error) => Some(Err(error)),
         })

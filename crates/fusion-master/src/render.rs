@@ -103,9 +103,39 @@ pub fn render(data_dir: &Path, options: RenderOptions) -> Result<()> {
         type_version: Some(version),
         network: None,
     };
+    let mut submit = submit;
     let per = match options.per {
         Some(per) => per,
-        None => per_for(last - first + 1, connected_workers(data_dir)?),
+        None => {
+            let workers = connected_workers(data_dir)?;
+            let helpers = helpers(&workers);
+            for (name, slower) in workers
+                .iter()
+                .filter(|w| !helpers.contains(&w.id))
+                .map(|w| {
+                    (
+                        &w.name,
+                        workers.iter().filter_map(|f| f.speed).fold(0.0, f64::max)
+                            / w.speed.unwrap_or(1.0),
+                    )
+                })
+            {
+                println!(
+                    "{}",
+                    t!(
+                        "{name} gets no piece: it is about {slower:.0} times slower (its last benchmark), so it would not help (--per gives it pieces)",
+                        "{name} no recibe trozos: es unas {slower:.0} veces más lento (su última prueba de rendimiento), así que no ayudaría (--per le da trozos)"
+                    )
+                );
+            }
+            // shortcut: with one helper among several Workers the piece is pinned to it (a
+            // --node piece is not copied and waits if it goes away); with several helpers the
+            // slow ones are only left out of the count. Add a per-batch exclusion if that misleads.
+            if helpers.len() == 1 && workers.len() > 1 {
+                submit.node = Some(helpers[0].clone());
+            }
+            per_for(last - first + 1, helpers.len() as u64)
+        }
     };
     let batch_id = batch::submit_batch(data_dir, submit, (first, last), per)?;
     if !options.wait {
@@ -174,17 +204,65 @@ fn per_for(frames: u64, workers: u64) -> u64 {
     frames.div_ceil(2 * workers).max(1)
 }
 
-/// Workers seen lately and neither drained nor paused.
+struct Worker {
+    id: String,
+    name: String,
+    /// Multi-thread floating point of its last benchmark (Cycles is mostly that).
+    speed: Option<f64>,
+}
+
+/// Workers seen lately and neither drained nor paused, with their speed.
 // shortcut: counts every Worker, also one without that Blender; the Master
 // knows which have it only while running. Ask it if that ever misleads.
-fn connected_workers(data_dir: &Path) -> Result<u64> {
+fn connected_workers(data_dir: &Path) -> Result<Vec<Worker>> {
     let connection = open_database(data_dir)?;
     let since = crate::now_unix_ms()? - crate::OFFLINE_AFTER_MS;
-    Ok(connection.query_row(
-        "SELECT COUNT(*) FROM nodes WHERE last_seen_ms >= ?1 AND drained = 0 AND paused = 0",
-        [since],
-        |row| row.get::<_, i64>(0),
-    )? as u64)
+    let speeds = crate::dashboard::benchmark_speeds(&connection, "float_multi_mops")?;
+    let mut statement = connection.prepare(
+        "SELECT node_id, node_name FROM nodes WHERE last_seen_ms >= ?1 AND drained = 0 AND paused = 0",
+    )?;
+    let workers = statement
+        .query_map([since], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(workers
+        .into_iter()
+        .map(|(id, name)| Worker {
+            speed: speeds.get(&id).copied(),
+            id,
+            name,
+        })
+        .collect())
+}
+
+/// The Workers worth splitting the render among, fastest first. With W of
+/// them each gets two pieces of frames/(2W); a Worker s times slower than the
+/// fastest ends its piece after s/(2W) of the frames' time on the fastest,
+/// and all together end after 1/Σ(speed/fastest). It only helps if it ends by
+/// then: otherwise a copy on a fast one wins and its Blender start is lost.
+/// A Worker without a benchmark counts (it is measured by doing pieces).
+fn helpers(workers: &[Worker]) -> Vec<String> {
+    let fastest = workers.iter().filter_map(|w| w.speed).fold(0.0, f64::max);
+    if fastest <= 0.0 {
+        return workers.iter().map(|w| w.id.clone()).collect();
+    }
+    let mut sorted: Vec<&Worker> = workers.iter().collect();
+    sorted.sort_by(|a, b| {
+        b.speed
+            .unwrap_or(fastest)
+            .total_cmp(&a.speed.unwrap_or(fastest))
+    });
+    let mut chosen: Vec<&Worker> = Vec::new();
+    for worker in sorted {
+        let share = |w: &Worker| w.speed.unwrap_or(fastest) / fastest;
+        let count = chosen.len() as f64 + 1.0;
+        let together = 1.0 / (chosen.iter().map(|w| share(w)).sum::<f64>() + share(worker));
+        if chosen.is_empty() || (1.0 / share(worker)) / (2.0 * count) <= together {
+            chosen.push(worker);
+        }
+    }
+    chosen.into_iter().map(|w| w.id.clone()).collect()
 }
 
 /// The state and message of the first piece that ended without completing.
@@ -233,7 +311,30 @@ fn progress(data_dir: &Path, batch_id: &str) -> Result<(u64, u64, u64, u64)> {
 
 #[cfg(test)]
 mod per_tests {
-    use super::per_for;
+    use super::{Worker, helpers, per_for};
+
+    fn worker(id: &str, speed: Option<f64>) -> Worker {
+        Worker {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            speed,
+        }
+    }
+
+    #[test]
+    fn a_worker_too_slow_to_help_gets_no_piece() {
+        // ASUS and X280 measured: 2691 against 389 (7 times slower) leaves the X280 out.
+        let fast_and_slow = [worker("x280", Some(389.0)), worker("asus", Some(2691.0))];
+        assert_eq!(helpers(&fast_and_slow), ["asus"]);
+        // T410 and X280 (1.4 times): both help.
+        let alike = [worker("t410", Some(280.0)), worker("x280", Some(389.0))];
+        assert_eq!(helpers(&alike), ["x280", "t410"]);
+        // Without a benchmark a Worker counts; with none known, all do.
+        let unknown = [worker("asus", Some(2691.0)), worker("new", None)];
+        assert_eq!(helpers(&unknown).len(), 2);
+        assert_eq!(helpers(&[worker("a", None), worker("b", None)]).len(), 2);
+        assert!(helpers(&[]).is_empty());
+    }
 
     #[test]
     fn pieces_are_two_per_worker() {

@@ -976,6 +976,76 @@ fn units_compiled_once_come_from_the_masters_cache() {
         (1..=on_builder).contains(&from_master),
         "first: {first}\nsecond: {second}"
     );
+
+    // A wrong object in the Master's cache: the sample check of every unit
+    // finds it, uses this machine's, and the Master forgets the wrong one.
+    let shared = fusion_build::cache::Cache::open(data_dir.path().join("shared-cache"));
+    let keys: Vec<String> = walk_entries(&data_dir.path().join("shared-cache"));
+    assert!(!keys.is_empty());
+    let bad = fusion_build::cache::Entry {
+        stderr: Vec::new(),
+        object: b"not an object".to_vec(),
+    };
+    for key in &keys {
+        shared.put(key, &bad).expect("poison");
+    }
+    for name in &names {
+        let _ = fs::remove_file(project_dir.path().join(format!("{name}.o")));
+    }
+    let cache = tempfile::tempdir().expect("tempdir");
+    let third = fusion_build_with(
+        project_dir.path(),
+        client_dir.path(),
+        cache.path(),
+        &[("FUSION_VERIFY", "1")],
+    );
+    assert!(third.contains("DIFFERENT objects"), "{third}");
+    for name in &names {
+        let object = format!("{name}.o");
+        assert!(
+            fs::read(project_dir.path().join(&object)).expect("object")
+                == fs::read(reference.join(&object)).expect("reference object"),
+            "{object}: the wrong object was used"
+        );
+    }
+    let left = keys
+        .iter()
+        .filter(|key| {
+            shared
+                .get(key)
+                .ok()
+                .flatten()
+                .is_some_and(|entry| entry.object == bad.object)
+        })
+        .count();
+    let replaced = third
+        .split("DIFFERENT objects: ")
+        .nth(1)
+        .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|count| count.parse::<usize>().ok())
+        .expect("how many differed");
+    assert_eq!(left, keys.len() - replaced, "{third}");
+}
+
+/// The keys of a cache's entries (`v1/xx/<key>.entry`).
+fn walk_entries(root: &Path) -> Vec<String> {
+    let mut keys = Vec::new();
+    for dir in fs::read_dir(root.join("v1"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        for entry in fs::read_dir(dir.path()).into_iter().flatten().flatten() {
+            if let Some(key) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_suffix(".entry"))
+            {
+                keys.push(key.to_owned());
+            }
+        }
+    }
+    keys
 }
 
 /// `fusion build` says how many units can compile at once (this machine

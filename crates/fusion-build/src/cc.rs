@@ -84,6 +84,8 @@ pub enum Placement {
         shared: bool,
         /// Sent as a tree: what its preprocessing found.
         tree: Option<TreeReply>,
+        /// To tell the Master if the sample check gets another object.
+        report: Option<Box<dyn Report>>,
     },
     /// Here: compile it and report how it went to `turn`.
     Here {
@@ -102,6 +104,12 @@ pub trait PendingUnit {
     /// Sends the unit, now with its code; the answer as for a unit sent
     /// at once.
     fn send(self: Box<Self>, request: PlaceRequest<'_>) -> Result<Placement>;
+}
+
+/// The call a unit compiled elsewhere came back on.
+pub trait Report {
+    /// The object compiled here differs from the one that came back.
+    fn mismatch(self: Box<Self>);
 }
 
 /// A unit the placer asked this machine to compile.
@@ -859,6 +867,7 @@ fn compile_distributed(
             run_millis,
             shared,
             tree: _,
+            report,
         }) => {
             timing.remote_run = run_millis;
             let _ = std::io::stderr().write_all(&diagnostics);
@@ -874,7 +883,7 @@ fn compile_distributed(
                 } else {
                     &node
                 };
-                verify(compiler, &args, cxx, &code, object, from, &source)
+                verify(compiler, &args, cxx, &code, object, from, &source, report)
             } else {
                 object
             };
@@ -1004,8 +1013,10 @@ fn sampled(key: &str) -> bool {
 /// one `from` sent. Returns the object to use: this machine's if they
 /// differ, said on the error output (objects are identical byte by byte
 /// between nodes, so a difference means a broken or dishonest node).
-/// shortcut: the Master is not told, so its cache keeps the other object;
-/// tell it (and bench the node) if a difference is ever seen for real.
+/// The Master is told through `report`: it logs it and forgets the object.
+// shortcut: the node keeps getting units; bench it if a difference is ever
+// seen for real.
+#[allow(clippy::too_many_arguments)]
 fn verify(
     compiler: &Path,
     args: &[String],
@@ -1014,6 +1025,7 @@ fn verify(
     object: Vec<u8>,
     from: &str,
     source: &str,
+    report: Option<Box<dyn Report>>,
 ) -> Vec<u8> {
     let here = (|| -> Result<Vec<u8>> {
         let work = tempfile::tempdir()?;
@@ -1043,6 +1055,9 @@ fn verify(
                 "fusion: {source}: the object from {from} differs from the one compiled here; using this one."
             );
             log(&format!("mismatch\t{from}\t{source}"));
+            if let Some(report) = report {
+                report.mismatch();
+            }
             here
         }
         Err(error) => {
@@ -1136,7 +1151,7 @@ fn send_tree(
         tree: Some(remote::tree_preprocess_args(unit)),
     });
     timing.placed();
-    let (node, exit_code, object, diagnostics, run_millis, reply) = match placed {
+    let (node, exit_code, object, diagnostics, run_millis, reply, report) = match placed {
         Ok(Placement::Here { turn, reason, .. }) => return Ok(TreeOutcome::Here(turn, reason)),
         Err(error) => return not_sent(format!("{error:#}")),
         Ok(Placement::Send(_)) => return not_sent("asked for the code of a tree".to_owned()),
@@ -1151,8 +1166,17 @@ fn send_tree(
             diagnostics,
             run_millis,
             tree: Some(reply),
+            report,
             ..
-        }) => (node, exit_code, object, diagnostics, run_millis, reply),
+        }) => (
+            node,
+            exit_code,
+            object,
+            diagnostics,
+            run_millis,
+            reply,
+            report,
+        ),
     };
     if !reply.unusable.is_empty() {
         log(&format!("tree-unusable\t{source}"));
@@ -1194,6 +1218,7 @@ fn send_tree(
                 object,
                 &node,
                 source,
+                report,
             ),
             _ => object,
         }

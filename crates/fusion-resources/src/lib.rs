@@ -270,6 +270,11 @@ impl CgroupManager {
             .and_then(|value| value.trim().parse().ok())
     }
 
+    /// How much more memory the jobs can still take: see [`headroom`].
+    pub fn memory_headroom(&self) -> u64 {
+        headroom(&self.jobs_dir)
+    }
+
     /// Freezes (or thaws) one job (Phase 5d). A job frozen here stays
     /// frozen when the whole Worker resumes from a pause.
     pub fn set_job_frozen(&self, job_id: &str, frozen: bool) -> Result<()> {
@@ -317,7 +322,29 @@ impl CgroupManager {
     }
 }
 
-/// The cgroup of one running job.
+/// How much more memory the job cgroups under `jobs_dir` can still take:
+/// each one's `memory.max` less what it uses now (see [`usage`]). What is
+/// free on the machine already leaves out what they use; this is what they
+/// may still grow by, which a new job must not count on.
+pub fn headroom(jobs_dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(jobs_dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| {
+            let dir = entry.path();
+            let max: u64 = fs::read_to_string(dir.join("memory.max"))
+                .ok()?
+                .trim()
+                .parse()
+                .ok()?;
+            Some(max.saturating_sub(usage(&dir).0.unwrap_or(0)))
+        })
+        .sum()
+}
+
 /// What a cgroup uses now: memory without the file cache the kernel can
 /// drop at once (`memory.current` less `inactive_file`, as `docker stats`),
 /// and the CPU time used so far (`usage_usec`). `None` where unreadable.
@@ -606,6 +633,28 @@ pub fn format_cpus(millicores: u32) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn headroom_is_what_running_jobs_may_still_grow_by() {
+        const GIB: u64 = 1 << 30;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let job = |name: &str, max: &str, current: u64, inactive: u64| {
+            let path = dir.path().join(name);
+            fs::create_dir(&path).expect("job dir");
+            fs::write(path.join("memory.max"), max).expect("max");
+            fs::write(path.join("memory.current"), current.to_string()).expect("current");
+            fs::write(path.join("memory.stat"), format!("anon 1\ninactive_file {inactive}\n"))
+                .expect("stat");
+        };
+        job("a", "2147483648\n", GIB, 0);
+        // The cache the kernel can drop counts as room still to grow.
+        job("b", "1073741824\n", GIB / 2, GIB / 4);
+        // No limit: not counted (a Worker without the memory controller).
+        job("c", "max\n", GIB, 0);
+        fs::write(dir.path().join("memory.current"), "7").expect("parent file");
+        assert_eq!(super::headroom(dir.path()), GIB + (GIB - GIB / 4));
+        assert_eq!(super::headroom(&dir.path().join("none")), 0);
+    }
+
     #[test]
     fn jobs_leave_the_owner_a_reserve() {
         const GIB: u64 = 1 << 30;

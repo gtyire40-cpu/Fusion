@@ -105,7 +105,7 @@ Además de las fases hay un bloque transversal de **[Fiabilidad y operación](#f
 - [x] Pruebas de integración: ejecución, rechazo, cancelación, tiempo máximo y recuperación tras reiniciar el Master.
 - [x] **3b:** relanzado automático en un scope delegado de systemd, rechazo de trabajos si no se pueden aplicar límites (salvo `--allow-unlimited`) y limpieza al arrancar de los trabajos de una ejecución anterior.
 - [x] Probado en equipos reales: salida en directo, tipo no registrado rechazado, cancelación sin procesos residuales, corte de red con reintento, reinicio del Master, requisitos, límite de memoria (`oom_killed`), límite de CPU, bomba de procesos y `kill -9` del Worker.
-- [ ] Corte de un cable Ethernet a mitad de un trabajo (probado solo por Wi-Fi).
+- [x] Corte de un cable Ethernet a mitad de un trabajo: 45 s sin cable entre el ASUS y el T410; el Worker se reconecta, conserva el trabajo y este acaba entero al primer intento (18-12-2026, programa sin publicar).
 
 **Entregable:** un trabajo se envía, se ejecuta con límites, se puede cancelar y devuelve resultados.
 
@@ -169,7 +169,7 @@ Además de las fases hay un bloque transversal de **[Fiabilidad y operación](#f
   - [ ] Avisar al Master si alguna vez difiere.
 - [x] **4d** `fusion watch`: compila en segundo plano, con `nice 19`, las unidades afectadas por un cambio; se para durante un `fusion build` y con batería.
 - [x] **4e** Robustez ante cortes (R3, R5, D2, S1).
-  - [ ] Reproducir un salto a otra red a mitad de un build.
+  - [x] Reproducir un salto a otra red a mitad de un build: Git lanzado en el T410 por cable, el cable cae a los 19 s y el Worker sigue por Wi-Fi; el build acaba bien (488 unidades en el ASUS) y los objetos tienen el mismo código que sin Fusion (18-12-2026, programa sin publicar).
 - [x] **4f** Medidas: `bench/bench.sh` y `FUSION_TIMINGS=1`.
 - [x] **4g** Preprocesado remoto y trabajo en el tiempo libre de otros equipos.
 - [x] Tipo de trabajo `compile_unit`, reparto, caché de resultados y reasignación si un nodo cae.
@@ -199,7 +199,7 @@ Además de las fases hay un bloque transversal de **[Fiabilidad y operación](#f
   - [x] Probado en el laboratorio de Docker (cortes, archivo corrupto, caché, rutas maliciosas) y en equipos reales (un proyecto de Blender repartido, un Worker cortado a mitad sin fotogramas perdidos ni repetidos).
 - [x] **1b** Servicios (procesos que siguen encendidos, con pausa y drenado), red privada cifrada entre Workers y adaptador Ray.
 - [x] **1c** Grupos (N equipos reservados a la vez, todos o ninguno) y adaptador MPI.
-  - [ ] Open MPI de conda: se cuelga en `MPI_Init` dentro de Fusion.
+  - [x] Open MPI de conda: se colgaba en `MPI_Init` entre equipos con conda en carpetas distintas (`mpirun` pasaba su `OPAL_PREFIX` a todos). Arreglado el 18-12-2026 y probado entre el ASUS y el T410 con el programa sin publicar.
 
 **Entregable:** `fusion render`, `fusion service`, `fusion ray run` y `fusion mpi run`.
 
@@ -223,7 +223,7 @@ Además de las fases hay un bloque transversal de **[Fiabilidad y operación](#f
 - [x] **5d** Expropiación (P2), métricas (E2) y pruebas de caos (R6).
 - [x] Presupuesto de CPU, memoria y procesos por Worker, afinidad y prioridad.
 - [x] Reserva de memoria para el dueño (5 % de la RAM, al menos 512 MiB).
-  - [ ] Los trabajos ya en marcha pueden crecer hasta su límite, y los enviados con `--node` no se comprueban en el Master.
+  - [x] Contar lo que los trabajos en marcha aún pueden crecer, y comprobar también los de `--node` (en el Worker, al recibir cada trabajo; si no cabe vuelve a la espera sin gastar intento). Probado en el T410 el 19-12-2026: con el dueño ocupando 3 GiB y un trabajo de 1 GiB en marcha, uno de 512 MiB esperó 6 veces y arrancó al acabar el primero.
 - [x] Registro de por qué se eligió cada nodo.
 - [x] Pruebas con nodos simulados.
 - [x] Presupuesto adaptativo por presión del sistema y temperatura: medido y descartado. `CPUWeight` basta.

@@ -57,6 +57,7 @@ With a full cache, all 518 units come from the cache; the time left is preproces
 
 - Shared, all 518 units were compiled on the ASUS. What is left is mostly preprocessing on the X280 (535 ms per unit) and asking the Master where to compile (127 ms, in parallel).
 - **A 10 s Wi-Fi cut in the middle of a build:** the build ends well (46.6 s) and the next one is fully shared again (22.4 s).
+- **Network change in the middle of a build** (18-12-2026): Git launched on the T410 over the cable; after 19 s the cable goes down and the T410's Worker goes on over Wi-Fi. The build ends well in 88 s (488 units on the ASUS, 29 on the T410) and the objects have the same machine code as without Fusion.
 
 ## Git from the ASUS, with the X280 as helper
 

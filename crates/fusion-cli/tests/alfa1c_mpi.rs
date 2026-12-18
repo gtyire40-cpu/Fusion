@@ -49,11 +49,25 @@ fn mpirun_starts_ranks_through_fusion_without_ssh() {
     let data_dir = tempfile::tempdir().expect("tempdir");
     let ports = common::free_ports();
     let (_master, _master_out, fingerprint) = start_master(data_dir.path(), ports);
-    let types = r#"{ "mpi": { "program": "/usr/bin/mpirun", "adapter": "mpi" } }"#;
+    // FUSION_TEST_MPIRUN: another Open MPI (say conda's), with its folder.
+    let types = match std::env::var("FUSION_TEST_MPIRUN") {
+        Ok(mpirun) => {
+            let prefix = std::path::Path::new(&mpirun)
+                .parent()
+                .and_then(std::path::Path::parent)
+                .expect("mpirun in a bin folder")
+                .to_owned();
+            serde_json::json!({
+                "mpi": { "program": mpirun, "adapter": "mpi", "read_only": [prefix] }
+            })
+        }
+        Err(_) => serde_json::json!({ "mpi": { "program": "/usr/bin/mpirun", "adapter": "mpi" } }),
+    }
+    .to_string();
     let mut workers = Vec::new();
     for name in ["mpi-a", "mpi-b", "mpi-c"] {
         let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(dir.path().join("job-types.json"), types).expect("job types");
+        std::fs::write(dir.path().join("job-types.json"), &types).expect("job types");
         let worker = start_named_worker(
             data_dir.path(),
             dir.path(),
@@ -67,8 +81,21 @@ fn mpirun_starts_ranks_through_fusion_without_ssh() {
     let work = tempfile::tempdir().expect("tempdir");
     std::fs::write(work.path().join("sum.py"), PROGRAM).expect("program");
     std::fs::write(work.path().join("extra.txt"), "every rank has it").expect("file");
+    // `fusion mpi run` asks for the Open MPI of the `mpirun` on its PATH.
+    let path = match std::env::var("FUSION_TEST_MPIRUN") {
+        Ok(mpirun) => format!(
+            "{}:{}",
+            std::path::Path::new(&mpirun)
+                .parent()
+                .expect("bin")
+                .display(),
+            std::env::var("PATH").unwrap_or_default()
+        ),
+        Err(_) => std::env::var("PATH").unwrap_or_default(),
+    };
     let output = Command::new(BINARY)
         .current_dir(work.path())
+        .env("PATH", &path)
         .args(["mpi", "run", "--data-dir"])
         .arg(data_dir.path())
         .args([

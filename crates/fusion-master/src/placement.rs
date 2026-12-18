@@ -25,8 +25,8 @@ use std::{
 use anyhow::{Context, Result};
 use fusion_build::{cache::Cache, calibration, toolchain};
 use fusion_proto::v1::{
-    CompileHere, CompileUnit, LocalDone, PlaceMessage, PlaceReply, PlaceRequest, SendUnit,
-    UnitRequest, UnitResult, place_message, place_reply,
+    CompileHere, CompileUnit, LocalDone, Mismatch, PlaceMessage, PlaceReply, PlaceRequest,
+    SendUnit, UnitRequest, UnitResult, place_message, place_reply,
 };
 use fusion_scheduler::{Learned, Observation, Scheduler, Ticket, Unit};
 use tokio::{
@@ -919,6 +919,50 @@ impl Planner {
             .flatten()
     }
 
+    /// Sends a unit's result, then waits for the client to end the call:
+    /// if its sample check got another object, it says so first, and the
+    /// shared cache forgets this one (`stored` first puts it there).
+    async fn reply(
+        &self,
+        out: &mpsc::Sender<Result<PlaceReply, Status>>,
+        inbound: &mut Streaming<PlaceMessage>,
+        result: UnitResult,
+        shared_key: Option<&String>,
+        stored: Option<tokio::task::JoinHandle<()>>,
+        name: &str,
+    ) {
+        let from = match result.node_id.as_str() {
+            _ if result.from_cache => "the shared cache".to_owned(),
+            "" => "this machine".to_owned(),
+            node => node.to_owned(),
+        };
+        let reply = PlaceReply {
+            kind: Some(place_reply::Kind::Result(result)),
+        };
+        let sent = out.send(Ok(reply)).await.is_ok();
+        if let Some(stored) = stored {
+            let _ = stored.await;
+        }
+        if !sent {
+            return;
+        }
+        if let Ok(Some(PlaceMessage {
+            kind: Some(place_message::Kind::Mismatch(_)),
+        })) = inbound.message().await
+        {
+            eprintln!(
+                "{}",
+                fusion_i18n::t!(
+                    "{name}: the object from {from} differs from the one the build's machine compiled (sample check); it is no longer kept",
+                    "{name}: el objeto de {from} no coincide con el que compiló el equipo del build (comprobación por muestreo); ya no se guarda"
+                )
+            );
+            if let Some(key) = shared_key {
+                self.shared.forget(key);
+            }
+        }
+    }
+
     /// Places one unit. `asking` (part 5e.3): it has no code yet, which
     /// it is asked for only if it goes to a Worker.
     pub async fn handle(
@@ -976,10 +1020,8 @@ impl Planner {
         };
         if let Some(result) = self.shared_result(shared_key.as_ref()).await {
             self.api.hub.record_launch(launcher, true);
-            let _ = out
-                .send(Ok(PlaceReply {
-                    kind: Some(place_reply::Kind::Result(result)),
-                }))
+            let name = request_name(&request);
+            self.reply(&out, &mut inbound, result, shared_key.as_ref(), None, name)
                 .await;
             return;
         }
@@ -1117,10 +1159,8 @@ impl Planner {
                 shared_key = self.shared_key(&unit).await;
                 if let Some(result) = self.shared_result(shared_key.as_ref()).await {
                     self.api.hub.record_launch(launcher, true);
-                    let _ = out
-                        .send(Ok(PlaceReply {
-                            kind: Some(place_reply::Kind::Result(result)),
-                        }))
+                    let name = request_name(&request);
+                    self.reply(&out, &mut inbound, result, shared_key.as_ref(), None, name)
                         .await;
                     return;
                 }
@@ -1184,13 +1224,9 @@ impl Planner {
                                         shared.store(&key, &result);
                                     })
                                 });
-                                let reply = PlaceReply {
-                                    kind: Some(place_reply::Kind::Result(result)),
-                                };
-                                let _ = out.send(Ok(reply)).await;
-                                if let Some(store) = keep {
-                                    let _ = store.await;
-                                }
+                                let name = request_name(&request);
+                                self.reply(&out, &mut inbound, result, shared_key.as_ref(), keep, name)
+                                    .await;
                                 return;
                             }
                             Ok(UnitResult { error, .. }) | Err(error) => {
@@ -1660,6 +1696,7 @@ fn placement_of(reply: PlaceReply, connection: Turn) -> Result<fusion_build::cc:
                     files: tree.files,
                     depfile: tree.depfile,
                 }),
+                report: Some(Box::new(connection)),
             })
         }
         Some(place_reply::Kind::Here(CompileHere { reason, alone })) => Ok(Placement::Here {
@@ -1715,6 +1752,27 @@ struct Turn {
     _client: fusion_proto::v1::build_service_client::BuildServiceClient<tonic::transport::Channel>,
     sender: mpsc::Sender<PlaceMessage>,
     replies: Streaming<PlaceReply>,
+}
+
+impl fusion_build::cc::Report for Turn {
+    fn mismatch(self: Box<Self>) {
+        let Turn {
+            runtime,
+            _client,
+            sender,
+            mut replies,
+        } = *self;
+        runtime.block_on(async move {
+            let mismatch = PlaceMessage {
+                kind: Some(place_message::Kind::Mismatch(Mismatch {})),
+            };
+            if sender.send(mismatch).await.is_ok() {
+                drop(sender);
+                // The Master ends the call once it has noted it.
+                let _ = tokio::time::timeout(CONNECT_TIMEOUT, replies.message()).await;
+            }
+        });
+    }
 }
 
 impl fusion_build::cc::LocalTurn for Turn {

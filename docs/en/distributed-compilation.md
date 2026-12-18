@@ -182,6 +182,7 @@ Nodes negotiate the protocol version; an old one never receives what it does not
 - **Send or compile here:** before sending, the building machine's Worker estimates when the unit would arrive. If it would take longer than compiling on the machine, it compiles there (and every 5 s sends one anyway to keep measuring). A window limits units in flight (64 to 256). What compiles on the machine waits for a turn: as many as threads (one fewer on the Master's machine).
 - **Who can help:** a Worker on the Master's machine does not receive units from the Master's own builds. Each Worker announces how many units it compiles at once.
 - **Shared cache on the Master** (`shared-cache/`, 2 GiB): keeps Workers' results with a fingerprint it computes itself, so no client can poison it. A unit any machine already compiled comes back at once.
+- **Sample check:** 1 in 32 units that come from another machine or from the Master's cache is also compiled on the building machine and the objects are compared (`FUSION_VERIFY=N` changes the ratio; `0`, never; `1`, all). If they differ, this machine's is used, the build summary says so, and the Master notes it in its log and deletes that object from its shared cache.
 - **`Capacity`:** how many units the machine and its helpers can compile at once; `fusion build` passes it in `$FUSION_JOBS`.
 
 ## 5. The same compiler on every node

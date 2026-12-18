@@ -1692,6 +1692,7 @@ async fn join(options: JoinOptions) -> Result<()> {
         binary_sha256,
         networks: networks.is_ok(),
         networks_blocked: networks.err().unwrap_or_default(),
+        jobs_memory_headroom_bytes: 0,
     };
     let policy = Arc::new(options.policy);
     let (event_tx, event_rx) = mpsc::channel(256);
@@ -2368,10 +2369,8 @@ impl Session {
         let mut paused = self.paused.clone();
         let mut budget = self.budget.clone();
         // Phase 6: what all of Fusion uses here, told with every heartbeat.
-        let own_cgroup = executor
-            .lock()
-            .await
-            .policy
+        let policy = Arc::clone(&executor.lock().await.policy);
+        let own_cgroup = policy
             .cgroups
             .as_ref()
             .map(|cgroups| cgroups.own_dir().to_owned());
@@ -2462,6 +2461,10 @@ impl Session {
                             unit_slots: self.unit_slots(&budget),
                             fusion_memory_bytes,
                             fusion_cpu_millicores,
+                            jobs_memory_headroom_bytes: policy
+                                .cgroups
+                                .as_ref()
+                                .map(fusion_resources::CgroupManager::memory_headroom),
                         }),
                     )
                     .await

@@ -407,6 +407,19 @@ impl UnitHub {
     }
 
     /// Phase 6: what Fusion uses on a Worker, from its heartbeat.
+    /// Phase 5: what its running jobs may still grow by (last heartbeat).
+    pub fn set_memory_headroom(&self, node_id: &str, bytes: u64) {
+        if let Some(jobs) = self
+            .features
+            .lock()
+            .expect("features lock")
+            .get_mut(node_id)
+            .and_then(|features| features.jobs.as_mut())
+        {
+            jobs.jobs_memory_headroom_bytes = bytes;
+        }
+    }
+
     pub fn set_fusion_usage(&self, node_id: &str, usage: FusionUsage) {
         self.usage
             .lock()
@@ -1615,6 +1628,7 @@ mod tests {
                 job_id: "j2".to_owned(),
                 accepted: false,
                 reason: "no sandbox".to_owned(),
+                retry_later: false,
             }),
         );
         assert!(rx.try_recv().expect("result").error.contains("no sandbox"));

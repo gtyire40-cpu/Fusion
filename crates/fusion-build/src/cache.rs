@@ -94,6 +94,14 @@ impl Cache {
         Ok(Some(entry))
     }
 
+    /// Deletes the entry of `key`, if there is one.
+    pub fn remove(&self, key: &str) -> Result<()> {
+        match fs::remove_file(self.entry_path(key)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        }
+    }
+
     pub fn put(&self, key: &str, entry: &Entry) -> Result<()> {
         let path = self.entry_path(key);
         let dir = path.parent().expect("entry directory");

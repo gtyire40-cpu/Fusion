@@ -72,7 +72,7 @@ A 6-digit code cannot be used as a key directly: whoever watches one exchange wo
 - `fusion worker join` with no arguments:
   - **With a stored identity:** uses the stored CA. Searches by mDNS for the instance whose `ca=` matches, with the last good address as a fallback. TLS with the stored CA discards fake announcements.
   - **Without an identity:** searches for Masters. If there is one, asks for the code; if there are several, lists them to choose with `--master <instance>`.
-- On every retry it searches for the Master again, so it keeps working if the Master changes IP or interface.
+- On every retry it searches for the Master again, so it keeps working if the Master changes IP or interface. It first tries the address it was given and the last 5 where it found it, then mDNS; so a laptop that loses its cable goes on over Wi-Fi if it ever reached the Master that way.
 - `fusion worker install` keeps the Worker as a user service that starts by itself.
 
 ## 5. Revocation

@@ -21,7 +21,7 @@ En el Master, en el repartidor que envía a los Workers sus trabajos: cada 500 m
 1. **Solo Workers conectados**, no revocados, no drenados y no en pausa.
 2. **Descarta** los que no aceptan el tipo, admiten menos tiempo del pedido con `--timeout`, tienen menos presupuesto que lo pedido con `--cpus` o `--memory`, o no cumplen los requisitos (`--architectures`, `--min-cpus`, `--min-memory`). El Worker los vuelve a comprobar al recibirlo.
 3. **Presupuesto:** cada trabajo en marcha ocupa lo que pidió o, si no pidió nada, todo el presupuesto del Worker. Si no hay sitio, el trabajo espera. Para que quepan varios a la vez en un Worker, pide `--cpus` y `--memory`.
-4. **Memoria del dueño:** el Worker deja siempre una reserva (el 5 % de la RAM, al menos 512 MiB). Un trabajo con `--memory` solo va donde ese límite cabe en la memoria libre de ahora, menos la reserva y lo prometido a trabajos que aún no arrancaron. Uno sin `--memory` arranca con lo libre en ese momento como límite: si se pasa, muere el trabajo, no los programas del dueño.
+4. **Memoria del dueño:** el Worker deja siempre una reserva (el 5 % de la RAM, al menos 512 MiB). Un trabajo con `--memory` solo va donde ese límite cabe en la memoria libre de ahora, menos la reserva, lo prometido a trabajos que aún no arrancaron y lo que los trabajos en marcha aún pueden crecer hasta su límite. Uno sin `--memory` arranca con ese hueco como límite: si se pasa, muere el trabajo, no los programas del dueño. El Worker repite la cuenta al recibir cada trabajo, también los de `--node`: si no cabe, lo devuelve y el Master lo vuelve a poner en espera sin gastar un intento.
 5. **Puntuación:**
    - Si el trabajo lleva archivos, primero el Worker donde llegan antes (latencia más tamaño entre la velocidad medida de la red).
    - Después, el de más CPU libre en proporción a su presupuesto; luego, más memoria disponible; y por último, por nombre.
@@ -52,7 +52,7 @@ Si el Master está en el mismo equipo (`fusion worker join 127.0.0.1`), el presu
 | `exit` | Termina con un código distinto de 0 o lo mata una señal |
 | `timeout` | Supera su tiempo máximo |
 | `oom` | Supera su límite de memoria |
-| `rejected` | El Worker lo rechaza (requisitos, límites que no puede aplicar, tipo desconocido) |
+| `rejected` | El Worker lo rechaza (requisitos, límites que no puede aplicar, tipo desconocido). Si solo le falta memoria ahora, no cuenta: vuelve a la espera |
 
 - Una cancelación del usuario nunca se reintenta.
 - Tras un fallo del trabajo, espera 1 s, 2 s, 4 s… (como mucho 60 s). Tras una desconexión no espera.
@@ -110,6 +110,8 @@ Si un trabajo sin `--node` no cabe en ningún Worker, el Master busca uno donde 
 ## 6. Fallos y caídas
 
 - **Worker que se cae:** sus trabajos se esperan 150 s (por si vuelve y los recupera) y después se reintentan según `--retry-on`.
+- **Corte de red con un trabajo en marcha:** el trabajo sigue en el Worker. Medido el 18-12-2026 con 45 s sin el cable entre el ASUS y el T410: al volver, el Worker se reconecta, dice que conserva el trabajo y este acaba entero al primer intento, sin líneas perdidas ni repetidas.
+- **Worker sin memoria libre:** el trabajo vuelve a la espera y arranca cuando hay sitio. Medido el 19-12-2026 en el T410: con el dueño ocupando 3 GiB y un trabajo de 1 GiB en marcha, uno de 512 MiB enviado con `--node` volvió a la espera 6 veces y arrancó al acabar el primero; los dos terminaron bien.
 - **Master que se cae:** el Worker guarda la salida de sus trabajos (hasta 1 MiB por salida) y, al reconectar, la reenvía con su posición; el Master guarda solo lo que le falta. Si falta un trozo, lo apunta en el registro.
 - **Reintentos:** cada trozo de salida guarda su intento; `fusion job logs` muestra el último, `--all-attempts` todos.
 - **Disco lleno en el Master:** si no puede guardar un evento, cierra el canal de ese Worker, que lo reenvía todo al reconectar cada 5 s hasta que hay sitio. No se pierde nada y la base de datos sigue íntegra.
@@ -132,7 +134,7 @@ No incluye la red: con un Worker remoto se suma su latencia al Master.
 
 ## 8. Límites
 
-- Los trabajos enviados con `--node` cuentan para el presupuesto, pero el Master no los retiene si no caben, y no se comprueba su memoria.
-- Los trabajos en marcha pueden crecer hasta su límite de memoria; eso no se vigila.
+- Los trabajos enviados con `--node` cuentan para el presupuesto, pero el Master no los retiene si no caben. Su memoria la comprueba el Worker al recibirlos (paso 4).
+- Un trabajo devuelto por falta de memoria sube los dos números de sus intentos (`7/7`), aunque no gasta ninguno. Uno con más `--memory` de la que ese Worker tendrá nunca espera hasta que se cancele.
 - Las unidades de compilación no cuentan para el presupuesto de trabajos (tienen sus propias plazas).
 - Más de 1 MiB de salida perdida en un corte no se recupera; el registro lo avisa.

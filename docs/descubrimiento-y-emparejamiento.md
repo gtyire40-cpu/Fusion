@@ -72,7 +72,7 @@ Un código de 6 dígitos no puede usarse como clave directa: quien observe un in
 - `fusion worker join` sin argumentos:
   - **Con identidad guardada:** usa la CA guardada. Busca por mDNS la instancia cuyo `ca=` coincide, con la última dirección buena como respaldo. El TLS con la CA guardada descarta los anuncios falsos.
   - **Sin identidad:** busca Masters. Si hay uno, pide el código; si hay varios, los lista para elegir con `--master <instancia>`.
-- En cada reintento vuelve a buscar al Master, así que sigue funcionando si cambia de IP o de interfaz.
+- En cada reintento vuelve a buscar al Master, así que sigue funcionando si cambia de IP o de interfaz. Prueba primero la dirección que se le dio y las últimas 5 donde lo encontró, y después mDNS; así, un portátil que pierde el cable sigue por el Wi-Fi si alguna vez llegó al Master por él.
 - `fusion worker install` deja el Worker como servicio de usuario que arranca solo.
 
 ## 5. Revocación

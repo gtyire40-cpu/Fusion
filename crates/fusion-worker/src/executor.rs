@@ -528,7 +528,20 @@ impl Executor {
         }
     }
 
-    fn prepare(&self, submit: &JobSubmit) -> Result<PreparedJob, String> {
+    /// Phase 5: the memory a new job may count on: what is free now, less
+    /// the owner's reserve and what running jobs may still grow by up to
+    /// their limits. `None` where it does not apply (no cgroups, a unit).
+    fn memory_room(&self, submit: &JobSubmit) -> Option<u64> {
+        let manager = self.policy.cgroups.as_ref().filter(|_| submit.compile.is_none())?;
+        let host = HostFacts::read().ok()?;
+        let (total, _) = fusion_resources::machine_size().ok()?;
+        Some(
+            fusion_resources::room_for_jobs(host.available_memory_bytes, total)
+                .saturating_sub(manager.memory_headroom()),
+        )
+    }
+
+    fn prepare(&self, submit: &JobSubmit, room: Option<u64>) -> Result<PreparedJob, String> {
         if uuid::Uuid::parse_str(&submit.job_id).is_err() {
             return Err("job_id must be a UUID".to_owned());
         }
@@ -651,24 +664,10 @@ impl Executor {
             .effective(requested)
             .map_err(|error| format!("{error:#}"))?;
         // Without --memory its limit is the whole budget, a share of the RAM
-        // whatever the owner uses: no more than is free now, less the
-        // owner's reserve, so that it is the job that runs out, not them.
-        if requested.memory_max_bytes.is_none()
-            && submit.compile.is_none()
-            && self.policy.cgroups.is_some()
-        {
-            if let (Ok(host), Ok((total, _))) =
-                (HostFacts::read(), fusion_resources::machine_size())
-            {
-                let room = fusion_resources::room_for_jobs(host.available_memory_bytes, total);
-                if room < fusion_resources::MIN_JOB_MEMORY_BYTES {
-                    return Err(format!(
-                        "only {} of memory is free on this machine now (its owner's programs use the rest)",
-                        format_bytes(room)
-                    ));
-                }
-                limits.memory_max_bytes = limits.memory_max_bytes.map(|memory| memory.min(room));
-            }
+        // whatever the owner uses: no more than the room (see `memory_room`),
+        // so that it is the job that runs out, not them.
+        if let Some(room) = room.filter(|_| requested.memory_max_bytes.is_none()) {
+            limits.memory_max_bytes = limits.memory_max_bytes.map(|memory| memory.min(room));
         }
         if requested.cpu_millicores.is_some()
             && self
@@ -727,7 +726,38 @@ impl Executor {
 
     async fn submit(&mut self, submit: JobSubmit) {
         let job_id = submit.job_id.clone();
-        let mut prepared = match self.prepare(&submit) {
+        // Phase 5: checked here for every job, --node ones too; one that does
+        // not fit now goes back to wait, it has not failed.
+        let room = self.memory_room(&submit);
+        if let Some(room) = room {
+            let need = submit
+                .limits
+                .and_then(|limits| limits.memory_max_bytes)
+                .unwrap_or(fusion_resources::MIN_JOB_MEMORY_BYTES);
+            if need > room {
+                let reason = format!(
+                    "only {} of memory is free on this machine now for jobs (its owner's programs \
+                     and the jobs already running keep the rest)",
+                    format_bytes(room)
+                );
+                say!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "Job {job_id} sent back to wait: {reason}",
+                        "Trabajo {job_id} devuelto a la espera: {reason}"
+                    )
+                );
+                let event = Event::Accept(JobAccept {
+                    job_id,
+                    accepted: false,
+                    reason,
+                    retry_later: true,
+                });
+                send(&self.events, event).await;
+                return;
+            }
+        }
+        let mut prepared = match self.prepare(&submit, room) {
             Ok(prepared) => prepared,
             Err(reason) => {
                 say!(
@@ -741,6 +771,7 @@ impl Executor {
                     job_id: job_id.clone(),
                     accepted: false,
                     reason: reason.clone(),
+                    retry_later: false,
                 });
                 // R6: kept like a final event, in case the Master misses it.
                 if submit.compile.is_none() {
@@ -777,6 +808,7 @@ impl Executor {
                 job_id: job_id.clone(),
                 accepted: true,
                 reason: String::new(),
+                retry_later: false,
             }),
         )
         .await;

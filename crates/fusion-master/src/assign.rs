@@ -416,24 +416,29 @@ fn check(job: &Wanted, worker: &Candidate) -> Result<Option<f64>, String> {
     // --memory must also fit in what is free on the machine now, less a
     // reserve for the owner and the jobs given to it not yet started. One
     // without --memory is started with what is free (the Worker lowers its
-    // limit), so it only needs some.
-    // shortcut: jobs already running may still grow up to their limits,
-    // and jobs sent with --node are not checked; watch the owner's memory
-    // pressure on the Worker if that is not enough.
+    // limit), so it only needs some. Its running jobs may still grow up to
+    // their limits: that is kept out too. The Worker checks it again for
+    // every job (--node ones too) and sends back one that does not fit.
     if let Some(hardware) = &worker.hardware {
+        let headroom = worker
+            .jobs
+            .as_ref()
+            .map_or(0, |jobs| jobs.jobs_memory_headroom_bytes);
         let room = fusion_resources::room_for_jobs(
             hardware.memory.available_bytes,
             hardware.memory.total_bytes,
         )
-        .saturating_sub(worker.pending_memory_bytes);
+        .saturating_sub(worker.pending_memory_bytes)
+        .saturating_sub(headroom);
         let need = job
             .memory_max_bytes
             .map_or(fusion_resources::MIN_JOB_MEMORY_BYTES, |_| need_memory);
         if need > room {
             // Kept for jobs given to it and not started yet: also a group's
             // other members, while the Master tries to place them all.
-            let rest = if worker.pending_memory_bytes > 0 {
-                "the rest is used by its owner's programs or kept for jobs just given to it"
+            let rest = if worker.pending_memory_bytes > 0 || headroom > 0 {
+                "the rest is used by its owner's programs or kept for jobs just given to it \
+                 or still growing"
             } else {
                 "its owner's programs use the rest"
             };
@@ -776,8 +781,21 @@ mod tests {
             Choice::Wait(why) => assert!(why.contains("kept for jobs just given to it"), "{why}"),
             Choice::Chosen(..) => panic!("chosen with its memory kept for other jobs"),
         }
-        // The reserve is 5 % of a big machine.
+        // Its running jobs may still grow up to their limits: kept too.
         busy.pending_memory_bytes = 0;
+        busy.jobs.as_mut().unwrap().jobs_memory_headroom_bytes = 2 * GIB;
+        match choose(
+            &Wanted {
+                memory_max_bytes: Some(GIB),
+                ..job_cpus(1)
+            },
+            &[busy.clone()],
+        ) {
+            Choice::Wait(why) => assert!(why.contains("still growing"), "{why}"),
+            Choice::Chosen(..) => panic!("chosen with its memory kept for running jobs"),
+        }
+        busy.jobs.as_mut().unwrap().jobs_memory_headroom_bytes = 0;
+        // The reserve is 5 % of a big machine.
         let hardware = busy.hardware.as_mut().unwrap();
         hardware.memory.total_bytes = 64 * GIB;
         hardware.memory.available_bytes = 4 * GIB;

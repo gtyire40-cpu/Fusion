@@ -182,6 +182,7 @@ Los nodos negocian la versión del protocolo; uno antiguo nunca recibe lo que no
 - **Enviar o compilar aquí:** antes de enviar, el Worker del equipo que compila estima cuándo llegaría la unidad. Si tardaría más que compilarla en el equipo, la compila en el equipo (y cada 5 s envía una para seguir midiendo). Una ventana limita las unidades en vuelo (de 64 a 256). Lo que se compila en el equipo espera turno: tantos como hilos (uno menos en el equipo del Master).
 - **Quién puede ayudar:** un Worker en la máquina del Master no recibe unidades de los builds del propio Master. Cada Worker anuncia cuántas unidades compila a la vez.
 - **Caché compartida en el Master** (`shared-cache/`, 2 GiB): guarda los resultados de los Workers con una huella que calcula él mismo, así que ningún cliente puede envenenarla. Una unidad que ya compiló cualquier equipo vuelve al momento.
+- **Comprobación por muestreo:** 1 de cada 32 unidades que llegan de otro equipo o de la caché del Master se compila también en el equipo del build y se comparan los objetos (`FUSION_VERIFY=N` cambia la proporción; `0`, nunca; `1`, todas). Si difieren, se usa el de este equipo, el resumen del build lo dice, y el Master lo anota en su registro y borra ese objeto de su caché compartida.
 - **`Capacity`:** cuántas unidades pueden compilar a la vez el equipo y sus ayudantes; `fusion build` lo pasa en `$FUSION_JOBS`.
 
 ## 5. El mismo compilador en todos los nodos

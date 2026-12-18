@@ -77,6 +77,11 @@ impl SharedCache {
         self.cache.clear().map_err(|error| format!("{error:#}"))
     }
 
+    /// Forgets one unit (a client found its object wrong).
+    pub fn forget(&self, key: &str) {
+        let _ = self.cache.remove(key);
+    }
+
     pub fn hits(&self) -> u64 {
         self.hits.load(Ordering::Relaxed)
     }

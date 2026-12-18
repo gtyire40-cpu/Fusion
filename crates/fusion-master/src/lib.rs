@@ -1862,6 +1862,9 @@ impl NodeService for NodeApi {
                 budget.memory_max_bytes,
             );
         }
+        if let Some(bytes) = heartbeat.jobs_memory_headroom_bytes {
+            self.hub.set_memory_headroom(&cert_node_id, bytes);
+        }
         if heartbeat.unit_slots > 0 {
             self.hub.set_unit_slots(&cert_node_id, heartbeat.unit_slots);
         }

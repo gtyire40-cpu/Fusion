@@ -21,7 +21,7 @@ On the Master, in the dispatcher that sends the Workers their jobs: every 500 ms
 1. **Only Workers that are connected**, not revoked, not drained and not paused.
 2. **Drops** those that do not accept the type, allow less time than asked with `--timeout`, have less budget than asked with `--cpus` or `--memory`, or do not meet the requirements (`--architectures`, `--min-cpus`, `--min-memory`). The Worker checks them again on receipt.
 3. **Budget:** each running job takes what it asked for or, if it asked nothing, the Worker's whole budget. With no room, the job waits. For several to fit on one Worker at once, ask for `--cpus` and `--memory`.
-4. **The owner's memory:** the Worker always keeps a reserve (5 % of RAM, at least 512 MiB). A job with `--memory` only goes where that limit fits in the memory free now, minus the reserve and what is promised to jobs not yet started. One without `--memory` starts with what is free at that moment as its limit: if it goes over, the job dies, not the owner's programs.
+4. **The owner's memory:** the Worker always keeps a reserve (5 % of RAM, at least 512 MiB). A job with `--memory` only goes where that limit fits in the memory free now, minus the reserve, what is promised to jobs not yet started and what running jobs may still grow by up to their limits. One without `--memory` starts with that room as its limit: if it goes over, the job dies, not the owner's programs. The Worker repeats the check for every job it receives, `--node` ones too: if it does not fit, it sends it back and the Master queues it again without using an attempt.
 5. **Score:**
    - If the job carries files, first the Worker where they arrive soonest (latency plus size over the measured network speed).
    - Then, the most free CPU in proportion to its budget; then, the most available memory; last, by name.
@@ -52,7 +52,7 @@ If the Master is on the same machine (`fusion worker join 127.0.0.1`), the defau
 | `exit` | It ends with a code other than 0 or is killed by a signal |
 | `timeout` | It goes over its maximum time |
 | `oom` | It goes over its memory limit |
-| `rejected` | The Worker rejects it (requirements, limits it cannot apply, unknown type) |
+| `rejected` | The Worker rejects it (requirements, limits it cannot apply, unknown type). If it only lacks memory right now, it does not count: it waits again |
 
 - A user cancellation is never retried.
 - After a failure of the job, it waits 1 s, 2 s, 4 s… (60 s at most). After a disconnection it does not wait.
@@ -110,6 +110,8 @@ If a job without `--node` fits on no Worker, the Master looks for one where **fr
 ## 6. Failures and crashes
 
 - **A Worker goes down:** its jobs are kept 150 s (in case it comes back and recovers them) and then retried per `--retry-on`.
+- **Network cut with a job running:** the job goes on in the Worker. Measured on 18-12-2026 with 45 s without the cable between the ASUS and the T410: when it is back, the Worker reconnects, says it kept the job and the job ends whole at the first attempt, with no lines lost or repeated.
+- **A Worker without free memory:** the job waits again and starts when there is room. Measured on 19-12-2026 on the T410: with the owner holding 3 GiB and a 1 GiB job running, a 512 MiB job sent with `--node` waited again 6 times and started when the first one ended; both finished fine.
 - **The Master goes down:** the Worker keeps its jobs' output (up to 1 MiB per stream) and, on reconnecting, sends it again with its position; the Master only keeps what it is missing. If a piece is missing, it notes it in the log.
 - **Retries:** each piece of output keeps its attempt; `fusion job logs` shows the last, `--all-attempts` all of them.
 - **Full disk on the Master:** if it cannot store an event, it closes that Worker's channel, which sends everything again on reconnecting every 5 s until there is room. Nothing is lost and the database stays intact.
@@ -132,7 +134,7 @@ It does not include the network: with a remote Worker, its latency to the Master
 
 ## 8. Limits
 
-- Jobs sent with `--node` count for the budget, but the Master does not hold them if they do not fit, and their memory is not checked.
-- Running jobs can grow up to their memory limit; that is not watched.
+- Jobs sent with `--node` count for the budget, but the Master does not hold them if they do not fit. The Worker checks their memory when it receives them (step 4).
+- A job sent back for lack of memory shows both attempt numbers going up (`7/7`), though it uses none. One with more `--memory` than that Worker will ever have waits until it is cancelled.
 - Compilation units do not count for the jobs' budget (they have their own slots).
 - More than 1 MiB of output lost in a cut is not recovered; the log warns about it.

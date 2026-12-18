@@ -57,6 +57,7 @@ Con la caché llena, las 518 unidades salen de la caché; el tiempo que queda es
 
 - Repartido, las 518 unidades se compilaron en el ASUS. Lo que queda es sobre todo preprocesar en el X280 (535 ms por unidad) y preguntar al Master dónde compilar (127 ms, en paralelo).
 - **Corte de Wi-Fi de 10 s a mitad de un build:** el build termina bien (46,6 s) y el siguiente vuelve a repartirse entero (22,4 s).
+- **Cambio de red a mitad de un build** (18-12-2026): Git lanzado en el T410 por cable; a los 19 s cae el cable y el Worker del T410 sigue por el Wi-Fi. El build acaba bien en 88 s (488 unidades en el ASUS, 29 en el T410) y los objetos tienen el mismo código máquina que sin Fusion.
 
 ## Git desde el ASUS, con el X280 de ayudante
 

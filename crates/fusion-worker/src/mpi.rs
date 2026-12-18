@@ -257,9 +257,12 @@ fn local_env(mpirun: &Path) -> Vec<(String, String)> {
     };
     let prefix = prefix.to_string_lossy();
     let mut env = vec![("PATH".to_owned(), format!("{prefix}/bin:/usr/bin:/bin"))];
+    // Not OPAL_PREFIX: mpirun turns it into PMIX_INSTALL_PREFIX and passes
+    // it to every process, so on a machine whose Open MPI is in another
+    // folder PMIx finds none of its parts and MPI_Init hangs. Conda's Open
+    // MPI knows its folder without it.
     if prefix != "/usr" {
         env.push(("LD_LIBRARY_PATH".to_owned(), format!("{prefix}/lib")));
-        env.push(("OPAL_PREFIX".to_owned(), prefix.into_owned()));
     }
     env
 }
@@ -409,7 +412,7 @@ mod tests {
             [("PATH".to_owned(), "/usr/bin:/usr/bin:/bin".to_owned())]
         );
         let conda = local_env(Path::new("/home/ana/mpi/bin/mpirun"));
-        assert!(conda.contains(&("OPAL_PREFIX".to_owned(), "/home/ana/mpi".to_owned())));
+        assert!(!conda.iter().any(|(key, _)| key == "OPAL_PREFIX"));
         assert!(conda.contains(&("LD_LIBRARY_PATH".to_owned(), "/home/ana/mpi/lib".to_owned())));
         let asked = ["main", "main-0,rank-0", "sum.py", "--steps", "9"].map(str::to_owned);
         let (main, needs) = adapter_args(mpirun, &asked).expect("main");

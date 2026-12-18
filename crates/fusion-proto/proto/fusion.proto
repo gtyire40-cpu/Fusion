@@ -184,6 +184,9 @@ message JobSupport {
   // Alfa 1b: it can run jobs in private networks; why not, when it cannot.
   bool networks = 10;
   string networks_blocked = 11;
+  // Phase 5: kept by the Master from the last heartbeat
+  // (HeartbeatRequest.jobs_memory_headroom_bytes); a Worker leaves it 0.
+  uint64 jobs_memory_headroom_bytes = 12;
 }
 
 message JobTypeInfo {
@@ -370,8 +373,14 @@ message PlaceMessage {
     // nothing. An older Master refuses it, and the client asks as before.
     PlaceRequest ask = 3;
     CompileUnit unit = 4;
+    // After a result: the client compiled the unit too (sample check) and
+    // got another object. The Master logs it and forgets that object. An
+    // older Master has closed the call by then: nobody is told.
+    Mismatch mismatch = 5;
   }
 }
+
+message Mismatch {}
 
 message CompileHere {
   // Why (for the build log): this machine was the best choice, no node
@@ -414,6 +423,10 @@ message HeartbeatRequest {
   optional uint64 fusion_memory_bytes = 5;
   // Average over the time since the previous heartbeat.
   optional uint32 fusion_cpu_millicores = 6;
+  // Phase 5: how much more memory its jobs may still take (each one's limit
+  // less what it uses now): the Master keeps it out of the room for a new
+  // job. Absent from Workers from before and without cgroups.
+  optional uint64 jobs_memory_headroom_bytes = 7;
 }
 
 message JobBudget {
@@ -608,6 +621,10 @@ message JobAccept {
   string job_id = 1;
   bool accepted = 2;
   string reason = 3;
+  // Phase 5: refused only for now (no memory for it on the machine at the
+  // moment): the Master queues it again, without using an attempt. An older
+  // Master takes it as any refusal.
+  bool retry_later = 4;
 }
 
 message JobStart {

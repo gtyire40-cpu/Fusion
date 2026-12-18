@@ -3286,6 +3286,40 @@ fn record_event_in(
     };
     match event {
         Event::Accept(accept) if accept.accepted => {}
+        // Phase 5: no memory there now; it waits again without using an
+        // attempt (a --node job for the same Worker, the others for any).
+        Event::Accept(accept) if accept.retry_later => {
+            let reason = truncate(&accept.reason, 1024);
+            let attempts: i64 = connection.query_row(
+                "SELECT attempts FROM jobs WHERE job_id = ?1",
+                [&job_id],
+                |row| row.get(0),
+            )?;
+            let wait_ms = (1000_i64 << (attempts - 1).clamp(0, 6)).min(MAX_RETRY_WAIT_MS);
+            let queued = connection.execute(
+                &format!(
+                    "UPDATE jobs SET state = 'queued', dispatch_session = NULL, cancel_sent = 0,
+                            not_before_ms = ?2, max_attempts = max_attempts + 1,
+                            node_id = CASE WHEN placement IS NULL THEN node_id ELSE '' END,
+                            placement = CASE WHEN placement IS NULL THEN NULL ELSE '{CHOOSING}' END,
+                            {GROUP_HOLD}
+                     WHERE job_id = ?1 AND state IN {ACTIVE_STATES} AND cancel_requested = 0"
+                ),
+                params![job_id, now + wait_ms],
+            )?;
+            if queued == 0 {
+                finish("rejected", None, &reason)?;
+            } else {
+                append_system_log(
+                    connection,
+                    &job_id,
+                    &format!(
+                        "not started: {reason}; waits again {} s (this does not use one of its attempts)",
+                        wait_ms / 1000
+                    ),
+                )?;
+            }
+        }
         Event::Accept(accept) => {
             let reason = truncate(&accept.reason, 1024);
             if !requeue(
@@ -4118,6 +4152,7 @@ mod tests {
                     job_id: job_id.to_owned(),
                     accepted: true,
                     reason: String::new(),
+                    retry_later: false,
                 })),
             )?;
             record_event(&connection, "node-a", "s1", event(Event::Start(start)))
@@ -4155,6 +4190,41 @@ mod tests {
     }
 
     #[test]
+    fn a_job_without_memory_there_waits_again_without_using_an_attempt() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let job_id = submit(dir.path(), 0)?;
+        let row = |job_id: &str| -> (String, String, i64, i64, Option<i64>) {
+            connection
+                .query_row(
+                    "SELECT state, node_id, attempts, max_attempts, not_before_ms FROM jobs
+                     WHERE job_id = ?1",
+                    [job_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                )
+                .expect("job")
+        };
+        assert_eq!(collect_commands(&connection, "node-a", "s1")?.len(), 1);
+        let (_, _, attempts, max_attempts, _) = row(&job_id);
+        record_event(
+            &connection,
+            "node-a",
+            "s1",
+            event(Event::Accept(JobAccept {
+                job_id: job_id.clone(),
+                accepted: false,
+                reason: "only 100 MiB of memory is free".to_owned(),
+                retry_later: true,
+            })),
+        )?;
+        let (state, node, now_attempts, now_max, not_before) = row(&job_id);
+        assert_eq!((state.as_str(), node.as_str()), ("queued", "node-a"));
+        // Attempts count when sent: one more is given for the next sending.
+        assert_eq!((now_attempts, now_max), (attempts, max_attempts + 1));
+        assert!(not_before.is_some(), "it waits a little before trying again");
+        Ok(())
+    }
+
+    #[test]
     fn full_lifecycle_is_recorded() -> Result<()> {
         let (dir, connection) = setup()?;
         let job_id = submit(dir.path(), 0)?;
@@ -4171,6 +4241,7 @@ mod tests {
                 job_id: job_id.clone(),
                 accepted: true,
                 reason: String::new(),
+                retry_later: false,
             })),
         )?;
         record_event(

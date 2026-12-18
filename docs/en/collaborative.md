@@ -166,6 +166,5 @@ With `"adapter": "mpi"`, the Worker builds each member's command and announces i
 - All traffic between members goes through the Master. It is fine on a home network; for MPI programs that communicate a lot, a direct connection between Workers would be needed (pending).
 - No internet from members, no broadcast and no GPU.
 - `fusion mpi run` stops the group if a process falls, but does not restart it by itself: without checkpoints, the program would start from zero.
-- Conda's Open MPI hangs inside Fusion when the processes start; for now, use the Ubuntu/Debian packages' one.
 - `fusion render`, `fusion job submit --file` and services are started on the Master's machine.
 - Connecting from outside to a service (Ray's dashboard, a Jupyter) would need publishing a port: not available.

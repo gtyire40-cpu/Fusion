@@ -30,8 +30,8 @@ coordinada antes de publicar detalles.
 
 ## Versiones soportadas
 
-Fusion está en desarrollo y todavía no tiene versiones publicadas. Solo se
-corrigen fallos en la rama `main`.
+Fusion está en desarrollo (versiones 0.x). Solo se corrigen fallos en la
+última versión publicada y en la rama `main`.
 
 ## Modelo de seguridad
 
@@ -59,13 +59,23 @@ exponerse a internet.
   memoria, CPU y procesos, dentro de un presupuesto total del Worker. Si los
   límites no se pueden aplicar, el Worker rechaza los trabajos salvo con
   `--allow-unlimited`.
-- **Compilación para otros (Fase 4).** Solo si el dueño del Worker lo activa
+- **Compilación para otros.** Solo si el dueño del Worker lo activa
   (`--compile-units`). Cada unidad se compila en un sandbox de bubblewrap sin
   red, con el paquete del compilador como único sistema de ficheros, un
   directorio temporal propio y los límites del cgroup. El paquete se verifica
   por su SHA-256 y solo se descarga del Master emparejado. El Worker rechaza
   las opciones que nombran ficheros, cargan código (`-fplugin`, `-B`,
   `-specs`, `@fichero`) o escriben salidas extra.
+- **La caja de los trabajos.** Un tipo con `"sandbox": true` corre con
+  bubblewrap: sin red (o solo en la red privada de su servicio), con el sistema
+  en solo lectura y sin ver las carpetas personales ni los datos del Worker.
+- **Actualizaciones.** `fusion master auto-update` solo instala versiones
+  firmadas con la clave de las versiones de Fusion, y comprueba la firma y la
+  suma de cada paquete antes de tocar nada. `fusion master update-workers`
+  envía a los Workers un programa firmado por la CA del Master.
+- **Copia del Master en otro equipo.** `fusion master offsite` guarda la copia
+  cifrada; el Worker que la guarda no puede abrirla sin la clave de
+  recuperación.
 - **Caché de compilación.** Es local, privada del usuario (`0700`), y solo
   devuelve un resultado si su huella coincide exactamente: compilador,
   opciones y código preprocesado.
@@ -91,7 +101,8 @@ exponerse a internet.
   (`ca-key.pem`). Quien pueda leerla puede suplantar al Master: protege ese
   directorio y sus copias.
 - **Sin cifrado del estado en disco.** La base de datos del Master y los
-  resultados de los trabajos se guardan sin cifrar.
+  resultados de los trabajos se guardan sin cifrar (salvo la copia de
+  `offsite`).
 
 ## Para quien contribuye
 

@@ -120,9 +120,9 @@ fusion ray run mi_script.py --workers 2 --file datos.csv -- --rapido
 - Todos los equipos necesitan la misma versión de Ray y de Python. Si un nodo no se puede unir (por ejemplo, por otra versión), `fusion ray run` lo avisa; su salida empieza diciendo su versión.
 - Lo demás es como `service run`: ves su salida, lo que deje en `out/` baja a una carpeta con el nombre del servicio, y Ctrl+C lo para todo.
 - Sin el panel web de Ray (no hay red hacia fuera).
-- Si se apaga el equipo de un nodo a mitad, Ray repite sus tareas en los demás y el script termina (en el laboratorio, unos 20 s de retraso).
+- Si se apaga el equipo de un nodo a mitad, Ray repite sus tareas en los demás y el script termina (con unos 20 s de retraso).
 
-## 5b. MPI: `fusion mpi run`
+## 6. MPI: `fusion mpi run`
 
 Para un programa [MPI](https://www.open-mpi.org/), Fusion arranca un **grupo** y `mpirun` lanza los procesos en los demás Workers a través de Fusion, sin ssh. En cada Worker que vaya a usarlo, instala Open MPI (la misma versión en todos; en Ubuntu, `sudo apt install openmpi-bin`), añade este tipo a su `job-types.json` y reinicia el Worker:
 
@@ -138,13 +138,13 @@ fusion mpi run simulacion --ranks 4 --file entrada.dat -- in/entrada.dat --pasos
 
 - `--ranks N`: N procesos, uno por Worker, cada uno ocupando un Worker entero. Hacen falta N Workers libres a la vez; si no los hay, no arranca ninguno y dice por qué.
 - El programa puede ser un ejecutable compilado con Open MPI o un script `.py` (por ejemplo, con mpi4py). Él y los `--file` llegan a todos los procesos, en `in/`.
-- Todos los Workers necesitan el mismo Open MPI que este equipo, **compilado por el mismo** (o el que digas con `--mpi-version "Open MPI 4.1.6 (Debian OpenMPI)"`). Un 4.1.6 de Ubuntu y uno de conda no se entienden (llevan dentro PMIx y hwloc distintos): Fusion anuncia los dos de forma distinta y no los junta. Si uno tiene otro, no se usa, y el motivo sale en la espera. Si un equipo tiene otra versión en el sistema, instala la de los demás en una carpeta tuya (por ejemplo con conda) y añade esa carpeta a `read_only` del tipo. **Aviso:** el Open MPI de conda se cuelga al arrancar los procesos MPI (probado el 16-12-2026); por ahora usa el de los paquetes de Ubuntu/Debian.
+- Todos los Workers necesitan el mismo Open MPI que este equipo, **compilado por el mismo** (o el que digas con `--mpi-version "Open MPI 4.1.6 (Debian OpenMPI)"`). Un 4.1.6 de Ubuntu y uno de conda no se entienden (llevan dentro PMIx y hwloc distintos): Fusion anuncia los dos de forma distinta y no los junta. Si uno tiene otro, no se usa, y el motivo sale en la espera. Si un equipo tiene otra versión en el sistema, instala la de los demás en una carpeta tuya (por ejemplo con conda) y añade esa carpeta a `read_only` del tipo. **Aviso:** el Open MPI de conda se cuelga al arrancar los procesos MPI; por ahora usa el de los paquetes de Ubuntu/Debian.
 - Si un proceso falla, se para todo el grupo. Lo demás es como `service run`: ves la salida, lo que deje el proceso 0 en `out/` baja a una carpeta con el nombre del servicio, y Ctrl+C lo para todo.
 - MPI va por la red privada (TCP), pasando por el Master. No hay memoria compartida ni GPU (CUDA).
 
 Si un miembro desaparece (su equipo se apaga), Fusion corta al momento las conexiones hacia él, tras 10 s sin noticias de su Worker, para que los demás no se queden esperando.
 
-## 6. Límites de ahora
+## 7. Límites
 
 - Todo el tráfico pasa por el Master. Está pensado para la red de casa; la conexión directa entre Workers llegará más adelante.
 - Solo IPv4, TCP y UDP. No hay difusión (broadcast): los miembros se encuentran por su nombre.
@@ -152,5 +152,3 @@ Si un miembro desaparece (su equipo se apaga), Fusion corta al momento las conex
 - Con la pausa, un miembro no recibe aviso: el Worker lo para a los 5 s.
 - Un grupo no congela ni para trabajos de menos prioridad para hacerse sitio: espera a que haya sitio.
 - `group_wait_secs` cuenta desde que se lanzó el grupo, también tras un reinicio.
-
-*Probado en el laboratorio y, el 16-12-2026, en tres equipos de verdad (ASUS, X280 por Wi-Fi y T410 por cable) con Ray 2.61, con el programa sin publicar: red privada, aislamiento, apagar el Wi-Fi de un nodo a mitad y tráfico cifrado.*

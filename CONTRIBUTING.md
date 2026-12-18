@@ -113,9 +113,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 - Cuando una prueba dependa de hardware o de la distribución, separa la
   detección de los datos simulados. Las pruebas no deben fallar porque un
   equipo no tenga GPU, sensores térmicos o interfaces concretas.
-- En `ROADMAP.md` una tarea solo se marca como hecha con una prueba real; lo
-  automatizado y lo validado en equipos se anotan por separado. Indica la fecha,
-  el commit y los equipos usados.
+- En `ROADMAP.md` una tarea solo se marca como hecha tras probarla en equipos
+  reales; pasar los tests automáticos no basta.
 
 ## Commits y solicitudes de cambios
 

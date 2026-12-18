@@ -12,7 +12,7 @@ Fusion spreads a program's work well if:
 2. **It runs without a window:** it reads files, writes results and exits.
 3. **It is installed on every Worker** that will run it.
 
-It does not speed up a single program that cannot be split (a game, the browser), interactive programs, or, for now, pieces that must talk to each other while they work (MPI, Ray: Alpha 1b and 1c).
+It does not speed up a single program that cannot be split (a game, the browser) nor interactive programs. If the pieces must talk to each other while they work (MPI, Ray), see [services](services.md).
 
 ## 2. Where it goes
 
@@ -114,8 +114,6 @@ cd parts
 for f in part_*.mp4; do echo "file '$f'"; done > list.txt
 ffmpeg -f concat -safe 0 -i list.txt -c copy joined.mp4
 ```
-
-*Tested on 11-12-2026 on the ASUS with real cgroups and the sandbox: 4 stretches converted and joined into a 120 s video. The `compress` example too.*
 
 ## 8. Limits to know
 

@@ -120,9 +120,9 @@ fusion ray run my_script.py --workers 2 --file data.csv -- --fast
 - Every machine needs the same Ray and Python versions. If a node cannot join (for example, another version), `fusion ray run` says so; its output starts with its versions.
 - The rest is like `service run`: you see its output, what it leaves in `out/` comes down to a folder named after the service, and Ctrl+C stops everything.
 - No Ray dashboard (there is no network to the outside).
-- If a node's machine goes off midway, Ray runs its tasks again on the others and the script ends (in the lab, about 20 s later).
+- If a node's machine goes off midway, Ray runs its tasks again on the others and the script ends (about 20 s later).
 
-## 5b. MPI: `fusion mpi run`
+## 6. MPI: `fusion mpi run`
 
 For an [MPI](https://www.open-mpi.org/) program, Fusion starts a **group**, and `mpirun` starts the processes on the other Workers through Fusion, without ssh. On each Worker that will run it, install Open MPI (the same version on all; on Ubuntu, `sudo apt install openmpi-bin`), add this type to its `job-types.json` and restart the Worker:
 
@@ -138,13 +138,13 @@ fusion mpi run simulation --ranks 4 --file input.dat -- in/input.dat --steps 100
 
 - `--ranks N`: N processes, one per Worker, each taking a whole Worker. N free Workers are needed at once; if there are not, none starts and it says why.
 - The program can be an executable built with Open MPI or a `.py` script (for example, with mpi4py). It and the `--file`s reach every process, in `in/`.
-- Every Worker needs the same Open MPI as this machine, **built by the same people** (or the one you give with `--mpi-version "Open MPI 4.1.6 (Debian OpenMPI)"`). A 4.1.6 from Ubuntu and one from conda do not work together (they carry different PMIx and hwloc inside): Fusion announces them differently and never mixes them. One with another is not used, and the reason shows while it waits. If a machine has another version in its system, install the others' one in a folder of yours (for example with conda) and add that folder to the type's `read_only`. **Warning:** conda's Open MPI hangs when the MPI processes start (tested on 16-12-2026); for now use the Ubuntu/Debian packages' one.
+- Every Worker needs the same Open MPI as this machine, **built by the same people** (or the one you give with `--mpi-version "Open MPI 4.1.6 (Debian OpenMPI)"`). A 4.1.6 from Ubuntu and one from conda do not work together (they carry different PMIx and hwloc inside): Fusion announces them differently and never mixes them. One with another is not used, and the reason shows while it waits. If a machine has another version in its system, install the others' one in a folder of yours (for example with conda) and add that folder to the type's `read_only`. **Warning:** conda's Open MPI hangs when the MPI processes start; for now use the Ubuntu/Debian packages' one.
 - If a process fails, the whole group stops. The rest is like `service run`: you see the output, what process 0 leaves in `out/` comes down to a folder named after the service, and Ctrl+C stops everything.
 - MPI goes over the private network (TCP), through the Master. No shared memory and no GPUs (CUDA).
 
 If a member disappears (its machine goes off), Fusion ends the connections to it at once, after 10 s without news from its Worker, so the others do not wait for it.
 
-## 6. Current limits
+## 7. Limits
 
 - All traffic goes through the Master. It is meant for a home network; direct links between Workers come later.
 - IPv4, TCP and UDP only. No broadcast: members find each other by name.
@@ -152,5 +152,3 @@ If a member disappears (its machine goes off), Fusion ends the connections to it
 - When paused, a member gets no warning: the Worker stops it after 5 s.
 - A group never freezes or stops lower-priority jobs to make room: it waits for room.
 - `group_wait_secs` counts from when the group was started, also after a restart.
-
-*Tested in the lab and, on 16-12-2026, on three real machines (ASUS, X280 over Wi-Fi and T410 over a cable) with Ray 2.61, with the unpublished program: private network, isolation, turning a node's Wi-Fi off midway and encrypted traffic.*

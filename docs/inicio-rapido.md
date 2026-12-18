@@ -130,7 +130,7 @@ loginctl enable-linger $USER
 
 Y ya está. Lo siguiente: compilar con Fusion (`fusion build -- make`),
 renderizar con Blender (`fusion render`) o registrar tus propios programas.
-Lo tienes todo en el [README](../README.md#9-uso).
+Lo tienes todo en el [README](../README.md#7-uso).
 
 Para cambiar después una opción (memoria, CPUs, panel…), mira los [ajustes](configuracion.md).
 
@@ -172,8 +172,8 @@ minutos da su versión, de uno en uno como `fusion master update-workers`, a
 los Workers conectados que tengan una más vieja; uno que estaba apagado se
 actualiza al volver.
 
-Para publicar una versión: sube el número en los `Cargo.toml`, haz commit y
-`git tag v0.1.2 && git push --tags`. GitHub crea los paquetes y la release.
+Para publicar una versión: sube el número en todos los `Cargo.toml`, haz commit y
+`git tag vX.Y.Z && git push --tags`. GitHub crea los paquetes y la release.
 
 ## Una copia del Master en otro equipo
 
@@ -224,7 +224,7 @@ journalctl --user -u fusion-worker -n 50       # o fusion-master
 | La ventana Fusion dice "Buscando Fusion en este equipo…" | En ese equipo no hay ningún panel encendido. En el Master: `fusion master install --dashboard`. En un equipo con solo un Worker, el panel se enciende solo; si no, quita `--no-dashboard` de sus opciones o mira si otro programa usa el puerto 50056 (`journalctl --user -u fusion-worker`). |
 | `fusion doctor` dice que el servicio usa otro `fusion` | Hay dos instalaciones (por ejemplo, el `.deb` y el `.tar.gz`). Vuelve a hacer `fusion worker install` (o `master install`) con el `fusion` que quieras conservar y desinstala el otro. |
 | Tras actualizar, un Worker no conecta | Actualiza primero el Master: un Worker nuevo no entiende a un Master antiguo. |
-| `revoked` | El Master expulsó ese Worker. Para volver a usarlo hay que emparejarlo como nuevo (README, "Expulsar un Worker"). |
+| `revoked` | El Master expulsó ese Worker. Para volver a usarlo hay que emparejarlo como nuevo ([README](../README.md#emparejar-y-gestionar-equipos)). |
 | No compila para otros | Necesita bubblewrap (`sudo apt install bubblewrap`); `fusion doctor` lo comprueba. |
 
 Si nada de esto lo resuelve, abre una incidencia con la salida de

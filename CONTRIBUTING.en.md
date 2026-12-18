@@ -112,9 +112,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 - When a test depends on hardware or on the distribution, keep detection
   apart from simulated data. Tests must not fail because a computer has no
   GPU, thermal sensors or particular interfaces.
-- In `ROADMAP.md` a task is only marked done with a real test; what is
-  automated and what is validated on machines are noted separately. Give the
-  date, the commit and the machines used.
+- In `ROADMAP.md` a task is only marked done after testing it on real
+  machines; passing the automated tests is not enough.
 
 ## Commits and pull requests
 

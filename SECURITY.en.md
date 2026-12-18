@@ -31,8 +31,8 @@ agreed on before any details are published.
 
 ## Supported versions
 
-Fusion is under development and has no released versions yet. Bugs are only
-fixed on the `main` branch.
+Fusion is under development (0.x versions). Bugs are only fixed in the
+latest release and on the `main` branch.
 
 ## Security model
 
@@ -58,13 +58,23 @@ meant to be exposed to the internet.
 - **Limits.** Each job runs in its own cgroup v2 with memory, CPU and process
   limits, within a total budget for the Worker. If the limits cannot be
   applied, the Worker refuses jobs unless given `--allow-unlimited`.
-- **Compiling for others (Phase 4).** Only if the Worker's owner turns it on
+- **Compiling for others.** Only if the Worker's owner turns it on
   (`--compile-units`). Each unit is compiled in a bubblewrap sandbox with no
   network, with the compiler package as its only file system, its own
   temporary directory and the cgroup's limits. The package is checked by its
   SHA-256 and only downloaded from the paired Master. The Worker refuses
   options that name files, load code (`-fplugin`, `-B`, `-specs`, `@file`) or
   write extra outputs.
+- **The job sandbox.** A type with `"sandbox": true` runs in bubblewrap: no
+  network (or only its service's private network), a read-only system and no
+  view of home folders or the Worker's data.
+- **Updates.** `fusion master auto-update` only installs releases signed
+  with Fusion's release key, and checks the signature and each package's
+  checksum before touching anything. `fusion master update-workers` sends the
+  Workers a program signed by the Master's CA.
+- **Copy of the Master on another machine.** `fusion master offsite` keeps
+  the copy encrypted; the Worker that stores it cannot open it without the
+  recovery key.
 - **Compilation cache.** It is local, private to the user (`0700`), and only
   returns a result if its fingerprint matches exactly: compiler, options and
   preprocessed code.
@@ -89,7 +99,7 @@ meant to be exposed to the internet.
   Whoever can read it can impersonate the Master: protect that directory and
   its copies.
 - **No encryption of the state on disk.** The Master's database and the job
-  results are stored unencrypted.
+  results are stored unencrypted (except the `offsite` copy).
 
 ## For contributors
 

@@ -12,7 +12,7 @@ Fusion reparte bien un programa si:
 2. **Funciona sin ventana:** lee archivos, escribe resultados y termina.
 3. **Está instalado en cada Worker** que lo vaya a ejecutar.
 
-No sirve para acelerar un solo programa que no se puede partir (un juego, el navegador), para programas interactivos, ni, por ahora, para trozos que tienen que hablar entre sí mientras trabajan (MPI, Ray: Alfa 1b y 1c).
+No sirve para acelerar un solo programa que no se puede partir (un juego, el navegador) ni para programas interactivos. Si los trozos tienen que hablar entre sí mientras trabajan (MPI, Ray), mira los [servicios](servicios.md).
 
 ## 2. Dónde se escribe
 
@@ -114,8 +114,6 @@ cd partes
 for f in parte_*.mp4; do echo "file '$f'"; done > lista.txt
 ffmpeg -f concat -safe 0 -i lista.txt -c copy junto.mp4
 ```
-
-*Probado el 11-12-2026 en el ASUS con cgroups reales y la caja: 4 tramos convertidos y juntados en un vídeo de 120 s. El ejemplo de `comprimir` también.*
 
 ## 8. Límites que hay que saber
 

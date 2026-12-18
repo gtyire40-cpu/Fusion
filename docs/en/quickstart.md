@@ -132,7 +132,7 @@ loginctl enable-linger $USER
 
 That's it. Next: compile with Fusion (`fusion build -- make`), render with
 Blender (`fusion render`) or register your own programs. It is all in the
-[README](../../README.en.md#9-usage).
+[README](../../README.en.md#7-usage).
 
 To change an option later (memory, CPUs, panel…), see the [settings](configuration.md).
 
@@ -175,8 +175,8 @@ package's sum before touching anything. It installs it with its `install.sh`
 update-workers`, to the connected Workers with an older one; one that was off
 is updated when it comes back.
 
-To publish a version: raise the number in the `Cargo.toml` files, commit and
-`git tag v0.1.2 && git push --tags`. GitHub builds the packages and the release.
+To publish a version: raise the number in all the `Cargo.toml` files, commit and
+`git tag vX.Y.Z && git push --tags`. GitHub builds the packages and the release.
 
 ## A copy of the Master on another machine
 
@@ -226,7 +226,7 @@ journalctl --user -u fusion-worker -n 50       # or fusion-master
 | The Fusion window says "Looking for Fusion on this machine…" | No dashboard is on on that machine. On the Master: `fusion master install --dashboard`. On a machine with only a Worker, the panel turns on by itself; if not, remove `--no-dashboard` from its options or check whether another program uses port 50056 (`journalctl --user -u fusion-worker`). |
 | `fusion doctor` says the service runs another `fusion` | There are two installs (for example, the `.deb` and the `.tar.gz`). Run `fusion worker install` (or `master install`) again with the `fusion` you want to keep and uninstall the other. |
 | After an update, a Worker does not connect | Update the Master first: a new Worker does not understand an old Master. |
-| `revoked` | The Master expelled that Worker. To use it again, pair it as a new one (README, "Expelling a Worker"). |
+| `revoked` | The Master expelled that Worker. To use it again, pair it as a new one ([README](../../README.en.md#pair-and-manage-machines)). |
 | It does not compile for others | It needs bubblewrap (`sudo apt install bubblewrap`); `fusion doctor` checks it. |
 
 If none of this solves it, open an issue with the output of `fusion doctor`

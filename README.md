@@ -61,7 +61,7 @@ Funciona bien con tareas que se dividen en partes independientes (compilar, rend
 | 6 | Paquetes, servicios, dashboard, perfiles | En curso |
 | 7–8 | Nuevos tipos de trabajo; GPU, ARM64 y más distribuciones | Pendientes |
 
-Tareas y criterios en el [ROADMAP](ROADMAP.md). En investigación: [cálculo anticipado](docs/computo-predictivo.md).
+Tareas y criterios en el [ROADMAP](ROADMAP.md). En investigación: [cálculo anticipado](docs/computo-predictivo.md), [caché computacional](docs/cache-computacional.md) y [gestor de núcleos](docs/gestor-de-nucleos.md); cómo encajan, en la [arquitectura computacional](docs/arquitectura-computacional.md).
 
 Algunas medidas: compilar Git desde un ThinkPad T410 tarda 58,5 s repartido frente a 138,5 s sin Fusion; con la caché llena, entre 4 y 16 veces menos. Sin ayuda de otros equipos y con la caché vacía, Fusion añade entre un 4 y un 7 % al tiempo de compilar.
 

@@ -6,6 +6,8 @@ Usar la CPU que nadie usa en los Workers para calcular por adelantado lo que pro
 
 **Estado:** en diseño; no hay nada implementado. La fase 0 (medir los equipos y la red) está aprobada. La fase 1 (prototipo) empieza cuando la fase 0 cumpla las [cuatro condiciones](#condiciones-para-empezar-la-fase-1). Seguimiento en el [ROADMAP](../ROADMAP.md#investigación-cálculo-anticipado-predictive-compute).
 
+**Almacén de resultados:** el almacén que describe este documento (clave, tablas, confirmación y disputas) es el mismo que el de la [caché computacional](cache-computacional.md) (FCC): se construye una sola vez y lo comparten. Este documento produce resultados; FCC los identifica, valida, guarda y sirve. Ver la [sección 15](#15-integración-con-el-almacén-unificado-fcc) y la [arquitectura computacional](arquitectura-computacional.md).
+
 **Alcance del prototipo:** solo CPU, trabajos de un solo proceso con archivos, entre el ASUS y el X280. Quedan fuera la GPU, los grupos (MPI, Ray), los servicios, la compilación (ya tiene su propia caché), Blender, Python y la predicción por contexto.
 
 ## 1. La idea
@@ -22,7 +24,7 @@ Fusion ya hace las dos primeras. Esta línea añade la tercera para trabajos gen
 
 **Regla de seguridad:** el resultado se guarda bajo la clave de lo que de verdad se calculó, y solo se entrega si la petición tiene exactamente esa clave. Una mala predicción puede gastar trabajo, pero nunca dar un resultado equivocado.
 
-**Qué reutiliza:** la cola, las prioridades, la expropiación y la cancelación (`jobs.rs`, `assign.rs`), el almacén por SHA-256, el patrón de clave de la caché compartida (`shared_cache.rs`), los cgroups del Worker y `ahead::on_battery()`. No hay un segundo planificador ni una segunda caché.
+**Qué reutiliza:** la cola, las prioridades, la expropiación y la cancelación (`jobs.rs`, `assign.rs`), el almacén por SHA-256, el patrón de clave de la caché compartida (`shared_cache.rs`), los cgroups del Worker y `ahead::on_battery()`. No hay un segundo planificador ni una segunda caché: el almacén de resultados es el de la [caché computacional](cache-computacional.md).
 
 **Qué falta:** la clave de resultado, la tabla de resultados, una prioridad especulativa cancelable con presupuesto propio y una API mínima.
 
@@ -339,6 +341,33 @@ La computación heterogénea CPU/GPU es una línea aparte, con su propio informe
 4. El piloto de E2 permite hacer E2 con 60 pares o menos.
 
 Si fallan la 1 o la 2, solo especula el ASUS. Si falla la 3, no se sigue.
+
+## 15. Integración con el almacén unificado (FCC)
+
+**[Propuesta]**, añadida el 19-12-2026. No cambia ninguna decisión anterior de este documento: solo dice qué parte es de cada componente.
+
+| Pasa a ser de FCC (lo usan los dos) | Sigue siendo del cálculo anticipado |
+| --- | --- |
+| La clave K = H(R, E) y su codificación (sección 3) | Pistas, historial y predicción (secciones 1, 2 y 14) |
+| Las reglas 1–5 de identidad (sección 3) | Estados especulativos, promoción y duplicado (sección 4) |
+| Las tablas `results`, `executions` e `interests`, sus transacciones e invariantes (sección 5) | CPU ociosa, partición de memoria y ámbitos systemd (sección 6) |
+| Confirmación, disputa y cuarentena (sección 9) | Presupuesto especulativo (sección 7) |
+| Conservar los archivos de los resultados (`clean_files()`) y la expulsión | API con modos `speculative` y `real` (sección 8) |
+| Admisión de tipos cacheables (`cacheable`, `hardware_sensitive`) | Experimentos E0–E8 y pruebas P1–P29 |
+
+Lo que se mantiene igual:
+
+- El alcance de la fase 1 (solo CPU, trabajos de un proceso con archivos, ASUS y X280) y las cuatro condiciones para empezarla.
+- La regla 5: las claves de entornos distintos nunca se unen. FCC estudia una equivalencia medida entre entornos, pero solo se adoptaría con una decisión explícita que cambie esta regla, después del experimento X5.
+- Que un resultado sin confirmar no se entrega a otra petición.
+
+Lo que añade FCC, como propuesta y sin entrar en la fase 1:
+
+- La **raíz cerrada** para los tipos cacheables (en vez de `/` en solo lectura), porque `/etc` y `/usr` son legibles y no tienen hash (sección 10 y prueba P7).
+- El número de hilos y la zona horaria dentro de la receta R.
+- Los resultados de trabajos normales también entran en el almacén, no solo los especulativos.
+
+Orden: el almacén mínimo de FCC **es** la parte de datos de la fase 1 de este documento; se construye una vez. Experimentos y fases conjuntas en la [arquitectura computacional](arquitectura-computacional.md#7-dependencias-entre-fases).
 
 ## Referencias
 

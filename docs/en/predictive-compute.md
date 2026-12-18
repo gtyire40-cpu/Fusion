@@ -6,6 +6,8 @@ Use the CPU nobody uses on the Workers to compute ahead of time what will probab
 
 **Status:** in design; nothing is implemented. Phase 0 (measuring the machines and the network) is approved. Phase 1 (prototype) starts when Phase 0 meets the [four conditions](#conditions-to-start-phase-1). Tracking in the [ROADMAP](../../ROADMAP.md#investigación-cálculo-anticipado-predictive-compute) (Spanish).
 
+**Result store:** the store this document describes (key, tables, confirmation and disputes) is the same as the [computational cache](computational-cache.md) (FCC): it is built once and shared. This document produces results; FCC identifies, validates, keeps and serves them. See [section 15](#15-integration-with-the-unified-store-fcc) and the [computational architecture](computational-architecture.md).
+
 **Prototype scope:** CPU only, single-process jobs with files, between the ASUS and the X280. Left out: GPU, groups (MPI, Ray), services, compilation (it already has its own cache), Blender, Python and context-based prediction.
 
 ## 1. The idea
@@ -22,7 +24,7 @@ Fusion already does the first two. This line adds the third for generic jobs.
 
 **Safety rule:** the result is stored under the key of what was really computed, and only handed over if the request has exactly that key. A bad prediction can waste work, but never give a wrong result.
 
-**What it reuses:** the queue, priorities, preemption and cancellation (`jobs.rs`, `assign.rs`), the SHA-256 store, the shared cache's key pattern (`shared_cache.rs`), the Worker's cgroups and `ahead::on_battery()`. There is no second scheduler and no second cache.
+**What it reuses:** the queue, priorities, preemption and cancellation (`jobs.rs`, `assign.rs`), the SHA-256 store, the shared cache's key pattern (`shared_cache.rs`), the Worker's cgroups and `ahead::on_battery()`. There is no second scheduler and no second cache: the result store is the [computational cache](computational-cache.md)'s.
 
 **What is missing:** the result key, the results table, a cancellable speculative priority with its own budget and a minimal API.
 
@@ -339,6 +341,33 @@ Heterogeneous CPU/GPU computing is a separate line, with its own report.
 4. The E2 pilot allows doing E2 with 60 pairs or fewer.
 
 If 1 or 2 fail, only the ASUS speculates. If 3 fails, it does not go on.
+
+## 15. Integration with the unified store (FCC)
+
+**[Proposal]**, added on 19-12-2026. It changes no earlier decision in this document: it only says which part belongs to each component.
+
+| Becomes FCC's (both use it) | Stays with predictive compute |
+| --- | --- |
+| The key K = H(R, E) and its encoding (section 3) | Hints, history and prediction (sections 1, 2 and 14) |
+| Identity rules 1–5 (section 3) | Speculative states, promotion and duplicates (section 4) |
+| The `results`, `executions` and `interests` tables, their transactions and invariants (section 5) | Idle CPU, memory partition and systemd scopes (section 6) |
+| Confirmation, dispute and quarantine (section 9) | Speculative budget (section 7) |
+| Keeping the results' files (`clean_files()`) and eviction | API with `speculative` and `real` modes (section 8) |
+| Admission of cacheable types (`cacheable`, `hardware_sensitive`) | Experiments E0–E8 and tests P1–P29 |
+
+What stays the same:
+
+- Phase 1's scope (CPU only, single-process jobs with files, ASUS and X280) and the four conditions to start it.
+- Rule 5: keys of different environments are never joined. FCC studies a measured equivalence between environments, but it would only be adopted with an explicit decision changing this rule, after experiment X5.
+- An unconfirmed result is not handed to another request.
+
+What FCC adds, as a proposal and outside Phase 1:
+
+- A **closed root** for cacheable types (instead of `/` read-only), because `/etc` and `/usr` are readable and have no hash (section 10 and test P7).
+- The number of threads and the time zone inside recipe R.
+- Results of normal jobs also go into the store, not only speculative ones.
+
+Order: FCC's minimal store **is** the data part of this document's Phase 1; it is built once. Joint experiments and phases in the [computational architecture](computational-architecture.md#7-dependencies-between-phases).
 
 ## References
 

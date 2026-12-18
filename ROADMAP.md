@@ -21,7 +21,7 @@ Este documento desglosa cada fase en tareas concretas. Se completa una fase ante
 | 7 | Nuevos tipos de trabajo | Renderizado, datos y almacenamiento | Pendiente |
 | 8 | GPU, ARM64 y más distribuciones | Adaptadores y compatibilidad amplia | Pendiente |
 
-Además de las fases hay un bloque transversal de **[Fiabilidad y operación](#fiabilidad-y-operación-transversal)**. Sus tareas tienen un identificador (R1, D1…) y se hacen dentro de la fase indicada. La línea de investigación [cálculo anticipado](#investigación-cálculo-anticipado-predictive-compute) va aparte de las fases.
+Además de las fases hay un bloque transversal de **[Fiabilidad y operación](#fiabilidad-y-operación-transversal)**. Sus tareas tienen un identificador (R1, D1…) y se hacen dentro de la fase indicada. Las líneas de investigación [cálculo anticipado](#investigación-cálculo-anticipado-predictive-compute), [caché computacional](#investigación-caché-computacional-fcc) y [gestor de núcleos](#investigación-gestor-de-núcleos-fcm) van aparte de las fases; cómo encajan, en [docs/arquitectura-computacional.md](docs/arquitectura-computacional.md).
 
 ---
 
@@ -319,6 +319,25 @@ Calcular por adelantado, con la CPU que nadie usa, lo que probablemente se va a 
   - [ ] Elegir un tipo de trabajo con beneficio esperado positivo (E0) y comparar su entorno en los dos equipos.
   - [ ] Piloto de E2: que el ruido permita hacer E2 con 60 pares o menos.
 - [ ] **Fase 1: prototipo.** Empieza cuando la fase 0 cumpla esas cuatro condiciones.
+  - Su almacén de resultados es el de la caché computacional: se construye una sola vez.
+
+## Investigación: caché computacional (FCC)
+
+Reutilizar el resultado de un trabajo completo cuando se vuelve a pedir exactamente el mismo cálculo, solo si está confirmado. Un único almacén, compartido con el cálculo anticipado. Diseño en [docs/cache-computacional.md](docs/cache-computacional.md).
+
+- [ ] X1: medir cuánto se repite el trabajo (sobre una copia de la base de datos, dentro de la fase 0 del cálculo anticipado).
+- [ ] X2–X5: determinismo, coste de la clave, fugas del sandbox con raíz cerrada y equivalencia de entornos.
+- [ ] X10–X11: caché caliente y coste del quórum.
+- [ ] Prototipo: almacén mínimo, el mismo de la fase 1 del cálculo anticipado.
+
+## Investigación: gestor de núcleos (FCM)
+
+Aprovechar mejor los núcleos sin modificar las aplicaciones: nivel A (hilos, adaptadores, interceptación), nivel B (experimental) y nivel C (paralelización dinámica de binarios, investigación continua). Diseño en [docs/gestor-de-nucleos.md](docs/gestor-de-nucleos.md).
+
+- [ ] X6–X9: perfil de Amdahl, variantes V0–V6, sobresuscripción de hilos y granularidad.
+- [ ] Prototipo A1: dimensionar los hilos desde los límites efectivos del trabajo.
+- [ ] Prototipos A2 y A3: más adaptadores e interceptación de órdenes.
+- [ ] X12: Janus sobre DynamoRIO en el ASUS, con revisiones periódicas (no un cierre automático).
 
 ---
 

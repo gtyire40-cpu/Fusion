@@ -61,7 +61,7 @@ It works well for tasks that split into independent parts (building, rendering f
 | 6 | Packages, services, dashboard, profiles | In progress |
 | 7–8 | New job types; GPU, ARM64 and more distributions | Pending |
 
-Tasks and criteria in the [ROADMAP](ROADMAP.md) (Spanish). Under research: [predictive compute](docs/en/predictive-compute.md).
+Tasks and criteria in the [ROADMAP](ROADMAP.md) (Spanish). Under research: [predictive compute](docs/en/predictive-compute.md), [computational cache](docs/en/computational-cache.md) and [core manager](docs/en/core-manager.md); how they fit, in the [computational architecture](docs/en/computational-architecture.md).
 
 Some measurements: building Git from a ThinkPad T410 takes 58.5 s shared versus 138.5 s without Fusion; with a full cache, 4 to 16 times less. With no help from other machines and an empty cache, Fusion adds 4 to 7 % to the build time.
 

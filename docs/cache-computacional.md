@@ -1,0 +1,274 @@
+# Caché computacional (Fusion Computational Cache, FCC)
+
+*English: [en/computational-cache.md](en/computational-cache.md)*
+
+Un único almacén de resultados de trabajos completos: identificar un cálculo, validar su resultado, guardarlo y reutilizarlo cuando se vuelve a pedir exactamente el mismo cálculo.
+
+**Estado:** en diseño; no hay nada implementado. Forma parte de la [arquitectura computacional](arquitectura-computacional.md), junto con el [gestor de núcleos](gestor-de-nucleos.md) y el [cálculo anticipado](computo-predictivo.md). Ninguna parte se da por terminada sin una prueba en los equipos reales.
+
+**Cómo leer este documento:**
+
+| Marca | Significa |
+| --- | --- |
+| **[Hecho]** | Comprobado en el código de Fusion, medido en nuestros equipos o publicado |
+| **[Hipótesis]** | Plausible, sin medir |
+| **[Propuesta]** | Lo que se plantea construir o decidir |
+
+## 1. Qué es y qué no es
+
+| Es | No es |
+| --- | --- |
+| El almacén de resultados que comparten los trabajos normales y el [cálculo anticipado](computo-predictivo.md) | Un segundo almacén para el cálculo anticipado: el cálculo anticipado **produce** resultados y FCC los **identifica, valida, guarda y sirve** |
+| Reutilización de **trabajos completos** con la misma identidad | Memoización de operaciones dentro de un programa sin su código fuente (sección 12) |
+| Validación por quórum antes de entregar un resultado a otra petición | Un muestreo que deja resultados sin comprobar (sección 6) |
+| Compatible con la caché de compilación actual | Un sustituto de esa caché (sección 10) |
+
+## 2. Lo que ya existe
+
+Todo lo de esta tabla es **[Hecho]**: está en el código actual.
+
+| Pieza | Dónde | Qué aporta a FCC |
+| --- | --- | --- |
+| Clave calculada por el Master, nunca por el cliente: SHA-256, cada campo con su longitud delante, versión de la clave | [shared_cache.rs](../crates/fusion-master/src/shared_cache.rs) | El patrón de clave |
+| Almacén por clave con escritura atómica, recorte por último uso (al pasar del máximo, baja al 90 %) y bloqueo mientras se calcula | [cache.rs](../crates/fusion-build/src/cache.rs) | El almacén local |
+| Archivos de los trabajos por SHA-256: las entradas se descargan una vez, se reanudan si se cortan y solo se usan si su contenido coincide con su SHA-256 | [artifacts.rs](../crates/fusion-worker/src/artifacts.rs) | Integridad de los bytes |
+| Salidas subidas al Master por SHA-256 (`outputs_json`) y limpieza de los archivos que ningún trabajo necesita | `jobs.rs` | Los bytes de un resultado ya se guardan una vez |
+| Comprobación por muestreo de la compilación (1 de cada 32) y aviso al Master, que borra el objeto | [cc.rs](../crates/fusion-build/src/cc.rs), [placement.rs](../crates/fusion-master/src/placement.rs) | Un precedente de validación. El aviso solo está probado en local; en los equipos sigue pendiente |
+| Sandbox con bubblewrap, sin red, con entorno limpio y `/home`, `/root`, `/run`, `/tmp`, `/var`, `/mnt`, `/media` y `/srv` ocultos | [sandbox.rs](../crates/fusion-worker/src/sandbox.rs) | El aislamiento sobre el que se apoya la identidad (con sus límites, sección 5) |
+| `program_sha256`, versión del tipo e `idempotent` | `job-types.json`, `JobStart` | Parte de la identidad |
+| Paquete del compilador con huella (`toolchain_id`) que corre igual en cualquier Worker | `toolchain.rs` | El precedente del entorno portátil (sección 4.3) |
+
+**[Hecho] Reutilización entre equipos en la compilación:** los objetos compilados en el ASUS y en el T410 tienen el mismo código máquina. Las diferencias conocidas son una cadena de depuración (`DW_AT_producer` con `-fdirectives-only`) y un objeto con GCC 16.2 ([resultados](resultados-compilacion.md)). Fusion lo consigue llevando **el mismo compilador** a todos los Workers, no relajando la clave.
+
+## 3. Arquitectura
+
+**[Propuesta]**
+
+```mermaid
+flowchart TB
+  subgraph prod [Productores]
+    job["Trabajo normal"]
+    pc["Cálculo anticipado<br/>(especulativo)"]
+    conf["Ejecución de confirmación"]
+    audit["Auditoría"]
+  end
+  subgraph fcc [FCC, en el Master]
+    key["Clave K<br/>(receta, entorno, comparador)"]
+    index["Índice SQLite<br/>results · executions · interests"]
+    valid["Validador<br/>quórum y disputas"]
+    serve["Servir<br/>al enviar un trabajo"]
+    evict["Expulsión"]
+  end
+  bytes["Almacén de archivos del Master<br/>por SHA-256 (ya existe)"]
+  wcache["Caché de archivos del Worker<br/>por SHA-256 (ya existe)"]
+  job --> key
+  pc --> key
+  conf --> valid
+  audit --> valid
+  key --> index
+  index --> valid
+  valid --> index
+  serve --> index
+  index -. manifiesto .-> bytes
+  bytes -. descarga .-> wcache
+  evict --> index
+```
+
+- **Índice:** las tablas `results`, `executions` e `interests` que ya define el [cálculo anticipado](computo-predictivo.md#5-datos-y-transacciones), con sus invariantes y transacciones. Pasan a ser de FCC; el cálculo anticipado las usa.
+- **Bytes:** nada de almacén nuevo. Un resultado es un manifiesto de SHA-256 de archivos que ya guarda el almacén del Master.
+- **Una sola autoridad:** el Master calcula la clave, decide el estado y sirve. Los Workers solo ejecutan y entregan salidas.
+
+## 4. Identidad de un cálculo
+
+### 4.1 Tres conceptos que no se mezclan
+
+| Concepto | Pregunta | Cómo se establece |
+| --- | --- | --- |
+| **Identidad de entradas (I)** | ¿Es exactamente el mismo cálculo pedido? | Exacta, sin tolerancias: la receta R de la sección 4.2 |
+| **Compatibilidad de entorno (E)** | ¿Dos máquinas darían lo mismo? | Entorno estricto, portátil o equivalencia medida (sección 4.3) |
+| **Equivalencia de salida** | ¿Dos resultados son el mismo? | Igualdad binaria por defecto; equivalencia semántica solo con un comparador declarado (sección 4.4) |
+
+### 4.2 Receta R (identidad de entradas)
+
+La misma que en el cálculo anticipado: versión de la clave, tipo, versión declarada del tipo, `fixed_args` y argumentos en orden, manifiesto de entradas (ruta, SHA-256, tamaño, ejecutable; ordenado por ruta) y entorno fijo (`PATH`, `LANG`, sin `FUSION_JOB_ID`). La calcula siempre el Master.
+
+**[Propuesta]** Se añaden a R los valores que el Worker fija y que cambian la salida: el número de hilos que FCM da al programa (sección 4.5) y la zona horaria.
+
+### 4.3 Entorno E: tres niveles
+
+| Nivel | Qué es E | Reutilización entre equipos | Estado |
+| --- | --- | --- | --- |
+| **Estricto** | SHA-256 del programa, huella de las librerías que resuelve el cargador, arquitectura y, si el tipo declara `hardware_sensitive`, modelo y flags de CPU | Solo entre Workers con exactamente el mismo software | **[Propuesta]** ya diseñada en el cálculo anticipado; es la regla de su fase 1 |
+| **Portátil** | El hash de un paquete (programa, librerías y datos que declare) que viaja a cada Worker, más la arquitectura | Entre todos los Workers que reciban el paquete | **[Propuesta]**, siguiendo el precedente de la compilación (`toolchain_id`) y el modelo de derivaciones de Nix |
+| **Equivalencia medida** | Entornos distintos que el Master declara equivalentes **para un tipo** tras comprobar que dan salidas iguales | Entre esos entornos, mientras no aparezca una diferencia | **[Propuesta]** posterior. Contradice la regla 5 del cálculo anticipado («las claves de entornos distintos nunca se unen»), así que solo se adopta si X5 lo justifica y con una decisión explícita que cambie esa regla |
+
+**[Hecho]** Lo que puede cambiar la salida sin que se vea en E:
+
+- **Despacho por CPU:** glibc (`ifunc`) y librerías como OpenBLAS eligen código según la CPU, y en coma flotante pueden dar bits distintos.
+- **Número de hilos:** `xz` da bytes distintos con un hilo que con varios; Guix y OpenEmbedded fijan `--threads=1` por eso.
+
+### 4.4 Equivalencia de salida
+
+- **Por defecto, igualdad binaria:** mismo SHA-256 de cada archivo de salida.
+- **[Propuesta] Equivalencia semántica** (por ejemplo, gzip frente a pigz, o PNG con una fecha en sus metadatos): solo con un comparador que declara el dueño del tipo. La versión del comparador entra en la clave.
+- **Riesgo:** un comparador con fallos acepta resultados malos. Por eso nunca es la opción por defecto.
+
+### 4.5 Clave
+
+**[Propuesta]** K = H(versión de la clave, R, E, comparador), con la codificación canónica del cálculo anticipado: cada campo con su nombre y su longitud delante, en orden fijo, en UTF-8.
+
+Siguiendo *Build Systems à la Carte* (Mokhov, Mitchell y Peyton Jones), FCC usa dos tipos de traza:
+
+- **Constructiva:** la clave K para encontrar un resultado ya calculado, como Bazel.
+- **Verificadora** (opcional, investigación): un manifiesto de lo que el programa leyó de verdad, para comprobar que sigue igual (sección 5.3).
+
+## 5. Cuándo un tipo puede ser cacheable
+
+### 5.1 Lo que el sandbox actual no fija
+
+**[Hecho]** El sandbox de Fusion monta todo `/` en solo lectura y oculta las carpetas de la sección 2. Está pensado para la **seguridad**, no para la **identidad**: un trabajo puede leer `/etc`, `/usr` u `/opt` sin que conste en ninguna clave. Fuentes de variación, según el código y la taxonomía de DetTrace (Navarro Leija y otros, ASPLOS 2020) y Hermit (Meta):
+
+| Fuente | ¿La fija hoy el sandbox? |
+| --- | --- |
+| Archivos de `/etc`, `/usr`, `/opt` (configuración, locales, zona horaria, datos) | **No**: legibles y sin hash |
+| Carpetas `read_only` del tipo (Blender, Python, Ray) | No: sin hash |
+| Hora (`clock_gettime`, vDSO) y contador `rdtsc` | No |
+| Aleatoriedad (`getrandom`, `/dev/urandom`), direcciones (ASLR), semilla de hash (`PYTHONHASHSEED`) | No |
+| CPUID y extensiones de la CPU | No (bubblewrap no puede ocultarlo) |
+| Número de CPUs visibles y afinidad, y por tanto el número de hilos | No |
+| `/proc` y `/sys` (memoria, CPU) | En parte: `/proc` propio, pero muestra el hardware |
+| Orden de `readdir`, inodos y fechas de las entradas | No |
+| Planificación de hilos (carreras de datos) | No |
+| `FUSION_JOB_ID` | Lo **introduce**: cambia en cada trabajo |
+| Red | **Sí** (`--unshare-all`) |
+| Variables de entorno | **Sí** (`--clearenv` y valores fijos), salvo `FUSION_JOB_ID` |
+
+### 5.2 Condiciones
+
+**[Propuesta]** Un tipo es cacheable solo si cumple todas:
+
+1. `cacheable: true` en `job-types.json`, programa ELF y sandbox activo.
+2. **Raíz cerrada:** solo se monta el paquete con hash (programa, librerías y datos declarados) e `in/`, en lugar de `/`. Si el programa no funciona así, no es cacheable.
+3. Sin `FUSION_JOB_ID` en su entorno; hilos fijados por Fusion (y dentro de R); zona horaria, `SOURCE_DATE_EPOCH` y `PYTHONHASHSEED` fijos.
+4. Sin `dlopen` de módulos fuera del paquete y sin carpetas `read_only`.
+5. **Calificación:** la del cálculo anticipado (10 ejecuciones con 3 entradas distintas en al menos 2 Workers, todas iguales), variando a propósito los hilos, la afinidad y el momento.
+6. Lo que no cumpla todo esto se ejecuta siempre: nunca se sirve de la caché.
+
+Con estas condiciones, Blender, Python y Ray quedan fuera de momento, como ya decía el cálculo anticipado.
+
+### 5.3 Manifiesto de lecturas (investigación)
+
+**[Hipótesis]** En la calificación se podría registrar qué archivos abre el programa (ptrace o seccomp), como hace el modo directo de la compilación con `stat` ([direct.rs](../crates/fusion-build/src/direct.rs)). **[Hecho]** El coste de interceptar llamadas al sistema es alto en programas con mucha E/S: DetTrace mide 3,49× de media en builds y menos del 2 % en cálculo puro. Por eso solo se usaría al calificar un tipo, no en cada ejecución.
+
+## 6. Validación
+
+### 6.1 Por qué no basta el muestreo de la compilación
+
+**[Hecho]** El muestreo de la compilación ([cc.rs](../crates/fusion-build/src/cc.rs)) compila otra vez en el cliente 1 de cada 32 unidades recibidas, elegidas con la clave y el PID del cliente. Las otras 31 se usan sin comprobar. Una unidad mala pasa sin verse con probabilidad 31/32. Un nodo que falla siempre se descubre con probabilidad 1 − (31/32)ⁿ tras n unidades malas (≈ 96 % con n = 100). **Detecta equipos rotos; no garantiza cada resultado.** FCC no lo usa para servir resultados.
+
+### 6.2 Tres garantías separadas
+
+**[Propuesta]**
+
+| Garantía | Mecanismo | Alcance |
+| --- | --- | --- |
+| **Integridad** (los bytes no cambian) | SHA-256 de punta a punta, comprobado al leer y al descargar | Completa |
+| **Corrección** (el resultado es el del cálculo) | **Nunca se entrega a otra petición un resultado de una sola ejecución.** Solo resultados `confirmado`: dos ejecuciones independientes con la misma salida, en Workers distintos si los hay (regla 4 del cálculo anticipado). El primer resultado sí se entrega a quien lo pidió: eso no es reutilizar | Garantiza que se **reproduce**, no que sea **correcto** |
+| **Confianza** (quién puede escribir) | Solo el Master escribe, con salidas de Workers emparejados por mTLS. **Los clientes nunca escriben.** Cada ejecución guarda su Worker. Al revocar un Worker se expulsan los resultados sin confirmación de otro Worker | Completa en el modelo de un solo dueño |
+
+- **Disputa:** si dos salidas difieren, la entrada pasa a `en disputa`, el tipo entra en cuarentena y se avisa al dueño (como en el cálculo anticipado).
+- **Sin replicación adaptativa:** BOINC la usa para reducir el coste confiando en equipos con buen historial ([BOINC](https://github.com/BOINC/boinc/wiki/Job-replication)), pero rebaja la garantía de cada resultado. FCC no la usa.
+- **Oráculo por tipo** (opcional): una comprobación propia, por ejemplo descomprimir y comparar con la entrada.
+- **Auditoría:** volver a ejecutar al azar resultados ya servidos, con presupuesto propio, para detectar derivas.
+
+### 6.3 Límites
+
+- **[Hecho]** Dos ejecuciones con el mismo E comparten los fallos deterministas del programa: el quórum no los ve.
+- **[Hecho]** Un fallo que ocurre con probabilidad q se escapa en n resultados con probabilidad (1 − q)ⁿ (con q = 1 %, el 50 % tras 69 resultados), como ya dice el cálculo anticipado.
+- **[Hecho]** En las cachés compartidas el riesgo principal es quién puede escribir: Bazel recomienda que solo escriban sistemas de confianza, y el fallo CREEP (CVE-2025-36852) vino de cachés en las que podían escribir builds no confiables.
+
+## 7. Almacenamiento y expulsión
+
+**[Propuesta]**
+
+- **Bytes:** en el almacén de archivos del Master, sin copias. Su limpieza conserva los archivos de toda ejecución hecha de una clave no expulsada (invariante 6 del cálculo anticipado).
+- **Cuota propia** para resultados confirmados, separada del 1 GiB de resultados especulativos sin usar del cálculo anticipado. El valor se decide con X1 y X11.
+- **Expulsión:** por último uso, por E que ya no ofrece ningún Worker (regla 3 del cálculo anticipado), por revocación del productor y por cuarentena del tipo.
+- **Reserva de disco del dueño:** la que ya existe para los archivos de los trabajos se respeta siempre.
+- **[Hecho] Límites actuales de archivos:** 2 GiB por archivo y 4 GiB por trabajo ([colaborativo](colaborativo.md)).
+
+## 8. Reutilización
+
+**[Propuesta]**
+
+1. Al enviar un trabajo, el Master calcula K.
+2. Si K está `confirmado` y hay conectado un Worker con ese E en el que se podría haber ejecutado (regla 2 del cálculo anticipado), el trabajo termina al momento con el manifiesto del resultado.
+3. `fusion job show` y el panel dicen que vino de la caché, como ya hace la compilación («the Master's cache»).
+4. Si K está en marcha, la petición se apunta como interesada (deduplicación del cálculo anticipado).
+5. Si no existe, es un trabajo normal, y su resultado entra como `sin confirmar`.
+6. Las salidas que descarga un Worker entran también en su caché de archivos por SHA-256, para no pedirlas otra vez por red.
+
+## 9. Seguridad
+
+| Riesgo | Medida |
+| --- | --- |
+| Envenenar la caché | Clave del Master, solo escribe el Master, quórum antes de servir |
+| Un Worker roto o malicioso | Confirmación en Workers distintos y expulsión al revocarlo |
+| Un cliente que sube un resultado falso | Imposible: los clientes no escriben resultados |
+| Llenar el disco | Cuotas propias y reserva del dueño |
+| Saber qué calculó otra persona (un acierto es más rápido) | Hoy no aplica: un solo dueño. Con varios usuarios, una caché por usuario o por grupo de confianza |
+| Datos de los resultados | Mismo acceso que las salidas de los trabajos hoy |
+
+## 10. Relación con la caché de compilación
+
+| | Caché de compilación | FCC |
+| --- | --- | --- |
+| Qué guarda | Objetos de unidades C/C++ | Salidas de trabajos completos |
+| Clave | Paquete del compilador, opciones, lenguaje, fuente preprocesada | K de la sección 4.5 |
+| Validación | Muestreo 1/32 en el cliente | Quórum de 2 antes de servir |
+| Ruta | Muy rápida, dentro del build | Al enviar un trabajo |
+| Estado | **[Hecho]** en uso | **[Propuesta]** |
+
+**[Propuesta]** Se mantienen separadas. FCC reutiliza el código (`Cache`, `write_atomically`, el patrón de clave), pero no migra la caché de compilación. Solo se plantearía unirlas si FCC demuestra la misma velocidad en la ruta de la compilación.
+
+## 11. Caché caliente
+
+| Caché | Qué guarda | Hoy | ¿Capa nueva en RAM? |
+| --- | --- | --- | --- |
+| **Archivos** (bytes) | Entradas y salidas | **[Hecho]** Caché de páginas del kernel, caché del Worker en disco y almacén del Master | **No**: duplicaría la del kernel |
+| **Resultados** (índice) | K → manifiesto y estado | No existe | No: SQLite pequeño, con su propia caché de páginas |
+| **Metadatos** | Huellas E, equivalencias, manifiestos de lecturas | En parte, en el hub del Master | No |
+
+**[Propuesta]** No se construye ninguna capa en RAM salvo que X10 demuestre que la búsqueda o la transferencia dominan el tiempo de un acierto.
+
+## 12. Lo que queda fuera
+
+**Memoizar operaciones dentro de un programa sin su código fuente.** Hay que calcular el hash de todo lo que la operación lee (memoria, estado global, archivos), y eso suele costar tanto como la operación. Además, la identidad del estado interno no es observable desde fuera. La única variante estudiable es interceptar llamadas a librerías con una interfaz conocida y pura; se trata como investigación del [gestor de núcleos](gestor-de-nucleos.md#nivel-b-experimental) (nivel B).
+
+## 13. Cambios previstos en Fusion
+
+**[Propuesta]**: nada de esto existe.
+
+| Pieza | Cambio |
+| --- | --- |
+| `jobs.rs` | Las tablas del cálculo anticipado (`results`, `executions`, `interests`), búsqueda de K en `submit_job` y estado «de la caché» |
+| `clean_files()` | Conservar los archivos citados por resultados no expulsados |
+| `job-types.json` | `cacheable`, `hardware_sensitive` y, opcional, `comparator` |
+| `JobTypeInfo` | Huella E del Worker al registrarse |
+| `sandbox.rs` | Modo de raíz cerrada para tipos cacheables |
+| Panel y `fusion job show` | Procedencia del resultado |
+
+## 14. Experimentos
+
+Se describen en la [arquitectura computacional](arquitectura-computacional.md#4-experimentos): X1 (repetición), X2 (determinismo), X3 (coste de la clave), X4 (fugas y raíz cerrada), X5 (equivalencia de entornos), X10 (capas de caché) y X11 (coste del quórum).
+
+## Referencias
+
+- A. Mokhov, N. Mitchell, S. Peyton Jones. *Build Systems à la Carte*. ICFP 2018 ([PDF](https://www.microsoft.com/en-us/research/uploads/prod/2018/03/build-systems-a-la-carte.pdf)); versión ampliada en JFP 2020 ([PDF](https://microsoft.com/en-us/research/uploads/prod/2020/04/build-systems-jfp.pdf)).
+- O. S. Navarro Leija y otros. *Reproducible Containers* (DetTrace). ASPLOS 2020 ([PDF](https://par.nsf.gov/servlets/purl/10175618), [código](https://github.com/dettrace/dettrace)).
+- Meta. *Hermit: deterministic Linux for controlled testing* ([artículo](https://developers.facebook.com/blog/post/2022/11/22/hermit-deterministic-linux-testing/)).
+- Bazel: [caché remota](https://bazel.build/remote/caching), [Remote Execution API v2](https://pkg.go.dev/github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2), [seguridad de una caché compartida](https://bazel.virtuslab.com/book/6~2~3/).
+- CVE-2025-36852 (CREEP) ([Rapid7](https://www.rapid7.com/db/vulnerabilities/cve-2025-36852/), [nx.dev](https://nx.dev/blog/creep-vulnerability-build-cache-security)).
+- Nix: [RFC 62, rutas por contenido](https://github.com/NixOS/rfcs/pull/62), [derivaciones por contenido](https://wiki.nixos.org/wiki/Ca-derivations).
+- D. P. Anderson. *BOINC: A Platform for Volunteer Computing* ([arXiv](https://arxiv.org/pdf/1903.01699)); [replicación de trabajos](https://github.com/BOINC/boinc/wiki/Job-replication).
+- xz y número de hilos: [Guix](https://yhetil.org/guix/87sh4fwovv.fsf@gnu.org), [OpenEmbedded](https://www.openembedded.org/pipermail/openembedded-commits/2020-March/259640.html).

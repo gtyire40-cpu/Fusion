@@ -15,6 +15,9 @@ use anyhow::{Context, Result, bail};
 
 pub const JOB_TYPES_FILE: &str = "job-types.json";
 const MAX_ARGS: usize = 256;
+/// A1: in a job's arguments, this becomes the threads it may use (e.g.
+/// `-T{threads}` for xz), for programs that take them only by argument.
+pub const THREADS_MARK: &str = "{threads}";
 const MAX_ARG_BYTES: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]

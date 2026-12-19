@@ -60,7 +60,7 @@ Todo lo de esta tabla es **[Hecho]**.
 | --- | --- | --- | --- |
 | **B1. Perfiles de paralelismo** | Saber **dónde** hay paralelismo y si merece la pena un adaptador | **[Hecho]** Kremlin (Garcia y otros, PLDI 2011) estima el paralelismo de cada región con un análisis jerárquico del camino crítico. `perf` y DynamoRIO dan perfiles sin código fuente | **[Hipótesis]** Que los perfiles sin código fuente basten para decidir |
 | **B2. Llamadas puras cacheables en flujos** | Que las órdenes deterministas que se repiten dentro de un script o pipeline no se ejecuten otra vez | Depende de la [caché computacional](cache-computacional.md) | **[Hipótesis]** Cuánto se repite el trabajo (X1) |
-| **B3. Interceptar llamadas a librerías** | Sustituir funciones concretas (compresión, transformadas, álgebra) por versiones paralelas, con `LD_PRELOAD` o con el mecanismo de auditoría del cargador | **[Hecho]** El mecanismo existe | **[Hipótesis]** Que haya programas reales que pasen ahí la mayor parte de su tiempo (X6) |
+| **B3. Interceptar llamadas a librerías** | Sustituir funciones concretas (compresión, transformadas, álgebra) por versiones paralelas, con `LD_PRELOAD` o con el mecanismo de auditoría del cargador | **[Hecho]** El mecanismo existe | **[Hecho]** Hay programas reales que pasan ahí casi todo su tiempo: xz el 99,8 % en liblzma, ffmpeg el 98,9 % en libx264 (X6, 19-12-2026). **[Hipótesis]** Que exista una versión paralela de esa librería con salida equivalente |
 
 ### Nivel C: investigación
 

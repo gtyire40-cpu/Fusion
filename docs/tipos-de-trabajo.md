@@ -51,6 +51,8 @@ El Worker lee el archivo al arrancar: tras cambiarlo, hay que reiniciarlo. Antes
 
 Fusion nunca usa una shell por su cuenta: arranca `program` con `fixed_args` y después los argumentos del Master, tal cual. Si necesitas tuberías o redirecciones, usa `/bin/sh -c "script"` como en el ejemplo. Entonces el último elemento de `fixed_args` (`"comprimir"`) es el `$0` del script, y los argumentos del Master son `$1`, `$2`… Ponlos siempre entre comillas (`"$1"`).
 
+**Hilos:** `{threads}`, en cualquier argumento (fijo o del Master), se cambia por los hilos que el trabajo puede usar: sus CPUs dentro de su límite de CPU (`--cpus` o el presupuesto), al menos 1. Sirve para programas que solo se lo dejan decir por argumento: `"fixed_args": ["-T{threads}"]` para xz, o `-threads {threads}` delante del archivo de salida en ffmpeg. Los que leen `OMP_NUM_THREADS` o `OPENBLAS_NUM_THREADS` ya los reciben solos ([configuración](configuracion.md)).
+
 **Cuidado:** un tipo con `/bin/sh`, `allow_args: true` y sin `fixed_args` deja al Master ejecutar lo que quiera en tu equipo. Escribe un script fijo y deja que el Master solo pase datos (nombres, números). Con `"sandbox": true`, aunque algo salga mal, el programa no ve tus carpetas personales ni tiene red.
 
 ## 5. La caja (`"sandbox": true`)

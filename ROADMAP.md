@@ -328,7 +328,7 @@ Reutilizar el resultado de un trabajo completo cuando se vuelve a pedir exactame
 
 - [ ] X1: medir cuánto se repite el trabajo (sobre una copia de la base de datos, dentro de la fase 0 del cálculo anticipado).
   - 19-12-2026, primera medida: 16,4 % de repeticiones en la base real, pero casi todas de pruebas; no decide nada con cargas reales. Con igualdad binaria no se habría servido nada: Blender cambia los metadatos del PNG en cada render, y los píxeles entre CPUs distintas. Detalle en [docs/arquitectura-computacional.md](docs/arquitectura-computacional.md#44-resultados).
-- [ ] X2–X5: determinismo, coste de la clave, fugas del sandbox con raíz cerrada y equivalencia de entornos.
+- [x] X2–X5: determinismo, coste de la clave, fugas del sandbox con raíz cerrada y equivalencia de entornos.
   - 19-12-2026, X2 en los tres equipos (lo que faltaba del T410, el 19-12-2026): con el mismo software, xz, zstd y gcc dan los mismos bytes en CPUs distintas (xz también con otra versión); los hilos (x264), el modo (xz), la ruta (`gcc -g`) y la semilla de Python cambian la salida.
   - 19-12-2026, X3 en los tres equipos: la huella de las entradas ya se calcula al enviar; lo nuevo es la huella del paquete en cada Worker (de 2 ms a 12,7 s con Blender en frío en el T410), una vez por tipo. No es un obstáculo.
   - 19-12-2026, X4 en el ASUS: xz, zstd, gcc, ffmpeg, Python y Blender dan la misma salida en una raíz cerrada sacada de su propia traza. Entradas ocultas: `/etc/localtime`, `/etc/passwd`, `/proc/meminfo`, CPUs en línea. Un archivo de menos colgó Blender: la raíz cerrada necesita límite de tiempo.
@@ -343,7 +343,10 @@ Aprovechar mejor los núcleos sin modificar las aplicaciones: nivel A (hilos, ad
 
 - [ ] X6–X9: perfil de Amdahl, variantes V0–V6, sobresuscripción de hilos y granularidad.
   - 19-12-2026, X8 en los tres equipos: dentro de una cuota de 2 CPUs, `nproc` sigue diciendo todas (salvo en el T410, más nuevo); con esos hilos, un programa OpenMP va del 8 % al 90 % más lento (hasta 2,9×) que con 2.
-- [ ] Prototipo A1: dimensionar los hilos desde los límites efectivos del trabajo.
+  - 19-12-2026, X7 en los tres equipos con gzip, xz y ffmpeg (V0, V1, V4, V5): V1 y V5 pasan de 1,3× en todos; tope de 9× (pigz), 16,5× (xz en trozos) y 6,2× (ffmpeg) en el ASUS, de 1,7× a 3,2× en los portátiles. Con más de un hilo los bytes cambian (gzip y xz descomprimen igual; ffmpeg sin comparador). Faltan V6 y V5 entre Workers.
+  - 19-12-2026, numpy en el ASUS con OpenBLAS por `LD_LIBRARY_PATH` (sin instalar): 12–15× solo por cambiar la BLAS y hasta 54× con 8 hilos; los bytes cambian con el número de hilos, así que la clave de FCC debe incluir los hilos de A1.
+  - 19-12-2026, X6 con un muestreador de gdb (sin `perf`): xz pasa el 99,8 % en liblzma, ffmpeg el 98,9 % en libx264 y gzip el 96 % en su propio código.
+- [x] Prototipo A1: dimensionar los hilos desde los límites efectivos del trabajo.
   - 19-12-2026, variables de entorno probadas en los tres equipos: con `--cpus 2`, un programa OpenMP recibe 2 hilos y va de 1,19× a 1,65× más rápido que antes, con sandbox y sin él.
   - 19-12-2026, adaptador de Blender con `--threads` en los tres equipos: con `--cpus 2`, el render va de 1,5× a 1,8× más rápido que con 0.1.4, con los mismos píxeles que con todas las CPUs.
 - [ ] Prototipos A2 y A3: más adaptadores e interceptación de órdenes.

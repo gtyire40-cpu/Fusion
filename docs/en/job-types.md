@@ -51,6 +51,8 @@ The Worker reads the file when it starts: restart it after changing it. First, c
 
 Fusion never uses a shell on its own: it starts `program` with `fixed_args` and then the Master's arguments, as they are. If you need pipes or redirections, use `/bin/sh -c "script"` as in the example. The last element of `fixed_args` (`"compress"`) is then the script's `$0`, and the Master's arguments are `$1`, `$2`… Always quote them (`"$1"`).
 
+**Threads:** `{threads}`, in any argument (fixed or from the Master), becomes the threads the job can use: its CPUs within its CPU limit (`--cpus` or the budget), at least 1. It is for programs that take it only as an argument: `"fixed_args": ["-T{threads}"]` for xz, or `-threads {threads}` before the output file in ffmpeg. Those that read `OMP_NUM_THREADS` or `OPENBLAS_NUM_THREADS` already get them ([configuration](configuration.md)).
+
 **Careful:** a type with `/bin/sh`, `allow_args: true` and no `fixed_args` lets the Master run anything on your machine. Write a fixed script and let the Master pass only data (names, numbers). With `"sandbox": true`, even if something goes wrong, the program sees none of your home folders and has no network.
 
 ## 5. The sandbox (`"sandbox": true`)

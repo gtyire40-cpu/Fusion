@@ -303,6 +303,79 @@ Fingerprint of a whole package (all its files; warm, and cold in brackets where 
   - Pixels are **the same** with 2 threads and with every CPU, on each of the three machines (frame 1, 2 renders of each, `target/rm/a1/pxcmp.py`). Between machines the same small differences as in X1 remain (6 and 62 pixels). A1 does not change the image.
 - **Still missing:** programs that count CPUs on their own, and other types' arguments (`-threads`, `-T`, `-j`), which today only the type's author can set.
 
+**X7, variants on real programs (19-12-2026)** **[Fact]**, on all three machines. Script in `target/rm/x7/x7.sh`, summary with `target/rm/x7/report.py`.
+- **Inputs:**
+  - gzip and xz compress a 64 MiB text made with a fixed seed (`make_data.py`).
+  - ffmpeg re-encodes a 37 MB video with libx264 (`-preset medium`). The X280 has no ffmpeg.
+- **How it was measured:** 3 runs, median. The ASUS's first round overlapped with Rust tests, so it was discarded and run again with the machine idle.
+- **Variants:**
+  - gzip: V4 = pigz; V5 = the file cut in n parts, one gzip per part at once, giving a multi-member gzip.
+  - xz: V1 = `-Tn`; V5 = n parts, one `xz -T1` per part.
+  - ffmpeg: V1 = `-threads n`; V5 = n time segments at once, joined without re-encoding.
+- **Not measured:** V6, and V5 spread over Workers (here V5 uses only one machine's cores). V6 needs DynamoRIO, which is not installed. V2 and V3 only with numpy and only on the ASUS (below).
+
+Best speedup over V0, with the number of threads or parts (n) where it happens:
+
+| Program | Variant | ASUS (16 threads) | X280 (4 threads) | T410 (4 threads) |
+| --- | --- | --- | --- | --- |
+| gzip (V0: 1.30 / 2.89 / 2.60 s) | V4 pigz | 9.01× (n=16) | 2.52× | 1.86× |
+| gzip | V5 parts | 5.82× (n=16) | 2.38× | 1.74× |
+| xz (V0: 51.2 / 60.6 / 65.6 s) | V1 `-Tn` | 3.17× (n=16) | 2.36× | 2.09× |
+| xz | V5 parts | 16.47× (n=16) | 3.17× | 2.78× |
+| ffmpeg (V0: 19.0 / — / 53.0 s) | V1 `-threads n` | 5.97× (n=16) | — | 1.67× |
+| ffmpeg | V5 segments | 6.21× (n=8) | — | 1.69× |
+
+- **Facts:**
+  - The criterion in table 4.3 is met: V1 and V5 give more than 1.3× in all three programs on all three machines.
+  - With n > 1, the bytes **differ** from V0 in every variant.
+    - gzip and xz: decompressing gives back the exact original (**equivalent** output).
+    - ffmpeg: the video is a different one. It was not measured with any comparator (PSNR or similar), so its equivalence is **not checked**.
+    - With n=1, gzip's V5 differs only by the file name stored in the header.
+  - xz V1 levels off at about 2.6–3.2× on the ASUS. With `-6`, xz cuts the input in 24 MiB blocks, and 64 MiB gives only 3 blocks: the limit is the input size.
+  - xz V5's 16.47× on the ASUS is not only parallelism. Total CPU drops to 0.86× of V0: each small part costs less to compress. **Not measured:** whether the final file is larger.
+  - On the laptops, the ceiling is between 1.7× and 3.2×.
+- **Hypotheses (not checked):**
+  - The serial fraction from the Amdahl fit (0.00–0.41) mixes real serial code with hyper-threads, which are not full cores.
+  - On the T410, ffmpeg gives 0.38–0.41: this may come more from the CPU than from the program.
+
+**X7 with numpy, swapping the BLAS without touching the program (19-12-2026)** **[Fact]**, on the ASUS only. Script in `target/rm/x7/blas/np_bench.py`: the product of two 1500×1500 matrices and a `linalg.solve` of the same size, with fixed-seed inputs, 3 runs, median.
+- **Variants:**
+  - V0 = the system numpy (1.26.4) with the reference BLAS, which uses one thread.
+  - V2 and V3 = the same numpy and the same Python, with OpenBLAS 0.3.26 put first through `LD_LIBRARY_PATH` and `OPENBLAS_NUM_THREADS=n`.
+  - OpenBLAS comes from the Ubuntu package, downloaded with apt (signature checked) and extracted to a test folder, not installed in the system.
+
+| Variant | Product | `solve` | Against V0 (product / `solve`) |
+| --- | --- | --- | --- |
+| V0, reference BLAS | 1.460 s | 2.475 s | 1× |
+| V2, OpenBLAS with 1 thread | 0.099 s | 0.199 s | 14.7× / 12.4× |
+| V3, n=2 | 0.052 s | 0.118 s | 28× / 21× |
+| V3, n=4 | 0.028 s | 0.072 s | 52× / 34× |
+| V3, n=8 | 0.027 s | 0.060 s | 54× / 41× |
+| V3, n=16 | 0.051 s | 0.176 s | 29× / 14× |
+
+- **Facts:**
+  - Almost all the speedup comes from the change of implementation (V2/V0, 12× to 15×). The parallel factor (V3/V2) is 3.5× for the product and 2.8× for `solve` with 4 threads.
+  - 16 threads are worse than 8: with matrices of this size, more threads do not pay off.
+  - The bytes are **not** the same as V0. The largest relative difference is between 1.3·10⁻¹² and 3.3·10⁻¹¹ (output **equivalent** within a tolerance, not equal).
+  - With the same number of threads, the result repeats byte for byte (2 runs each with 1, 4 and 8 threads). With a different number of threads, the bytes change.
+- **What it means for FCC [Fact]:** with OpenBLAS, the bytes depend on the number of threads. With A1 that number comes from `--cpus`, so the same numpy job gives different bytes depending on its CPU limit. For a strict key, E must include the threads A1 gives.
+- **Not measured:** other sizes, the laptops, and whether the difference matters to a real program.
+
+**X6, Amdahl profile (19-12-2026)** **[Fact]**, with a sampler instead of `perf`. `perf` is not on the ASUS or the T410, and on the X280 it is blocked (`perf_event_paranoid=4`); changing that needs sudo.
+- **How it was measured:** `target/rm/x7/sample.py` starts the program under gdb and stops it every 10 ms to record the library and function it is in. Each program runs with one thread (V0). With xz, sampling makes the run about 10 % longer (67.0 s against a median of 60.6 s in X7).
+- **Limit of the method:** it only sees the thread that receives the signal. In ffmpeg, decoding in other threads may not show.
+
+| Program | Machine | Samples | Where the time is |
+| --- | --- | --- | --- |
+| xz `-6 -T1` | X280 | 6568 | 99.8 % liblzma |
+| gzip `-6` | X280 | 282 | 96.1 % gzip itself (the compressor is built in), 3.2 % libc |
+| ffmpeg libx264 | ASUS | 2210 | 98.9 % libx264 (58.9 % in `x264_8_trellis_coefn` alone) |
+
+- **Fact:** in all three programs almost all the time is in a single library or in the binary itself. So the ceiling for swapping the library (V2/V3) is practically the whole run time.
+- **Hypotheses:**
+  - That ceiling only helps if a faster or threaded version of the library exists that gives equivalent output. For liblzma and libx264, the programs already have their own threads (V1).
+  - V2/V3 makes most sense where the library can be swapped without touching the program, like numpy's BLAS. That is not measured yet.
+
 ## 5. Technical risks
 
 | Risk | Impact | Mitigation | Status |

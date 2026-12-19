@@ -16,9 +16,11 @@
 //! systemd service with `Delegate=yes`.
 
 use std::{
+    collections::HashSet,
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -151,6 +153,9 @@ impl Controllers {
 pub struct CgroupManager {
     jobs_dir: PathBuf,
     controllers: Controllers,
+    /// Jobs that asked for their memory (--memory): only they keep room to
+    /// grow into. One without it got what was free as a mere cap.
+    reserved: Arc<Mutex<HashSet<String>>>,
 }
 
 impl CgroupManager {
@@ -222,6 +227,7 @@ impl CgroupManager {
         Ok(Self {
             jobs_dir,
             controllers: enabled,
+            reserved: Arc::default(),
         })
     }
 
@@ -272,7 +278,17 @@ impl CgroupManager {
 
     /// How much more memory the jobs can still take: see [`headroom`].
     pub fn memory_headroom(&self) -> u64 {
-        headroom(&self.jobs_dir)
+        let mut reserved = self.reserved.lock().unwrap_or_else(PoisonError::into_inner);
+        reserved.retain(|job_id| self.jobs_dir.join(job_id).is_dir());
+        headroom(&self.jobs_dir, |job_id| reserved.contains(job_id))
+    }
+
+    /// Counts this job's memory limit as kept for it (it asked for it).
+    pub fn reserve(&self, job_id: &str) {
+        self.reserved
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(job_id.to_owned());
     }
 
     /// Freezes (or thaws) one job (Phase 5d). A job frozen here stays
@@ -322,17 +338,19 @@ impl CgroupManager {
     }
 }
 
-/// How much more memory the job cgroups under `jobs_dir` can still take:
-/// each one's `memory.max` less what it uses now (see [`usage`]). What is
-/// free on the machine already leaves out what they use; this is what they
-/// may still grow by, which a new job must not count on.
-pub fn headroom(jobs_dir: &Path) -> u64 {
+/// How much more memory the job cgroups under `jobs_dir` that `counts` can
+/// still take: each one's `memory.max` less what it uses now (see
+/// [`usage`]). What is free on the machine already leaves out what they
+/// use; this is what they may still grow by, which a new job must not count
+/// on.
+pub fn headroom(jobs_dir: &Path, counts: impl Fn(&str) -> bool) -> u64 {
     let Ok(entries) = fs::read_dir(jobs_dir) else {
         return 0;
     };
     entries
         .flatten()
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter(|entry| entry.file_name().to_str().is_some_and(&counts))
         .filter_map(|entry| {
             let dir = entry.path();
             let max: u64 = fs::read_to_string(dir.join("memory.max"))
@@ -654,8 +672,10 @@ mod tests {
         // No limit: not counted (a Worker without the memory controller).
         job("c", "max\n", GIB, 0);
         fs::write(dir.path().join("memory.current"), "7").expect("parent file");
-        assert_eq!(super::headroom(dir.path()), GIB + (GIB - GIB / 4));
-        assert_eq!(super::headroom(&dir.path().join("none")), 0);
+        assert_eq!(super::headroom(dir.path(), |_| true), GIB + (GIB - GIB / 4));
+        assert_eq!(super::headroom(&dir.path().join("none"), |_| true), 0);
+        // A job that did not ask for its memory keeps none (its limit is a cap).
+        assert_eq!(super::headroom(dir.path(), |job| job == "a"), GIB);
     }
 
     #[test]

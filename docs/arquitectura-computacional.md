@@ -303,6 +303,79 @@ Huella de un paquete completo (todos sus archivos; en caliente, y en frío entre
   - Los píxeles son **iguales** con 2 hilos y con todas las CPUs, en cada uno de los tres equipos (fotograma 1, 2 renders de cada, `target/rm/a1/pxcmp.py`). Entre equipos quedan las mismas diferencias pequeñas que en X1 (6 y 62 píxeles). A1 no cambia la imagen.
 - **Falta:** los programas que cuentan las CPUs por su cuenta y los argumentos de otros tipos (`-threads`, `-T`, `-j`), que hoy solo puede poner quien escribe el tipo.
 
+**X7, variantes en programas reales (19-12-2026)** **[Hecho]**, en los tres equipos. Guion en `target/rm/x7/x7.sh`, resumen con `target/rm/x7/report.py`.
+- **Entradas:**
+  - gzip y xz comprimen un texto de 64 MiB generado con semilla fija (`make_data.py`).
+  - ffmpeg recodifica un vídeo de 37 MB con libx264 (`-preset medium`). El X280 no tiene ffmpeg.
+- **Cómo se mide:** 3 repeticiones y mediana. La primera tanda del ASUS coincidió con pruebas de Rust, así que se descartó y se repitió con el equipo parado.
+- **Variantes:**
+  - gzip: V4 = pigz; V5 = el archivo en n trozos, un gzip por trozo a la vez, que da un gzip de varios miembros.
+  - xz: V1 = `-Tn`; V5 = n trozos, un `xz -T1` por trozo.
+  - ffmpeg: V1 = `-threads n`; V5 = n tramos de tiempo a la vez, unidos sin recodificar.
+- **No medido:** V6 y V5 repartido entre Workers (aquí V5 usa solo los núcleos de un equipo). Para V6 hace falta DynamoRIO, que no está instalado. V2 y V3 solo con numpy y solo en el ASUS (abajo).
+
+Mejor acelerón frente a V0, con el número de hilos o trozos (n) en que se da:
+
+| Programa | Variante | ASUS (16 hilos) | X280 (4 hilos) | T410 (4 hilos) |
+| --- | --- | --- | --- | --- |
+| gzip (V0: 1,30 / 2,89 / 2,60 s) | V4 pigz | 9,01× (n=16) | 2,52× | 1,86× |
+| gzip | V5 trozos | 5,82× (n=16) | 2,38× | 1,74× |
+| xz (V0: 51,2 / 60,6 / 65,6 s) | V1 `-Tn` | 3,17× (n=16) | 2,36× | 2,09× |
+| xz | V5 trozos | 16,47× (n=16) | 3,17× | 2,78× |
+| ffmpeg (V0: 19,0 / — / 53,0 s) | V1 `-threads n` | 5,97× (n=16) | — | 1,67× |
+| ffmpeg | V5 tramos | 6,21× (n=8) | — | 1,69× |
+
+- **Hechos:**
+  - El criterio de la tabla 4.3 se cumple: V1 y V5 dan más de 1,3× en los tres programas y en los tres equipos.
+  - Con n > 1, los bytes son **distintos** de V0 en todas las variantes.
+    - gzip y xz: al descomprimir sale el original exacto (salida **equivalente**).
+    - ffmpeg: el vídeo es otro. No se ha medido con ningún comparador (PSNR o similar), así que su equivalencia **no está comprobada**.
+    - Con n=1, el V5 de gzip solo cambia por el nombre de archivo guardado en la cabecera.
+  - xz V1 se estanca en unos 2,6–3,2× en el ASUS. Con `-6`, xz parte la entrada en bloques de 24 MiB, y 64 MiB dan solo 3 bloques: el límite es el tamaño de la entrada.
+  - El 16,47× de xz V5 en el ASUS no es solo paralelismo. La CPU total baja a 0,86× la de V0: cada trozo pequeño cuesta menos de comprimir. **No medido:** si el archivo final es mayor.
+  - En los portátiles, el tope está entre 1,7× y 3,2×.
+- **Hipótesis (sin comprobar):**
+  - La fracción serie que sale del ajuste de Amdahl (0,00–0,41) mezcla el código serie de verdad con los hilos de hiperprocesamiento, que no son núcleos completos.
+  - Para el T410, ffmpeg da 0,38–0,41: puede deberse más a la CPU que al programa.
+
+**X7 con numpy, cambiar la BLAS sin tocar el programa (19-12-2026)** **[Hecho]**, solo en el ASUS. Script en `target/rm/x7/blas/np_bench.py`: producto de dos matrices de 1500×1500 y `linalg.solve` del mismo tamaño, con entradas de semilla fija, 3 repeticiones y mediana.
+- **Variantes:**
+  - V0 = el numpy del sistema (1.26.4) con la BLAS de referencia, que usa un hilo.
+  - V2 y V3 = el mismo numpy y el mismo Python, con OpenBLAS 0.3.26 delante por `LD_LIBRARY_PATH` y `OPENBLAS_NUM_THREADS=n`.
+  - OpenBLAS viene del paquete de Ubuntu, descargado con apt (firma comprobada) y extraído en una carpeta de pruebas, sin instalarlo en el sistema.
+
+| Variante | Producto | `solve` | Frente a V0 (producto / `solve`) |
+| --- | --- | --- | --- |
+| V0, BLAS de referencia | 1,460 s | 2,475 s | 1× |
+| V2, OpenBLAS con 1 hilo | 0,099 s | 0,199 s | 14,7× / 12,4× |
+| V3, n=2 | 0,052 s | 0,118 s | 28× / 21× |
+| V3, n=4 | 0,028 s | 0,072 s | 52× / 34× |
+| V3, n=8 | 0,027 s | 0,060 s | 54× / 41× |
+| V3, n=16 | 0,051 s | 0,176 s | 29× / 14× |
+
+- **Hechos:**
+  - Casi todo el acelerón sale del cambio de implementación (V2/V0, de 12× a 15×). El factor paralelo (V3/V2) es de 3,5× en el producto y 2,8× en `solve` con 4 hilos.
+  - Con 16 hilos es peor que con 8: con matrices de este tamaño, más hilos no compensan.
+  - Los bytes **no** son iguales a V0. La diferencia relativa máxima está entre 1,3·10⁻¹² y 3,3·10⁻¹¹ (salida **equivalente** con tolerancia, no igual).
+  - Con el mismo número de hilos, el resultado se repite byte a byte (2 ejecuciones de cada una con 1, 4 y 8 hilos). Con distinto número de hilos, cambian los bytes.
+- **Consecuencia para FCC [Hecho]:** con OpenBLAS, los bytes dependen del número de hilos. Con A1, ese número sale de `--cpus`, así que un mismo trabajo de numpy da bytes distintos según su límite de CPU. Para una clave estricta, E tiene que incluir los hilos que da A1.
+- **No medido:** otros tamaños, los portátiles y si la diferencia importa a un programa real.
+
+**X6, perfil de Amdahl (19-12-2026)** **[Hecho]**, con un muestreador en lugar de `perf`. `perf` no está en el ASUS ni en el T410, y en el X280 está bloqueado (`perf_event_paranoid=4`); cambiarlo pide sudo.
+- **Cómo se mide:** `target/rm/x7/sample.py` arranca el programa bajo gdb y lo para cada 10 ms para anotar la librería y la función en que está. Cada programa corre con un hilo (V0). Con xz, el muestreo alarga la ejecución en torno a un 10 % (67,0 s frente a una mediana de 60,6 s en X7).
+- **Límite del método:** solo ve el hilo que recibe la señal. En ffmpeg, la decodificación en otros hilos puede no aparecer.
+
+| Programa | Equipo | Muestras | Dónde está el tiempo |
+| --- | --- | --- | --- |
+| xz `-6 -T1` | X280 | 6568 | 99,8 % liblzma |
+| gzip `-6` | X280 | 282 | 96,1 % el propio gzip (lleva el compresor dentro), 3,2 % libc |
+| ffmpeg libx264 | ASUS | 2210 | 98,9 % libx264 (58,9 % solo en `x264_8_trellis_coefn`) |
+
+- **Hecho:** en los tres programas casi todo el tiempo está en una sola librería o en el propio binario. Por eso, el techo de cambiar de librería (V2/V3) es prácticamente todo el tiempo de ejecución.
+- **Hipótesis:**
+  - Ese techo solo sirve si existe una versión de la librería más rápida o con hilos que dé una salida equivalente. Para liblzma y libx264, los propios programas ya traen hilos (V1).
+  - V2/V3 tiene más sentido donde la librería es intercambiable sin tocar el programa, como la BLAS de numpy. Eso está sin medir.
+
 ## 5. Riesgos técnicos
 
 | Riesgo | Impacto | Mitigación | Estado |

@@ -105,7 +105,7 @@ La misma que en el cálculo anticipado: versión de la clave, tipo, versión dec
 **[Hecho]** Lo que puede cambiar la salida sin que se vea en E:
 
 - **Despacho por CPU:** glibc (`ifunc`) y librerías como OpenBLAS eligen código según la CPU, y en coma flotante pueden dar bits distintos.
-- **Número de hilos:** `xz` da bytes distintos con un hilo que con varios; Guix y OpenEmbedded fijan `--threads=1` por eso.
+- **Número de hilos:** `xz` da bytes distintos con un hilo que con varios; Guix y OpenEmbedded fijan `--threads=1` por eso. **[Hecho]** Medido el 19-12-2026 en el ASUS (X7): numpy con OpenBLAS da los mismos bytes con el mismo número de hilos y bytes distintos con otro, y xz, gzip y ffmpeg también cambian con más de un hilo o trozo ([arquitectura, §4.4](arquitectura-computacional.md#44-resultados)).
 
 **[Hecho] Medido en X5 (19-12-2026, los tres equipos; detalle en la [arquitectura computacional](arquitectura-computacional.md#44-resultados)):**
 

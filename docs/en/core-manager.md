@@ -60,7 +60,7 @@ Everything in this table is **[Fact]**.
 | --- | --- | --- | --- |
 | **B1. Parallelism profiles** | Knowing **where** there is parallelism and whether an adapter is worth it | **[Fact]** Kremlin (Garcia et al., PLDI 2011) estimates each region's parallelism with a hierarchical critical path analysis. `perf` and DynamoRIO give profiles without source code | **[Hypothesis]** That profiles without source code are enough to decide |
 | **B2. Cacheable pure calls in workflows** | Deterministic commands repeated inside a script or pipeline are not run again | Depends on the [computational cache](computational-cache.md) | **[Hypothesis]** How much work repeats (X1) |
-| **B3. Intercept library calls** | Replace specific functions (compression, transforms, algebra) with parallel versions, with `LD_PRELOAD` or the loader's audit interface | **[Fact]** The mechanism exists | **[Hypothesis]** That real programs spend most of their time there (X6) |
+| **B3. Intercept library calls** | Replace specific functions (compression, transforms, algebra) with parallel versions, with `LD_PRELOAD` or the loader's audit interface | **[Fact]** The mechanism exists | **[Fact]** Real programs spend almost all their time there: xz 99.8 % in liblzma, ffmpeg 98.9 % in libx264 (X6, 19-12-2026). **[Hypothesis]** That a parallel version of that library exists with equivalent output |
 
 ### Level C: research
 

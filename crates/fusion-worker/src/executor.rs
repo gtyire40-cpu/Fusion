@@ -710,11 +710,15 @@ impl Executor {
             .map(CgroupManager::controllers)
             .unwrap_or_default();
         let cgroup = match &self.policy.cgroups {
-            Some(manager) => Some(
-                manager
+            Some(manager) => {
+                let cgroup = manager
                     .create_job(&submit.job_id, &limits)
-                    .map_err(|error| format!("creating the job cgroup: {error:#}"))?,
-            ),
+                    .map_err(|error| format!("creating the job cgroup: {error:#}"))?;
+                if requested.memory_max_bytes.is_some() {
+                    manager.reserve(&submit.job_id);
+                }
+                Some(cgroup)
+            }
             None if self.policy.allow_unlimited => None,
             None => {
                 return Err(format!(
@@ -732,7 +736,11 @@ impl Executor {
             enforced_limits(&limits, controllers).cpu_millicores,
         )
         .to_string();
-        let mut args: Vec<OsString> = resolved.args.into_iter().map(OsString::from).collect();
+        let mut args: Vec<OsString> = resolved
+            .args
+            .into_iter()
+            .map(|arg| arg.replace(crate::job_types::THREADS_MARK, &threads).into())
+            .collect();
         if let Some(flag) = resolved.threads_arg {
             args.splice(0..0, [flag.into(), OsString::from(&threads)]);
         }
@@ -2007,13 +2015,18 @@ mod tests {
         };
         let dir = tempfile::tempdir().expect("tempdir");
         let registry = JobRegistry::from_json(&format!(
-            r#"{{ "env": {{ "program": "{}" }} }}"#,
+            r#"{{ "env": {{ "program": "{}", "fixed_args": ["FIXED={{threads}}"], "allow_args": true }} }}"#,
             env.display()
         ))
         .expect("registry");
         let (mut executor, mut events) = executor(dir.path(), registry);
         executor
-            .handle(submit(&uuid::Uuid::new_v4().to_string(), "env", &[], 10))
+            .handle(submit(
+                &uuid::Uuid::new_v4().to_string(),
+                "env",
+                &["SENT=-T{threads}"],
+                10,
+            ))
             .await;
         let (seen, last) = collect_until_terminal(&mut events).await;
         assert!(matches!(last, Event::Complete(_)), "{last:?}");
@@ -2030,6 +2043,9 @@ mod tests {
         for var in crate::sandbox::THREAD_VARS {
             assert!(output.contains(&format!("{var}={threads}\n")), "{output}");
         }
+        // {threads} in its arguments, fixed or sent, becomes the same count
+        assert!(output.contains(&format!("FIXED={threads}\n")), "{output}");
+        assert!(output.contains(&format!("SENT=-T{threads}\n")), "{output}");
     }
 
     #[tokio::test]

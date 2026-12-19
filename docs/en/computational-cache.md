@@ -105,7 +105,7 @@ The same as in predictive compute: key version, type, declared type version, `fi
 **[Fact]** What can change the output without showing in E:
 
 - **CPU dispatch:** glibc (`ifunc`) and libraries such as OpenBLAS pick code by CPU, and in floating point they can give different bits.
-- **Number of threads:** `xz` gives different bytes with one thread than with several; Guix and OpenEmbedded set `--threads=1` for that reason.
+- **Number of threads:** `xz` gives different bytes with one thread than with several; Guix and OpenEmbedded set `--threads=1` for that reason. **[Fact]** Measured on 19-12-2026 on the ASUS (X7): numpy with OpenBLAS gives the same bytes with the same number of threads and different bytes with another, and xz, gzip and ffmpeg also change with more than one thread or part ([architecture, §4.4](computational-architecture.md#44-results)).
 
 **[Fact] Measured in X5 (19-12-2026, all three machines; details in the [computational architecture](computational-architecture.md#44-results)):**
 

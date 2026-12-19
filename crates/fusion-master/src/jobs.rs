@@ -3677,6 +3677,34 @@ fn resume_jobs(
             taken += 1;
         }
     }
+    // Sent but never started, and the Worker does not have it: it did not
+    // arrive before the connection closed (e.g. a Master with a full disk
+    // closing the channel). It waits again without using an attempt.
+    let unreceived = connection
+        .prepare(
+            "SELECT job_id FROM jobs WHERE node_id = ?1 AND state = 'dispatched'
+             AND dispatch_session IS NOT ?2 AND cancel_requested = 0 AND COALESCE(not_idempotent, 0) = 0",
+        )?
+        .query_map(params![node_id, session], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for job_id in unreceived {
+        connection.execute(
+            &format!(
+                "UPDATE jobs SET state = 'queued', dispatch_session = NULL, cancel_sent = 0,
+                        max_attempts = max_attempts + 1,
+                        node_id = CASE WHEN placement IS NULL THEN node_id ELSE '' END,
+                        placement = CASE WHEN placement IS NULL THEN NULL ELSE '{CHOOSING}' END,
+                        {GROUP_HOLD}
+                 WHERE job_id = ?1 AND state = 'dispatched'"
+            ),
+            [&job_id],
+        )?;
+        append_system_log(
+            connection,
+            &job_id,
+            "the Worker never received it before the connection closed; waits again (this does not use one of its attempts)",
+        )?;
+    }
     interrupt_jobs(
         connection,
         node_id,
@@ -4753,6 +4781,31 @@ mod tests {
         assert_eq!(resumed.taken, 0);
         assert_eq!(state(&connection, &other), "dispatched");
         assert!(record_event(&connection, "node-b", "s3", complete(&other)).is_err());
+        Ok(())
+    }
+
+    /// A job sent just as the channel closed never reached the Worker: it
+    /// waits again without using its only attempt. One that had started
+    /// is still interrupted.
+    #[test]
+    fn a_job_the_worker_never_received_waits_again() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let unreceived = submit(dir.path(), 0)?;
+        let started = submit(dir.path(), 0)?;
+        collect_commands(&connection, "node-a", "s1")?;
+        record_event(
+            &connection,
+            "node-a",
+            "s1",
+            event(Event::Start(JobStart {
+                job_id: started.clone(),
+                started_unix_ms: 1,
+                ..JobStart::default()
+            })),
+        )?;
+        resume_jobs(&connection, "node-a", "s2", &[])?;
+        assert_eq!(state(&connection, &unreceived), "queued");
+        assert_eq!(state(&connection, &started), "interrupted");
         Ok(())
     }
 

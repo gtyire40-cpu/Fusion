@@ -32,6 +32,11 @@ pub(crate) struct Wanted {
     /// Workers it must not go to, and why: the one already running the
     /// piece it copies, and those too slow for its batch (see [`too_slow`]).
     pub avoid: Vec<(String, String)>,
+    /// A batch piece: its batch's pieces not given to a Worker yet. When
+    /// they would not fill a Worker's CPU budget, a round of their own
+    /// would leave CPUs idle, so they may run beside its jobs over that
+    /// budget (its `jobs` cgroup still caps them all at the budget).
+    pub tail_pieces: Option<u64>,
 }
 
 /// A connected Worker as the Master sees it.
@@ -271,9 +276,9 @@ pub(crate) fn thaw(worker: &Candidate) -> Vec<String> {
     thawed
 }
 
-/// A Worker, its seconds per piece of a batch, and the seconds left of the
-/// piece it runs now.
-pub(crate) type Pace = (String, f64, f64);
+/// A Worker, its seconds per piece of a batch, the seconds left of the
+/// piece it runs now, and how many pieces of it it runs at once.
+pub(crate) type Pace = (String, f64, f64, f64);
 
 /// A batch's pieces on Workers of very different speed: the Workers that
 /// would end a piece after the faster ones end all `pieces_left` (this one
@@ -285,14 +290,14 @@ pub(crate) type Pace = (String, f64, f64);
 // jobs' work; count that too if it misleads.
 pub(crate) fn too_slow(pace: &[Pace], pieces_left: u64) -> Vec<(String, f64, f64)> {
     pace.iter()
-        .filter_map(|(node, mine, _)| {
+        .filter_map(|(node, mine, _, _)| {
             let faster = || {
                 pace.iter()
-                    .filter(|(_, other, _)| other < mine && *other > 0.0)
+                    .filter(|(_, other, _, _)| other < mine && *other > 0.0)
             };
-            let rate: f64 = faster().map(|(_, other, _)| 1.0 / other).sum();
+            let rate: f64 = faster().map(|(_, other, _, slots)| slots / other).sum();
             // What they still run counts as part of a piece more each.
-            let busy: f64 = faster().map(|(_, other, left)| left / other).sum();
+            let busy: f64 = faster().map(|(_, other, left, _)| left / other).sum();
             let others = (pieces_left as f64 + busy) / rate;
             (rate > 0.0 && others < *mine).then(|| (node.clone(), *mine, others))
         })
@@ -309,6 +314,24 @@ fn arrival(job: &Wanted, worker: &Candidate) -> Option<f64> {
         .and_then(|hardware| hardware.master_latency_ms)
         .unwrap_or(0.0);
     Some(latency_ms / 1000.0 + job.input_bytes as f64 / speed)
+}
+
+/// Whether it could take the job (now or once its budget frees).
+pub(crate) fn able(job: &Wanted, worker: &Candidate) -> bool {
+    check(job, worker).is_ok()
+}
+
+/// How many jobs like `job` its budget runs at once (at least 1).
+pub(crate) fn slots(job: &Wanted, worker: &Candidate) -> f64 {
+    worker.jobs.as_ref().map_or(1.0, |budget| {
+        let fits = |budget: u64, asked: Option<u64>| budget / taken(asked, budget).max(1);
+        let cpu = fits(
+            u64::from(budget.cpu_millicores),
+            job.cpu_millicores.map(u64::from),
+        );
+        let memory = fits(budget.memory_max_bytes, job.memory_max_bytes);
+        cpu.min(memory).max(1) as f64
+    })
 }
 
 /// `Err`: it can never take the job as things are. `Ok(None)`: not now,
@@ -408,9 +431,12 @@ fn check(job: &Wanted, worker: &Candidate) -> Result<Option<f64>, String> {
             ));
         }
     }
-    let free_cpu = budget_cpu.saturating_sub(worker.used_millicores);
-    let free_memory = budget_memory.saturating_sub(worker.used_memory_bytes);
     let need_cpu = taken(job.cpu_millicores.map(u64::from), budget_cpu);
+    let tail = job
+        .tail_pieces
+        .is_some_and(|left| left.saturating_mul(need_cpu) < budget_cpu);
+    let free_cpu = (budget_cpu * if tail { 2 } else { 1 }).saturating_sub(worker.used_millicores);
+    let free_memory = budget_memory.saturating_sub(worker.used_memory_bytes);
     let need_memory = taken(job.memory_max_bytes, budget_memory);
     // The budget is a share of the RAM, whatever the owner uses: a job's
     // --memory must also fit in what is free on the machine now, less a
@@ -451,7 +477,9 @@ fn check(job: &Wanted, worker: &Candidate) -> Result<Option<f64>, String> {
     if free_cpu < need_cpu || free_memory < need_memory || budget_cpu == 0 {
         return Ok(None);
     }
-    Ok(Some(free_cpu as f64 / budget_cpu as f64))
+    // Ranked by its real free share: a Worker with idle CPUs comes first.
+    let free = budget_cpu.saturating_sub(worker.used_millicores);
+    Ok(Some(free as f64 / budget_cpu as f64))
 }
 
 fn available(worker: &Candidate) -> u64 {
@@ -682,6 +710,30 @@ mod tests {
         assert!(thaw(&after).is_empty());
     }
 
+    #[test]
+    fn the_last_pieces_of_a_batch_run_beside_a_full_worker_s_jobs() {
+        // 16 one-CPU pieces fill the ASUS; 4 pieces left would be a round of
+        // their own with 12 CPUs idle (the 20 video segments of 19-12-2026).
+        let asus = worker("asus", &[("echo", 0)], 16, 32, (16, 16));
+        let mut piece = job_cpus(1);
+        assert!(matches!(choose(&piece, &[asus.clone()]), Choice::Wait(_)));
+        piece.tail_pieces = Some(4);
+        assert!(matches!(
+            choose(&piece, &[asus.clone()]),
+            Choice::Chosen(..)
+        ));
+        // 16 left fill a round of their own: they wait.
+        piece.tail_pieces = Some(16);
+        assert!(matches!(choose(&piece, &[asus.clone()]), Choice::Wait(_)));
+        // A Worker with idle CPUs comes first.
+        piece.tail_pieces = Some(4);
+        let idle = worker("t410", &[("echo", 0)], 4, 8, (0, 0));
+        match choose(&piece, &[asus, idle]) {
+            Choice::Chosen(node, _) => assert_eq!(node, "id-t410"),
+            Choice::Wait(why) => panic!("{why}"),
+        }
+    }
+
     fn job_cpus(cpus: u32) -> Wanted {
         Wanted {
             cpu_millicores: Some(cpus * 1000),
@@ -816,7 +868,7 @@ mod tests {
         let pace = |pairs: &[(&str, f64)]| {
             pairs
                 .iter()
-                .map(|(node, secs)| ((*node).to_owned(), *secs, 0.0))
+                .map(|(node, secs)| ((*node).to_owned(), *secs, 0.0, 1.0))
                 .collect::<Vec<_>>()
         };
         // The ASUS and the T410 of the 11-12-2026 render: 4.3 s and 74 s.
@@ -834,10 +886,19 @@ mod tests {
         // The X280 and the T410 of the 18-12-2026 render: the X280 still
         // had 130 s of its piece, so the T410 (173 s) ends the last one first.
         let busy = vec![
-            ("x280".to_owned(), 151.0, 130.0),
-            ("t410".to_owned(), 173.0, 0.0),
+            ("x280".to_owned(), 151.0, 130.0, 1.0),
+            ("t410".to_owned(), 173.0, 0.0, 1.0),
         ];
         assert!(too_slow(&busy, 1).is_empty());
+        // A Worker that runs 16 pieces at once clears them 16 times as
+        // fast: the 20 segments of the 19-12-2026 video take the ASUS two
+        // rounds, and the T410 (2.7 times slower) would end after them.
+        let many = vec![
+            ("asus".to_owned(), 1.0, 0.0, 16.0),
+            ("t410".to_owned(), 2.7, 0.0, 3.0),
+        ];
+        assert_eq!(too_slow(&many, 20).len(), 1);
+        assert!(too_slow(&many, 128).is_empty());
         // Equal Workers never rule each other out.
         assert!(too_slow(&pace(&[("a", 4.0), ("b", 4.0)]), 1).is_empty());
         // The job then avoids it, and says why.

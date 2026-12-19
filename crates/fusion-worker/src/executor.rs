@@ -768,33 +768,42 @@ impl Executor {
         // Phase 5: checked here for every job, --node ones too; one that does
         // not fit now goes back to wait, it has not failed.
         let room = self.memory_room(&submit);
-        if let Some(room) = room {
-            let need = submit
-                .limits
-                .and_then(|limits| limits.memory_max_bytes)
-                .unwrap_or(fusion_resources::MIN_JOB_MEMORY_BYTES);
-            if need > room {
-                let reason = format!(
+        let need = submit
+            .limits
+            .and_then(|limits| limits.memory_max_bytes)
+            .unwrap_or(fusion_resources::MIN_JOB_MEMORY_BYTES);
+        // So is one sent while it runs all it can (a --node batch bigger
+        // than that); a unit is placed elsewhere instead (see prepare).
+        let full = submit.compile.is_none() && self.running.len() >= MAX_CONCURRENT_JOBS;
+        let wait = if full {
+            Some(format!(
+                "the Worker is already running {MAX_CONCURRENT_JOBS} jobs"
+            ))
+        } else {
+            room.filter(|room| need > *room).map(|room| {
+                format!(
                     "only {} of memory is free on this machine now for jobs (its owner's programs \
                      and the jobs already running keep the rest)",
                     format_bytes(room)
-                );
-                say!(
-                    "{}",
-                    fusion_i18n::t!(
-                        "Job {job_id} sent back to wait: {reason}",
-                        "Trabajo {job_id} devuelto a la espera: {reason}"
-                    )
-                );
-                let event = Event::Accept(JobAccept {
-                    job_id,
-                    accepted: false,
-                    reason,
-                    retry_later: true,
-                });
-                send(&self.events, event).await;
-                return;
-            }
+                )
+            })
+        };
+        if let Some(reason) = wait {
+            say!(
+                "{}",
+                fusion_i18n::t!(
+                    "Job {job_id} sent back to wait: {reason}",
+                    "Trabajo {job_id} devuelto a la espera: {reason}"
+                )
+            );
+            let event = Event::Accept(JobAccept {
+                job_id,
+                accepted: false,
+                reason,
+                retry_later: true,
+            });
+            send(&self.events, event).await;
+            return;
         }
         let mut prepared = match self.prepare(&submit, room) {
             Ok(prepared) => prepared,
@@ -1287,7 +1296,7 @@ async fn run_job(
     // bounded, and does not count against the job's own timeout.
     if let Some((transfer, inputs)) = &files {
         tokio::select! {
-            staged = artifacts::stage(transfer, inputs, work_dir) => if let Err(error) = staged {
+            staged = artifacts::stage(transfer, inputs, work_dir, sandbox.is_some()) => if let Err(error) = staged {
                 return failed(
                     job_id,
                     JobFailureKind::Error,
@@ -2046,6 +2055,32 @@ mod tests {
         // {threads} in its arguments, fixed or sent, becomes the same count
         assert!(output.contains(&format!("FIXED={threads}\n")), "{output}");
         assert!(output.contains(&format!("SENT=-T{threads}\n")), "{output}");
+    }
+
+    #[tokio::test]
+    async fn a_job_sent_to_a_full_worker_waits_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut executor, mut events) = executor(dir.path(), JobRegistry::defaults());
+        for _ in 0..MAX_CONCURRENT_JOBS {
+            executor.running.insert(
+                uuid::Uuid::new_v4().to_string(),
+                RunningJob {
+                    cancel: None,
+                    handle: tokio::spawn(async {}),
+                    unit: false,
+                    frozen: false,
+                    held: watch::channel(false).0,
+                },
+            );
+        }
+        executor
+            .handle(submit(&uuid::Uuid::new_v4().to_string(), "echo", &[], 10))
+            .await;
+        let event = events.recv().await.expect("event");
+        assert!(
+            matches!(&event.event, Some(Event::Accept(accept)) if !accept.accepted && accept.retry_later),
+            "{event:?}"
+        );
     }
 
     #[tokio::test]

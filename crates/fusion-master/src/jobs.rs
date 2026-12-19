@@ -222,6 +222,12 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
         "CREATE INDEX IF NOT EXISTS jobs_by_copy ON jobs (copy_of) WHERE copy_of IS NOT NULL",
         [],
     )?;
+    // A new batch reads its type's last pieces (see `type_factors`).
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS jobs_pieces_by_type ON jobs (job_type, finished_ms)
+         WHERE batch_id IS NOT NULL AND state = 'completed'",
+        [],
+    )?;
     // The relay reads the jobs in networks every second, and the
     // dispatcher the waiting and critical service members twice a second
     // (Alfa 1b).
@@ -2327,6 +2333,7 @@ fn waiting_job(row: &rusqlite::Row) -> rusqlite::Result<WaitingJob> {
             })
             .into_iter()
             .collect(),
+        tail_pieces: None,
     };
     Ok((
         row.get::<_, String>(0)?,
@@ -2368,15 +2375,17 @@ fn assign_waiting(
     for (job_id, mut wanted, placement, priority, batch_id, copy) in waiting {
         if let Some(batch_id) = &batch_id {
             if !paces.contains_key(batch_id) {
-                let pace = batch_pace(connection, batch_id, &candidates)?;
+                let pace = batch_pace(connection, batch_id, &candidates, &wanted)?;
                 paces.insert(batch_id.clone(), pace);
             }
             let (seconds, left) = &paces[batch_id];
+            // A copy is only a spare run: only room that is really free.
+            wanted.tail_pieces = (!copy).then_some(*left);
             for (node, mine, others) in crate::assign::too_slow(seconds, *left) {
                 wanted.avoid.push((
                     node,
                     format!(
-                        "a piece of this batch takes it about {mine:.0} s; the faster Workers should end the {left} piece(s) left in about {others:.0} s"
+                        "a piece of this batch takes it about {:.1} times as long as the faster Workers need to end the {left} piece(s) left", mine / others
                     ),
                 ));
             }
@@ -2593,14 +2602,29 @@ fn place_groups(
 /// before it was cancelled) and the seconds its running piece still needs,
 /// and its pieces not given to a Worker yet. A
 /// piece that failed says nothing: a Worker whose program breaks at once
-/// must not look like the fastest.
+/// must not look like the fastest. A Worker with no piece measured yet is
+/// guessed against one that has, or against all when none has (the scale
+/// does not matter to [`crate::assign::too_slow`]), so a slow one gets no
+/// piece of the first round either: from the type's last batches (see
+/// [`type_factors`]), else from its benchmark (`single_mops`), which can
+/// be far off (2.7 times slower where xz took 1.6).
 fn batch_pace(
     connection: &Connection,
     batch_id: &str,
     candidates: &[crate::assign::Candidate],
+    wanted: &crate::assign::Wanted,
 ) -> Result<(Vec<crate::assign::Pace>, u64)> {
+    let able: Vec<_> = candidates
+        .iter()
+        .filter(|c| crate::assign::able(wanted, c))
+        .collect();
+    let slots = |node: &str| {
+        able.iter()
+            .find(|c| c.node_id == node)
+            .map_or(1.0, |c| crate::assign::slots(wanted, c))
+    };
     let now = now_unix_ms()?;
-    let seconds = connection
+    let rows = connection
         .prepare_cached(
             "SELECT node_id,
                     AVG(CASE WHEN state = 'completed' THEN finished_ms - started_ms END),
@@ -2618,18 +2642,54 @@ fn batch_pace(
                 row.get::<_, Option<i64>>(3)?,
             ))
         })?
-        .filter_map(|row| match row {
-            Ok((node, mean, running, now_running)) => {
-                let ms = mean.unwrap_or(0.0).max(running.unwrap_or(0) as f64);
-                let left = now_running.map_or(0.0, |run| (ms - run as f64).max(0.0));
-                let usable = candidates
-                    .iter()
-                    .any(|c| c.node_id == node && c.held.is_none() && c.jobs.is_some());
-                (usable && ms > 0.0).then(|| Ok((node, ms / 1000.0, left / 1000.0)))
-            }
-            Err(error) => Some(Err(error)),
-        })
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let ran = |node: &str| rows.iter().find(|row| row.0 == node);
+    let mut factors = HashMap::new();
+    if able
+        .iter()
+        .any(|c| ran(&c.node_id).is_none_or(|row| row.1.is_none()))
+    {
+        let nodes: Vec<&str> = able.iter().map(|c| c.node_id.as_str()).collect();
+        factors = type_factors(connection, &wanted.job_type, batch_id, &nodes)?;
+        if factors.len() < 2 {
+            factors = crate::dashboard::benchmark_speeds(connection, "single_mops")?
+                .into_iter()
+                .map(|(node, speed)| (node, 1.0 / speed))
+                .collect();
+        }
+    }
+    // Seconds of a piece per unit of factor, from a Worker that completed
+    // one. Before any has, only the estimates count, at any scale
+    // (too_slow does not mind): how long a piece has run says little then,
+    // and made the last Worker to start look the fastest.
+    let scale = rows
+        .iter()
+        .find_map(|(node, mean, _, _)| Some(mean.as_ref()? / 1000.0 / factors.get(node)?));
+    let real = rows.iter().any(|row| row.1.is_some());
+    let mut seconds = Vec::new();
+    for c in &able {
+        let node = c.node_id.as_str();
+        let (mean, ran_ms, now_running) =
+            ran(node).map_or((None, 0, None), |row| (row.1, row.2.unwrap_or(0), row.3));
+        let ran_secs = ran_ms as f64 / 1000.0;
+        let guess = factors.get(node).and_then(|factor| match (scale, real) {
+            (Some(scale), _) => Some(scale * factor),
+            (None, false) => Some(*factor),
+            (None, true) => None,
+        });
+        let secs = match (mean, guess) {
+            (Some(mean), _) => (mean / 1000.0).max(ran_secs),
+            (None, Some(guess)) if real => guess.max(ran_secs),
+            (None, Some(guess)) => guess,
+            (None, None) if real && ran_ms > 0 => ran_secs,
+            _ => continue,
+        };
+        let left = match now_running {
+            Some(run) if real => (secs - run as f64 / 1000.0).max(0.0),
+            _ => 0.0,
+        };
+        seconds.push((node.to_owned(), secs, left, slots(node)));
+    }
     let left: i64 = connection.query_row(
         "SELECT COUNT(*) FROM jobs WHERE batch_id = ?1 AND state = 'queued' AND node_id = ''
               AND cancel_requested = 0",
@@ -2637,6 +2697,65 @@ fn batch_pace(
         |row| row.get(0),
     )?;
     Ok((seconds, u64::try_from(left).unwrap_or(0)))
+}
+
+/// How long each of `nodes` takes on a piece of `job_type`, relative to
+/// the one in the most of its type's last batches (1.0): the mean ratio of
+/// their seconds per piece in the batches both ran. Pieces of one type
+/// differ from batch to batch, so only Workers in one batch are compared.
+/// Empty or with one Worker when there is too little history.
+fn type_factors(
+    connection: &Connection,
+    job_type: &str,
+    batch_id: &str,
+    nodes: &[&str],
+) -> Result<HashMap<String, f64>> {
+    let mut batches: HashMap<String, HashMap<String, f64>> = HashMap::new();
+    let rows = connection
+        .prepare_cached(
+            "SELECT batch_id, node_id, finished_ms - started_ms FROM jobs
+             WHERE job_type = ?1 AND batch_id IS NOT NULL AND state = 'completed'
+                   AND batch_id != ?2 AND copy_of IS NULL AND started_ms IS NOT NULL
+             ORDER BY finished_ms DESC LIMIT 500",
+        )?
+        .query_map(params![job_type, batch_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, f64>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut sums: HashMap<(String, String), (f64, f64)> = HashMap::new();
+    for (batch, node, ms) in rows {
+        if nodes.contains(&node.as_str()) && ms > 0.0 {
+            let sum = sums.entry((batch, node)).or_default();
+            *sum = (sum.0 + ms, sum.1 + 1.0);
+        }
+    }
+    for ((batch, node), (ms, count)) in sums {
+        batches.entry(batch).or_default().insert(node, ms / count);
+    }
+    let Some(pivot) = nodes
+        .iter()
+        .max_by_key(|node| batches.values().filter(|b| b.contains_key(**node)).count())
+    else {
+        return Ok(HashMap::new());
+    };
+    let mut factors = HashMap::new();
+    for node in nodes {
+        let ratios: Vec<f64> = batches
+            .values()
+            .filter_map(|b| Some(b.get(*node)? / b.get(*pivot)?))
+            .collect();
+        if !ratios.is_empty() {
+            factors.insert(
+                (*node).to_owned(),
+                ratios.iter().sum::<f64>() / ratios.len() as f64,
+            );
+        }
+    }
+    Ok(factors)
 }
 
 /// A batch piece that runs much longer than the batch's others (twice
@@ -5355,7 +5474,7 @@ mod tests {
         assert_eq!(node, "");
         let why = why.unwrap_or_default();
         assert!(
-            why.contains("worker-b: a piece of this batch takes it about 60 s"),
+            why.contains("worker-b: a piece of this batch takes it about "),
             "{why}"
         );
         // Nothing is copied while pieces wait.
@@ -5490,10 +5609,79 @@ mod tests {
              WHERE batch_id = ?1 AND batch_first = 2",
             params![failing, now_unix_ms()?],
         )?;
-        let (seconds, left) = batch_pace(&connection, &failing, &candidates)?;
+        let echo = crate::assign::Wanted {
+            job_type: "echo".to_owned(),
+            ..Default::default()
+        };
+        let (seconds, left) = batch_pace(&connection, &failing, &candidates, &echo)?;
         assert_eq!(left, 1);
         assert_eq!(seconds.len(), 1, "{seconds:?}");
         assert_eq!(seconds[0].0, "node-a");
+        // node-a does a piece in 10 s; node-b, 4 times slower by its
+        // benchmark, is guessed at 40 s before it runs any.
+        for (node, speed) in [("node-a", 400), ("node-b", 100)] {
+            connection.execute(
+                "INSERT INTO jobs (job_id, node_id, job_type, args_json, timeout_secs, state,
+                                   max_attempts, created_ms, finished_ms)
+                 VALUES (?1, ?1, 'benchmark', '[]', 60, 'completed', 1, 0, 0)",
+                [node],
+            )?;
+            connection.execute(
+                "INSERT INTO job_logs (job_id, stream, data, received_ms) VALUES (?1, 'stdout', ?2, 0)",
+                params![node, format!("FUSION_BENCHMARK {{\"single_mops\":{speed}}}\n").into_bytes()],
+            )?;
+        }
+        let (seconds, _) = batch_pace(&connection, &failing, &candidates, &echo)?;
+        let b = seconds
+            .iter()
+            .find(|pace| pace.0 == "node-b")
+            .expect("node-b");
+        assert!((b.1 - 40.0).abs() < 0.5, "{seconds:?}");
+        // Before any piece completes, the one that started last does not
+        // look the fastest: node-a, 4 times faster, started earlier.
+        let fresh = batch((1, 2), None, 0)?;
+        for (first, node, ago) in [(1, "node-a", 3000), (2, "node-b", 100)] {
+            connection.execute(
+                "UPDATE jobs SET node_id = ?2, started_ms = ?3, state = 'running', placement = 'x'
+                 WHERE batch_id = ?1 AND batch_first = ?4",
+                params![fresh, node, now_unix_ms()? - ago, first],
+            )?;
+        }
+        let (seconds, _) = batch_pace(&connection, &fresh, &candidates, &echo)?;
+        let of = |node: &str| seconds.iter().find(|pace| pace.0 == node).expect("paced").1;
+        assert!(of("node-a") * 3.9 < of("node-b"), "{seconds:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_type_s_last_batches_tell_how_much_slower_a_worker_is() -> Result<()> {
+        let (_dir, connection) = setup()?;
+        // Pieces of two batches (different sizes); node-c ran in neither
+        // with the others, and a copy says nothing.
+        for (n, batch, node, ms, copy) in [
+            (1, "b1", "node-a", 1000, None),
+            (2, "b1", "node-a", 1200, None),
+            (3, "b1", "node-b", 2200, None),
+            (4, "b2", "node-a", 4000, None),
+            (5, "b2", "node-b", 4800, None),
+            (6, "b2", "node-b", 100, Some("x")),
+            (7, "b3", "node-c", 900, None),
+        ] {
+            connection.execute(
+                "INSERT INTO jobs (job_id, node_id, job_type, args_json, timeout_secs, state,
+                                   max_attempts, created_ms, started_ms, finished_ms, batch_id, copy_of)
+                 VALUES (?1, ?2, 'xz', '[]', 60, 'completed', 1, 0, 0, ?3, ?4, ?5)",
+                params![format!("j{n}"), node, ms, batch, copy],
+            )?;
+        }
+        let nodes = ["node-a", "node-b", "node-c"];
+        let factors = type_factors(&connection, "xz", "now", &nodes)?;
+        assert_eq!(factors.len(), 2, "{factors:?}");
+        // 2200 / 1100 in b1 and 4800 / 4000 in b2: 1.6 against node-a (1.5
+        // the other way round, whichever is the reference).
+        let slower = factors["node-b"] / factors["node-a"];
+        assert!((1.49..=1.61).contains(&slower), "{factors:?}");
+        assert!(type_factors(&connection, "xz", "b1", &nodes)?.len() < 2);
         Ok(())
     }
 

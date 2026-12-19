@@ -372,7 +372,14 @@ fn to_entry(entry: &ArtifactEntry) -> artifact::Entry {
 }
 
 /// Puts a job's inputs, read-only, in `work_dir/in`, and creates `out`.
-pub async fn stage(transfer: &Transfer, inputs: &[ArtifactEntry], work_dir: &Path) -> Result<()> {
+/// `sandboxed`: the job sees `in` only through a read-only mount, so a
+/// file there may be the cached one itself (a hard link), not a copy.
+pub async fn stage(
+    transfer: &Transfer,
+    inputs: &[ArtifactEntry],
+    work_dir: &Path,
+    sandboxed: bool,
+) -> Result<()> {
     let input_dir = work_dir.join("in");
     tokio::fs::create_dir_all(&input_dir).await?;
     tokio::fs::create_dir_all(work_dir.join("out")).await?;
@@ -384,11 +391,17 @@ pub async fn stage(transfer: &Transfer, inputs: &[ArtifactEntry], work_dir: &Pat
         if let Some(parent) = target.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
+        // Linked, nothing is written: many pieces of a batch at once copied
+        // GiBs, and the disk's writeback held the Master's database back
+        // for seconds. Not an executable one: its mode would change the
+        // cached file's. Kept alive by the link if the cache drops it.
+        if sandboxed && !entry.executable && tokio::fs::hard_link(&cached, &target).await.is_ok() {
+            continue;
+        }
         artifact::ensure_room(work_dir, entry.size)
             .with_context(|| format!("copying {}", entry.path))?;
-        // A copy: the job runs as this user and could change a shared file.
-        // shortcut: copies each input per job; Blender's sandbox (step 4)
-        // binds the cached file read-only instead.
+        // A copy: outside a sandbox the job runs as this user and could
+        // change a shared file.
         if tokio::fs::copy(&cached, &target).await.is_err() {
             // Another job's trim may have just deleted it: once more.
             let cached = transfer.fetch(entry).await?;
@@ -577,6 +590,33 @@ mod tests {
         std::thread::sleep(Duration::from_millis(10));
         std::fs::write(&frame, b"png2")?;
         assert_ne!(stamp(&frame), Some(was));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_sandboxed_job_gets_the_cached_input_itself_others_a_copy() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path().join("cache");
+        std::fs::create_dir_all(&cache)?;
+        let cached = cache.join("b".repeat(64));
+        std::fs::write(&cached, b"data")?;
+        let entry = ArtifactEntry {
+            path: "data".to_owned(),
+            sha256: "b".repeat(64),
+            size: 4,
+            executable: false,
+        };
+        // Already cached: no Master needed.
+        let transfer = Transfer::new(cache, None);
+        let inode = std::fs::metadata(&cached)?.ino();
+        for (job, sandboxed) in [("boxed", true), ("plain", false)] {
+            let work = dir.path().join(job);
+            stage(&transfer, std::slice::from_ref(&entry), &work, sandboxed).await?;
+            let staged = work.join("in/data");
+            assert_eq!(std::fs::read(&staged)?, b"data");
+            assert_eq!(std::fs::metadata(&staged)?.ino() == inode, sandboxed);
+        }
         Ok(())
     }
 

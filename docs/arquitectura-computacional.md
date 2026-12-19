@@ -377,6 +377,41 @@ Mejor acelerón frente a V0, con el número de hilos o trozos (n) en que se da:
   - Ese techo solo sirve si existe una versión de la librería más rápida o con hilos que dé una salida equivalente. Para liblzma y libx264, los propios programas ya traen hilos (V1).
   - V2/V3 tiene más sentido donde la librería es intercambiable sin tocar el programa, como la BLAS de numpy. Eso está sin medir.
 
+**V5 entre Workers: un lote de Fusion repartido (19-12-2026)** **[Hecho]**. Lotes normales (`--range`, sin código nuevo), con un tipo por trozo en caja, en el laboratorio de los tres equipos (`target/rm/v5/`). Cada trozo con `--cpus 1 --memory 256M`. Tiempo desde enviar el lote hasta verlo terminado (`v5.sh`).
+- **Tipos:**
+  - `xzpart I N`: comprime el trozo I de N del archivo con `xz -T{threads}`. Los trozos juntos son un xz de varios flujos.
+  - `vpart A B`: codifica los segundos A a B del vídeo con libx264. Va solo en el ASUS y el T410, porque el X280 no tiene ffmpeg.
+
+| Trabajo | Una pieza, 1 hilo (V0) | Lote solo en el ASUS | Lote en los Workers | Resultado |
+| --- | --- | --- | --- | --- |
+| xz, 64 MiB en 32 trozos | 51,2 s | 3,2 s (16×) | 2,8 s (18×; los portátiles hacen 6) | Descomprime igual; ocupa un 2,7 % más |
+| xz, 256 MiB en 128 trozos | no medido | 13,6–13,9 s | 11,0–11,5 s (los portátiles hacen 28–30) | Descomprime igual |
+| ffmpeg, 40 s en 20 tramos de 2 s | 16,9 s | 3,0–3,4 s (5,0–5,6×) | 5,6–6,3 s (ASUS + T410) | 1200 fotogramas, PSNR 44,18 dB (V0: 44,25 dB) |
+
+- **Hechos:**
+  - El lote en el ASUS iguala a partir el archivo a mano (3,1 s en X7): Fusion casi no añade coste.
+  - Los portátiles suman un 12 % con 64 MiB y un 20–25 % con 256 MiB.
+  - En el vídeo empeoran el tiempo. El ASUS acaba sus 17 tramos hacia los 2,3 s, y los 3 del T410 tardan 4–5 s. Las copias de un trozo lento se lanzan cuando ya dura el doble de la media del lote, así que llegaron tarde (a los 4,4 s).
+- **Dos fallos encontrados y arreglados (probados en el ASUS):**
+  - Cada trozo copiaba sus archivos de entrada: 32 trozos de 64 MiB son 2 GiB de escrituras. Mientras el disco las volcaba, un fsync del Master tardaba hasta 6,7 s, y un lote de 32 trozos de 1 s tardaba de 3,2 a 16,7 s. Ahora, en un tipo con caja, el trozo ve el archivo de la caché (enlace duro, montado en solo lectura): 2,7–2,8 s, y el peor fsync, 7 ms.
+  - Con `--node`, a partir de 64 trabajos a la vez el Worker rechazaba el resto para siempre, y el lote no terminaba nunca. Ahora vuelven a la espera.
+- **Worker lento, arreglado (19-12-2026, en los tres equipos):** el Master ahora cuenta cuántos trozos hace cada Worker a la vez (su presupuesto entre lo que pide el trozo). A un Worker que aún no ha hecho ningún trozo del lote lo estima con su benchmark (`single_mops`), así que un Worker lento tampoco recibe trozos en la primera ronda. Sin benchmark recibe trozos, como antes.
+  - ffmpeg, 20 tramos: 3,7 s, todos en el ASUS (antes 5,6–6,3 s; solo ASUS con `--node`: 3,0 s).
+  - xz, 32 trozos: 3,4 s, todos en el ASUS (antes 2,8 s con los portátiles; solo ASUS: 3,4–3,5 s hoy). Se pierde ese 12 %: el cálculo cree que los portátiles acabarían después.
+  - xz, 128 trozos: 10,8–11,0 s, los portátiles siguen haciendo 23–24. Descomprime igual.
+- **Última ronda y estimación por historial (19-12-2026, en los tres equipos):**
+  - Los 0,7 s de más del vídeo no eran del Master (entre acabar un trozo y dar el siguiente pasan unos 65 ms). Eran las rondas: 20 tramos en 16 huecos dejan 4 en una segunda ronda, con 12 núcleos parados. Con `--node` los 20 iban a la vez.
+  - Ahora, si los trozos que faltan no llenan el presupuesto de CPU de un Worker, corren junto a los que ya tiene, por encima de ese presupuesto. El grupo `jobs` del Worker sigue limitando el total al presupuesto, y la memoria se comprueba igual. Las copias de trozos lentos no lo usan.
+  - Vídeo: 3,1–3,2 s (una vez 3,6 s); con `--node`, 3,0 s. Los 4 últimos tramos empiezan a los 0,2 s en vez de a los 2,1 s. 1200 fotogramas, PSNR 44,18 dB.
+  - Para estimar un Worker sin medida, el Master mira primero lo que tardó en lotes anteriores del mismo tipo, junto a los demás Workers de ese lote. Si no hay historial, usa el benchmark. Con xz el benchmark dice que el T410 es 2,7 veces más lento; en la realidad, 1,6.
+  - xz, 32 trozos: el T410 ya hace 2–3 trozos y acaba antes que el ASUS, pero el lote sigue en 3,2–3,3 s (2,8 s en la base de datos, igual que solo el ASUS). El X280 no recibía ninguno: en el historial del laboratorio había lotes de prueba antiguos, distintos, donde parecía más lento.
+  - Tras borrar esos lotes (copia en `target/rm/master/fusion.sqlite3.bak-history`), los dos portátiles recibían trozos: 3,0–3,1 s. Pero una vez tardó 4,2 s. Al empezar el lote, el Master medía a cada Worker por lo que llevaba su trozo en marcha, así que el último en empezar (el X280) parecía el más rápido, se quedó los 3 últimos trozos y acabó a los 3,8 s. Arreglado: hasta que un Worker termina un trozo del lote, cuenta su estimación, y lo que lleva en marcha solo como mínimo.
+  - Con el arreglo, tras encender de nuevo los equipos: xz de 32 trozos en 3,2–3,4 s en 6 pasadas, sin picos; el T410 hace 3. El X280 no recibe ninguno porque ya no tenía la entrada en caché: pasarle 64 MiB por Wi‑Fi tarda unos 7 s, y el Master prefiere los Workers donde los archivos llegan antes. Vídeo: 3,2–3,3 s, PSNR 44,18 dB. xz de 128 trozos: 11,4 s.
+- **Falta:**
+  - Que `too_slow` cuente también lo que tarda en llegar la entrada. Ahora solo lo cuenta el orden de preferencia.
+  - Comparar con un comparador lo que es solo equivalente (ffmpeg).
+  - Medir con los portátiles como Workers principales.
+
 **X9, granularidad (19-12-2026)** **[Hecho]**, en los tres equipos. Guiones en `target/rm/x9/`.
 - **Unidad de trabajo:** `spin.c` gasta D ms de tiempo de CPU (después de leer sus archivos de entrada). D va de 10 ms a 10 s; no se midió 60 s, porque el coste añadido no depende de D.
 - **Formas de ejecutarla:**

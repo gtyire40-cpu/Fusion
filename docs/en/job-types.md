@@ -91,6 +91,11 @@ fusion batch cancel <batch>
 
 Each free Worker takes the next piece, and a piece whose Worker goes away is retried (3 times by default).
 
+**Several pieces at once on a Worker:**
+- A piece without `--cpus` or `--memory` takes the Worker's whole budget, so each Worker does one at a time.
+- With what a piece needs (for example `--cpus 1 --memory 256M`), each Worker does as many at once as fit.
+- With `"sandbox": true`, input files are not copied for each piece: the piece sees the cached one, read-only. Without the sandbox they are copied, and with many pieces and big files the copies can hold the disk back for seconds.
+
 Declare `"version"` in the type: it is recorded with every job (`fusion job show` says which version did it). `fusion render` already requires the same Blender version of every piece; for other programs `fusion job submit` has no such option yet, so make sure all the Workers have the same version.
 
 ## 7. Full example: converting a video by stretches with ffmpeg

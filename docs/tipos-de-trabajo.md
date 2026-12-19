@@ -91,6 +91,11 @@ fusion batch cancel <lote>
 
 Cada Worker libre coge el siguiente trozo, y un trozo cuyo Worker se cae se reintenta (3 veces por defecto).
 
+**Varios trozos a la vez en un Worker:**
+- Un trozo sin `--cpus` ni `--memory` ocupa todo el presupuesto del Worker, así que cada Worker hace uno cada vez.
+- Con lo que necesita un trozo (por ejemplo `--cpus 1 --memory 256M`), cada Worker hace a la vez tantos como le quepan.
+- Con `"sandbox": true`, los archivos de entrada no se copian para cada trozo: el trozo ve el de la caché, en solo lectura. Sin caja se copian, y con muchos trozos y archivos grandes las copias pueden frenar el disco durante segundos.
+
 Declara `"version"` en el tipo: se guarda con cada trabajo (`fusion job show` dice con qué versión se hizo). `fusion render` ya exige la misma versión de Blender a todos los trozos; para otros programas, `fusion job submit` aún no tiene esa opción, así que asegúrate de que todos los Workers tienen la misma versión.
 
 ## 7. Ejemplo completo: convertir un vídeo por tramos con ffmpeg

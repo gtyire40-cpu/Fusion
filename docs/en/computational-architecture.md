@@ -377,6 +377,41 @@ Best speedup over V0, with the number of threads or parts (n) where it happens:
   - That ceiling only helps if a faster or threaded version of the library exists that gives equivalent output. For liblzma and libx264, the programs already have their own threads (V1).
   - V2/V3 makes most sense where the library can be swapped without touching the program, like numpy's BLAS. That is not measured yet.
 
+**V5 across Workers: a Fusion batch spread out (19-12-2026)** **[Fact]**. Normal batches (`--range`, no new code), with a sandboxed type per piece, in the lab on all three machines (`target/rm/v5/`). Each piece with `--cpus 1 --memory 256M`. Time from sending the batch until it is seen finished (`v5.sh`).
+- **Types:**
+  - `xzpart I N`: compresses piece I of N of the file with `xz -T{threads}`. The pieces together are a multi-stream xz.
+  - `vpart A B`: encodes seconds A to B of the video with libx264. Only on the ASUS and the T410, because the X280 has no ffmpeg.
+
+| Work | One piece, 1 thread (V0) | Batch on the ASUS only | Batch on the Workers | Result |
+| --- | --- | --- | --- | --- |
+| xz, 64 MiB in 32 pieces | 51.2 s | 3.2 s (16×) | 2.8 s (18×; the laptops do 6) | Decompresses the same; 2.7 % larger |
+| xz, 256 MiB in 128 pieces | not measured | 13.6–13.9 s | 11.0–11.5 s (the laptops do 28–30) | Decompresses the same |
+| ffmpeg, 40 s in 20 segments of 2 s | 16.9 s | 3.0–3.4 s (5.0–5.6×) | 5.6–6.3 s (ASUS + T410) | 1200 frames, PSNR 44.18 dB (V0: 44.25 dB) |
+
+- **Facts:**
+  - The batch on the ASUS matches cutting the file by hand (3.1 s in X7): Fusion adds almost no cost.
+  - The laptops add 12 % with 64 MiB and 20–25 % with 256 MiB.
+  - With the video they make it slower. The ASUS ends its 17 segments at about 2.3 s, and the T410's 3 take 4–5 s. Copies of a slow piece start once it has run twice the batch's mean, so they came late (at 4.4 s).
+- **Two bugs found and fixed (tested on the ASUS):**
+  - Each piece copied its input files: 32 pieces of 64 MiB are 2 GiB of writes. While the disk flushed them, a Master fsync took up to 6.7 s, and a batch of 32 one-second pieces took 3.2 to 16.7 s. Now, in a sandboxed type, the piece sees the cached file (a hard link, mounted read-only): 2.7–2.8 s, and the worst fsync, 7 ms.
+  - With `--node`, from 64 jobs at once the Worker rejected the rest for good, and the batch never ended. Now they wait again.
+- **Slow Worker, fixed (19-12-2026, on all three machines):** the Master now counts how many pieces each Worker runs at once (its budget divided by what a piece asks for). A Worker that has not done any piece of the batch yet is estimated from its benchmark (`single_mops`), so a slow Worker gets no piece in the first round either. Without a benchmark it gets pieces, as before.
+  - ffmpeg, 20 segments: 3.7 s, all on the ASUS (before 5.6–6.3 s; ASUS only with `--node`: 3.0 s).
+  - xz, 32 pieces: 3.4 s, all on the ASUS (before 2.8 s with the laptops; ASUS only: 3.4–3.5 s today). That 12 % is lost: the estimate expects the laptops to end later.
+  - xz, 128 pieces: 10.8–11.0 s, the laptops still do 23–24. Decompresses the same.
+- **Last round and estimate from history (19-12-2026, on all three machines):**
+  - The extra 0.7 s with the video was not the Master (about 65 ms pass between a piece ending and the next being given). It was the rounds: 20 segments on 16 slots leave 4 for a second round, with 12 cores idle. With `--node` all 20 ran at once.
+  - Now, when the pieces left do not fill a Worker's CPU budget, they run beside the ones it already has, over that budget. The Worker's `jobs` group still caps the total at the budget, and memory is checked the same way. Copies of slow pieces do not use this.
+  - Video: 3.1–3.2 s (once 3.6 s); with `--node`, 3.0 s. The last 4 segments start at 0.2 s instead of 2.1 s. 1200 frames, PSNR 44.18 dB.
+  - To estimate a Worker without a measurement, the Master first looks at how long it took in earlier batches of the same type, next to the other Workers of that batch. Without history it uses the benchmark. With xz the benchmark says the T410 is 2.7 times slower; in reality, 1.6.
+  - xz, 32 pieces: the T410 now does 2–3 pieces and ends before the ASUS, but the batch stays at 3.2–3.3 s (2.8 s in the database, the same as the ASUS alone). The X280 got none: the lab history had old, different test batches where it looked slower.
+  - After deleting those batches (copy in `target/rm/master/fusion.sqlite3.bak-history`), both laptops got pieces: 3.0–3.1 s. But once it took 4.2 s. At the start of the batch, the Master measured each Worker by how long its piece had been running, so the last to start (the X280) looked the fastest, kept the last 3 pieces and ended at 3.8 s. Fixed: until a Worker completes a piece of the batch, its estimate counts, and how long its piece has run only as a minimum.
+  - With the fix, after turning the machines on again: xz in 32 pieces in 3.2–3.4 s over 6 runs, no spikes; the T410 does 3. The X280 gets none because it no longer had the input cached: sending it 64 MiB over Wi‑Fi takes about 7 s, and the Master prefers the Workers where files arrive first. Video: 3.2–3.3 s, PSNR 44.18 dB. xz in 128 pieces: 11.4 s.
+- **Still missing:**
+  - Making `too_slow` count how long the input takes to arrive too. Now only the order of preference counts it.
+  - Checking with a comparator what is only equivalent (ffmpeg).
+  - Measuring with the laptops as the main Workers.
+
 **X9, granularity (19-12-2026)** **[Fact]**, on all three machines. Scripts in `target/rm/x9/`.
 - **Unit of work:** `spin.c` spends D ms of CPU time (after reading its input files). D goes from 10 ms to 10 s; 60 s was not measured, because the added cost does not depend on D.
 - **Ways to run it:**

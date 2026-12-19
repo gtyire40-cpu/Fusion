@@ -27,6 +27,11 @@ pub(crate) struct Wanted {
     pub type_version: Option<String>,
     /// The size of its input files, to send to its Worker.
     pub input_bytes: u64,
+    /// Its input files: SHA-256 and size.
+    pub input_files: Vec<(String, u64)>,
+    /// The bytes of them each Worker likely has in its cache already (it
+    /// completed a job with them), which need not be sent again.
+    pub held_bytes: Vec<(String, u64)>,
     /// It runs in a private network (Alfa 1b): only on a Worker that can.
     pub network: bool,
     /// Workers it must not go to, and why: the one already running the
@@ -305,15 +310,20 @@ pub(crate) fn too_slow(pace: &[Pace], pieces_left: u64) -> Vec<(String, f64, f64
 }
 
 /// Seconds for the job's files to reach `worker`: its round trip to the
-/// Master plus their size at its measured speed.
-fn arrival(job: &Wanted, worker: &Candidate) -> Option<f64> {
+/// Master plus the size of those it lacks at its measured speed.
+pub(crate) fn arrival(job: &Wanted, worker: &Candidate) -> Option<f64> {
     let speed = worker.download_bytes_per_sec.filter(|speed| *speed > 0.0)?;
     let latency_ms = worker
         .hardware
         .as_ref()
         .and_then(|hardware| hardware.master_latency_ms)
         .unwrap_or(0.0);
-    Some(latency_ms / 1000.0 + job.input_bytes as f64 / speed)
+    let held = job
+        .held_bytes
+        .iter()
+        .find(|(node, _)| *node == worker.node_id)
+        .map_or(0, |(_, bytes)| *bytes);
+    Some(latency_ms / 1000.0 + job.input_bytes.saturating_sub(held) as f64 / speed)
 }
 
 /// Whether it could take the job (now or once its budget frees).
@@ -939,6 +949,12 @@ mod tests {
             ..job_cpus(1)
         };
         assert_eq!(chosen(&choose(&small, &workers)), "id-wifi");
+        // "wifi" already has the files: nothing to send, free CPU decides.
+        let held = Wanted {
+            held_bytes: vec![("id-wifi".to_owned(), 500_000_000)],
+            ..big.clone()
+        };
+        assert_eq!(chosen(&choose(&held, &workers)), "id-wifi");
         // A Worker never measured: the network does not count.
         cable.download_bytes_per_sec = None;
         assert_eq!(chosen(&choose(&big, &[wifi, cable])), "id-wifi");

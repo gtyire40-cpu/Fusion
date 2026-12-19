@@ -2293,12 +2293,21 @@ type WaitingJob = (
 fn waiting_job(row: &rusqlite::Row) -> rusqlite::Result<WaitingJob> {
     use crate::assign::Wanted;
     let inputs = row.get::<_, Option<String>>(11)?;
+    let input_files: Vec<(String, u64)> = inputs
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<Vec<artifact::Entry>>(json).ok())
+        .map_or_else(Vec::new, |entries| {
+            entries
+                .into_iter()
+                .map(|entry| (entry.sha256, entry.size))
+                .collect()
+        });
     let wanted = Wanted {
         network: row.get(16)?,
         files: inputs.is_some(),
-        input_bytes: inputs
-            .and_then(|json| serde_json::from_str::<Vec<artifact::Entry>>(&json).ok())
-            .map_or(0, |entries| entries.iter().map(|entry| entry.size).sum()),
+        input_bytes: input_files.iter().map(|(_, size)| size).sum(),
+        input_files,
+        held_bytes: Vec::new(),
         type_version: row.get(12)?,
         job_type: row.get(1)?,
         timeout_secs: (!row.get::<_, bool>(3)?)
@@ -2372,7 +2381,29 @@ fn assign_waiting(
     let mut candidates = load_candidates(connection, connected, support)?;
     // Per batch: each Worker's seconds per piece, and the pieces not given yet.
     let mut paces: HashMap<String, (Vec<crate::assign::Pace>, u64)> = HashMap::new();
+    // Whether a Worker completed a job with a file (so has it in its cache).
+    let mut has: HashMap<(String, String), bool> = HashMap::new();
     for (job_id, mut wanted, placement, priority, batch_id, copy) in waiting {
+        for candidate in &candidates {
+            let mut bytes = 0;
+            for (sha256, size) in &wanted.input_files {
+                let key = (candidate.node_id.clone(), sha256.clone());
+                let held = match has.get(&key) {
+                    Some(held) => *held,
+                    None => {
+                        let held = completed_with(connection, &candidate.node_id, sha256)?;
+                        has.insert(key, held);
+                        held
+                    }
+                };
+                if held {
+                    bytes += size;
+                }
+            }
+            if bytes > 0 {
+                wanted.held_bytes.push((candidate.node_id.clone(), bytes));
+            }
+        }
         if let Some(batch_id) = &batch_id {
             if !paces.contains_key(batch_id) {
                 let pace = batch_pace(connection, batch_id, &candidates, &wanted)?;
@@ -2677,9 +2708,18 @@ fn batch_pace(
             (None, false) => Some(*factor),
             (None, true) => None,
         });
+        // One that ran nothing of the batch must first get its files. Only
+        // in seconds: before a piece completes, the scale is unknown.
+        // shortcut: the first round ignores it (the Workers where files
+        // arrive first are preferred); count it if that misleads.
+        let fetch = if ran(node).is_none() && real {
+            crate::assign::arrival(wanted, c).unwrap_or(0.0)
+        } else {
+            0.0
+        };
         let secs = match (mean, guess) {
             (Some(mean), _) => (mean / 1000.0).max(ran_secs),
-            (None, Some(guess)) if real => guess.max(ran_secs),
+            (None, Some(guess)) if real => guess.max(ran_secs) + fetch,
             (None, Some(guess)) => guess,
             (None, None) if real && ran_ms > 0 => ran_secs,
             _ => continue,
@@ -2697,6 +2737,20 @@ fn batch_pace(
         |row| row.get(0),
     )?;
     Ok((seconds, u64::try_from(left).unwrap_or(0)))
+}
+
+/// Whether `node` completed a job with the input file `sha256`: then it
+/// likely still has it in its cache (which keeps the most recent 5 GiB at
+/// most); if not, it fetches it again, only slower.
+fn completed_with(connection: &Connection, node: &str, sha256: &str) -> Result<bool> {
+    Ok(connection
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM jobs WHERE node_id = ?1 AND state = 'completed'
+                                AND inputs_json LIKE ?2)",
+        )?
+        .query_row(params![node, format!("%\"sha256\":\"{sha256}\"%")], |row| {
+            row.get(0)
+        })?)
 }
 
 /// How long each of `nodes` takes on a piece of `job_type`, relative to
@@ -5650,6 +5704,24 @@ mod tests {
         let (seconds, _) = batch_pace(&connection, &fresh, &candidates, &echo)?;
         let of = |node: &str| seconds.iter().find(|pace| pace.0 == node).expect("paced").1;
         assert!(of("node-a") * 3.9 < of("node-b"), "{seconds:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_worker_that_completed_a_job_with_a_file_has_it() -> Result<()> {
+        let (_dir, connection) = setup()?;
+        for (job, node, state) in [("j1", "node-a", "completed"), ("j2", "node-b", "failed")] {
+            connection.execute(
+                "INSERT INTO jobs (job_id, node_id, job_type, args_json, timeout_secs, state,
+                                   max_attempts, created_ms, inputs_json)
+                 VALUES (?1, ?2, 'xz', '[]', 60, ?3, 1, 0,
+                         '[{\"path\":\"d\",\"sha256\":\"abc\",\"size\":5}]')",
+                params![job, node, state],
+            )?;
+        }
+        assert!(completed_with(&connection, "node-a", "abc")?);
+        assert!(!completed_with(&connection, "node-a", "abd")?);
+        assert!(!completed_with(&connection, "node-b", "abc")?);
         Ok(())
     }
 

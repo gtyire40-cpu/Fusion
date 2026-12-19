@@ -330,7 +330,7 @@ Best speedup over V0, with the number of threads or parts (n) where it happens:
   - The criterion in table 4.3 is met: V1 and V5 give more than 1.3× in all three programs on all three machines.
   - With n > 1, the bytes **differ** from V0 in every variant.
     - gzip and xz: decompressing gives back the exact original (**equivalent** output).
-    - ffmpeg: the video is a different one. It was not measured with any comparator (PSNR or similar), so its equivalence is **not checked**.
+    - ffmpeg: the video is a different one. With the `vq-1` comparator (below) it is **equivalent** in V1, V5, the Fusion batch and V1 made on the T410.
     - With n=1, gzip's V5 differs only by the file name stored in the header.
   - xz V1 levels off at about 2.6–3.2× on the ASUS. With `-6`, xz cuts the input in 24 MiB blocks, and 64 MiB gives only 3 blocks: the limit is the input size.
   - xz V5's 16.47× on the ASUS is not only parallelism. Total CPU drops to 0.86× of V0: each small part costs less to compress. **Not measured:** whether the final file is larger.
@@ -406,10 +406,27 @@ Best speedup over V0, with the number of threads or parts (n) where it happens:
   - To estimate a Worker without a measurement, the Master first looks at how long it took in earlier batches of the same type, next to the other Workers of that batch. Without history it uses the benchmark. With xz the benchmark says the T410 is 2.7 times slower; in reality, 1.6.
   - xz, 32 pieces: the T410 now does 2–3 pieces and ends before the ASUS, but the batch stays at 3.2–3.3 s (2.8 s in the database, the same as the ASUS alone). The X280 got none: the lab history had old, different test batches where it looked slower.
   - After deleting those batches (copy in `target/rm/master/fusion.sqlite3.bak-history`), both laptops got pieces: 3.0–3.1 s. But once it took 4.2 s. At the start of the batch, the Master measured each Worker by how long its piece had been running, so the last to start (the X280) looked the fastest, kept the last 3 pieces and ended at 3.8 s. Fixed: until a Worker completes a piece of the batch, its estimate counts, and how long its piece has run only as a minimum.
-  - With the fix, after turning the machines on again: xz in 32 pieces in 3.2–3.4 s over 6 runs, no spikes; the T410 does 3. The X280 gets none because it no longer had the input cached: sending it 64 MiB over Wi‑Fi takes about 7 s, and the Master prefers the Workers where files arrive first. Video: 3.2–3.3 s, PSNR 44.18 dB. xz in 128 pieces: 11.4 s.
+  - With the fix, after turning the machines on again: xz in 32 pieces in 3.2–3.4 s over 6 runs, no spikes; the T410 does 3. The X280 gets none: the Master thinks it must send it 64 MiB over Wi‑Fi (about 7 s) and prefers the Workers where files arrive first. In fact the X280 already had the input cached (see below). Video: 3.2–3.3 s, PSNR 44.18 dB. xz in 128 pieces: 11.4 s.
+- **File arrival in placement (19-12-2026, on all three machines):**
+  - The X280 did have the input in its cache. The Master did not know: it always counted 7 s to send it 64 MiB over Wi‑Fi, so it put it last, and when its turn came it was already "too slow".
+  - Now the Master assumes a Worker has a file if it completed a job with it. Then it does not count sending it. If the Worker has already removed it from its cache (it keeps 5 GiB at most), it downloads it again: it is only slower.
+  - A Worker that has not started any piece of the batch gets the time to receive the input added. Only once a piece has completed, because before that how long a piece takes in seconds is unknown.
+  - xz, 32 pieces: 3.0–3.3 s over 6 runs (before 3.2–3.4 s); the T410 does 2–3 pieces and the X280, 2–3. Video: 3.1–3.6 s (with `--node`, 3.16 s the same day: noise). xz, 128 pieces: 11.0 s. Decompresses the same.
+- **`vq-1` comparator for video (19-12-2026)** **[Fact]**. Script `target/rm/x7/vcompare.sh`. A lossy video is equivalent to V0 if it has the same resolution, frame rate and frame count, and against the original its PSNR drops by at most 0.5 dB and its SSIM by at most 0.005.
+
+| Output (720p, 40 s, 1200 frames) | PSNR / SSIM against the original | Against V0 | vq-1 |
+| --- | --- | --- | --- |
+| V0, 1 thread (ASUS) | 44.25 dB / 0.9946 | — | reference |
+| V1, 16 threads (ASUS) | 44.28 / 0.9946 | 43.20 / 0.9943 | equivalent |
+| V5, 8 segments (ASUS) | 44.21 / 0.9945 | 43.87 / 0.9952 | equivalent |
+| Fusion batch, 20 segments | 44.18 / 0.9945 | 43.32 / 0.9945 | equivalent |
+| V1, 4 threads (T410) | 44.25 / 0.9946 | 44.83 / 0.9961 | equivalent |
+| crf 35 (control) | — | 36.80 / 0.9787 | not equivalent |
+| 30 s instead of 40 (control) | — | — | not equivalent |
+
+  - **Limit:** the video is synthetic (`testsrc2`). The thresholds are our choice, not a standard.
 - **Still missing:**
-  - Making `too_slow` count how long the input takes to arrive too. Now only the order of preference counts it.
-  - Checking with a comparator what is only equivalent (ffmpeg).
+  - Making a batch's first round count file arrival too (now it only sets the order of preference).
   - Measuring with the laptops as the main Workers.
 
 **X9, granularity (19-12-2026)** **[Fact]**, on all three machines. Scripts in `target/rm/x9/`.

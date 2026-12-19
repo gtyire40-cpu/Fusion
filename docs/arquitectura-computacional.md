@@ -330,7 +330,7 @@ Mejor acelerón frente a V0, con el número de hilos o trozos (n) en que se da:
   - El criterio de la tabla 4.3 se cumple: V1 y V5 dan más de 1,3× en los tres programas y en los tres equipos.
   - Con n > 1, los bytes son **distintos** de V0 en todas las variantes.
     - gzip y xz: al descomprimir sale el original exacto (salida **equivalente**).
-    - ffmpeg: el vídeo es otro. No se ha medido con ningún comparador (PSNR o similar), así que su equivalencia **no está comprobada**.
+    - ffmpeg: el vídeo es otro. Con el comparador `vq-1` (abajo) es **equivalente** en V1, V5, el lote de Fusion y V1 hecho en el T410.
     - Con n=1, el V5 de gzip solo cambia por el nombre de archivo guardado en la cabecera.
   - xz V1 se estanca en unos 2,6–3,2× en el ASUS. Con `-6`, xz parte la entrada en bloques de 24 MiB, y 64 MiB dan solo 3 bloques: el límite es el tamaño de la entrada.
   - El 16,47× de xz V5 en el ASUS no es solo paralelismo. La CPU total baja a 0,86× la de V0: cada trozo pequeño cuesta menos de comprimir. **No medido:** si el archivo final es mayor.
@@ -406,10 +406,27 @@ Mejor acelerón frente a V0, con el número de hilos o trozos (n) en que se da:
   - Para estimar un Worker sin medida, el Master mira primero lo que tardó en lotes anteriores del mismo tipo, junto a los demás Workers de ese lote. Si no hay historial, usa el benchmark. Con xz el benchmark dice que el T410 es 2,7 veces más lento; en la realidad, 1,6.
   - xz, 32 trozos: el T410 ya hace 2–3 trozos y acaba antes que el ASUS, pero el lote sigue en 3,2–3,3 s (2,8 s en la base de datos, igual que solo el ASUS). El X280 no recibía ninguno: en el historial del laboratorio había lotes de prueba antiguos, distintos, donde parecía más lento.
   - Tras borrar esos lotes (copia en `target/rm/master/fusion.sqlite3.bak-history`), los dos portátiles recibían trozos: 3,0–3,1 s. Pero una vez tardó 4,2 s. Al empezar el lote, el Master medía a cada Worker por lo que llevaba su trozo en marcha, así que el último en empezar (el X280) parecía el más rápido, se quedó los 3 últimos trozos y acabó a los 3,8 s. Arreglado: hasta que un Worker termina un trozo del lote, cuenta su estimación, y lo que lleva en marcha solo como mínimo.
-  - Con el arreglo, tras encender de nuevo los equipos: xz de 32 trozos en 3,2–3,4 s en 6 pasadas, sin picos; el T410 hace 3. El X280 no recibe ninguno porque ya no tenía la entrada en caché: pasarle 64 MiB por Wi‑Fi tarda unos 7 s, y el Master prefiere los Workers donde los archivos llegan antes. Vídeo: 3,2–3,3 s, PSNR 44,18 dB. xz de 128 trozos: 11,4 s.
+  - Con el arreglo, tras encender de nuevo los equipos: xz de 32 trozos en 3,2–3,4 s en 6 pasadas, sin picos; el T410 hace 3. El X280 no recibe ninguno: el Master cree que tiene que enviarle 64 MiB por Wi‑Fi (unos 7 s) y prefiere los Workers donde los archivos llegan antes. En realidad el X280 ya tenía la entrada en caché (ver abajo). Vídeo: 3,2–3,3 s, PSNR 44,18 dB. xz de 128 trozos: 11,4 s.
+- **Llegada de archivos en el reparto (19-12-2026, en los tres equipos):**
+  - El X280 sí tenía la entrada en caché. El Master no lo sabía: siempre contaba 7 s para enviarle 64 MiB por Wi‑Fi, así que lo ponía el último, y cuando le tocaba ya era "demasiado lento".
+  - Ahora el Master da por hecho que un Worker tiene un archivo si completó un trabajo con él. Entonces no cuenta su envío. Si el Worker ya lo borró de su caché (guarda como mucho 5 GiB), lo descarga otra vez: solo va más lento.
+  - A un Worker que aún no ha empezado ningún trozo del lote se le suma lo que tarda en recibir la entrada. Solo cuando ya hay un trozo terminado, porque antes no se sabe cuánto dura un trozo en segundos.
+  - xz, 32 trozos: 3,0–3,3 s en 6 pasadas (antes 3,2–3,4 s); el T410 hace 2–3 trozos y el X280, 2–3. Vídeo: 3,1–3,6 s (con `--node`, 3,16 s el mismo día: ruido). xz, 128 trozos: 11,0 s. Descomprime igual.
+- **Comparador `vq-1` para vídeo (19-12-2026)** **[Hecho]**. Script `target/rm/x7/vcompare.sh`. Un vídeo con pérdida es equivalente a V0 si tiene la misma resolución, la misma cadencia y el mismo número de fotogramas, y frente al original su PSNR baja como mucho 0,5 dB y su SSIM como mucho 0,005.
+
+| Salida (720p, 40 s, 1200 fotogramas) | PSNR / SSIM frente al original | Frente a V0 | vq-1 |
+| --- | --- | --- | --- |
+| V0, 1 hilo (ASUS) | 44,25 dB / 0,9946 | — | referencia |
+| V1, 16 hilos (ASUS) | 44,28 / 0,9946 | 43,20 / 0,9943 | equivalente |
+| V5, 8 tramos (ASUS) | 44,21 / 0,9945 | 43,87 / 0,9952 | equivalente |
+| Lote de Fusion, 20 tramos | 44,18 / 0,9945 | 43,32 / 0,9945 | equivalente |
+| V1, 4 hilos (T410) | 44,25 / 0,9946 | 44,83 / 0,9961 | equivalente |
+| crf 35 (control) | — | 36,80 / 0,9787 | no equivalente |
+| 30 s en vez de 40 (control) | — | — | no equivalente |
+
+  - **Límite:** el vídeo es sintético (`testsrc2`). Los umbrales son una elección nuestra, no una norma.
 - **Falta:**
-  - Que `too_slow` cuente también lo que tarda en llegar la entrada. Ahora solo lo cuenta el orden de preferencia.
-  - Comparar con un comparador lo que es solo equivalente (ffmpeg).
+  - Que la primera ronda de un lote cuente también la llegada de archivos (ahora solo decide el orden de preferencia).
   - Medir con los portátiles como Workers principales.
 
 **X9, granularidad (19-12-2026)** **[Hecho]**, en los tres equipos. Guiones en `target/rm/x9/`.

@@ -107,6 +107,13 @@ The same as in predictive compute: key version, type, declared type version, `fi
 - **CPU dispatch:** glibc (`ifunc`) and libraries such as OpenBLAS pick code by CPU, and in floating point they can give different bits.
 - **Number of threads:** `xz` gives different bytes with one thread than with several; Guix and OpenEmbedded set `--threads=1` for that reason.
 
+**[Fact] Measured in X5 (19-12-2026, all three machines; details in the [computational architecture](computational-architecture.md#44-results)):**
+
+- A strict E with **every** file the program reads never matches between machines: each machine generates its own `/etc/ld.so.cache` and `locale-archive`. They must be left out (with `__pycache__` and the machine's own files, such as `/etc/passwd`).
+- Then the fingerprint matches between the ASUS and the X280 exactly where the output matches (xz, zstd and gcc) and **never** where the output differs. It is only wrong on the safe side (Python gives the same with another build of `python3`).
+- The **portable environment** works: with the ASUS's files, the T410 (Manjaro, GCC 16) gives the same bytes as the ASUS (Pop!_OS, GCC 13) for xz, zstd, gcc and Python. It does not fix what depends on the CPU (Blender's pixels, X1).
+- So **measured equivalence** is not needed for now: the strict "package" E and the portable one cover what was measured.
+
 ### 4.4 Output equivalence
 
 - **By default, binary equality:** same SHA-256 for each output file.
@@ -135,7 +142,7 @@ Following *Build Systems à la Carte* (Mokhov, Mitchell and Peyton Jones), FCC u
 | Time (`clock_gettime`, vDSO) and the `rdtsc` counter | No |
 | Randomness (`getrandom`, `/dev/urandom`), addresses (ASLR), hash seed (`PYTHONHASHSEED`) | No |
 | CPUID and CPU extensions | No (bubblewrap cannot hide it) |
-| Number of visible CPUs and affinity, and so the number of threads | No |
+| Number of visible CPUs and affinity, and so the number of threads | Partly: since 19-12-2026 the Worker sets `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `FUSION_THREADS` and Blender's `--threads` from the quota (A1). `nproc` still sees every CPU |
 | `/proc` and `/sys` (memory, CPU) | Partly: its own `/proc`, but it shows the hardware |
 | `readdir` order, inodes and dates of inputs | No |
 | Thread scheduling (data races) | No |
@@ -149,6 +156,8 @@ Following *Build Systems à la Carte* (Mokhov, Mitchell and Peyton Jones), FCC u
 
 1. `cacheable: true` in `job-types.json`, an ELF program and the sandbox on.
 2. **Closed root:** only the hashed package (program, libraries and declared data) and `in/` are mounted, instead of `/`. If the program does not work that way, it is not cacheable.
+   - **[Fact] X4:** xz, zstd, gcc, ffmpeg, Python and Blender work that way on all three machines. But the root must be the **whole package**: one taken from a single run does not work for another input (gcc needs other headers and Python other modules).
+   - **[Fact]** A missing file can hang the program with no error (Blender): running in a closed root needs a time limit.
 3. No `FUSION_JOB_ID` in its environment; threads set by Fusion (and part of R); time zone, `SOURCE_DATE_EPOCH` and `PYTHONHASHSEED` fixed.
 4. No `dlopen` of modules outside the package and no `read_only` folders.
 5. **Qualification:** predictive compute's (10 runs with 3 different inputs on at least 2 Workers, all equal), varying threads, affinity and time on purpose.
@@ -159,6 +168,8 @@ With these conditions Blender, Python and Ray stay out for now, as predictive co
 ### 5.3 Read manifest (research)
 
 **[Hypothesis]** During qualification, the files the program opens could be recorded (ptrace or seccomp), as compilation's direct mode does with `stat` ([direct.rs](../../crates/fusion-build/src/direct.rs)). **[Fact]** Intercepting system calls costs a lot for I/O-heavy programs: DetTrace measures 3.49× on average for builds and under 2 % for pure computation. So it would only be used to qualify a type, not on every run.
+
+**[Fact] X4** did it with `strace -f`: it found reads outside the package (`/etc/localtime`, `/etc/passwd`, `/proc/meminfo`, the online CPUs) and lookups of files that do not exist, which are part of the environment too.
 
 ## 6. Validation
 

@@ -107,6 +107,13 @@ La misma que en el cálculo anticipado: versión de la clave, tipo, versión dec
 - **Despacho por CPU:** glibc (`ifunc`) y librerías como OpenBLAS eligen código según la CPU, y en coma flotante pueden dar bits distintos.
 - **Número de hilos:** `xz` da bytes distintos con un hilo que con varios; Guix y OpenEmbedded fijan `--threads=1` por eso.
 
+**[Hecho] Medido en X5 (19-12-2026, los tres equipos; detalle en la [arquitectura computacional](arquitectura-computacional.md#44-resultados)):**
+
+- Un E estricto con **todos** los archivos que lee el programa nunca coincide entre equipos: `/etc/ld.so.cache` y `locale-archive` los genera cada equipo. Hay que quitarlos (con `__pycache__` y los archivos propios del equipo, como `/etc/passwd`).
+- Así, la huella coincide entre el ASUS y el X280 justo donde coincide la salida (xz, zstd y gcc) y **nunca** donde la salida difiere. Se equivoca solo por precaución (Python da lo mismo con otra compilación de `python3`).
+- El **entorno portátil** funciona: con los archivos del ASUS, el T410 (Manjaro, GCC 16) da los mismos bytes que el ASUS (Pop!_OS, GCC 13) en xz, zstd, gcc y Python. No arregla lo que depende de la CPU (los píxeles de Blender, X1).
+- Con esto, la **equivalencia medida** no hace falta por ahora: el E estricto "de paquete" y el portátil cubren lo medido.
+
 ### 4.4 Equivalencia de salida
 
 - **Por defecto, igualdad binaria:** mismo SHA-256 de cada archivo de salida.
@@ -135,7 +142,7 @@ Siguiendo *Build Systems à la Carte* (Mokhov, Mitchell y Peyton Jones), FCC usa
 | Hora (`clock_gettime`, vDSO) y contador `rdtsc` | No |
 | Aleatoriedad (`getrandom`, `/dev/urandom`), direcciones (ASLR), semilla de hash (`PYTHONHASHSEED`) | No |
 | CPUID y extensiones de la CPU | No (bubblewrap no puede ocultarlo) |
-| Número de CPUs visibles y afinidad, y por tanto el número de hilos | No |
+| Número de CPUs visibles y afinidad, y por tanto el número de hilos | En parte: desde el 19-12-2026 el Worker pone `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `FUSION_THREADS` y el `--threads` de Blender según la cuota (A1). `nproc` sigue viendo todas las CPUs |
 | `/proc` y `/sys` (memoria, CPU) | En parte: `/proc` propio, pero muestra el hardware |
 | Orden de `readdir`, inodos y fechas de las entradas | No |
 | Planificación de hilos (carreras de datos) | No |
@@ -149,6 +156,8 @@ Siguiendo *Build Systems à la Carte* (Mokhov, Mitchell y Peyton Jones), FCC usa
 
 1. `cacheable: true` en `job-types.json`, programa ELF y sandbox activo.
 2. **Raíz cerrada:** solo se monta el paquete con hash (programa, librerías y datos declarados) e `in/`, en lugar de `/`. Si el programa no funciona así, no es cacheable.
+   - **[Hecho] X4:** xz, zstd, gcc, ffmpeg, Python y Blender funcionan así en los tres equipos. Pero la raíz tiene que ser el **paquete completo**: la sacada de una sola ejecución no sirve para otra entrada (gcc necesita otras cabeceras y Python otros módulos).
+   - **[Hecho]** Un archivo de menos puede colgar el programa sin error (Blender): la ejecución en raíz cerrada necesita un límite de tiempo.
 3. Sin `FUSION_JOB_ID` en su entorno; hilos fijados por Fusion (y dentro de R); zona horaria, `SOURCE_DATE_EPOCH` y `PYTHONHASHSEED` fijos.
 4. Sin `dlopen` de módulos fuera del paquete y sin carpetas `read_only`.
 5. **Calificación:** la del cálculo anticipado (10 ejecuciones con 3 entradas distintas en al menos 2 Workers, todas iguales), variando a propósito los hilos, la afinidad y el momento.
@@ -159,6 +168,8 @@ Con estas condiciones, Blender, Python y Ray quedan fuera de momento, como ya de
 ### 5.3 Manifiesto de lecturas (investigación)
 
 **[Hipótesis]** En la calificación se podría registrar qué archivos abre el programa (ptrace o seccomp), como hace el modo directo de la compilación con `stat` ([direct.rs](../crates/fusion-build/src/direct.rs)). **[Hecho]** El coste de interceptar llamadas al sistema es alto en programas con mucha E/S: DetTrace mide 3,49× de media en builds y menos del 2 % en cálculo puro. Por eso solo se usaría al calificar un tipo, no en cada ejecución.
+
+**[Hecho] X4** lo hizo con `strace -f`: encontró lecturas fuera del paquete (`/etc/localtime`, `/etc/passwd`, `/proc/meminfo`, las CPUs en línea) y las búsquedas de archivos que no existen, que también son parte del entorno.
 
 ## 6. Validación
 

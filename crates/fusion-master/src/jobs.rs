@@ -4199,7 +4199,15 @@ mod tests {
                     "SELECT state, node_id, attempts, max_attempts, not_before_ms FROM jobs
                      WHERE job_id = ?1",
                     [job_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
                 )
                 .expect("job")
         };
@@ -4220,7 +4228,10 @@ mod tests {
         assert_eq!((state.as_str(), node.as_str()), ("queued", "node-a"));
         // Attempts count when sent: one more is given for the next sending.
         assert_eq!((now_attempts, now_max), (attempts, max_attempts + 1));
-        assert!(not_before.is_some(), "it waits a little before trying again");
+        assert!(
+            not_before.is_some(),
+            "it waits a little before trying again"
+        );
         Ok(())
     }
 

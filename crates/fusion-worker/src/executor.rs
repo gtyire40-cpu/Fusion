@@ -548,7 +548,11 @@ impl Executor {
     /// the owner's reserve and what running jobs may still grow by up to
     /// their limits. `None` where it does not apply (no cgroups, a unit).
     fn memory_room(&self, submit: &JobSubmit) -> Option<u64> {
-        let manager = self.policy.cgroups.as_ref().filter(|_| submit.compile.is_none())?;
+        let manager = self
+            .policy
+            .cgroups
+            .as_ref()
+            .filter(|_| submit.compile.is_none())?;
         let host = HostFacts::read().ok()?;
         let (total, _) = fusion_resources::machine_size().ok()?;
         Some(
@@ -1361,13 +1365,7 @@ async fn run_job(
             let ours = program == Path::new(crate::net::SHIM);
             let shown_program = if ours { Path::new("/") } else { real.as_path() };
             let mut wrapped =
-                crate::sandbox::sandbox_args(
-                shown_program,
-                work_dir,
-                job_id,
-                &threads,
-                &read_only,
-            );
+                crate::sandbox::sandbox_args(shown_program, work_dir, job_id, &threads, &read_only);
             // Called by its own name: a multi-call program (busybox as
             // /bin/sh) acts on it. In a hidden folder the real file is
             // mounted there (bubblewrap cannot mount on a visible link).
@@ -1424,7 +1422,11 @@ async fn run_job(
         .env("PATH", "/usr/local/bin:/usr/bin:/bin")
         .env("LANG", "C.UTF-8")
         .env("FUSION_JOB_ID", job_id)
-        .envs(crate::sandbox::THREAD_VARS.iter().map(|var| (var, &threads)))
+        .envs(
+            crate::sandbox::THREAD_VARS
+                .iter()
+                .map(|var| (var, &threads)),
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1966,7 +1968,9 @@ mod tests {
         while executor.running_jobs() > 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        executor.abandon("the Worker lost the Master for too long").await;
+        executor
+            .abandon("the Worker lost the Master for too long")
+            .await;
         assert_eq!(executor.resumable(), vec![job_id]);
     }
 

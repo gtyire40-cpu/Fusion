@@ -642,8 +642,11 @@ mod tests {
             fs::create_dir(&path).expect("job dir");
             fs::write(path.join("memory.max"), max).expect("max");
             fs::write(path.join("memory.current"), current.to_string()).expect("current");
-            fs::write(path.join("memory.stat"), format!("anon 1\ninactive_file {inactive}\n"))
-                .expect("stat");
+            fs::write(
+                path.join("memory.stat"),
+                format!("anon 1\ninactive_file {inactive}\n"),
+            )
+            .expect("stat");
         };
         job("a", "2147483648\n", GIB, 0);
         // The cache the kernel can drop counts as room still to grow.

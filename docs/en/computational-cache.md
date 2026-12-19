@@ -142,7 +142,7 @@ Following *Build Systems à la Carte* (Mokhov, Mitchell and Peyton Jones), FCC u
 | Time (`clock_gettime`, vDSO) and the `rdtsc` counter | No |
 | Randomness (`getrandom`, `/dev/urandom`), addresses (ASLR), hash seed (`PYTHONHASHSEED`) | No |
 | CPUID and CPU extensions | No (bubblewrap cannot hide it) |
-| Number of visible CPUs and affinity, and so the number of threads | Partly: since 19-12-2026 the Worker sets `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `FUSION_THREADS` and Blender's `--threads` from the quota (A1). `nproc` still sees every CPU |
+| Number of visible CPUs and affinity, and so the number of threads | Partly: since 19-12-2026 the Worker sets `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `FUSION_THREADS`, Blender's `--threads` and `{threads}` in arguments from the quota (A1). `nproc` still sees every CPU |
 | `/proc` and `/sys` (memory, CPU) | Partly: its own `/proc`, but it shows the hardware |
 | `readdir` order, inodes and dates of inputs | No |
 | Thread scheduling (data races) | No |

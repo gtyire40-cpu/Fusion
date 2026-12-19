@@ -142,7 +142,7 @@ Siguiendo *Build Systems à la Carte* (Mokhov, Mitchell y Peyton Jones), FCC usa
 | Hora (`clock_gettime`, vDSO) y contador `rdtsc` | No |
 | Aleatoriedad (`getrandom`, `/dev/urandom`), direcciones (ASLR), semilla de hash (`PYTHONHASHSEED`) | No |
 | CPUID y extensiones de la CPU | No (bubblewrap no puede ocultarlo) |
-| Número de CPUs visibles y afinidad, y por tanto el número de hilos | En parte: desde el 19-12-2026 el Worker pone `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `FUSION_THREADS` y el `--threads` de Blender según la cuota (A1). `nproc` sigue viendo todas las CPUs |
+| Número de CPUs visibles y afinidad, y por tanto el número de hilos | En parte: desde el 19-12-2026 el Worker pone `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `FUSION_THREADS`, el `--threads` de Blender y `{threads}` en los argumentos según la cuota (A1). `nproc` sigue viendo todas las CPUs |
 | `/proc` y `/sys` (memoria, CPU) | En parte: `/proc` propio, pero muestra el hardware |
 | Orden de `readdir`, inodos y fechas de las entradas | No |
 | Planificación de hilos (carreras de datos) | No |

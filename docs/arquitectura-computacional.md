@@ -301,13 +301,14 @@ Huella de un paquete completo (todos sus archivos; en caliente, y en frío entre
 
   - En los dos casos Blender usa 1,98–1,99 CPUs de media: la cuota es la misma, y lo que cambia es el trabajo útil por segundo de CPU.
   - Los píxeles son **iguales** con 2 hilos y con todas las CPUs, en cada uno de los tres equipos (fotograma 1, 2 renders de cada, `target/rm/a1/pxcmp.py`). Entre equipos quedan las mismas diferencias pequeñas que en X1 (6 y 62 píxeles). A1 no cambia la imagen.
-- **Falta:** los programas que cuentan las CPUs por su cuenta y los argumentos de otros tipos (`-threads`, `-T`, `-j`), que hoy solo puede poner quien escribe el tipo.
+- **Argumentos de otros tipos (19-12-2026)** **[Hecho]**: `{threads}`, en cualquier argumento, se cambia por ese número. Probado en los tres equipos con un tipo `sh -c` que llama a `xz -T{threads} -vv`: con `--cpus 1`, `2` y `3`, el trabajo ve `threads=1`, `2` y `3`, y xz dice "Using up to 2 threads" y "3 threads" (con 1, xz no lo dice).
+- **Falta:** los programas que cuentan las CPUs por su cuenta.
 
 **X7, variantes en programas reales (19-12-2026)** **[Hecho]**, en los tres equipos. Guion en `target/rm/x7/x7.sh`, resumen con `target/rm/x7/report.py`.
 - **Entradas:**
   - gzip y xz comprimen un texto de 64 MiB generado con semilla fija (`make_data.py`).
   - ffmpeg recodifica un vídeo de 37 MB con libx264 (`-preset medium`). El X280 no tiene ffmpeg.
-- **Cómo se mide:** 3 repeticiones y mediana. La primera tanda del ASUS coincidió con pruebas de Rust, así que se descartó y se repitió con el equipo parado.
+- **Cómo se mide:** 3 repeticiones y mediana. La primera tanda del ASUS coincidió con pruebas de Rust, así que se descartó y se repitió. Después se vio que en la repetición seguían vivos 19 procesos de esas pruebas, casi parados (en torno al 1 % de CPU cada uno, unas 0,2 CPUs en total): pueden restar algo en n=16.
 - **Variantes:**
   - gzip: V4 = pigz; V5 = el archivo en n trozos, un gzip por trozo a la vez, que da un gzip de varios miembros.
   - xz: V1 = `-Tn`; V5 = n trozos, un `xz -T1` por trozo.
@@ -375,6 +376,50 @@ Mejor acelerón frente a V0, con el número de hilos o trozos (n) en que se da:
 - **Hipótesis:**
   - Ese techo solo sirve si existe una versión de la librería más rápida o con hilos que dé una salida equivalente. Para liblzma y libx264, los propios programas ya traen hilos (V1).
   - V2/V3 tiene más sentido donde la librería es intercambiable sin tocar el programa, como la BLAS de numpy. Eso está sin medir.
+
+**X9, granularidad (19-12-2026)** **[Hecho]**, en los tres equipos. Guiones en `target/rm/x9/`.
+- **Unidad de trabajo:** `spin.c` gasta D ms de tiempo de CPU (después de leer sus archivos de entrada). D va de 10 ms a 10 s; no se midió 60 s, porque el coste añadido no depende de D.
+- **Formas de ejecutarla:**
+  - En línea: las K unidades en un solo proceso.
+  - En núcleos: un proceso por unidad, n a la vez (`x9-cores.sh`).
+  - En Workers: un trabajo de Fusion por unidad, con el Master de laboratorio en el ASUS y `--cpus 1` (`x9-workers.sh`).
+- **Cómo se mide:** 3 repeticiones y mediana. El tiempo de un trabajo se mide desde que se envía hasta que el cliente lo ve terminado, mirando cada 10 ms (`job show` tarda unos 5 ms).
+
+En núcleos (n = 4; en el ASUS también n = 16):
+
+| Equipo | D = 10 ms | D = 100 ms | D = 1 s | D = 10 s | Arrancar un proceso |
+| --- | --- | --- | --- | --- | --- |
+| ASUS, n=4 | 3,50× | 3,92× | 3,99× | 4,00× | 0,8–1,4 ms |
+| ASUS, n=16 | 10,9× | 12,4× | 13,2× | 14,0× | |
+| X280, n=4 | 3,43× | 3,90× | 3,90× | 3,90× | 0,7 ms |
+| T410, n=4 | 3,18× | 3,89× | 3,98× | 3,99× | 1,0–1,1 ms |
+
+En Workers, un trabajo cada vez (mediana del tiempo que añade Fusion):
+
+| Worker | Sin datos (D = 10 ms … 10 s) | 1 MiB | 16 MiB | 64 MiB |
+| --- | --- | --- | --- | --- |
+| ASUS (local) | 36–58 ms | 78 ms | 107 ms | 182 ms |
+| X280 (Wi-Fi) | 79–137 ms | 92 ms | 105 ms | 367 ms |
+| T410 (cable) | 70–108 ms | 82 ms | 152 ms | 421 ms |
+
+En ráfaga (16 trabajos enviados a la vez a un Worker), unidades ejecutadas a la vez de media:
+- ASUS: 0,8 con D = 10 ms, 5,9 con D = 100 ms y 12,1 con D = 1 s.
+- Portátiles: 0,7–0,8, 2,3–2,5 y 2,9. Su presupuesto es de 3 CPUs, así que con D = 1 s llegan casi al máximo.
+- Con D = 10 ms, el límite es enviar los trabajos: cada `fusion job submit` cuesta unos 12 ms.
+
+- **Hechos:**
+  - En núcleos sale a cuenta desde unidades de 10 ms: arrancar un proceso cuesta en torno a 1 ms, y con D = 100 ms la eficiencia ya es del 97–98 %.
+  - Un trabajo de Fusion añade de 36 a 137 ms. Con D = 1 s eso es un 5–9 %, y con D = 100 ms, un 50–80 %.
+  - Los datos se suman a ese coste: 64 MiB añaden 130 ms en el ASUS y 290–340 ms en los portátiles.
+  - En el ASUS, n = 16 se queda en 11–14×: 16 procesos llenan los 16 hilos y compiten con el resto del equipo.
+- **Umbrales para el modelo de coste (propuesta, sacada de estos datos):**
+  - En línea por debajo de ~1 ms por unidad.
+  - En núcleos desde ~1–10 ms.
+  - En Workers desde ~1 s por unidad, y 1–2 s más por cada 64 MiB de entrada para que el envío pese menos del 10 %.
+- **Límites del método:**
+  - `spin` mide tiempo de CPU, no trabajo hecho, así que no ve que dos hilos del mismo núcleo rinden menos que dos núcleos. Por eso el T410, con 2 núcleos y 4 hilos, sale casi a 4×.
+  - Los Workers estaban en la misma red local que el Master. Por Internet, el coste sería mayor.
+- **Hallazgo:** la primera tanda de ráfagas destapó un fallo de 0.1.5. Un trabajo sin `--memory` reservaba toda la memoria del Worker, y 16 trabajos de 100 ms tardaban unos 8 minutos. Está arreglado (ver [planificador](planificador.md)), y estas cifras son ya con el arreglo.
 
 ## 5. Riesgos técnicos
 

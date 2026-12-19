@@ -225,6 +225,7 @@ Además de las fases hay un bloque transversal de **[Fiabilidad y operación](#f
 - [x] Presupuesto de CPU, memoria y procesos por Worker, afinidad y prioridad.
 - [x] Reserva de memoria para el dueño (5 % de la RAM, al menos 512 MiB).
   - [x] Contar lo que los trabajos en marcha aún pueden crecer, y comprobar también los de `--node` (en el Worker, al recibir cada trabajo; si no cabe vuelve a la espera sin gastar intento). Probado en el T410 el 19-12-2026: con el dueño ocupando 3 GiB y un trabajo de 1 GiB en marcha, uno de 512 MiB esperó 6 veces y arrancó al acabar el primero.
+  - [x] Solo cuenta lo que pueden crecer los trabajos que pidieron `--memory`: en 0.1.5, uno sin `--memory` (cuyo límite es toda la memoria libre, solo como techo) bloqueaba a todos los demás del Worker. Probado el 19-12-2026 en los tres equipos: 16 trabajos de 100 ms sin `--memory` pasan de unos 8 min a 0,4–0,9 s, sin ninguna vuelta a la espera; dos de 2,5 GiB en el T410 se siguen esperando.
 - [x] Registro de por qué se eligió cada nodo.
 - [x] Pruebas con nodos simulados.
 - [x] Presupuesto adaptativo por presión del sistema y temperatura: medido y descartado. `CPUWeight` basta.
@@ -345,10 +346,12 @@ Aprovechar mejor los núcleos sin modificar las aplicaciones: nivel A (hilos, ad
   - 19-12-2026, X8 en los tres equipos: dentro de una cuota de 2 CPUs, `nproc` sigue diciendo todas (salvo en el T410, más nuevo); con esos hilos, un programa OpenMP va del 8 % al 90 % más lento (hasta 2,9×) que con 2.
   - 19-12-2026, X7 en los tres equipos con gzip, xz y ffmpeg (V0, V1, V4, V5): V1 y V5 pasan de 1,3× en todos; tope de 9× (pigz), 16,5× (xz en trozos) y 6,2× (ffmpeg) en el ASUS, de 1,7× a 3,2× en los portátiles. Con más de un hilo los bytes cambian (gzip y xz descomprimen igual; ffmpeg sin comparador). Faltan V6 y V5 entre Workers.
   - 19-12-2026, numpy en el ASUS con OpenBLAS por `LD_LIBRARY_PATH` (sin instalar): 12–15× solo por cambiar la BLAS y hasta 54× con 8 hilos; los bytes cambian con el número de hilos, así que la clave de FCC debe incluir los hilos de A1.
+  - 19-12-2026, X9 en los tres equipos: en núcleos sale a cuenta desde unidades de 10 ms (arrancar un proceso cuesta 0,7–1,4 ms); un trabajo de Fusion añade 36–137 ms de principio a fin, y 64 MiB de datos otros 130–340 ms, así que en Workers sale a cuenta desde unidades de alrededor de 1 s.
   - 19-12-2026, X6 con un muestreador de gdb (sin `perf`): xz pasa el 99,8 % en liblzma, ffmpeg el 98,9 % en libx264 y gzip el 96 % en su propio código.
 - [x] Prototipo A1: dimensionar los hilos desde los límites efectivos del trabajo.
   - 19-12-2026, variables de entorno probadas en los tres equipos: con `--cpus 2`, un programa OpenMP recibe 2 hilos y va de 1,19× a 1,65× más rápido que antes, con sandbox y sin él.
   - 19-12-2026, adaptador de Blender con `--threads` en los tres equipos: con `--cpus 2`, el render va de 1,5× a 1,8× más rápido que con 0.1.4, con los mismos píxeles que con todas las CPUs.
+  - 19-12-2026, `{threads}` en los argumentos de cualquier tipo, probado en los tres equipos: un tipo con `xz -T{threads}` recibe 1, 2 o 3 hilos según `--cpus` (xz dice "Using up to 2/3 threads").
 - [ ] Prototipos A2 y A3: más adaptadores e interceptación de órdenes.
 - [ ] X12: Janus sobre DynamoRIO en el ASUS, con revisiones periódicas (no un cierre automático).
 

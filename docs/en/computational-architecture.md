@@ -301,13 +301,14 @@ Fingerprint of a whole package (all its files; warm, and cold in brackets where 
 
   - In both cases Blender uses 1.98–1.99 CPUs on average: the quota is the same, and what changes is the useful work per CPU second.
   - Pixels are **the same** with 2 threads and with every CPU, on each of the three machines (frame 1, 2 renders of each, `target/rm/a1/pxcmp.py`). Between machines the same small differences as in X1 remain (6 and 62 pixels). A1 does not change the image.
-- **Still missing:** programs that count CPUs on their own, and other types' arguments (`-threads`, `-T`, `-j`), which today only the type's author can set.
+- **Other types' arguments (19-12-2026)** **[Fact]**: `{threads}`, in any argument, becomes that number. Tested on all three machines with an `sh -c` type that calls `xz -T{threads} -vv`: with `--cpus 1`, `2` and `3`, the job sees `threads=1`, `2` and `3`, and xz says "Using up to 2 threads" and "3 threads" (with 1, xz does not say it).
+- **Still missing:** programs that count CPUs on their own.
 
 **X7, variants on real programs (19-12-2026)** **[Fact]**, on all three machines. Script in `target/rm/x7/x7.sh`, summary with `target/rm/x7/report.py`.
 - **Inputs:**
   - gzip and xz compress a 64 MiB text made with a fixed seed (`make_data.py`).
   - ffmpeg re-encodes a 37 MB video with libx264 (`-preset medium`). The X280 has no ffmpeg.
-- **How it was measured:** 3 runs, median. The ASUS's first round overlapped with Rust tests, so it was discarded and run again with the machine idle.
+- **How it was measured:** 3 runs, median. The ASUS's first round overlapped with Rust tests, so it was discarded and run again. It was later found that 19 processes from those tests were still alive during the rerun, almost idle (about 1 % CPU each, some 0.2 CPUs in all): they may take a little from n=16.
 - **Variants:**
   - gzip: V4 = pigz; V5 = the file cut in n parts, one gzip per part at once, giving a multi-member gzip.
   - xz: V1 = `-Tn`; V5 = n parts, one `xz -T1` per part.
@@ -375,6 +376,50 @@ Best speedup over V0, with the number of threads or parts (n) where it happens:
 - **Hypotheses:**
   - That ceiling only helps if a faster or threaded version of the library exists that gives equivalent output. For liblzma and libx264, the programs already have their own threads (V1).
   - V2/V3 makes most sense where the library can be swapped without touching the program, like numpy's BLAS. That is not measured yet.
+
+**X9, granularity (19-12-2026)** **[Fact]**, on all three machines. Scripts in `target/rm/x9/`.
+- **Unit of work:** `spin.c` spends D ms of CPU time (after reading its input files). D goes from 10 ms to 10 s; 60 s was not measured, because the added cost does not depend on D.
+- **Ways to run it:**
+  - Inline: the K units in one process.
+  - On cores: one process per unit, n at once (`x9-cores.sh`).
+  - On Workers: one Fusion job per unit, with the lab Master on the ASUS and `--cpus 1` (`x9-workers.sh`).
+- **How it was measured:** 3 runs, median. A job's time goes from sending it until the client sees it end, checking every 10 ms (`job show` takes about 5 ms).
+
+On cores (n = 4; on the ASUS also n = 16):
+
+| Machine | D = 10 ms | D = 100 ms | D = 1 s | D = 10 s | Starting a process |
+| --- | --- | --- | --- | --- | --- |
+| ASUS, n=4 | 3.50× | 3.92× | 3.99× | 4.00× | 0.8–1.4 ms |
+| ASUS, n=16 | 10.9× | 12.4× | 13.2× | 14.0× | |
+| X280, n=4 | 3.43× | 3.90× | 3.90× | 3.90× | 0.7 ms |
+| T410, n=4 | 3.18× | 3.89× | 3.98× | 3.99× | 1.0–1.1 ms |
+
+On Workers, one job at a time (median of the time Fusion adds):
+
+| Worker | No data (D = 10 ms … 10 s) | 1 MiB | 16 MiB | 64 MiB |
+| --- | --- | --- | --- | --- |
+| ASUS (local) | 36–58 ms | 78 ms | 107 ms | 182 ms |
+| X280 (Wi-Fi) | 79–137 ms | 92 ms | 105 ms | 367 ms |
+| T410 (cable) | 70–108 ms | 82 ms | 152 ms | 421 ms |
+
+In bursts (16 jobs sent at once to one Worker), units run at the same time on average:
+- ASUS: 0.8 with D = 10 ms, 5.9 with D = 100 ms and 12.1 with D = 1 s.
+- Laptops: 0.7–0.8, 2.3–2.5 and 2.9. Their budget is 3 CPUs, so with D = 1 s they almost reach the maximum.
+- With D = 10 ms, the limit is sending the jobs: each `fusion job submit` costs about 12 ms.
+
+- **Facts:**
+  - On cores it pays off from 10 ms units: starting a process costs about 1 ms, and with D = 100 ms efficiency is already 97–98 %.
+  - A Fusion job adds 36 to 137 ms. With D = 1 s that is 5–9 %, and with D = 100 ms, 50–80 %.
+  - Data adds to that cost: 64 MiB adds 130 ms on the ASUS and 290–340 ms on the laptops.
+  - On the ASUS, n = 16 stays at 11–14×: 16 processes fill the 16 threads and compete with the rest of the machine.
+- **Thresholds for the cost model (proposal, taken from these data):**
+  - Inline below ~1 ms per unit.
+  - On cores from ~1–10 ms.
+  - On Workers from ~1 s per unit, plus 1–2 s more for each 64 MiB of input, so that sending it weighs less than 10 %.
+- **Limits of the method:**
+  - `spin` measures CPU time, not work done, so it does not see that two threads of the same core do less than two cores. That is why the T410, with 2 cores and 4 threads, comes out at almost 4×.
+  - The Workers were on the same local network as the Master. Over the Internet, the cost would be higher.
+- **Finding:** the first round of bursts uncovered a bug in 0.1.5. A job without `--memory` kept all of the Worker's memory, and 16 jobs of 100 ms took about 8 minutes. It is fixed (see the [scheduler](scheduler.md)), and these figures are with the fix.
 
 ## 5. Technical risks
 

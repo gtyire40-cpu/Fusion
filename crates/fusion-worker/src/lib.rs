@@ -1236,7 +1236,7 @@ fn unit_slots(policy: &ExecutionPolicy, threads: usize) -> u32 {
     slots_within(threads, cpu_limited.then_some(policy.budget.cpu_millicores))
 }
 
-fn slots_within(threads: usize, cpu_millicores: Option<u32>) -> u32 {
+pub(crate) fn slots_within(threads: usize, cpu_millicores: Option<u32>) -> u32 {
     let budget = cpu_millicores.map_or(usize::MAX, |millicores| {
         usize::try_from(millicores / 1000).unwrap_or(usize::MAX)
     });
@@ -2149,6 +2149,7 @@ impl Session {
             let mut executor = self.executor.lock().await;
             executor.set_compile(compile);
             if resumable {
+                executor.touch_finished();
                 let ids = executor.resumable();
                 // R6: what the Master may have missed of their output
                 // goes before their final events.
@@ -2233,8 +2234,13 @@ impl Session {
             );
         }
         let executor = Arc::clone(&self.executor);
-        self.serve(node_client, &mut commands, &executor, master_addr)
-            .await
+        let served = self
+            .serve(node_client, &mut commands, &executor, master_addr)
+            .await;
+        // What finished just before the connection died may never have
+        // reached the Master: kept until the next one, however long.
+        executor.lock().await.touch_finished();
+        served
     }
 
     /// After losing the Master: the kept jobs stop if no new job channel

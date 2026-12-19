@@ -91,4 +91,6 @@ For normal use:
 | `FUSION_TIMINGS=1` | `fusion build` says where the units' time went. |
 | `FUSION_DEBUG=1` | `fusion build` says what it does with each compiler call. |
 
-Fusion sets others for the build or the jobs (`FUSION_JOBS`, `FUSION_JOB_ID`, `FUSION_PEERS`…): they are read, not set by hand. The test ones (`FUSION_REQUIRE_*`, `FUSION_RAY`, `FUSION_SPEED`) are described in each test.
+Fusion sets others for the build or the jobs (`FUSION_JOBS`, `FUSION_JOB_ID`, `FUSION_PEERS`…): they are read, not set by hand.
+
+**Threads of each job:** the Worker sets `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS` and `FUSION_THREADS` to the threads the job can really use: the Worker's CPUs (its affinity) within the job's CPU limit (`--cpus` or the budget), rounded down and at least 1. The Blender adapter gets `--threads` with that number. Inside a quota, `nproc` still counts every CPU of the machine, and more threads than the quota allows make the job slower. A type whose program takes another argument (`-threads`, `-T`, `-j`) can read `FUSION_THREADS` from an `sh -c`. The test ones (`FUSION_REQUIRE_*`, `FUSION_RAY`, `FUSION_SPEED`) are described in each test.

@@ -52,7 +52,7 @@ Todo lo de esta tabla es **[Hecho]**.
 | **A3. Interceptar órdenes** | Generalizar la interceptación de `cc` a otras órdenes que un programa lanza muchas veces de forma independiente | **[Hecho]** Funciona con compiladores | Solo para programas que lanzan muchos procesos hijos |
 | **A4. Cambiar el backend de una librería** | Usar una versión paralela u optimizada de la misma interfaz | **[Hecho]** FlexiBLAS cambia de BLAS/LAPACK sin recompilar, si el programa enlaza con FlexiBLAS. Sus autores advierten que `LD_PRELOAD` y `LD_LIBRARY_PATH` solo sirven con implementaciones de un archivo e interfaz idéntica (no con MKL ni con ATLAS) | No sirve con binarios estáticos (muchos programas en Go o Rust) ni con setuid. Solo acelera la parte que está en esa librería |
 
-**Variables de A1** **[Propuesta]**: `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `FLEXIBLAS`, y los argumentos de cada adaptador (`-threads`, `-T`, `-j`). El número sale de los límites efectivos del trabajo (cuota de `cpu.max` y afinidad), **nunca de `nproc`**.
+**Variables de A1**: el Worker ya pasa `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS` y `FUSION_THREADS` a cada trabajo, con sandbox y sin él (**[Hecho]**, probado en los tres equipos el 19-12-2026). El adaptador de Blender recibe `--threads` (**[Hecho]**, de 1,5× a 1,8× más rápido con `--cpus 2`). **[Propuesta]** Faltan los argumentos de otros tipos (`-threads`, `-T`, `-j`). El número sale de los límites efectivos del trabajo (cuota de `cpu.max` y afinidad), **nunca de `nproc`**.
 
 ### Nivel B: experimental
 

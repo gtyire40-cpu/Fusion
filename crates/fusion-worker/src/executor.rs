@@ -218,6 +218,9 @@ struct PreparedJob {
     paused: watch::Receiver<bool>,
     /// Where its output is kept (not for units).
     output: Option<SharedOutput>,
+    /// The threads it may really use (A1): this Worker's CPUs (its
+    /// affinity) within its CPU limit (X8: more only slow it down).
+    threads: String,
 }
 
 impl Executor {
@@ -475,11 +478,24 @@ impl Executor {
     /// final events are not kept (the Master interrupts them itself and may
     /// retry them).
     pub async fn abandon(&mut self, reason: &str) {
+        // Not those that already finished: their final event is still kept
+        // to send (they stay in `running` until the next reconnection).
+        self.running.retain(|_, job| !job.handle.is_finished());
         let ids: Vec<String> = self.running.keys().cloned().collect();
         self.stop(&ids, reason).await;
         let mut finished = self.finished.lock().expect("finished lock");
         for id in &ids {
             finished.remove(id);
+        }
+    }
+
+    /// Restarts the time the final events are kept: it counts only while
+    /// connected (after a long outage they had expired before they could be
+    /// sent again, and the Master lost finished jobs).
+    pub fn touch_finished(&self) {
+        let now = Instant::now();
+        for (when, _) in self.finished.lock().expect("finished lock").values_mut() {
+            *when = now;
         }
     }
 
@@ -580,6 +596,7 @@ impl Executor {
                 sandbox: None,
                 required_input: None,
                 read_only: Vec::new(),
+                threads_arg: None,
             },
             None => self
                 .registry
@@ -706,9 +723,18 @@ impl Executor {
                 ));
             }
         };
+        let threads = crate::slots_within(
+            std::thread::available_parallelism().map_or(1, usize::from),
+            enforced_limits(&limits, controllers).cpu_millicores,
+        )
+        .to_string();
+        let mut args: Vec<OsString> = resolved.args.into_iter().map(OsString::from).collect();
+        if let Some(flag) = resolved.threads_arg {
+            args.splice(0..0, [flag.into(), OsString::from(&threads)]);
+        }
         Ok(PreparedJob {
             program: resolved.program,
-            args: resolved.args.into_iter().map(OsString::from).collect(),
+            args,
             compile,
             files,
             sandbox: resolved.sandbox,
@@ -721,6 +747,7 @@ impl Executor {
             version: resolved.version,
             paused: self.paused.subscribe(),
             output: None,
+            threads,
         })
     }
 
@@ -1227,6 +1254,7 @@ async fn run_job(
         version,
         paused,
         output,
+        threads,
     } = prepared;
     // Alfa 1b: its place in its private network, while it runs.
     let mut _member = None;
@@ -1333,7 +1361,13 @@ async fn run_job(
             let ours = program == Path::new(crate::net::SHIM);
             let shown_program = if ours { Path::new("/") } else { real.as_path() };
             let mut wrapped =
-                crate::sandbox::sandbox_args(shown_program, work_dir, job_id, &read_only);
+                crate::sandbox::sandbox_args(
+                shown_program,
+                work_dir,
+                job_id,
+                &threads,
+                &read_only,
+            );
             // Called by its own name: a multi-call program (busybox as
             // /bin/sh) acts on it. In a hidden folder the real file is
             // mounted there (bubblewrap cannot mount on a visible link).
@@ -1390,6 +1424,7 @@ async fn run_job(
         .env("PATH", "/usr/local/bin:/usr/bin:/bin")
         .env("LANG", "C.UTF-8")
         .env("FUSION_JOB_ID", job_id)
+        .envs(crate::sandbox::THREAD_VARS.iter().map(|var| (var, &threads)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1915,6 +1950,82 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("crashed-job")).expect("leftover");
         assert_eq!(executor.clear_leftovers(), 1);
         assert!(!dir.path().join("crashed-job").exists());
+    }
+
+    /// Giving up on the Master stops what still runs, not the final event
+    /// of a job that already finished (it was dropped after 120 s).
+    #[tokio::test]
+    async fn giving_up_keeps_the_result_of_a_finished_job() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut executor, mut events) = executor(dir.path(), JobRegistry::defaults());
+        let job_id = uuid::Uuid::new_v4().to_string();
+        executor.handle(submit(&job_id, "echo", &["x"], 10)).await;
+        let (_, last) = collect_until_terminal(&mut events).await;
+        assert!(matches!(last, Event::Complete(_)), "{last:?}");
+        // Its task ends just after sending the event.
+        while executor.running_jobs() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        executor.abandon("the Worker lost the Master for too long").await;
+        assert_eq!(executor.resumable(), vec![job_id]);
+    }
+
+    /// A job that finished before a long outage is still sent again at the
+    /// reconnection (it was lost on the T410 when 180 s had passed).
+    #[tokio::test]
+    async fn a_finished_job_outlives_a_long_outage() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (executor, _events) = executor(dir.path(), JobRegistry::defaults());
+        let Some(long_ago) = Instant::now().checked_sub(KEEP_FINISHED * 2) else {
+            return;
+        };
+        let event = WorkerJobEvent {
+            event: Some(Event::Complete(JobComplete {
+                job_id: "done".to_owned(),
+                ..JobComplete::default()
+            })),
+        };
+        executor
+            .finished
+            .lock()
+            .expect("finished lock")
+            .insert("done".to_owned(), (long_ago, event));
+        executor.touch_finished();
+        assert_eq!(executor.finished_events().len(), 1);
+    }
+
+    /// A1: the job is told how many threads it may use (no CPU limit here:
+    /// all of this process's CPUs).
+    #[tokio::test]
+    async fn the_job_is_told_its_threads() {
+        let Ok(env) = fusion_build::compiler::resolve(std::ffi::OsStr::new("env")) else {
+            return;
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = JobRegistry::from_json(&format!(
+            r#"{{ "env": {{ "program": "{}" }} }}"#,
+            env.display()
+        ))
+        .expect("registry");
+        let (mut executor, mut events) = executor(dir.path(), registry);
+        executor
+            .handle(submit(&uuid::Uuid::new_v4().to_string(), "env", &[], 10))
+            .await;
+        let (seen, last) = collect_until_terminal(&mut events).await;
+        assert!(matches!(last, Event::Complete(_)), "{last:?}");
+        let output: Vec<u8> = seen
+            .iter()
+            .filter_map(|event| match event {
+                Event::Progress(progress) => Some(progress.data.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let output = String::from_utf8_lossy(&output);
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        for var in crate::sandbox::THREAD_VARS {
+            assert!(output.contains(&format!("{var}={threads}\n")), "{output}");
+        }
     }
 
     #[tokio::test]

@@ -138,6 +138,171 @@ Por cada aplicación del experimento X7 se miden siete variantes:
 | **X11** | Coste del quórum | ¿Compensa confirmar? | Con los datos de X1: aciertos por entrada frente a la ejecución extra. Una entrada se paga con 1 acierto y da beneficio con 2 o más | Cuota de FCC y si vale la pena | — (cálculo) |
 | **X12** | Paralelización dinámica de binarios | ¿Qué consigue hoy Janus en nuestros equipos? | Compilar Janus sobre DynamoRIO en el ASUS; un bucle C simple y después una herramienta real; acelerón y salida | Revisión a las 2 semanas: seguir, cambiar de técnica o ampliar el plazo. Se publica también el resultado negativo | ASUS |
 
+### 4.4 Resultados
+
+**X1, primera medida (19-12-2026)** **[Hecho]**. Guiones y salidas en `target/rm/x1/` (`x1.py`, `pngdiff.py`), sobre copias de solo lectura de la base real y de tres bases de pruebas.
+
+| Base | Trabajos | Recetas distintas | Con una ejecución anterior completada de la misma receta | CPU de esas repeticiones |
+| --- | --- | --- | --- | --- |
+| Master real | 305 | 250 | 50 (16,4 %) | 15 978 s |
+| Pruebas (`target/rm`) | 1613 | 544 | 1036 (64,2 %) | 37 813 s |
+
+- **La repetición medida no representa un uso real.** Casi todas son pruebas y benchmarks repetidos a propósito (render, `benchmark`, `sleep`, `echo`). Con estos datos, X1 **no decide** si FCC compensa con cargas reales: hace falta historial de uso real.
+- **Con igualdad binaria, FCC no habría servido nada.** En la base real, ninguna receta con dos o más ejecuciones completadas dio los mismos bytes (0 de 5). En las de pruebas, 1 de 44.
+- **Por qué difieren los renders de Blender** (avance de X2, 5 recetas, mismo `.blend` y Blender 4.5.17):
+
+| Comparación | Píxeles distintos | Diferencia máxima por canal | Metadatos |
+| --- | --- | --- | --- |
+| Mismo equipo (ASUS con ASUS, T410 con T410) | **0** | 0 | Cambian `Date` y los tiempos de render |
+| ASUS frente a X280 | 3–9 de 230 400 (≤ 0,004 %) | 2 de 255 | Igual |
+| ASUS frente a T410 | 42–62 de 230 400 (≤ 0,027 %) | 7 de 255 | Igual |
+
+- **Consecuencias para FCC:**
+  - En el mismo equipo, Blender es determinista en píxeles: los bytes solo cambian por los metadatos del PNG. Un comparador que ignore esos campos (o un render sin ellos) bastaría.
+  - Entre CPUs distintas (AMD Ryzen, Intel de 8.ª generación e Intel de 1.ª generación) los píxeles cambian un poco. Con igualdad binaria, Blender necesita un E que incluya la clase de CPU (`hardware_sensitive`). Reutilizar entre CPUs exigiría un comparador con tolerancia, que es justo el riesgo de la sección 4.4 de FCC.
+  - Blender sigue fuera del prototipo, como estaba previsto (usa carpetas `read_only`).
+
+**X2, determinismo (19-12-2026)** **[Hecho]**. Guiones y datos en `target/rm/x2/` (`x2.sh`, `x2b.sh`, `x2_report.py`). Las mismas entradas (comprobadas por SHA-256), 3 repeticiones por configuración. ASUS y X280 tienen las mismas versiones de xz 5.4.5, zstd 1.5.5, GCC 13.3 y Python 3.12, con CPUs distintas (AMD e Intel). El T410 (xz 5.8, zstd 1.5.7, GCC 16.2, ffmpeg 9.0, Python 3.14) se apagó a mitad; su parte de xz y zstd se repitió el 19-12-2026.
+
+| Herramienta | Mismo equipo y configuración | Según los hilos | Entre equipos |
+| --- | --- | --- | --- |
+| xz `-6` | Siempre igual | `-T1` distinto de multihilo. `-T4`, `-T0` y `-T0` con 1 sola CPU, iguales entre sí: depende del modo, no del número | ASUS = X280 = T410, **también con otra versión** (5.8) |
+| zstd `-19` | Siempre igual | `-T1`, `-T4` y `-T0` iguales; solo `--single-thread` cambia | ASUS = X280; T410 (1.5.7) distinto |
+| gcc `-O2` | Siempre igual | — | ASUS = X280; T410 (otra versión) distinto |
+| gcc `-O2 -g` | Siempre igual | — | **Los tres distintos**: la ruta de trabajo va en la depuración |
+| gcc `-O2 -g -ffile-prefix-map` | Siempre igual | — | ASUS = X280 |
+| ffmpeg libx264 | Siempre igual | `threads` 1, 4 y automático dan tres salidas distintas (también con `bitexact`) | ASUS (6.1) ≠ T410 (9.0) |
+| Python (orden de un `set`) | **Cambia en cada ejecución** | — | Con `PYTHONHASHSEED=0`, igual en los tres, también con Python 3.14 |
+
+- **Consecuencias para FCC:**
+  - Con el **mismo software**, xz, zstd y gcc dan los mismos bytes en CPUs distintas. Para ellos basta un E estricto por software, sin la clase de CPU. Blender (coma flotante, X1) es el caso contrario.
+  - El **número de hilos** (x264) o el **modo** (xz) cambian la salida: tienen que ir en la receta, como proponía la sección 4.2 de FCC.
+  - La **ruta de trabajo** cambia los objetos con `-g`: la carpeta fija del sandbox (`/tmp/job`) ya lo evita dentro de Fusion.
+  - La **semilla de hash** de Python cambia la salida en cada ejecución: hay que fijarla, como dice la condición 3 de FCC.
+
+**X8, hilos de más dentro de una cuota (19-12-2026)** **[Hecho]**. Guion en `target/rm/x2/x8.sh`: un programa OpenMP en un ámbito systemd temporal con `CPUQuota=200%` (el mismo `cpu.max` que pone `--cpus 2`), con tantos hilos como dice `nproc` frente a 2. 5 repeticiones, mediana.
+
+- **Dentro de la cuota, `nproc` sigue diciendo 16 (ASUS) y 4 (X280).** Un programa que se guía por él crea hilos de más. En el T410 (Manjaro, sistema más nuevo) sí dice 2. **[Hipótesis]** Las librerías como libgomp, que no usan `nproc`, pueden seguir ignorando la cuota: no está comprobado.
+
+| Equipo | Carga | Hilos = `nproc` | Hilos = cuota (2) | Pérdida | `nproc` con `OMP_WAIT_POLICY=passive` |
+| --- | --- | --- | --- | --- | --- |
+| ASUS (8 núcleos / 16 hilos) | Grano fino (una barrera por paso) | 7,53 s (hasta 11,40) | 3,96 s | 1,9× (hasta 2,9×) | 5,04 s |
+| ASUS | Grano grueso | 4,31 s | 4,00 s | 8 % | 4,30 s |
+| X280 (2 núcleos / 4 hilos) | Grano fino | 5,90 s | 3,73 s | 1,58× | 6,06 s |
+| X280 | Grano grueso | 5,53 s | 3,69 s | 1,50× | 5,49 s |
+| T410 (2 núcleos / 4 hilos) | Grano fino | 4,83 s | 3,85 s | 1,25× | 5,07 s |
+| T410 | Grano grueso | 4,62 s | 3,84 s | 1,20× | 4,61 s |
+
+- **Consecuencias para FCM:**
+  - Dimensionar los hilos (A1) evita pérdidas medidas del 8 % al 90 %, y hasta 2,9× en el peor caso, en programas que no cambian. Lejos del ≈ 90× del caso de XGBoost (1 núcleo y muchos hilos), pero real con las cuotas que Fusion ya pone.
+  - En el X280 y el T410, los dos con 2 núcleos físicos, pierde incluso el grano grueso. **[Hipótesis]** Con hiperhilos, 4 hilos en 2 núcleos físicos hacen menos trabajo por segundo de CPU, y la cuota cuenta segundos de CPU.
+  - La espera pasiva de OpenMP solo ayuda en grano fino y en el ASUS: no sustituye a fijar los hilos.
+  - Con `--cpu-affinity`, `nproc` sí ve las CPUs permitidas; el problema es solo con cuota.
+
+**X3, coste de la clave (19-12-2026)** **[Hecho]**. Guiones y datos en `target/rm/x3/`. SHA-256 con la misma librería que usa Fusion (`sha2` 0.10.9), mediana de 3 repeticiones.
+
+| Medida | ASUS (Ryzen 7 260, SHA-NI) | X280 (i3-8130U) | T410 (i5 M520) |
+| --- | --- | --- | --- |
+| SHA-256 en memoria | ≈ 2,3 GB/s | ≈ 165 MB/s | ≈ 139 MB/s |
+| SHA-256 de un archivo (en caché del sistema) | ≈ 1,6 GB/s | ≈ 150 MB/s | ≈ 136 MB/s |
+| Archivo de 1 GiB | 0,65 s | 6,8 s | 7,5 s |
+| Lectura directa del disco | 2,4 GB/s | 2,3 GB/s | 264 MB/s |
+
+Huella de un paquete completo (todos sus archivos; en caliente, y en frío entre paréntesis cuando se midió):
+
+| Paquete | ASUS | X280 | T410 |
+| --- | --- | --- | --- |
+| xz, zstd (3–4 MB) | ≈ 2 ms | ≈ 20–40 ms | ≈ 20–40 ms |
+| gcc (66–200 MB) | 0,06 s | 0,43 s | 1,4–1,8 s |
+| ffmpeg (215–250 MB) | 0,15 s | — (no instalado) | 1,5 s |
+| Biblioteca de Python (1248–6086 archivos) | 0,04 s (0,2 s) | 0,9 s (1,8 s) | 1,2 s (4,8 s) |
+| Blender (1,27 GB, 5584 archivos) | 0,75 s (2,1 s) | 8,2 s (10 s) | 8,9 s (12,7 s) |
+
+- **Consecuencias para FCC:**
+  - Las entradas **ya se hashean** al enviar el trabajo (`artifact::hash_file`): la clave no añade ese coste.
+  - El coste nuevo es la huella del paquete en cada Worker. Se calcula una vez por tipo y se puede guardar mientras no cambien tamaño y fecha de los archivos. Incluso Blender en el T410 (12,7 s en frío) se paga una vez, no en cada trabajo.
+  - En los portátiles, SHA-256 va a unos 140–165 MB/s sin instrucciones SHA: una entrada de 1 GiB cuesta unos 7 s. Un trabajo cacheable debería durar bastante más que eso para que compense.
+  - El coste de la clave **no es un obstáculo** para FCC.
+
+**X4, qué lee cada programa y raíz cerrada (19-12-2026)** **[Hecho]**, solo en el ASUS. Guion en `target/rm/x4/x4.py`. Cada programa se ejecuta una vez con `strace -f` dentro de un sandbox como el de Fusion (raíz de solo lectura, `/home` y `/tmp` ocultos, el mismo entorno). Después se vuelve a ejecutar en una **raíz cerrada**: solo los archivos que abrió o comprobó en esa traza (más su cargador ELF), las carpetas que consultó, y `/tmp`, `/dev` y `/proc` nuevos. Se comparan las salidas (SHA-256; píxeles en el PNG).
+
+| Programa | Rutas encontradas | Búsquedas fallidas | Raíz cerrada | Salida |
+| --- | --- | --- | --- | --- |
+| xz `-6` | 26 | 13 | 21 archivos, 19 MB | **Igual** |
+| zstd `-19` | 9 | 2 | 7 archivos, 4 MB | **Igual** |
+| gcc `-O2 -g -c` | 71 | 145 | 44 archivos, 59 MB | **Igual** |
+| ffmpeg libx264 | 225 | 15 | 217 archivos, 250 MB | **Igual** |
+| Python (`set`, `PYTHONHASHSEED=0`) | 62 | 33 | 51 archivos, 29 MB | **Igual** |
+| Blender (render de 1 fotograma) | 674 | 273 | 591 archivos, 788 MB | **Igual** |
+
+- **Entradas ocultas encontradas** (fuera de las entradas y del paquete):
+  - `/etc/localtime` (Python, Blender); `/etc/passwd`, `/etc/nsswitch.conf` y `/etc/mtab` (Blender); `/etc/gnutls/config` (ffmpeg).
+  - `/proc/meminfo`, `/proc/self/status`, `/sys/devices/system/cpu/online` (ffmpeg, Blender): pueden cambiar hilos o memoria según el equipo.
+  - `uname` (Blender) y `getrandom` en todos (1–4 llamadas). **[Hipótesis]** Son del arranque de las librerías y no cambian la salida: aquí las salidas fueron iguales, pero no está comprobado con otras entradas.
+- **Lo que se usa es mucho menos que el paquete:** Blender abrió 788 MB de 1,27 GB, y Python 51 archivos de miles.
+- **Consecuencias para FCC:**
+  - Los seis tipos funcionan con una raíz cerrada construida a partir de su propia traza. La condición 2 de FCC es **alcanzable**.
+  - **Límite:** la raíz salió de una sola ejecución con una sola entrada. Con otras entradas, el programa puede abrir otros archivos (otros módulos de Python, texturas de Blender). La raíz debe ser el paquete declarado completo, o una lista declarada por el tipo, no la traza de una ejecución.
+  - **Un archivo de menos puede colgar el programa, no solo hacerlo fallar.** En un primer intento, faltaban los archivos que solo se comprueban con `stat`. Python falló con un error claro, pero Blender se quedó parado sin consumir CPU hasta que se paró a mano. Una raíz cerrada necesita un límite de tiempo.
+  - Las búsquedas fallidas (hasta 273 en Blender) también son parte del entorno: si aparece un archivo que antes no existía, el resultado puede cambiar.
+  - **X280 (19-12-2026):** el mismo resultado; los cinco programas instalados (no tiene ffmpeg) dan la misma salida en la raíz cerrada. En el T410 (con un `strace` sin instalar, sacado del paquete firmado de Manjaro), lo mismo con los seis.
+  - **Otra entrada en la misma raíz (los tres equipos):** xz, zstd, ffmpeg y Blender (otro fotograma) funcionan e igual. **gcc** falla con un `.c` que incluye otras cabeceras (`stdio.h: No such file or directory`) y **Python** con otro script (`No module named 'json'`). Confirma el límite: la raíz debe ser el paquete declarado completo, no la traza de una ejecución.
+  - Los JPEG de Blender cambian en cada render (4 bytes de metadatos), como los PNG: comparar con píxeles.
+
+**X5, equivalencia de entornos (19-12-2026)** **[Hecho]**, en los tres equipos. Guiones en `target/rm/x5/` (`fp.py`, `bundle.py`, `portable.py`); las listas salen de la raíz cerrada de X4, con el SHA-256 de cada archivo.
+
+*A. ¿Coincide la huella del entorno donde coincide la salida?* Huella "de paquete": todos los archivos de la raíz cerrada, sin lo que genera o tiene cada equipo (`/etc/ld.so.cache`, `locale-archive`, `__pycache__`, `/etc/passwd`, `/etc/mtab`, `/etc/nsswitch.conf`, `/etc/localtime`), y la carpeta de un programa portátil (Blender) escrita de forma relativa.
+
+| Programa | Huella ASUS = X280 | Salida ASUS = X280 (X2) | T410 |
+| --- | --- | --- | --- |
+| xz, zstd, gcc | **Igual** | Igual | Huella distinta; salida igual en xz, distinta en zstd y gcc |
+| Python | Distinta (otro `python3` y `libexpat`, mismo 3.12) | Igual | Huella distinta; salida igual |
+| Blender | Sus 430 archivos iguales; 3 librerías del sistema distintas | Distinta (píxeles, por la CPU) | Huella distinta |
+
+- Con todos los archivos, sin quitar nada, ninguna huella coincide: `/etc/ld.so.cache` y `locale-archive` cambian en cada equipo aunque el software sea el mismo.
+- **Nunca coincide la huella con una salida distinta.** Donde se equivoca, es por precaución: Python y xz en el T410 darían lo mismo, pero la huella no lo sabe y no se reutilizaría.
+
+*B. Entorno portátil:* los archivos de la raíz cerrada del ASUS, empaquetados (de 4 MB con zstd a 59 MB con gcc), copiados a los otros equipos y ejecutados en bwrap sin nada más del sistema que el núcleo.
+
+| Programa | T410, su sistema | T410 y X280, entorno del ASUS | ASUS |
+| --- | --- | --- | --- |
+| xz | `90a8fa…` | `90a8fa…` | `90a8fa…` |
+| zstd | `916e4a…` | `9cd02b…` | `9cd02b…` |
+| gcc `-O2 -g` | `a9fb52…` | `68dede…` | `68dede…` |
+| Python | `566406…` | `566406…` | `566406…` |
+
+- **Con el entorno portátil, el T410 (Manjaro, GCC 16) da los mismos bytes que el ASUS (Pop!_OS, GCC 13)**, también en zstd y gcc, que con su propio sistema difieren.
+- **Consecuencias para FCC:**
+  - Una E "de paquete" sirve como clave estricta: segura en todo lo medido, a costa de no reutilizar algunos casos que sí serían iguales.
+  - Un entorno portátil (los mismos archivos en todos los Workers) convierte equipos distintos en equivalentes para programas que no dependen de la CPU: es la forma de reutilizar entre distribuciones.
+  - **Límite:** los paquetes salieron de la traza de una entrada (X4): con otras entradas, gcc y Python necesitan el paquete completo. Y no arregla lo que depende de la CPU (Blender, X1).
+
+**Prototipo A1, hilos desde la cuota (19-12-2026)** **[Hecho]**, en los tres equipos. El Worker pasa a cada trabajo `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS` y `FUSION_THREADS`, con los hilos que puede usar: sus CPUs (afinidad) dentro del límite de CPU del trabajo, redondeado hacia abajo y como mínimo 1 (la misma cuenta que para las compilaciones). Sin sandbox y con él. Prueba con un Master y Workers de laboratorio (`target/rm/a1/a1-hw.sh`): el programa OpenMP de X8 con `--cpus 2`, 3 repeticiones, mediana. "Antes" es el mismo trabajo sin la variable.
+
+| Equipo | Carga | Con A1 | Con A1 y sandbox | Antes (hilos = `nproc`) | Mejora |
+| --- | --- | --- | --- | --- | --- |
+| ASUS | Grano fino | 4,06 s (2 hilos) | 4,05 s | 6,70 s (16 hilos; una vez 78 s) | 1,65× |
+| ASUS | Grano grueso | 4,05 s | 4,01 s | 4,31 s | 6 % |
+| X280 | Grano fino | 4,67 s (2 hilos) | 4,69 s | 6,00 s (4 hilos) | 1,28× |
+| X280 | Grano grueso | 4,55 s | 4,55 s | 5,56 s | 1,22× |
+| T410 | Grano fino | 3,86 s (2 hilos) | 3,85 s | 4,70 s (4 hilos) | 1,22× |
+| T410 | Grano grueso | 3,84 s | 3,84 s | 4,59 s | 1,19× |
+
+- Las sumas de comprobación son iguales con A1 y sin él: aquí no cambia la salida.
+- Con A1, el tiempo es el del caso bueno de X8 en los tres equipos, y el sandbox no cambia nada.
+- Sin A1, el ASUS tuvo una ejecución de 78 s en grano fino: es el peor caso de los hilos de más.
+- **Blender (19-12-2026)** **[Hecho]**: Blender no lee esas variables y por su cuenta usa todas las CPUs, haya cuota o no. Su adaptador recibe ahora `--threads N` delante de sus argumentos. Render de 3 fotogramas de `orbita.blend` con `--cpus 2`, 3 repeticiones, mediana (`target/rm/a1/blender-hw.sh`). "Antes" es el mismo Worker de laboratorio con el binario 0.1.4.
+
+| Equipo | Con A1 (`--threads 2`) | Antes (todas las CPUs) | Mejora |
+| --- | --- | --- | --- |
+| ASUS (16 hilos) | 28,6 s | 42,9 s | 1,50× |
+| X280 (4 hilos) | 67,0 s | 123,2 s | 1,84× |
+| T410 (4 hilos) | 110,3 s | 164,5 s | 1,49× |
+
+  - En los dos casos Blender usa 1,98–1,99 CPUs de media: la cuota es la misma, y lo que cambia es el trabajo útil por segundo de CPU.
+  - Los píxeles son **iguales** con 2 hilos y con todas las CPUs, en cada uno de los tres equipos (fotograma 1, 2 renders de cada, `target/rm/a1/pxcmp.py`). Entre equipos quedan las mismas diferencias pequeñas que en X1 (6 y 62 píxeles). A1 no cambia la imagen.
+- **Falta:** los programas que cuentan las CPUs por su cuenta y los argumentos de otros tipos (`-threads`, `-T`, `-j`), que hoy solo puede poner quien escribe el tipo.
+
 ## 5. Riesgos técnicos
 
 | Riesgo | Impacto | Mitigación | Estado |
@@ -147,9 +312,9 @@ Por cada aplicación del experimento X7 se miden siete variantes:
 | Muestreo confundido con garantía | Resultados sin comprobar | FCC no usa muestreo para servir | **[Propuesta]** |
 | Comparador semántico con fallos | Resultado malo aceptado | Igualdad binaria por defecto; comparador versionado y en la clave | **[Propuesta]** |
 | Poca repetición del trabajo | FCC no aporta | X1 antes de construir | Pendiente |
-| Raíz cerrada demasiado estricta | Casi nada es cacheable | X4 lo mide | Pendiente |
+| Raíz cerrada demasiado estricta | Casi nada es cacheable | X4 lo mide | X4: 6 de 6 programas funcionan en el ASUS con una raíz cerrada sacada de su traza |
 | Dos planificadores compitiendo | CPU y memoria de más, dueño perjudicado | Una autoridad por nivel; sub-cgroups dentro del trabajo | **[Propuesta]** |
-| Hilos de más dentro de una cuota | Ralentización grave (≈ 90× en el caso de XGBoost) | A1 desde los límites efectivos | **[Propuesta]** |
+| Hilos de más dentro de una cuota | Ralentización grave (≈ 90× en el caso de XGBoost) | A1 desde los límites efectivos | A1 probado en los tres equipos (variables y Blender) |
 | Variantes paralelas que cambian los bytes | Claves distintas o comparaciones falsas | Hilos dentro de la receta; comparador declarado | **[Propuesta]** |
 | Granularidad equivocada | Más lento con Fusion que sin él | Modelo de coste medido e histéresis | **[Propuesta]** |
 | Las técnicas de nivel C no funcionan en programas reales | Tiempo de investigación sin producto | Laboratorio aparte; revisiones periódicas; resultados negativos publicados | **[Propuesta]** |

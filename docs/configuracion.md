@@ -91,4 +91,6 @@ Para el uso normal:
 | `FUSION_TIMINGS=1` | `fusion build` dice en qué se fue el tiempo de las unidades. |
 | `FUSION_DEBUG=1` | `fusion build` dice qué hace con cada llamada al compilador. |
 
-Fusion pone otras al build o a los trabajos (`FUSION_JOBS`, `FUSION_JOB_ID`, `FUSION_PEERS`…): se leen, no se ponen a mano. Las de los tests (`FUSION_REQUIRE_*`, `FUSION_RAY`, `FUSION_SPEED`) están en cada test.
+Fusion pone otras al build o a los trabajos (`FUSION_JOBS`, `FUSION_JOB_ID`, `FUSION_PEERS`…): se leen, no se ponen a mano.
+
+**Hilos de cada trabajo:** el Worker pone `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS` y `FUSION_THREADS` con los hilos que el trabajo puede usar de verdad: las CPUs del Worker (su afinidad) dentro del límite de CPU del trabajo (`--cpus` o el presupuesto), redondeado hacia abajo y al menos 1. Al adaptador de Blender se le pasa `--threads` con ese número. Dentro de una cuota, `nproc` sigue contando todas las CPUs del equipo, y más hilos de los que permite la cuota hacen el trabajo más lento. Un tipo cuyo programa usa otro argumento (`-threads`, `-T`, `-j`) puede leer `FUSION_THREADS` desde un `sh -c`. Las de los tests (`FUSION_REQUIRE_*`, `FUSION_RAY`, `FUSION_SPEED`) están en cada test.

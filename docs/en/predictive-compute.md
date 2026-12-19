@@ -157,7 +157,7 @@ Invariants, checked in the tests and at start-up:
 | Two real requests at once | The first creates the row, the run and the job. The second sees the active run and only adds its interest |
 | Real request while a speculative one is being cancelled | If the request came first, the cancellation is undone and it is promoted. If it came after, a new real run is created. The abandoned one, if it ends, is stored as done, but is not active again |
 | Two duplicates ending almost at once | The first hands over the output. If the second gives the same, it is confirmed; if another, disputed |
-| Worker that finishes and loses the connection | Sends the result again if it reconnects within 120 s. If not, the Master interrupts the job: retried if someone waits for it and dropped if not. A late report changes nothing |
+| Worker that finishes and loses the connection | Sends the result again when it reconnects, however long it takes (fixed on 19-12-2026). If it does not come back, the Master interrupts the job: retried if someone waits for it and dropped if not. A late report changes nothing |
 | Master restart during a promotion | Before the COMMIT nothing changed. After, on reconnection the Worker reports each job's mode and the Master resends the promotion |
 
 **When the Master starts**, before accepting requests and again at the end of the grace period: an entry without an active job goes to `No result` (or `unconfirmed` if it left outputs); a done entry without its files goes to `No result`; an expired speculative one with no interested parties is cancelled; hints are dropped; disputes and quarantines are kept.

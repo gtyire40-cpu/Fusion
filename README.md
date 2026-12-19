@@ -168,7 +168,7 @@ Las opciones van antes del tipo de trabajo:
 
 | Opción | Para qué |
 | --- | --- |
-| `--memory 512M`, `--cpus 1.5`, `--pids 50` | Límites del trabajo. Sin ellos, el trabajo recibe todo el presupuesto del Worker |
+| `--memory 512M`, `--cpus 1.5`, `--pids 50` | Límites del trabajo. Sin ellos, el trabajo recibe todo el presupuesto del Worker. El programa recibe tantos hilos como CPUs le tocan ([configuración](docs/configuracion.md#variables-de-entorno)) |
 | `--min-cpus`, `--min-memory`, `--architectures x86_64,aarch64` | Requisitos: dónde puede ejecutarse |
 | `--timeout <s>` | Tiempo máximo (por defecto, el del tipo de trabajo o 3600 s) |
 | `--priority low\|normal\|high` | Orden en la cola. Si no hay sitio, un trabajo urgente congela los de menor prioridad |
@@ -176,7 +176,7 @@ Las opciones van antes del tipo de trabajo:
 | `--file RUTA[=NOMBRE]` | Archivos de entrada, en solo lectura en `in/`. Lo que el trabajo deja en `out/` se recoge con `fusion job fetch <id>` |
 | `--range 1-100 --per 5 <tipo> {first} {last}` | Lote: parte el trabajo en trozos que reparte entre los Workers libres (`fusion batch show\|fetch\|cancel`) |
 
-Si se corta la conexión, el Worker conserva sus trabajos hasta 120 s y entrega los resultados al volver. Un tipo de trabajo con `"idempotent": false` nunca se reintenta solo.
+Si se corta la conexión, el Worker conserva sus trabajos en marcha hasta 120 s, y los resultados de los ya terminados hasta que vuelve, aunque tarde más. Un tipo de trabajo con `"idempotent": false` nunca se reintenta solo.
 
 **Tipos de trabajo.** El Master solo envía un tipo y sus argumentos; el Worker los traduce a un programa de su lista. Por defecto solo existen `echo` y `sleep`. Se añaden en `job-types.json`, en la carpeta de datos del Worker:
 

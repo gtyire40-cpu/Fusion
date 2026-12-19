@@ -16,6 +16,15 @@ use std::{
 pub const INPUT: &str = "/tmp/job/in";
 /// Where the job's out/ is seen inside the sandbox.
 pub const OUTPUT: &str = "/tmp/job/out";
+/// Set to the threads a job may really use (its CPU limit, not `nproc`,
+/// which inside a quota still counts every CPU): OpenMP and the BLAS
+/// libraries read them, and any program can read `FUSION_THREADS`.
+pub const THREAD_VARS: &[&str] = &[
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "FUSION_THREADS",
+];
 
 const HIDDEN: &[&str] = &[
     "/home", "/root", "/run", "/tmp", "/var", "/mnt", "/media", "/srv",
@@ -53,6 +62,7 @@ pub fn sandbox_args(
     program: &Path,
     work_dir: &Path,
     job_id: &str,
+    threads: &str,
     read_only: &[PathBuf],
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = [
@@ -82,6 +92,9 @@ pub fn sandbox_args(
     .iter()
     .map(OsString::from)
     .collect();
+    for var in THREAD_VARS {
+        args.extend(["--setenv".into(), (*var).into(), threads.into()]);
+    }
     let mut tmpfs = |path: &Path| {
         args.push("--tmpfs".into());
         args.push(path.as_os_str().to_owned());
@@ -171,6 +184,7 @@ mod tests {
             Path::new("/opt/blender/blender"),
             Path::new("/home/ana/.local/share/fusion/jobs/1234"),
             "1234",
+            "2",
             &[PathBuf::from("/home/ana/venv")],
         );
         let text: Vec<String> = args
@@ -180,6 +194,8 @@ mod tests {
         let joined = text.join(" ");
         assert!(joined.starts_with("--unshare-all"), "{joined}");
         assert!(joined.contains("--clearenv"));
+        assert!(joined.contains("--setenv OMP_NUM_THREADS 2"), "{joined}");
+        assert!(joined.contains("--setenv FUSION_THREADS 2"), "{joined}");
         if Path::new("/home").is_dir() {
             assert!(joined.contains("--tmpfs /home"), "{joined}");
         }
@@ -199,7 +215,7 @@ mod tests {
     #[test]
     fn a_program_right_in_a_home_does_not_show_the_home() {
         let joined = |program: &str| {
-            sandbox_args(Path::new(program), Path::new("/data/jobs/1"), "1", &[])
+            sandbox_args(Path::new(program), Path::new("/data/jobs/1"), "1", "1", &[])
                 .iter()
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()

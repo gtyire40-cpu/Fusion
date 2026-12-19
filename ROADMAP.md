@@ -106,6 +106,7 @@ Además de las fases hay un bloque transversal de **[Fiabilidad y operación](#f
 - [x] **3b:** relanzado automático en un scope delegado de systemd, rechazo de trabajos si no se pueden aplicar límites (salvo `--allow-unlimited`) y limpieza al arrancar de los trabajos de una ejecución anterior.
 - [x] Probado en equipos reales: salida en directo, tipo no registrado rechazado, cancelación sin procesos residuales, corte de red con reintento, reinicio del Master, requisitos, límite de memoria (`oom_killed`), límite de CPU, bomba de procesos y `kill -9` del Worker.
 - [x] Corte de un cable Ethernet a mitad de un trabajo: 45 s sin cable entre el ASUS y el T410; el Worker se reconecta, conserva el trabajo y este acaba entero al primer intento (18-12-2026, programa sin publicar).
+- [x] Trabajo que termina durante un corte de más de 120 s: el Worker guarda el resultado hasta reconectar y lo entrega; antes se perdía (`Worker reconnected without it`). Probado en el ASUS y el T410 con el Master parado 4 minutos (19-12-2026, programa sin publicar).
 
 **Entregable:** un trabajo se envía, se ejecuta con límites, se puede cancelar y devuelve resultados.
 
@@ -326,7 +327,13 @@ Calcular por adelantado, con la CPU que nadie usa, lo que probablemente se va a 
 Reutilizar el resultado de un trabajo completo cuando se vuelve a pedir exactamente el mismo cálculo, solo si está confirmado. Un único almacén, compartido con el cálculo anticipado. Diseño en [docs/cache-computacional.md](docs/cache-computacional.md).
 
 - [ ] X1: medir cuánto se repite el trabajo (sobre una copia de la base de datos, dentro de la fase 0 del cálculo anticipado).
+  - 19-12-2026, primera medida: 16,4 % de repeticiones en la base real, pero casi todas de pruebas; no decide nada con cargas reales. Con igualdad binaria no se habría servido nada: Blender cambia los metadatos del PNG en cada render, y los píxeles entre CPUs distintas. Detalle en [docs/arquitectura-computacional.md](docs/arquitectura-computacional.md#44-resultados).
 - [ ] X2–X5: determinismo, coste de la clave, fugas del sandbox con raíz cerrada y equivalencia de entornos.
+  - 19-12-2026, X2 en los tres equipos (lo que faltaba del T410, el 19-12-2026): con el mismo software, xz, zstd y gcc dan los mismos bytes en CPUs distintas (xz también con otra versión); los hilos (x264), el modo (xz), la ruta (`gcc -g`) y la semilla de Python cambian la salida.
+  - 19-12-2026, X3 en los tres equipos: la huella de las entradas ya se calcula al enviar; lo nuevo es la huella del paquete en cada Worker (de 2 ms a 12,7 s con Blender en frío en el T410), una vez por tipo. No es un obstáculo.
+  - 19-12-2026, X4 en el ASUS: xz, zstd, gcc, ffmpeg, Python y Blender dan la misma salida en una raíz cerrada sacada de su propia traza. Entradas ocultas: `/etc/localtime`, `/etc/passwd`, `/proc/meminfo`, CPUs en línea. Un archivo de menos colgó Blender: la raíz cerrada necesita límite de tiempo.
+  - 19-12-2026, X4 en el X280 y con otra entrada: igual en el X280; con otra entrada, gcc y Python fallan en la raíz sacada de la primera (cabeceras y módulos que no usó). La raíz tiene que ser el paquete completo. En el T410, lo mismo.
+  - 19-12-2026, X5 en los tres equipos: una huella "de paquete" (sin las cachés de cada equipo) coincide entre ASUS y X280 justo donde coincide la salida, y nunca coincide con una salida distinta. Con un entorno portátil (los archivos del ASUS), el T410 da los mismos bytes que el ASUS también en zstd y gcc.
 - [ ] X10–X11: caché caliente y coste del quórum.
 - [ ] Prototipo: almacén mínimo, el mismo de la fase 1 del cálculo anticipado.
 
@@ -335,7 +342,10 @@ Reutilizar el resultado de un trabajo completo cuando se vuelve a pedir exactame
 Aprovechar mejor los núcleos sin modificar las aplicaciones: nivel A (hilos, adaptadores, interceptación), nivel B (experimental) y nivel C (paralelización dinámica de binarios, investigación continua). Diseño en [docs/gestor-de-nucleos.md](docs/gestor-de-nucleos.md).
 
 - [ ] X6–X9: perfil de Amdahl, variantes V0–V6, sobresuscripción de hilos y granularidad.
+  - 19-12-2026, X8 en los tres equipos: dentro de una cuota de 2 CPUs, `nproc` sigue diciendo todas (salvo en el T410, más nuevo); con esos hilos, un programa OpenMP va del 8 % al 90 % más lento (hasta 2,9×) que con 2.
 - [ ] Prototipo A1: dimensionar los hilos desde los límites efectivos del trabajo.
+  - 19-12-2026, variables de entorno probadas en los tres equipos: con `--cpus 2`, un programa OpenMP recibe 2 hilos y va de 1,19× a 1,65× más rápido que antes, con sandbox y sin él.
+  - 19-12-2026, adaptador de Blender con `--threads` en los tres equipos: con `--cpus 2`, el render va de 1,5× a 1,8× más rápido que con 0.1.4, con los mismos píxeles que con todas las CPUs.
 - [ ] Prototipos A2 y A3: más adaptadores e interceptación de órdenes.
 - [ ] X12: Janus sobre DynamoRIO en el ASUS, con revisiones periódicas (no un cierre automático).
 

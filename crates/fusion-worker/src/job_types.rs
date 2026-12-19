@@ -96,6 +96,9 @@ pub struct ResolvedJob {
     pub required_input: Option<String>,
     /// Folders shown read-only in its sandbox.
     pub read_only: Vec<PathBuf>,
+    /// The argument that gives it its thread count, put first (A1: an
+    /// adapter whose program does not read OMP_NUM_THREADS).
+    pub threads_arg: Option<&'static str>,
 }
 
 impl JobRegistry {
@@ -352,6 +355,7 @@ impl JobRegistry {
                 sandbox,
                 required_input,
                 read_only: spec.read_only.clone(),
+                threads_arg: None,
             });
         }
         if spec.adapter.is_some() {
@@ -371,6 +375,7 @@ impl JobRegistry {
                 sandbox,
                 required_input: Some(scene.to_owned()),
                 read_only: Vec::new(),
+                threads_arg: Some(fusion_build::blender::THREADS_ARG),
             });
         }
         Ok(ResolvedJob {
@@ -382,6 +387,7 @@ impl JobRegistry {
             sandbox,
             required_input: None,
             read_only: spec.read_only.clone(),
+            threads_arg: None,
         })
     }
 }
@@ -653,6 +659,20 @@ mod tests {
         assert!(print_report(dir.path()).is_ok());
     }
 
+    /// A1: Blender does not read OMP_NUM_THREADS; its adapter is told by
+    /// argument.
+    #[test]
+    fn the_blender_adapter_takes_its_threads_by_argument() -> Result<()> {
+        let mut registry = JobRegistry::from_json(
+            r#"{ "render": { "program": "/bin/echo", "adapter": "blender" } }"#,
+        )?;
+        registry.bwrap = Some(PathBuf::from("/usr/bin/bwrap"));
+        let args = ["scene.blend".into(), "1".into(), "2".into()];
+        let resolved = registry.resolve("render", &args, 10, false)?;
+        assert_eq!(resolved.threads_arg, Some("--threads"));
+        Ok(())
+    }
+
     #[test]
     fn unknown_types_are_rejected() {
         let registry = JobRegistry::defaults();
@@ -672,6 +692,7 @@ mod tests {
         )?;
         let resolved = registry.resolve("greet", &["world".into()], 10, false)?;
         assert_eq!(resolved.args, vec!["hello", "world"]);
+        assert_eq!(resolved.threads_arg, None);
         assert!(registry.resolve("fixed", &["x".into()], 1, false).is_err());
         // Too long: the refusal says which timeout would do.
         let refusal = registry

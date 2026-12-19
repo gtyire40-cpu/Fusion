@@ -138,6 +138,171 @@ For each application in experiment X7, seven variants are measured:
 | **X11** | Quorum cost | Does confirming pay off? | With X1's data: hits per entry against the extra run. An entry pays for itself with 1 hit and gives a gain with 2 or more | FCC's quota and whether it is worth it | — (calculation) |
 | **X12** | Dynamic binary parallelization | What does Janus achieve today on our machines? | Build Janus on DynamoRIO on the ASUS; a simple C loop, then a real tool; speedup and output | Review after 2 weeks: go on, change technique or extend the time. A negative result is published too | ASUS |
 
+### 4.4 Results
+
+**X1, first measurement (19-12-2026)** **[Fact]**. Scripts and outputs in `target/rm/x1/` (`x1.py`, `pngdiff.py`), on read-only copies of the real database and of three test databases.
+
+| Database | Jobs | Distinct recipes | With an earlier completed run of the same recipe | CPU of those repeats |
+| --- | --- | --- | --- | --- |
+| Real Master | 305 | 250 | 50 (16.4 %) | 15,978 s |
+| Tests (`target/rm`) | 1613 | 544 | 1036 (64.2 %) | 37,813 s |
+
+- **The repetition measured does not represent real use.** Almost all of it is tests and benchmarks repeated on purpose (render, `benchmark`, `sleep`, `echo`). With this data, X1 **does not decide** whether FCC pays off with real workloads: a history of real use is needed.
+- **With binary equality, FCC would have served nothing.** In the real database, no recipe with two or more completed runs gave the same bytes (0 of 5). In the test ones, 1 of 44.
+- **Why Blender renders differ** (an early look at X2, 5 recipes, same `.blend` and Blender 4.5.17):
+
+| Comparison | Pixels different | Largest difference per channel | Metadata |
+| --- | --- | --- | --- |
+| Same machine (ASUS with ASUS, T410 with T410) | **0** | 0 | `Date` and render times change |
+| ASUS against X280 | 3–9 of 230,400 (≤ 0.004 %) | 2 of 255 | Same |
+| ASUS against T410 | 42–62 of 230,400 (≤ 0.027 %) | 7 of 255 | Same |
+
+- **What it means for FCC:**
+  - On the same machine, Blender is deterministic in pixels: bytes only change because of the PNG metadata. A comparator that ignores those fields (or a render without them) would be enough.
+  - Across different CPUs (AMD Ryzen, 8th-gen Intel and 1st-gen Intel) the pixels change slightly. With binary equality, Blender needs an E that includes the CPU class (`hardware_sensitive`). Reuse across CPUs would need a comparator with a tolerance, which is exactly the risk in FCC's section 4.4.
+  - Blender stays out of the prototype, as planned (it uses `read_only` folders).
+
+**X2, determinism (19-12-2026)** **[Fact]**. Scripts and data in `target/rm/x2/` (`x2.sh`, `x2b.sh`, `x2_report.py`). The same inputs (checked by SHA-256), 3 repetitions per configuration. The ASUS and the X280 have the same versions of xz 5.4.5, zstd 1.5.5, GCC 13.3 and Python 3.12, with different CPUs (AMD and Intel). The T410 (xz 5.8, zstd 1.5.7, GCC 16.2, ffmpeg 9.0, Python 3.14) switched off halfway; its xz and zstd part was repeated on 19-12-2026.
+
+| Tool | Same machine and configuration | By threads | Across machines |
+| --- | --- | --- | --- |
+| xz `-6` | Always equal | `-T1` differs from multithreaded. `-T4`, `-T0` and `-T0` with 1 CPU only are equal: it depends on the mode, not the number | ASUS = X280 = T410, **also with another version** (5.8) |
+| zstd `-19` | Always equal | `-T1`, `-T4` and `-T0` equal; only `--single-thread` changes | ASUS = X280; T410 (1.5.7) different |
+| gcc `-O2` | Always equal | — | ASUS = X280; T410 (another version) different |
+| gcc `-O2 -g` | Always equal | — | **All three different**: the working path goes into the debug info |
+| gcc `-O2 -g -ffile-prefix-map` | Always equal | — | ASUS = X280 |
+| ffmpeg libx264 | Always equal | `threads` 1, 4 and automatic give three different outputs (also with `bitexact`) | ASUS (6.1) ≠ T410 (9.0) |
+| Python (order of a `set`) | **Changes on every run** | — | With `PYTHONHASHSEED=0`, equal on the three, also with Python 3.14 |
+
+- **What it means for FCC:**
+  - With the **same software**, xz, zstd and gcc give the same bytes on different CPUs. For them a strict E by software is enough, without the CPU class. Blender (floating point, X1) is the opposite case.
+  - The **number of threads** (x264) or the **mode** (xz) change the output: they have to be in the recipe, as FCC's section 4.2 proposed.
+  - The **working path** changes objects with `-g`: the sandbox's fixed folder (`/tmp/job`) already avoids it inside Fusion.
+  - Python's **hash seed** changes the output on every run: it must be fixed, as FCC's condition 3 says.
+
+**X8, too many threads inside a quota (19-12-2026)** **[Fact]**. Script in `target/rm/x2/x8.sh`: an OpenMP program in a transient systemd scope with `CPUQuota=200%` (the same `cpu.max` that `--cpus 2` sets), with as many threads as `nproc` says against 2. 5 repetitions, median.
+
+- **Inside the quota, `nproc` still says 16 (ASUS) and 4 (X280).** A program guided by it makes too many threads. On the T410 (Manjaro, a newer system) it does say 2. **[Hypothesis]** Libraries such as libgomp, which do not use `nproc`, may still ignore the quota: not checked.
+
+| Machine | Load | Threads = `nproc` | Threads = quota (2) | Loss | `nproc` with `OMP_WAIT_POLICY=passive` |
+| --- | --- | --- | --- | --- | --- |
+| ASUS (8 cores / 16 threads) | Fine-grained (a barrier per step) | 7.53 s (up to 11.40) | 3.96 s | 1.9× (up to 2.9×) | 5.04 s |
+| ASUS | Coarse-grained | 4.31 s | 4.00 s | 8 % | 4.30 s |
+| X280 (2 cores / 4 threads) | Fine-grained | 5.90 s | 3.73 s | 1.58× | 6.06 s |
+| X280 | Coarse-grained | 5.53 s | 3.69 s | 1.50× | 5.49 s |
+| T410 (2 cores / 4 threads) | Fine-grained | 4.83 s | 3.85 s | 1.25× | 5.07 s |
+| T410 | Coarse-grained | 4.62 s | 3.84 s | 1.20× | 4.61 s |
+
+- **What it means for FCM:**
+  - Sizing threads (A1) avoids measured losses from 8 % to 90 %, and up to 2.9× in the worst case, in programs that do not change. Far from the ≈ 90× of the XGBoost case (1 core and many threads), but real with the quotas Fusion already sets.
+  - On the X280 and the T410, both with 2 physical cores, even the coarse load loses. **[Hypothesis]** With hyperthreading, 4 threads on 2 physical cores do less work per CPU second, and the quota counts CPU seconds.
+  - OpenMP's passive wait only helps with fine grain and on the ASUS: it does not replace setting the threads.
+  - With `--cpu-affinity`, `nproc` does see the allowed CPUs; the problem is only with a quota.
+
+**X3, key cost (19-12-2026)** **[Fact]**. Scripts and data in `target/rm/x3/`. SHA-256 with the same library Fusion uses (`sha2` 0.10.9), median of 3 runs.
+
+| Measure | ASUS (Ryzen 7 260, SHA-NI) | X280 (i3-8130U) | T410 (i5 M520) |
+| --- | --- | --- | --- |
+| SHA-256 in memory | ≈ 2.3 GB/s | ≈ 165 MB/s | ≈ 139 MB/s |
+| SHA-256 of a file (in the OS cache) | ≈ 1.6 GB/s | ≈ 150 MB/s | ≈ 136 MB/s |
+| 1 GiB file | 0.65 s | 6.8 s | 7.5 s |
+| Direct disk read | 2.4 GB/s | 2.3 GB/s | 264 MB/s |
+
+Fingerprint of a whole package (all its files; warm, and cold in brackets where measured):
+
+| Package | ASUS | X280 | T410 |
+| --- | --- | --- | --- |
+| xz, zstd (3–4 MB) | ≈ 2 ms | ≈ 20–40 ms | ≈ 20–40 ms |
+| gcc (66–200 MB) | 0.06 s | 0.43 s | 1.4–1.8 s |
+| ffmpeg (215–250 MB) | 0.15 s | — (not installed) | 1.5 s |
+| Python standard library (1248–6086 files) | 0.04 s (0.2 s) | 0.9 s (1.8 s) | 1.2 s (4.8 s) |
+| Blender (1.27 GB, 5584 files) | 0.75 s (2.1 s) | 8.2 s (10 s) | 8.9 s (12.7 s) |
+
+- **What it means for FCC:**
+  - Inputs are **already hashed** at submit (`artifact::hash_file`): the key adds no cost there.
+  - The new cost is the package fingerprint on each Worker. It is computed once per type and can be kept while file sizes and dates do not change. Even Blender on the T410 (12.7 s cold) is paid once, not per job.
+  - On the laptops, SHA-256 runs at about 140–165 MB/s without SHA instructions: a 1 GiB input costs about 7 s. A cacheable job should take well over that to pay off.
+  - The key cost is **not an obstacle** for FCC.
+
+**X4, what each program reads, and a closed root (19-12-2026)** **[Fact]**, ASUS only. Script in `target/rm/x4/x4.py`. Each program runs once under `strace -f` inside a Fusion-like sandbox (read-only root, `/home` and `/tmp` hidden, the same environment). It then runs again in a **closed root**: only the files it opened or checked in that trace (plus their ELF loader), the folders it looked at, and fresh `/tmp`, `/dev` and `/proc`. Outputs are compared (SHA-256; pixels for PNG).
+
+| Program | Paths found | Failed lookups | Closed root | Output |
+| --- | --- | --- | --- | --- |
+| xz `-6` | 26 | 13 | 21 files, 19 MB | **Equal** |
+| zstd `-19` | 9 | 2 | 7 files, 4 MB | **Equal** |
+| gcc `-O2 -g -c` | 71 | 145 | 44 files, 59 MB | **Equal** |
+| ffmpeg libx264 | 225 | 15 | 217 files, 250 MB | **Equal** |
+| Python (`set`, `PYTHONHASHSEED=0`) | 62 | 33 | 51 files, 29 MB | **Equal** |
+| Blender (1-frame render) | 674 | 273 | 591 files, 788 MB | **Equal** |
+
+- **Hidden inputs found** (outside the inputs and the package):
+  - `/etc/localtime` (Python, Blender); `/etc/passwd`, `/etc/nsswitch.conf` and `/etc/mtab` (Blender); `/etc/gnutls/config` (ffmpeg).
+  - `/proc/meminfo`, `/proc/self/status`, `/sys/devices/system/cpu/online` (ffmpeg, Blender): they can change threads or memory per machine.
+  - `uname` (Blender) and `getrandom` in all of them (1–4 calls). **[Hypothesis]** They come from library start-up and do not change the output: outputs were equal here, but this is not checked with other inputs.
+- **What is used is much less than the package:** Blender opened 788 MB of 1.27 GB, and Python 51 files out of thousands.
+- **What it means for FCC:**
+  - All six types work with a closed root built from their own trace. FCC's condition 2 is **reachable**.
+  - **Limit:** the root came from a single run with a single input. Other inputs can open other files (other Python modules, Blender textures). The root must be the whole declared package, or a list the type declares, not the trace of one run.
+  - **A missing file can hang the program, not only make it fail.** In a first attempt, because of a bug in my script, files that are only checked with `stat` were left out. Python failed with a clear error, but Blender sat idle with no CPU use until it was stopped by hand. A closed root needs a time limit.
+  - Failed lookups (up to 273 for Blender) are part of the environment too: if a file appears that did not exist before, the result can change.
+  - **X280 (19-12-2026):** the same result; the five installed programs (it has no ffmpeg) give the same output in the closed root. On the T410 (with an uninstalled `strace`, taken from Manjaro's signed package), the same with all six.
+  - **Another input in the same root (all three machines):** xz, zstd, ffmpeg and Blender (another frame) work and match. **gcc** fails with a `.c` that includes other headers (`stdio.h: No such file or directory`) and **Python** with another script (`No module named 'json'`). This confirms the limit: the root must be the whole declared package, not the trace of one run.
+  - Blender's JPEGs change in every render (4 bytes of metadata), like the PNGs: compare pixels.
+
+**X5, environment equivalence (19-12-2026)** **[Fact]**, on all three machines. Scripts in `target/rm/x5/` (`fp.py`, `bundle.py`, `portable.py`); the lists come from X4's closed root, with each file's SHA-256.
+
+*A. Does the environment fingerprint match where the output matches?* "Package" fingerprint: every file of the closed root, without what each machine generates or owns (`/etc/ld.so.cache`, `locale-archive`, `__pycache__`, `/etc/passwd`, `/etc/mtab`, `/etc/nsswitch.conf`, `/etc/localtime`), and a portable program's folder (Blender) written relative.
+
+| Program | Fingerprint ASUS = X280 | Output ASUS = X280 (X2) | T410 |
+| --- | --- | --- | --- |
+| xz, zstd, gcc | **Equal** | Equal | Different fingerprint; output equal for xz, different for zstd and gcc |
+| Python | Different (another `python3` and `libexpat`, same 3.12) | Equal | Different fingerprint; output equal |
+| Blender | Its 430 files equal; 3 system libraries different | Different (pixels, from the CPU) | Different fingerprint |
+
+- With every file, removing nothing, no fingerprint matches: `/etc/ld.so.cache` and `locale-archive` change on each machine even with the same software.
+- **The fingerprint never matches where the output differs.** Where it is wrong, it errs on the safe side: Python and xz on the T410 would give the same, but the fingerprint does not know it and nothing would be reused.
+
+*B. Portable environment:* the ASUS's closed-root files, packed (from 4 MB for zstd to 59 MB for gcc), copied to the other machines and run in bwrap with nothing of the system but the kernel.
+
+| Program | T410, its own system | T410 and X280, the ASUS's environment | ASUS |
+| --- | --- | --- | --- |
+| xz | `90a8fa…` | `90a8fa…` | `90a8fa…` |
+| zstd | `916e4a…` | `9cd02b…` | `9cd02b…` |
+| gcc `-O2 -g` | `a9fb52…` | `68dede…` | `68dede…` |
+| Python | `566406…` | `566406…` | `566406…` |
+
+- **With the portable environment, the T410 (Manjaro, GCC 16) gives the same bytes as the ASUS (Pop!_OS, GCC 13)**, also for zstd and gcc, which differ on its own system.
+- **What it means for FCC:**
+  - A "package" E works as a strict key: safe in everything measured, at the cost of not reusing some cases that would be equal.
+  - A portable environment (the same files on every Worker) makes different machines equivalent for programs that do not depend on the CPU: it is the way to reuse across distributions.
+  - **Limit:** the bundles came from one input's trace (X4): with other inputs, gcc and Python need the whole package. And it does not fix what depends on the CPU (Blender, X1).
+
+**A1 prototype, threads from the quota (19-12-2026)** **[Fact]**, on all three machines. The Worker gives each job `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS` and `FUSION_THREADS`, set to the threads it may use: its CPUs (affinity) within the job's CPU limit, rounded down and at least 1 (the same count as for compilation units). With and without the sandbox. Test with a lab Master and lab Workers (`target/rm/a1/a1-hw.sh`): the X8 OpenMP program with `--cpus 2`, 3 runs, median. "Before" is the same job without the variable.
+
+| Machine | Load | With A1 | With A1 and sandbox | Before (threads = `nproc`) | Gain |
+| --- | --- | --- | --- | --- | --- |
+| ASUS | Fine-grained | 4.06 s (2 threads) | 4.05 s | 6.70 s (16 threads; once 78 s) | 1.65× |
+| ASUS | Coarse | 4.05 s | 4.01 s | 4.31 s | 6 % |
+| X280 | Fine-grained | 4.67 s (2 threads) | 4.69 s | 6.00 s (4 threads) | 1.28× |
+| X280 | Coarse | 4.55 s | 4.55 s | 5.56 s | 1.22× |
+| T410 | Fine-grained | 3.86 s (2 threads) | 3.85 s | 4.70 s (4 threads) | 1.22× |
+| T410 | Coarse | 3.84 s | 3.84 s | 4.59 s | 1.19× |
+
+- Checksums are the same with and without A1: here the output does not change.
+- With A1, the time is X8's good case on all three machines, and the sandbox changes nothing.
+- Without A1, the ASUS had one 78 s fine-grained run: the worst case of too many threads.
+- **Blender (19-12-2026)** **[Fact]**: Blender does not read those variables and on its own uses every CPU, quota or not. Its adapter now gets `--threads N` before its arguments. A 3-frame render of `orbita.blend` with `--cpus 2`, 3 runs, median (`target/rm/a1/blender-hw.sh`). "Before" is the same lab Worker with the 0.1.4 binary.
+
+| Machine | With A1 (`--threads 2`) | Before (every CPU) | Gain |
+| --- | --- | --- | --- |
+| ASUS (16 threads) | 28.6 s | 42.9 s | 1.50× |
+| X280 (4 threads) | 67.0 s | 123.2 s | 1.84× |
+| T410 (4 threads) | 110.3 s | 164.5 s | 1.49× |
+
+  - In both cases Blender uses 1.98–1.99 CPUs on average: the quota is the same, and what changes is the useful work per CPU second.
+  - Pixels are **the same** with 2 threads and with every CPU, on each of the three machines (frame 1, 2 renders of each, `target/rm/a1/pxcmp.py`). Between machines the same small differences as in X1 remain (6 and 62 pixels). A1 does not change the image.
+- **Still missing:** programs that count CPUs on their own, and other types' arguments (`-threads`, `-T`, `-j`), which today only the type's author can set.
+
 ## 5. Technical risks
 
 | Risk | Impact | Mitigation | Status |
@@ -147,9 +312,9 @@ For each application in experiment X7, seven variants are measured:
 | Sampling mistaken for a guarantee | Unchecked results | FCC does not use sampling to serve | **[Proposal]** |
 | A buggy semantic comparator | A bad result accepted | Binary equality by default; comparator versioned and in the key | **[Proposal]** |
 | Little repeated work | FCC adds nothing | X1 before building | Pending |
-| Closed root too strict | Almost nothing is cacheable | X4 measures it | Pending |
+| Closed root too strict | Almost nothing is cacheable | X4 measures it | X4: 6 of 6 programs work on the ASUS with a closed root taken from their trace |
 | Two schedulers competing | Extra CPU and memory, owner hurt | One authority per level; sub-cgroups inside the job | **[Proposal]** |
-| Too many threads inside a quota | Severe slowdown (≈ 90× in the XGBoost case) | A1 from the effective limits | **[Proposal]** |
+| Too many threads inside a quota | Severe slowdown (≈ 90× in the XGBoost case) | A1 from the effective limits | A1 tested on all three machines (variables and Blender) |
 | Parallel variants that change the bytes | Different keys or false comparisons | Threads inside the recipe; declared comparator | **[Proposal]** |
 | Wrong granularity | Slower with Fusion than without | Measured cost model and hysteresis | **[Proposal]** |
 | Level C techniques do not work on real programs | Research time without a product | Separate lab; regular reviews; negative results published | **[Proposal]** |

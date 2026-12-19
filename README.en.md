@@ -168,7 +168,7 @@ Options go before the job type:
 
 | Option | What for |
 | --- | --- |
-| `--memory 512M`, `--cpus 1.5`, `--pids 50` | Job limits. Without them, the job gets the Worker's whole budget |
+| `--memory 512M`, `--cpus 1.5`, `--pids 50` | Job limits. Without them, the job gets the Worker's whole budget. The program is told as many threads as CPUs it gets ([configuration](docs/en/configuration.md#environment-variables)) |
 | `--min-cpus`, `--min-memory`, `--architectures x86_64,aarch64` | Requirements: where it can run |
 | `--timeout <s>` | Maximum time (by default, the job type's or 3600 s) |
 | `--priority low\|normal\|high` | Queue order. With no room, an urgent job freezes lower-priority ones |
@@ -176,7 +176,7 @@ Options go before the job type:
 | `--file PATH[=NAME]` | Input files, read-only in `in/`. What the job leaves in `out/` is collected with `fusion job fetch <id>` |
 | `--range 1-100 --per 5 <type> {first} {last}` | Batch: splits the job into pieces shared among the free Workers (`fusion batch show\|fetch\|cancel`) |
 
-If the connection drops, the Worker keeps its jobs up to 120 s and hands over the results when it comes back. A job type with `"idempotent": false` is never retried by itself.
+If the connection drops, the Worker keeps its running jobs up to 120 s, and the results of finished ones until it comes back, however long that takes. A job type with `"idempotent": false` is never retried by itself.
 
 **Job types.** The Master only sends a type and its arguments; the Worker maps them to a program on its list. By default only `echo` and `sleep` exist. More are added in `job-types.json`, in the Worker's data folder:
 

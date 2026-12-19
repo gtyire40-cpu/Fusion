@@ -116,6 +116,10 @@ pub fn check_args(args: &[String]) -> Result<(&str, u64, u64)> {
 
 /// The Blender command for frames `first..=last` of `input/scene`, written
 /// as PNG to `output`. Never runs a script of the scene, and CPU only.
+/// How Blender is told the threads it may use (A1): it does not read
+/// `OMP_NUM_THREADS`, and on its own it uses every CPU, quota or not.
+pub const THREADS_ARG: &str = "--threads";
+
 pub fn render_args(scene: &str, first: u64, last: u64, input: &str, output: &str) -> Vec<String> {
     [
         "--background",

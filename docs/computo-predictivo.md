@@ -157,7 +157,7 @@ Invariantes, que se comprueban en las pruebas y al arrancar:
 | Dos peticiones reales a la vez | La primera crea la fila, la ejecución y el trabajo. La segunda ve la ejecución activa y solo añade su interés |
 | Petición real mientras se cancela un especulativo | Si la petición entró antes, se anula la cancelación y se promueve. Si entró después, se crea una ejecución real nueva. La abandonada, si termina, se guarda como hecha, pero no vuelve a estar activa |
 | Dos duplicados que terminan casi a la vez | El primero entrega la salida. Si el segundo da la misma, queda confirmado; si da otra, en disputa |
-| Worker que termina y pierde la conexión | Reenvía el resultado si reconecta en 120 s. Si no, el Master interrumpe el trabajo: se reintenta si alguien lo espera y se descarta si no. Un aviso tardío no cambia nada |
+| Worker que termina y pierde la conexión | Reenvía el resultado al reconectar, tarde lo que tarde (corregido el 19-12-2026). Si no vuelve, el Master interrumpe el trabajo: se reintenta si alguien lo espera y se descarta si no. Un aviso tardío no cambia nada |
 | Reinicio del Master durante una promoción | Antes del COMMIT no cambió nada. Después, al reconectar, el Worker informa del modo de cada trabajo y el Master reenvía la promoción |
 
 **Al arrancar el Master**, antes de aceptar peticiones y otra vez al terminar el periodo de gracia: una entrada sin trabajo activo pasa a `Sin resultado` (o a `sin confirmar` si dejó salidas); una entrada hecha sin sus archivos pasa a `Sin resultado`; un especulativo caducado sin interesados se cancela; las pistas se descartan; las disputas y cuarentenas se conservan.

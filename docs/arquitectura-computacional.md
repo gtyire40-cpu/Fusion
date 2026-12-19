@@ -162,6 +162,43 @@ Por cada aplicación del experimento X7 se miden siete variantes:
   - Entre CPUs distintas (AMD Ryzen, Intel de 8.ª generación e Intel de 1.ª generación) los píxeles cambian un poco. Con igualdad binaria, Blender necesita un E que incluya la clase de CPU (`hardware_sensitive`). Reutilizar entre CPUs exigiría un comparador con tolerancia, que es justo el riesgo de la sección 4.4 de FCC.
   - Blender sigue fuera del prototipo, como estaba previsto (usa carpetas `read_only`).
 
+**X1 con comparador (20-12-2026)** **[Hecho]**. Guion `target/rm/x1/x1b.py`, sobre copias de solo lectura de la base real (307 trabajos) y de la del laboratorio de estos días (6558). Para cada petición con una ejecución anterior completada de la misma receta (lo que serviría una caché), se compara la salida anterior con la suya en tres niveles:
+- **L0, binario:** el mismo SHA-256 (lo que hace FCC por defecto).
+- **L1, sin metadatos:** PNG con los mismos píxeles, aunque cambien la fecha y los tiempos; el resto, binario.
+- **L2, con tolerancia:** PNG con como mucho el 0,05 % de píxeles distintos y ninguna muestra a más de 8/255 (X1 midió 0,027 % y 7/255 entre CPUs); `.xz`, `.gz` y `.zst`, los mismos bytes al descomprimir; `.mp4`, el comparador `vq-1` frente al vídeo de entrada de la receta.
+
+| Base y tipo | Repeticiones comparables | L0 binario | L1 sin metadatos | L2 tolerancia |
+| --- | --- | --- | --- | --- |
+| Real, Blender | 19 | 0 (0 % de su CPU) | 4 (17 %) | 11 (38 %) |
+| Laboratorio, xz en trozos | 3010 | 3010 | 3010 | 3010 |
+| Laboratorio, vídeo en tramos | 580 | 571 | 571 | 580 |
+| Laboratorio, Blender | 61 (304 más sin archivos ya) | 0 | 49 | 61 |
+| Laboratorio, xz con `{threads}` | 8 | 2 | 2 | 8 |
+| Laboratorio, total | 3660 | 3584 (18 % de su CPU) | 3633 (89 %) | 3660 (100 %) |
+
+- **Hechos:**
+  - Los tipos deterministas (xz con 1 hilo) ya se sirven en binario; el comparador no añade nada.
+  - Blender es donde más cambia: en binario no se sirve nada; sin metadatos, lo del mismo equipo; con tolerancia, también entre CPUs. Como Blender es el trabajo caro, el comparador pasa la CPU servible del 18 % al 89–100 % en el laboratorio.
+  - En la base real, 8 de las 19 repeticiones de Blender no pasan ni con tolerancia (no se ha mirado por qué).
+- **Límites:** las dos bases son sobre todo pruebas repetidas a propósito, y los umbrales de L2 los hemos elegido mirando los datos de X1. Que un comparador con tolerancia acepte píxeles distintos es justo el riesgo de la sección 4.4 de FCC.
+
+**X11, coste del quórum (20-12-2026)** **[Hecho, como cálculo]**. Guion `target/rm/x1/x11.py`, con los datos de arriba. Un resultado solo se sirve a otra petición cuando dos ejecuciones coinciden (FCC, sección 6.2). Dos maneras de conseguir la segunda:
+- **Anticipada:** una ejecución extra justo después de la primera, para cada receta (se repita o no). Desde la segunda petición, todo son aciertos.
+- **Natural:** sin ejecución extra. La segunda petición se ejecuta igualmente y confirma; los aciertos empiezan en la tercera.
+
+| Base | Nivel | Recetas con 0 / 1 / 2 / 3+ aciertos | Anticipada (neto) | Natural (neto) |
+| --- | --- | --- | --- | --- |
+| Real (29 recetas) | L0 | 29 / 0 / 0 / 0 | −2455 s | 0 s |
+| Real | L1 | 27 / 1 / 0 / 1 | +221 s | +1356 s |
+| Real | L2 | 25 / 1 / 0 / 3 | +3398 s | +3616 s |
+| Laboratorio (230 recetas) | L0 | 16 / 1 / 33 / 180 | +2434 s | +4575 s |
+| Laboratorio | L1 | 8 / 1 / 37 / 184 | +21 120 s | +21 460 s |
+| Laboratorio | L2 | 8 / 1 / 36 / 185 | +23 980 s | +24 313 s |
+
+- **Hechos:** con estos datos, la confirmación natural nunca pierde y siempre gana más que la anticipada. La anticipada pierde en la base real con igualdad binaria (−2455 s): paga una ejecución extra por cada receta, y casi ninguna se repite.
+- **Propuesta (no implementada):** confirmar con la segunda petición natural, no con una ejecución extra. Solo merecería la pena una confirmación anticipada en tipos que se sabe que se repiten mucho.
+- **Límite:** los mismos que arriba. Con historial de uso real, el cálculo se repite con el mismo guion.
+
 **X2, determinismo (19-12-2026)** **[Hecho]**. Guiones y datos en `target/rm/x2/` (`x2.sh`, `x2b.sh`, `x2_report.py`). Las mismas entradas (comprobadas por SHA-256), 3 repeticiones por configuración. ASUS y X280 tienen las mismas versiones de xz 5.4.5, zstd 1.5.5, GCC 13.3 y Python 3.12, con CPUs distintas (AMD e Intel). El T410 (xz 5.8, zstd 1.5.7, GCC 16.2, ffmpeg 9.0, Python 3.14) se apagó a mitad; su parte de xz y zstd se repitió el 19-12-2026.
 
 | Herramienta | Mismo equipo y configuración | Según los hilos | Entre equipos |
@@ -313,7 +350,7 @@ Huella de un paquete completo (todos sus archivos; en caliente, y en frío entre
   - gzip: V4 = pigz; V5 = el archivo en n trozos, un gzip por trozo a la vez, que da un gzip de varios miembros.
   - xz: V1 = `-Tn`; V5 = n trozos, un `xz -T1` por trozo.
   - ffmpeg: V1 = `-threads n`; V5 = n tramos de tiempo a la vez, unidos sin recodificar.
-- **No medido:** V6 y V5 repartido entre Workers (aquí V5 usa solo los núcleos de un equipo). Para V6 hace falta DynamoRIO, que no está instalado. V2 y V3 solo con numpy y solo en el ASUS (abajo).
+- **No medido aquí:** V5 repartido entre Workers y V6 (los dos, más abajo). V2 y V3 solo con numpy y solo en el ASUS (abajo).
 
 Mejor acelerón frente a V0, con el número de hilos o trozos (n) en que se da:
 
@@ -425,9 +462,46 @@ Mejor acelerón frente a V0, con el número de hilos o trozos (n) en que se da:
 | 30 s en vez de 40 (control) | — | — | no equivalente |
 
   - **Límite:** el vídeo es sintético (`testsrc2`). Los umbrales son una elección nuestra, no una norma.
+- **Primera ronda y llegada de archivos (19-12-2026, en los tres equipos):** antes de que termine un trozo no se sabe cuánto dura en segundos. Un Worker cuyos archivos tardan más de 1 s más en llegar que al primero espera a ese primer trozo; después se cuenta su envío junto con lo demás. Si todos tardan parecido, nadie espera.
+  - Con 64 MiB nuevos (ningún portátil los tenía): el X280 espera ("sus archivos tardan unos 7 s en llegar") y no recibe trozos; el T410, por cable, hace 5–6. El lote tarda 4,0–4,9 s. **Estimado, no medido:** si el X280 recibiera trozos, acabaría hacia los 9 s.
+  - El ASUS recibe 26–27 trozos y no más por memoria: cada trozo reserva su `--memory` (256 MiB) en la RAM libre, menos la reserva del dueño.
 - **Falta:**
-  - Que la primera ronda de un lote cuente también la llegada de archivos (ahora solo decide el orden de preferencia).
   - Medir con los portátiles como Workers principales.
+  - Medir con los portátiles como Workers principales.
+
+**V6, paralelización dinámica del binario con Janus (19/20-12-2026)** **[Hecho]**, en los tres equipos. Guiones en `target/rm/v6/`.
+- **Montaje:**
+  - Janus (Universidad de Cambridge, versión de 2022) con el DynamoRIO 7.0 RC1 que trae. Ese DynamoRIO se cae con la glibc 2.39 de Pop!_OS, y no entiende AVX-512 (el ASUS lo tiene), que glibc usa en funciones como `memset`.
+  - Por eso los programas se compilan desde su código con musl, estáticos, sin PIE y con símbolos: gzip 1.13, xz 5.4.6 (con liblzma dentro) y x264 (rama estable, sin ensamblador). Janus tampoco analiza binarios PIE sin símbolos, como los de las distribuciones.
+  - El análisis y el plan de Janus se hacen en un contenedor con Ubuntu 18.04 (`target/rm/v6/docker`). Para medir, el paquete `target/rm/v6/pkg` (18 MB: DynamoRIO, Janus con las bibliotecas de Ubuntu 18.04 a su lado, los binarios y sus planes) corre igual en los tres equipos, sin contenedor.
+  - x264 en lugar de ffmpeg: según X6, ffmpeg pasa el 98,9 % del tiempo en libx264. Entrada: los 10 primeros segundos del vídeo de prueba (300 fotogramas 720p, y4m), `--preset medium`.
+- **Janus funciona en sus pruebas (Polybench, bucles ya elegidos, ASUS):** `jacobi-2d` pasa de 1,40 s a 0,43 s con 8 hilos (3,3×); `2mm`, de 1,39 a 0,97 s con 4 (1,4×). No se ha comprobado su salida (esos binarios no la imprimen).
+- **Qué bucles elige:**
+  - Modo rápido (solo análisis estático): todos los que cree paralelos (58 en gzip). gzip se cuelga incluso con 1 MB; xz da una salida **incorrecta** con 1 hilo y se cuelga con 4. Este modo no es seguro.
+  - Camino completo (`jpar_all`: cobertura, plan con dependencias reales sobre una entrada pequeña, paralelización):
+    - gzip y xz: **0 bucles**. Los que hacen el trabajo tienen dependencias de memoria entre vueltas: `deflate` en gzip (96 % del tiempo) y `coder_run` en xz (99 %).
+    - x264: **14 bucles**, cortos (16 vueltas: comparaciones de bloques `sad`, `hpel_filter`). El bucle de fotogramas (98 %) y `slice_write` (79 %) tienen dependencias.
+
+| Programa | Equipo | V0 | V6, 1 hilo | V6, 4 hilos | Bytes |
+| --- | --- | --- | --- | --- | --- |
+| gzip, 64 MiB | ASUS | 1,26 s | 1,44 s (0,88×) | 1,44 s (0,88×) | iguales |
+| gzip | X280 | 2,63 s | 2,93 s (0,90×) | 2,95 s (0,89×) | iguales |
+| gzip | T410 | 2,73 s | 3,21 s (0,85×) | 3,30 s (0,83×) | iguales |
+| xz, 64 MiB | ASUS | 52,2 s | 52,6 s (0,99×) | 49,0 s (1,07×, ruido) | iguales |
+| xz | X280 | 60,2 s | 63,5 s (0,95×) | 63,5 s (0,95×) | iguales |
+| xz | T410 | 67,6 s | 70,8 s (0,95×) | 70,9 s (0,95×) | iguales |
+| x264, 300 fotogramas | ASUS | 23,8 s | 28,4 s (0,84×) | 28,6 s (0,83×) | iguales |
+| x264 | X280 | 59,7 s | 75,9 s (0,79×) | 72,4 s (0,82×) | iguales |
+| x264 | T410 | 60,1 s | 77,3 s (0,78×) | 77,3 s (0,78×) | iguales |
+
+- **Hechos:**
+  - V6 no acelera ninguno de los tres programas: va del 0,78× al 1,0×, con los mismos bytes. Solo queda el coste de DynamoRIO (0–22 %).
+  - Con 4 hilos la CPU sigue en el 100 %: los bucles de x264 son demasiado cortos para repartirse con ventaja.
+  - Coincide con X6: el trabajo está en bucles con estado (compresión, fotogramas que dependen de los anteriores).
+  - xz con 4 hilos en el ASUS (1,07×) es ruido: no hay ningún bucle paralelo.
+- **Hipótesis (sin comprobar):** programas con bucles numéricos grandes e independientes (como Polybench) sí ganarían; gzip, xz y x264 no, sin especulación.
+- **No medido:** ffmpeg entero (se midió su codificador), x264 con su ensamblador (DynamoRIO 7.0 no lo soporta en el ASUS) y la especulación de Janus (JITSTM, que el propio proyecto declara no terminada).
+- **Siguiente, sin descartar la línea:** bucles DOACROSS o especulativos, un DynamoRIO moderno (habría que portar Janus) y binarios numéricos reales.
 
 **X9, granularidad (19-12-2026)** **[Hecho]**, en los tres equipos. Guiones en `target/rm/x9/`.
 - **Unidad de trabajo:** `spin.c` gasta D ms de tiempo de CPU (después de leer sus archivos de entrada). D va de 10 ms a 10 s; no se midió 60 s, porque el coste añadido no depende de D.

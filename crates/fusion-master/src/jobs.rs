@@ -2380,7 +2380,7 @@ fn assign_waiting(
     }
     let mut candidates = load_candidates(connection, connected, support)?;
     // Per batch: each Worker's seconds per piece, and the pieces not given yet.
-    let mut paces: HashMap<String, (Vec<crate::assign::Pace>, u64)> = HashMap::new();
+    let mut paces: HashMap<String, BatchPace> = HashMap::new();
     // Whether a Worker completed a job with a file (so has it in its cache).
     let mut has: HashMap<(String, String), bool> = HashMap::new();
     for (job_id, mut wanted, placement, priority, batch_id, copy) in waiting {
@@ -2409,9 +2409,17 @@ fn assign_waiting(
                 let pace = batch_pace(connection, batch_id, &candidates, &wanted)?;
                 paces.insert(batch_id.clone(), pace);
             }
-            let (seconds, left) = &paces[batch_id];
+            let (seconds, left, fetching) = &paces[batch_id];
             // A copy is only a spare run: only room that is really free.
             wanted.tail_pieces = (!copy).then_some(*left);
+            for (node, secs) in fetching {
+                wanted.avoid.push((
+                    node.clone(),
+                    format!(
+                        "its files take about {secs:.0} s to arrive there; it waits until a piece of this batch completes, to tell whether that pays"
+                    ),
+                ));
+            }
             for (node, mine, others) in crate::assign::too_slow(seconds, *left) {
                 wanted.avoid.push((
                     node,
@@ -2473,7 +2481,7 @@ fn assign_waiting(
                      WHERE job_id = ?1 AND node_id = '' AND state = 'queued'",
                     params![job_id, node_id, why],
                 )?;
-                if let Some((_, left)) = batch_id.as_ref().and_then(|id| paces.get_mut(id)) {
+                if let Some((_, left, _)) = batch_id.as_ref().and_then(|id| paces.get_mut(id)) {
                     *left = left.saturating_sub(1);
                 }
                 reserve(&mut candidates, &node_id, &wanted);
@@ -2644,7 +2652,7 @@ fn batch_pace(
     batch_id: &str,
     candidates: &[crate::assign::Candidate],
     wanted: &crate::assign::Wanted,
-) -> Result<(Vec<crate::assign::Pace>, u64)> {
+) -> Result<BatchPace> {
     let able: Vec<_> = candidates
         .iter()
         .filter(|c| crate::assign::able(wanted, c))
@@ -2736,8 +2744,31 @@ fn batch_pace(
         [batch_id],
         |row| row.get(0),
     )?;
-    Ok((seconds, u64::try_from(left).unwrap_or(0)))
+    // Before a piece completes, how long one takes is unknown, so a long
+    // transfer cannot be weighed: a Worker whose files take over a second
+    // longer to arrive than on the soonest one (X9: below about 1 s a piece
+    // does not pay on another Worker) waits for that first measure.
+    let mut fetching = Vec::new();
+    if !real {
+        let arrivals: Vec<(&str, f64)> = able
+            .iter()
+            .filter_map(|c| Some((c.node_id.as_str(), crate::assign::arrival(wanted, c)?)))
+            .collect();
+        if let Some(soonest) = arrivals.iter().map(|(_, secs)| *secs).reduce(f64::min) {
+            for (node, secs) in arrivals {
+                if ran(node).is_none() && secs > soonest + 1.0 {
+                    fetching.push((node.to_owned(), secs));
+                }
+            }
+        }
+    }
+    Ok((seconds, u64::try_from(left).unwrap_or(0), fetching))
 }
+
+/// A batch's pace (see [`batch_pace`]), its pieces not given yet, and the
+/// Workers that wait for its first measure because their files would take
+/// long to arrive (with those seconds).
+type BatchPace = (Vec<crate::assign::Pace>, u64, Vec<(String, f64)>);
 
 /// Whether `node` completed a job with the input file `sha256`: then it
 /// likely still has it in its cache (which keeps the most recent 5 GiB at
@@ -5667,7 +5698,7 @@ mod tests {
             job_type: "echo".to_owned(),
             ..Default::default()
         };
-        let (seconds, left) = batch_pace(&connection, &failing, &candidates, &echo)?;
+        let (seconds, left, _) = batch_pace(&connection, &failing, &candidates, &echo)?;
         assert_eq!(left, 1);
         assert_eq!(seconds.len(), 1, "{seconds:?}");
         assert_eq!(seconds[0].0, "node-a");
@@ -5685,7 +5716,7 @@ mod tests {
                 params![node, format!("FUSION_BENCHMARK {{\"single_mops\":{speed}}}\n").into_bytes()],
             )?;
         }
-        let (seconds, _) = batch_pace(&connection, &failing, &candidates, &echo)?;
+        let (seconds, _, _) = batch_pace(&connection, &failing, &candidates, &echo)?;
         let b = seconds
             .iter()
             .find(|pace| pace.0 == "node-b")
@@ -5701,9 +5732,32 @@ mod tests {
                 params![fresh, node, now_unix_ms()? - ago, first],
             )?;
         }
-        let (seconds, _) = batch_pace(&connection, &fresh, &candidates, &echo)?;
+        let (seconds, _, _) = batch_pace(&connection, &fresh, &candidates, &echo)?;
         let of = |node: &str| seconds.iter().find(|pace| pace.0 == node).expect("paced").1;
         assert!(of("node-a") * 3.9 < of("node-b"), "{seconds:?}");
+        // A new batch with 500 MB of input: node-b gets it in 100 s, node-a
+        // in 1 s. Until a piece completes, node-b waits; once one has, the
+        // transfer is weighed with the rest (and node-a, sooner, never waits).
+        connection.execute(
+            "UPDATE nodes SET download_bps = CASE node_id WHEN 'node-a' THEN 5e8 ELSE 5e6 END",
+            [],
+        )?;
+        let candidates = load_candidates(&connection, &both, all)?;
+        let big = crate::assign::Wanted {
+            input_bytes: 500_000_000,
+            ..echo.clone()
+        };
+        let new = batch((1, 2), None, 0)?;
+        let (_, _, fetching) = batch_pace(&connection, &new, &candidates, &big)?;
+        assert_eq!(fetching.len(), 1, "{fetching:?}");
+        assert_eq!(fetching[0].0, "node-b");
+        let (_, _, fetching) = batch_pace(&connection, &failing, &candidates, &big)?;
+        assert!(fetching.is_empty(), "{fetching:?}");
+        // When every Worker must wait as long, none waits.
+        connection.execute("UPDATE nodes SET download_bps = 5e6", [])?;
+        let candidates = load_candidates(&connection, &both, all)?;
+        let (_, _, fetching) = batch_pace(&connection, &new, &candidates, &big)?;
+        assert!(fetching.is_empty(), "{fetching:?}");
         Ok(())
     }
 

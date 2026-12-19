@@ -162,6 +162,43 @@ For each application in experiment X7, seven variants are measured:
   - Across different CPUs (AMD Ryzen, 8th-gen Intel and 1st-gen Intel) the pixels change slightly. With binary equality, Blender needs an E that includes the CPU class (`hardware_sensitive`). Reuse across CPUs would need a comparator with a tolerance, which is exactly the risk in FCC's section 4.4.
   - Blender stays out of the prototype, as planned (it uses `read_only` folders).
 
+**X1 with a comparator (20-12-2026)** **[Fact]**. Script `target/rm/x1/x1b.py`, on read-only copies of the real database (307 jobs) and of these days' lab database (6558). For every request with an earlier completed run of the same recipe (what a cache would serve), the earlier output is compared with its own at three levels:
+- **L0, binary:** the same SHA-256 (what FCC does by default).
+- **L1, no metadata:** PNG with the same pixels, even if the date and times change; anything else, binary.
+- **L2, tolerance:** PNG with at most 0.05 % of pixels different and no sample off by more than 8/255 (X1 measured 0.027 % and 7/255 across CPUs); `.xz`, `.gz` and `.zst`, the same bytes once decompressed; `.mp4`, the `vq-1` comparator against the recipe's input video.
+
+| Database and type | Comparable repeats | L0 binary | L1 no metadata | L2 tolerance |
+| --- | --- | --- | --- | --- |
+| Real, Blender | 19 | 0 (0 % of their CPU) | 4 (17 %) | 11 (38 %) |
+| Lab, xz in pieces | 3010 | 3010 | 3010 | 3010 |
+| Lab, video in segments | 580 | 571 | 571 | 580 |
+| Lab, Blender | 61 (304 more whose files are gone) | 0 | 49 | 61 |
+| Lab, xz with `{threads}` | 8 | 2 | 2 | 8 |
+| Lab, total | 3660 | 3584 (18 % of their CPU) | 3633 (89 %) | 3660 (100 %) |
+
+- **Facts:**
+  - Deterministic types (xz with 1 thread) are already served in binary; the comparator adds nothing.
+  - Blender is where it changes most: in binary nothing is served; without metadata, what ran on the same machine; with tolerance, across CPUs too. As Blender is the expensive work, the comparator takes the servable CPU from 18 % to 89–100 % in the lab.
+  - In the real database, 8 of the 19 Blender repeats do not pass even with tolerance (why was not looked at).
+- **Limits:** both databases are mostly tests repeated on purpose, and the L2 thresholds were chosen looking at X1's data. A tolerance comparator accepting different pixels is exactly the risk in section 4.4 of FCC.
+
+**X11, cost of the quorum (20-12-2026)** **[Fact, as a calculation]**. Script `target/rm/x1/x11.py`, with the data above. A result is served to another request only once two runs agree (FCC, section 6.2). Two ways to get the second one:
+- **Eager:** an extra run right after the first, for every recipe (repeated or not). From the second request on, everything is a hit.
+- **Natural:** no extra run. The second request runs anyway and confirms; hits start at the third.
+
+| Database | Level | Recipes with 0 / 1 / 2 / 3+ hits | Eager (net) | Natural (net) |
+| --- | --- | --- | --- | --- |
+| Real (29 recipes) | L0 | 29 / 0 / 0 / 0 | −2455 s | 0 s |
+| Real | L1 | 27 / 1 / 0 / 1 | +221 s | +1356 s |
+| Real | L2 | 25 / 1 / 0 / 3 | +3398 s | +3616 s |
+| Lab (230 recipes) | L0 | 16 / 1 / 33 / 180 | +2434 s | +4575 s |
+| Lab | L1 | 8 / 1 / 37 / 184 | +21,120 s | +21,460 s |
+| Lab | L2 | 8 / 1 / 36 / 185 | +23,980 s | +24,313 s |
+
+- **Facts:** with these data, natural confirmation never loses and always gains more than eager. Eager loses on the real database with binary equality (−2455 s): it pays an extra run for every recipe, and almost none repeats.
+- **Proposal (not implemented):** confirm with the second natural request, not with an extra run. An eager confirmation would only pay for types known to repeat a lot.
+- **Limit:** the same as above. With real usage history, the calculation is repeated with the same script.
+
 **X2, determinism (19-12-2026)** **[Fact]**. Scripts and data in `target/rm/x2/` (`x2.sh`, `x2b.sh`, `x2_report.py`). The same inputs (checked by SHA-256), 3 repetitions per configuration. The ASUS and the X280 have the same versions of xz 5.4.5, zstd 1.5.5, GCC 13.3 and Python 3.12, with different CPUs (AMD and Intel). The T410 (xz 5.8, zstd 1.5.7, GCC 16.2, ffmpeg 9.0, Python 3.14) switched off halfway; its xz and zstd part was repeated on 19-12-2026.
 
 | Tool | Same machine and configuration | By threads | Across machines |
@@ -313,7 +350,7 @@ Fingerprint of a whole package (all its files; warm, and cold in brackets where 
   - gzip: V4 = pigz; V5 = the file cut in n parts, one gzip per part at once, giving a multi-member gzip.
   - xz: V1 = `-Tn`; V5 = n parts, one `xz -T1` per part.
   - ffmpeg: V1 = `-threads n`; V5 = n time segments at once, joined without re-encoding.
-- **Not measured:** V6, and V5 spread over Workers (here V5 uses only one machine's cores). V6 needs DynamoRIO, which is not installed. V2 and V3 only with numpy and only on the ASUS (below).
+- **Not measured here:** V5 spread over Workers and V6 (both further below). V2 and V3 only with numpy and only on the ASUS (below).
 
 Best speedup over V0, with the number of threads or parts (n) where it happens:
 
@@ -425,9 +462,46 @@ Best speedup over V0, with the number of threads or parts (n) where it happens:
 | 30 s instead of 40 (control) | — | — | not equivalent |
 
   - **Limit:** the video is synthetic (`testsrc2`). The thresholds are our choice, not a standard.
+- **First round and file arrival (19-12-2026, on all three machines):** before a piece completes, how long one takes in seconds is unknown. A Worker whose files take over 1 s longer to arrive than on the soonest one waits for that first piece; after that, sending to it is weighed with the rest. If all take about as long, none waits.
+  - With 64 MiB new to both laptops: the X280 waits ("its files take about 7 s to arrive there") and gets no piece; the T410, on cable, does 5–6. The batch takes 4.0–4.9 s. **Estimated, not measured:** if the X280 got pieces, it would end at about 9 s.
+  - The ASUS gets 26–27 pieces and no more because of memory: each piece reserves its `--memory` (256 MiB) in the free RAM, less the owner's reserve.
 - **Still missing:**
-  - Making a batch's first round count file arrival too (now it only sets the order of preference).
   - Measuring with the laptops as the main Workers.
+  - Measuring with the laptops as the main Workers.
+
+**V6, dynamic binary parallelisation with Janus (19/20-12-2026)** **[Fact]**, on all three machines. Scripts in `target/rm/v6/`.
+- **Setup:**
+  - Janus (University of Cambridge, 2022 version) with the DynamoRIO 7.0 RC1 it bundles. That DynamoRIO crashes with Pop!_OS's glibc 2.39, and does not understand AVX-512 (the ASUS has it), which glibc uses in functions such as `memset`.
+  - So the programs are built from source with musl, static, non-PIE and with symbols: gzip 1.13, xz 5.4.6 (with liblzma inside) and x264 (stable branch, no assembly). Janus does not analyse stripped PIE binaries either, like the distributions' ones.
+  - Janus' analysis and plan run in an Ubuntu 18.04 container (`target/rm/v6/docker`). To measure, the `target/rm/v6/pkg` package (18 MB: DynamoRIO, Janus with Ubuntu 18.04's libraries next to it, the binaries and their plans) runs the same on all three machines, without a container.
+  - x264 instead of ffmpeg: by X6, ffmpeg spends 98.9 % of its time in libx264. Input: the first 10 seconds of the test video (300 720p frames, y4m), `--preset medium`.
+- **Janus works on its own tests (Polybench, loops already chosen, ASUS):** `jacobi-2d` goes from 1.40 s to 0.43 s with 8 threads (3.3×); `2mm`, from 1.39 to 0.97 s with 4 (1.4×). Their output was not checked (those binaries do not print it).
+- **Which loops it picks:**
+  - Quick mode (static analysis only): every loop it thinks parallel (58 in gzip). gzip hangs even with 1 MB; xz gives a **wrong** output with 1 thread and hangs with 4. This mode is not safe.
+  - Full path (`jpar_all`: coverage, a plan with real dependences on a small input, parallelisation):
+    - gzip and xz: **0 loops**. The ones doing the work have memory dependences across iterations: `deflate` in gzip (96 % of the time) and `coder_run` in xz (99 %).
+    - x264: **14 loops**, short ones (16 iterations: `sad` block comparisons, `hpel_filter`). The frame loop (98 %) and `slice_write` (79 %) have dependences.
+
+| Program | Machine | V0 | V6, 1 thread | V6, 4 threads | Bytes |
+| --- | --- | --- | --- | --- | --- |
+| gzip, 64 MiB | ASUS | 1.26 s | 1.44 s (0.88×) | 1.44 s (0.88×) | same |
+| gzip | X280 | 2.63 s | 2.93 s (0.90×) | 2.95 s (0.89×) | same |
+| gzip | T410 | 2.73 s | 3.21 s (0.85×) | 3.30 s (0.83×) | same |
+| xz, 64 MiB | ASUS | 52.2 s | 52.6 s (0.99×) | 49.0 s (1.07×, noise) | same |
+| xz | X280 | 60.2 s | 63.5 s (0.95×) | 63.5 s (0.95×) | same |
+| xz | T410 | 67.6 s | 70.8 s (0.95×) | 70.9 s (0.95×) | same |
+| x264, 300 frames | ASUS | 23.8 s | 28.4 s (0.84×) | 28.6 s (0.83×) | same |
+| x264 | X280 | 59.7 s | 75.9 s (0.79×) | 72.4 s (0.82×) | same |
+| x264 | T410 | 60.1 s | 77.3 s (0.78×) | 77.3 s (0.78×) | same |
+
+- **Facts:**
+  - V6 speeds up none of the three programs: from 0.78× to 1.0×, with the same bytes. Only DynamoRIO's cost remains (0–22 %).
+  - With 4 threads CPU stays at 100 %: x264's loops are too short to spread with a gain.
+  - It matches X6: the work is in loops with state (compression, frames that depend on earlier ones).
+  - xz with 4 threads on the ASUS (1.07×) is noise: there is no parallel loop.
+- **Hypothesis (not checked):** programs with large independent numeric loops (like Polybench) would gain; gzip, xz and x264 would not, without speculation.
+- **Not measured:** the whole of ffmpeg (its encoder was measured), x264 with its assembly (DynamoRIO 7.0 does not support it on the ASUS) and Janus' speculation (JITSTM, which the project itself says is not finished).
+- **Next, without dropping this line:** DOACROSS or speculative loops, a modern DynamoRIO (Janus would have to be ported) and real numeric binaries.
 
 **X9, granularity (19-12-2026)** **[Fact]**, on all three machines. Scripts in `target/rm/x9/`.
 - **Unit of work:** `spin.c` spends D ms of CPU time (after reading its input files). D goes from 10 ms to 10 s; 60 s was not measured, because the added cost does not depend on D.

@@ -61,7 +61,7 @@ The program runs with bubblewrap:
 
 - no network;
 - the system read-only;
-- none of the home folders, `/root`, `/run`, `/var`, `/tmp`, `/mnt`, `/media`, `/srv` or the Worker's data;
+- none of the home folders, `/root`, `/run`, `/var`, `/tmp`, `/mnt`, `/media`, `/srv`, the energy counters (`/sys/devices/virtual/powercap`, which leak other programs' data) or the Worker's data;
 - `in/` read-only and `out/` writable, in its working directory, as outside the sandbox.
 
 Its install folder is visible read-only (only the file, if the program sits loose in a home folder). The Worker's CPU, memory and process limits still apply inside. Without bubblewrap on the machine, the type is turned off and the Worker warns when it starts.

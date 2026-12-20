@@ -179,7 +179,8 @@ Por cada aplicación del experimento X7 se miden siete variantes:
 - **Hechos:**
   - Los tipos deterministas (xz con 1 hilo) ya se sirven en binario; el comparador no añade nada.
   - Blender es donde más cambia: en binario no se sirve nada; sin metadatos, lo del mismo equipo; con tolerancia, también entre CPUs. Como Blender es el trabajo caro, el comparador pasa la CPU servible del 18 % al 89–100 % en el laboratorio.
-  - En la base real, 8 de las 19 repeticiones de Blender no pasan ni con tolerancia (no se ha mirado por qué).
+  - En la base real, 8 de las 19 repeticiones de Blender no pasan con tolerancia. Guion `target/rm/x1/x1c.py` (20-12-2026): las 8 son entre equipos distintos (ASUS frente a X280 o T410), y fallan solo por el límite de 8/255, en 1 a 3 píxeles sueltos por imagen (9, 11 y 19/255). La parte de píxeles distintos nunca pasa del 0,033 %. Entre ejecuciones del mismo equipo, los píxeles son iguales.
+  - **Hipótesis:** son píxeles aislados del ruido de Cycles que salen distintos en otra CPU. Una regla que admitiera unos pocos píxeles por encima de 8/255 aceptaría las 19. No se cambia el umbral, porque se elegiría mirando estos mismos datos; hace falta medirlo con otras escenas.
 - **Límites:** las dos bases son sobre todo pruebas repetidas a propósito, y los umbrales de L2 los hemos elegido mirando los datos de X1. Que un comparador con tolerancia acepte píxeles distintos es justo el riesgo de la sección 4.4 de FCC.
 
 **X11, coste del quórum (20-12-2026)** **[Hecho, como cálculo]**. Guion `target/rm/x1/x11.py`, con los datos de arriba. Un resultado solo se sirve a otra petición cuando dos ejecuciones coinciden (FCC, sección 6.2). Dos maneras de conseguir la segunda:

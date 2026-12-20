@@ -199,7 +199,7 @@ fusion worker pause                         # congela los trabajos; resume los r
 fusion nodes drain <nodo>                   # en el Master: no le manda nada nuevo (undrain lo devuelve)
 ```
 
-Con el paquete instalado, el menú del icono de Fusion tiene «Modo juego (pausar este equipo)». El Worker corre con menos peso de CPU que el resto del equipo (`--cpu-weight`, 20 por defecto), así que el dueño tiene preferencia, y `--cpu-affinity 2-3` lo limita a unas CPUs.
+Con el paquete instalado, el menú del icono de Fusion tiene «Modo juego (pausar este equipo)». El Worker congela sus trabajos mientras el dueño usa la CPU y siguen un segundo después (`--share-cpu` lo desactiva), y corre con menos peso de CPU que el resto del equipo (`--cpu-weight`, 20 por defecto), y `--cpu-affinity 2-3` lo limita a unas CPUs.
 
 El Worker necesita un cgroup delegado; si no lo tiene, se relanza solo con `systemd-run --user --scope`. Hacen falta los controladores `memory` y `pids`; sin `cpu`, la CPU no se limita. En systemd anterior a la versión 252, `cpu` se activa así:
 

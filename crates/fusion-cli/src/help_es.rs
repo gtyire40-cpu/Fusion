@@ -98,6 +98,9 @@ fn es(en: &str) -> Option<&'static str> {
         "Run jobs and compilation units only on these CPUs (e.g. 2-3 or 0,2,4), leaving the others to the owner. The budget then defaults to these CPUs. Default: any CPU" => {
             "Ejecutar los trabajos y las unidades de compilación solo en estas CPUs (por ejemplo 2-3 o 0,2,4) y dejar las demás al dueño. El presupuesto pasa a ser, por defecto, estas CPUs. Por defecto: cualquier CPU"
         }
+        "Let jobs run while the owner's programs use the CPU. By default the Worker freezes its jobs while programs outside Fusion use the CPU and lets them go on a second after (beside a job, those programs ran up to twice as slow); time frozen does not count. Already the default when the Master runs on this machine: its owner sent the jobs" => {
+            "Dejar correr los trabajos mientras los programas del dueño usan la CPU. Por defecto, el Worker congela sus trabajos mientras programas ajenos a Fusion usan la CPU y siguen un segundo después (junto a un trabajo, esos programas iban hasta el doble de lentos); el tiempo congelado no cuenta. Ya es así por defecto cuando el Master corre en este equipo: los trabajos los envió su dueño"
+        }
         "Cancel a queued or running job" => "Cancelar un trabajo en cola o en marcha",
         "Change this machine's budget for jobs without restarting the Worker (over its --max-job-* options; it stays after a restart). Running jobs go on. Without options, shows what was set" => {
             "Cambiar el presupuesto de trabajos de este equipo sin reiniciar el Worker (por encima de sus opciones --max-job-*; se mantiene al reiniciar). Los trabajos en marcha siguen. Sin opciones, muestra lo que hay puesto"

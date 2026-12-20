@@ -80,6 +80,7 @@ Un tipo con `"idempotent": false` en `job-types.json` no se reintenta solo, por 
 
 ### Ceder la CPU
 
+- **Congelar mientras el dueño usa la CPU** (por defecto): el Worker lee cada 50 ms la CPU de todo el equipo (`cpu.stat` del cgroup raíz) y la de Fusion (su cgroup). Si fuera de Fusion se usan más de 0,3 CPUs en dos lecturas seguidas, congela todos sus trabajos como en una pausa, sin avisar: el tiempo congelado no cuenta para su límite, las unidades de compilación se van a otro equipo y el Master no le envía nada nuevo. Un segundo después de que el dueño deja la CPU, siguen. Además, el Worker y sus trabajos llevan una marca de planificación por núcleo (`PR_SCHED_CORE`, Linux 5.14 o más nuevo): nunca comparten un núcleo con un programa del dueño, aunque sí entre ellos. `--share-cpu` lo desactiva (equipos dedicados); con el Master en el mismo equipo ya está desactivado, porque los trabajos son de su dueño. Motivo, medido el 20-12-2026: con solo el peso, un trabajo hacía al dueño un 27–127 % más lento en el X280 y un 42–75 % en el ASUS; congelado, nada ([cálculo anticipado, fase 0](computo-predictivo.md#fase-0-lo-medido-20-12-2026)).
 - **Peso:** el Worker corre en su scope de systemd con `CPUWeight=20` (los programas del dueño tienen 100): con la CPU llena, el dueño va primero. Se cambia con `--cpu-weight`.
 - **Afinidad:** `--cpu-affinity 2-3` (o `0,2,4`) fija el Worker, sus trabajos y sus unidades de compilación en esas CPUs. Sin `--max-job-cpus`, el presupuesto pasa a ser esas CPUs.
 

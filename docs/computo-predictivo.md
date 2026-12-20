@@ -179,6 +179,15 @@ Dentro va el sandbox de siempre. `CPUWeight=idle` equivale a `cpu.idle` ([system
 | Ámbito en la raíz con `CPUWeight=idle` | 0 % frente a las tres ramas |
 | El mismo ámbito, promovido a `CPUWeight=20` | 17–24 %, con el mismo PID |
 
+Repetido el 20-12-2026 con `target/rm/pc0/idle.sh` (10 s por caso, bucles fijados al núcleo 0), en el ASUS y en el X280 (Linux 7.0, systemd 255):
+
+| Equipo | Ámbito idle frente a app / session / background | Promovido a `CPUWeight=20` | Mismo PID |
+| --- | --- | --- | --- |
+| ASUS | 0,5 / 0,4 / 0,9 % | 29 / 19 / 40 % | sí |
+| X280 | 0,3 / 0,3 / 1,0 % | 17 / 17 / 40 % | sí |
+
+Frente a `background.slice` el promovido se lleva más (40 %), porque esa rama pesa menos.
+
 **Requisitos:** gestor systemd de usuario, systemd 252 o más nuevo, Linux 5.15 o más nuevo y el controlador `cpu` delegado al usuario. Si falta alguno, el Worker no especula (por ejemplo en Alpine o en Ubuntu 22.04). Frente a servicios del sistema o de otros usuarios no se garantiza ceder la CPU.
 
 **Memoria: partición fija.** Con un presupuesto B y una parte especulativa S (25 % de B por defecto):
@@ -236,7 +245,7 @@ Esto **detecta discrepancias; no garantiza que el programa sea determinista**. N
 | Capa | Qué da | Qué no da |
 | --- | --- | --- |
 | cgroups v2 | Límites de CPU, memoria y procesos; matar todo el grupo | Nada sobre archivos ni red |
-| bubblewrap (sandbox) | Espacios de nombres nuevos, `/` en solo lectura, `/home`, `/root`, `/run`, `/tmp`, `/var`, `/mnt`, `/media` y `/srv` ocultos, entorno limpio, carpeta de trabajo fija | Sin seccomp; mismo kernel; `/etc` y `/usr` legibles |
+| bubblewrap (sandbox) | Espacios de nombres nuevos, `/` en solo lectura, `/home`, `/root`, `/run`, `/tmp`, `/var`, `/mnt`, `/media`, `/srv` y los contadores de energía (`/sys/devices/virtual/powercap`) ocultos, entorno limpio, carpeta de trabajo fija | Sin seccomp; mismo kernel; `/etc` y `/usr` legibles |
 
 Por eso solo los tipos con sandbox pueden ser cacheables. Nada de esto protege frente a un kernel comprometido.
 
@@ -341,6 +350,74 @@ La computación heterogénea CPU/GPU es una línea aparte, con su propio informe
 4. El piloto de E2 permite hacer E2 con 60 pares o menos.
 
 Si fallan la 1 o la 2, solo especula el ASUS. Si falla la 3, no se sigue.
+
+### Fase 0: lo medido (20-12-2026)
+
+- **Condiciones 1 y 2: se cumplen** **[Hecho]**. En el X280: systemd 255, Linux 7.0, `cpu` delegado, RAPL legible para el grupo `rapl` (regla udev), y el ámbito idle se lleva del 0,3 al 1,0 % (tabla de la sección 6).
+- **E0 con xz en trozos** **[Hecho, provisional]**. El trabajo `xzpart` del laboratorio: un trozo de 2 MiB de un archivo de 64 MiB, `xz -6 -T1`, unos 0,75 MiB de salida. Guion `target/rm/pc0/e0.sh` (5 min de reposo, 10 trozos).
+
+| Valor | ASUS | X280 |
+| --- | --- | --- |
+| W, segundos por trozo | 0,61–0,79 (mediana 0,71) | 0,98–1,02 enchufado (1,16–1,20 con batería) |
+| Energía por trozo, restando el reposo | 1,5–6,6 J (ruido: un navegador en uso) | 7,4–9,7 J enchufado, al 95 % (reposo 1,5 W) |
+| Mismos bytes de salida | sí (misma huella, xz 5.4.5) | sí |
+
+Red ASUS → X280 por Wi-Fi: 8,9–9,3 MiB/s; RTT de 4,5 a 109 ms (media 50). El X280 ya se ha medido enchufado. La energía del ASUS sigue provisional (un navegador en uso): se repite en reposo.
+
+- **Condición 3, el cálculo** **[Hipótesis, con esos valores]**. s ≈ 1,4 (1,0 / 0,71). Con RTT = 50 ms y 9 MiB/s:
+
+| Caso | T | s·W + T (antelación mínima A) |
+| --- | --- | --- |
+| El X280 ya tiene el archivo de 64 MiB | 0,1 s + 0,75 MiB ≈ 0,2 s | ≈ 1,2 s |
+| Solo se envía el trozo de 2 MiB | ≈ 0,4 s | ≈ 1,4 s |
+| El X280 no tiene el archivo (primera vez) | ≈ 7,2 s | ≈ 8,2 s |
+
+Un acierto ahorra L ≈ 0,7 s (lo que tardaría el ASUS al pedirlo). Un fallo cuesta unos 8–10 J en el X280 y, en tiempo del dueño, lo que mida E2 (la CPU cedida ya da ≤ 1 %). Si E2 confirma que el dueño no lo nota, p·L − (1−p)·C > 0 para cualquier acierto p > 0 con al menos 1,2–1,4 s de antelación: **beneficio esperado positivo**, pero pequeño por acierto (0,7 s), así que solo cuenta en lotes de muchos trozos. Con el archivo sin enviar, hace falta 8 s de antelación.
+- **Condición 4, piloto de E2 en el X280** **[Hecho]**. Guion `target/rm/pc0/e2pilot.sh`: carga fija del dueño (`xz -6 -T0`, bloques de 2 MiB, 16 MiB, unos 2,9 s) sola (A) y junto a un xz por CPU en el ámbito idle (B), pares ABBA. Corrección: en las primeras tandas, el xz especulativo recibía una ruta relativa y no encontraba el archivo (un servicio de usuario arranca en la carpeta personal): era un bucle que arrancaba procesos sin parar. Se repitieron con la ruta completa (`e2pilot-x280-redo.out`); esta tabla solo tiene las repetidas.
+
+| Caso (8 pares) | Ralentización del dueño, media (límite superior 95 %) |
+| --- | --- |
+| 1. Dueño en `app.slice` con xz en las 4 CPUs | 3,1 % (4,4) |
+| 2. Dueño en las CPUs 0 y 1, lo especulativo en las mismas CPUs lógicas | 1,5 % (3,9) |
+| 3. Lo mismo, pero lo especulativo en sus hilos hermanos (SMT) | 27,2 % (27,9) |
+| 4. Hilos hermanos, con marca de núcleo (`PR_SCHED_CORE`, `target/rm/pc0/cookie.py`) | −0,3 % (0,6) |
+| 5. Dueño sin pausas (un awk fijado por CPU) | 3,6 % (6,1) |
+| 6. Como 1, con el vigilante que congela (`target/rm/pc0/watcher.py`) | 0,0 % (0,7) |
+| 7. Como 5, con el vigilante | 9,3 % (14,4); con 20 pares (`case7.sh`): 5,1 % (9,0), 16 pares de −1,3 a +3,3 % y 4 de 14 a 25 % |
+
+- **Hechos:**
+  - `CPUWeight=idle` solo cede ante lo que corre dentro del gestor systemd del usuario. En el X280 (Linux Mint, Cinnamon), el escritorio y los programas que abre el dueño viven en `session-c6.scope`, fuera de ese gestor; solo la terminal de GNOME y algunos servicios están en `app.slice`. Así que en Cinnamon el ámbito idle casi nunca protege al dueño. (La tanda por SSH, 71 %, se hizo con el bucle erróneo; no se ha repetido.)
+  - Tampoco protege del SMT: 27 % con xz en el hilo hermano. La planificación por núcleo (sin permisos de administrador, Linux 5.14 o más nuevo, activa en los dos equipos) lo deja en 0.
+  - Aun en las mismas CPUs y dentro de `app.slice`, queda un 1,5–3,6 % de media.
+  - El vigilante congela lo especulativo (`cgroup.freeze`) cuando la CPU usada fuera de él pasa de 0,3 CPUs dos lecturas seguidas (cada 50 ms), y lo descongela tras 1 s de calma. Mide el uso total con el `cpu.stat` del cgroup raíz (cuenta en µs; `/proc/stat` cuenta en saltos de 10 ms y daba falsos avisos). Con el dueño de xz, 0,0 % (límite 0,7). Congelar tarda de 2 a 163 ms con las 4 CPUs llenas. Lo especulativo estuvo descongelado un 12–37 % de cada tanda, es decir, solo en los huecos entre medidas.
+  - Con el dueño de awk, el caso 7 no es concluyente: en 20 pares, 16 quedan entre −1,3 y +3,3 % y 4 saltan al 14–25 %; en uno de ellos también fue lenta una medida sin lo especulativo, y el Worker real del X280 no hizo nada. Causa sin explicar. En casi todas las tandas, la molestia crece de un par al siguiente, y la CPU llega a 85–87 °C.
+- **Hipótesis, sin comprobar:** el resto que queda sin vigilante (1,5–3,6 %) es compartir la caché L3 y la memoria, más el calor; ninguna se reparte con prioridades de CPU.
+- **Consecuencia:** sin vigilante, la condición 4 no se cumple (límites superiores de 3,9 a 27,9 %, frente al 3 %). Con vigilante y dueño de xz, sí (0,7 %); con dueño de awk, falta una tanda más larga.
+- **Propuesta (no implementada):** congelar lo especulativo en cuanto se usa la CPU fuera de él (sirve también para Cinnamon y SSH), con marca de núcleo propia. Antes, repetir el caso 7 con 20 pares y medir cuánto trabajo especulativo sale con un uso normal del portátil.
+
+
+- **Los trabajos normales de Fusion** **[Hecho, imitando la colocación]** (`target/rm/pc0/jobs.sh`, 8 pares cada uno). El Worker del X280 pone sus trabajos en `app.slice/fusion-worker.service` con `CPUWeight=20` y como mucho 3 CPUs. Imitado con `systemd-run --user -p Slice=app.slice -p CPUWeight=20 -p CPUQuota=300%` y un xz por CPU, sin pasar por el Master. Contra el mismo dueño de xz:
+
+| Dueño | Ralentización |
+| --- | --- |
+| En una sesión (`session-N.scope`, donde viven el escritorio Cinnamon y sus programas) | 119–127 % |
+| En `app.slice` | 27–36 % |
+| En una sesión, con el vigilante congelando el trabajo | −0,7 a +1,6 % |
+
+  - **Hechos:** frente a una sesión, el peso 20 no sirve: compite `user@1000.service` contra `session-N.scope`, con el mismo peso (100), y el dueño se queda con la mitad. Dentro de `app.slice` el peso 20 deja al dueño algo más del 80 % de la CPU disputada, y aun así va un 30 % más lento. Con el vigilante, el dueño no lo nota.
+  - **Límite:** es una imitación con los mismos ajustes, no un trabajo enviado al Master. El Worker del X280 es la versión 0.1.0.
+  - **En el ASUS** (GNOME: los programas del dueño sí están en `app.slice`; `jobs-asus.sh`, `shrink-asus.sh`, 8 pares, con un navegador abierto): con el trabajo imitado, el dueño va un 42–75 % más lento; con el vigilante congelando, −3,2 a +0,1 %, pero los trabajos solo estuvieron descongelados un 3–20 % del tiempo (el navegador pasa de 0,3 CPUs). Recortar el `cpu.max` de los trabajos a «CPUs − dueño − 2» en vez de congelar no sirve: con unas 9 de 16 CPUs para los trabajos, el dueño siguió un 42–60 % más lento. **Hipótesis:** en el ASUS pesan los núcleos compartidos (SMT), la caché y el turbo, no el reparto de CPU.
+  - **Implementado (20-12-2026, sin publicar):** el Worker congela sus trabajos mientras se usa la CPU fuera de Fusion (`crates/fusion-worker/src/owner.rs`), como una pausa: el tiempo congelado no cuenta para el límite, las unidades se van a otro equipo y el Master no le envía nada nuevo. Lleva marca de núcleo (`PR_SCHED_CORE`). `--share-cpu` lo desactiva; con el Master en el mismo equipo ya está desactivado. Decidido con el usuario.
+  - **Con un lote real en el X280** **[Hecho]** (Master del laboratorio en el ASUS, solo el Worker del X280 con el binario nuevo; 128 trozos de `xzpart`; el dueño, 6 veces la carga fija desde una sesión SSH):
+
+| | Dueño (s por carga) | Lote |
+| --- | --- | --- |
+| Sin lote | 2,87–3,04 | — |
+| Lote solo | — | 21,0 s |
+| Lote y dueño, con el vigilante | 2,89–2,97 | 46,4 s |
+| Lote y dueño, con `--share-cpu` (como antes) | 4,18–4,99 mientras duró el lote | 25,1 s |
+
+  - **Lo mismo en el T410** **[Hecho]** (Manjaro, Linux 7.3, systemd 262; 128 trozos): sin lote, el dueño 6,93–7,22 s; con el lote y el vigilante, 6,97–7,13 s (el lote, 82,5 s; solo, 38,6 s); con `--share-cpu`, 11,43–11,81 s mientras duró el lote (57,6 s).
 
 ## 15. Integración con el almacén unificado (FCC)
 

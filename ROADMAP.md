@@ -317,9 +317,14 @@ Calcular por adelantado, con la CPU que nadie usa, lo que probablemente se va a 
 
 - [ ] **Fase 0: medir los equipos y la red** (sin tocar el código).
   - [x] ASUS: un ámbito systemd en la raíz del gestor de usuario con `CPUWeight=idle` cede toda la CPU al dueño y se promueve con el mismo PID. RAPL legible.
-  - [ ] X280: requisitos (systemd 252, Linux 5.15, controlador `cpu` delegado, RAPL) y la misma medida de CPU ociosa.
+  - [x] X280: requisitos (systemd 252, Linux 5.15, controlador `cpu` delegado, RAPL) y la misma medida de CPU ociosa.
+    - 20-12-2026: systemd 255, Linux 7.0 y `cpu` delegado. El ámbito idle se lleva del 0,3 al 1,0 % frente a las tres ramas del dueño, y mantiene el PID al promoverse (ASUS repetido: 0,4–0,9 %). RAPL legible sin root con una regla udev que lo abre solo al grupo `rapl` (`target/rm/pc0/99-fusion-rapl.rules`); en el ASUS lo lee cualquier usuario.
   - [ ] Elegir un tipo de trabajo con beneficio esperado positivo (E0) y comparar su entorno en los dos equipos.
+    - 20-12-2026: xz en trozos da los mismos bytes en los dos equipos; s ≈ 1,4, y compensa con 1,2–1,4 s de antelación si el X280 ya tiene el archivo (8 s si no). Beneficio positivo solo si E2 se cumple; falta repetir la energía del ASUS en reposo.
   - [ ] Piloto de E2: que el ruido permita hacer E2 con 60 pares o menos.
+    - 20-12-2026, en el X280 (repetido tras corregir un error del guion): sin más, lo especulativo frena al dueño un 1,5–3,6 % de media, y un 27 % desde el hilo hermano del núcleo (SMT; la marca de núcleo `PR_SCHED_CORE` lo deja en 0). En Cinnamon, el escritorio vive fuera del gestor de usuario y el ámbito idle no lo protege. Con un vigilante que congela lo especulativo cuando se usa la CPU: 0,0 % (límite 0,7 %) con un dueño de xz; con otro dueño, sin concluir. Sin cumplir; detalle en [docs/computo-predictivo.md](docs/computo-predictivo.md#fase-0-lo-medido-20-12-2026).
+    - 20-12-2026, los trabajos normales de Fusion (imitando su colocación en el X280): el dueño va un 119–127 % más lento si su programa vive en una sesión (el escritorio Cinnamon) y un 27–36 % en `app.slice`; con el vigilante, −0,7 a +1,6 %. Afecta a Fusion entero, no solo al cálculo anticipado.
+    - 20-12-2026, implementado sin publicar: el Worker congela sus trabajos mientras el dueño usa la CPU (como una pausa; `--share-cpu` lo desactiva, y con el Master en el mismo equipo ya está desactivado) y les pone marca de núcleo. Con un lote real en el X280: el dueño 2,89–2,97 s frente a 2,87–3,04 sin lote (con `--share-cpu`, 4,18–4,99); el lote, 46 s en vez de 21. En el T410, lo mismo: 6,97–7,13 s frente a 6,93–7,22 (con `--share-cpu`, 11,43–11,81). Falta publicarlo.
 - [ ] **Fase 1: prototipo.** Empieza cuando la fase 0 cumpla esas cuatro condiciones.
   - Su almacén de resultados es el de la caché computacional: se construye una sola vez.
 

@@ -52,6 +52,13 @@ pub struct LimitOptions {
     /// these CPUs. Default: any CPU.
     #[arg(long, value_name = "LIST")]
     pub cpu_affinity: Option<String>,
+    /// Let jobs run while the owner's programs use the CPU. By default the
+    /// Worker freezes its jobs while programs outside Fusion use the CPU
+    /// and lets them go on a second after (beside a job, those programs
+    /// ran up to twice as slow); time frozen does not count. Already the
+    /// default when the Master runs on this machine: its owner sent the jobs.
+    #[arg(long)]
+    pub share_cpu: bool,
     /// Part 5e.7: the Master runs on this machine (from its address, not
     /// an option). Every job then comes from this machine's owner (jobs
     /// are only submitted on the Master), so the budget defaults to every

@@ -157,8 +157,14 @@ pub struct Executor {
     net: Option<Arc<crate::net::Net>>,
     /// Final events of recent jobs (not units), by job ID.
     finished: Arc<Mutex<HashMap<String, (Instant, WorkerJobEvent)>>>,
-    /// Paused by its owner (Phase 5c): jobs frozen, their timeouts stopped.
+    /// Held: paused by its owner (Phase 5c) or yielding to the owner's
+    /// programs (`owner.rs`): jobs frozen, their timeouts stopped, nothing
+    /// new from the Master.
     paused: watch::Sender<bool>,
+    /// Paused by its owner (`fusion worker pause`).
+    by_owner: bool,
+    /// The owner's programs use the CPU (`owner.rs`).
+    busy: bool,
     /// Output of running and recently finished jobs (R6).
     outputs: HashMap<String, SharedOutput>,
     /// Its budget for jobs now (`fusion worker budget` changes it).
@@ -242,6 +248,8 @@ impl Executor {
             net: None,
             finished: Arc::default(),
             paused: watch::channel(false).0,
+            by_owner: false,
+            busy: false,
             outputs: HashMap::new(),
             journal: Journal::default(),
         }
@@ -312,23 +320,17 @@ impl Executor {
     /// losing their state and their timeouts stop counting. Returns what
     /// happened, to tell the owner.
     pub async fn set_paused(&mut self, paused: bool) -> String {
-        if *self.paused.borrow() == paused {
+        if self.by_owner == paused {
             return String::new();
         }
-        if paused {
-            self.stop_units("the Worker was paused by its owner").await;
-        }
-        self.paused.send_replace(paused);
-        for job in self.running.values() {
-            job.held.send_replace(paused || job.frozen);
-        }
+        self.by_owner = paused;
+        let frozen = self.hold("the Worker was paused by its owner").await;
         let jobs = self.running_jobs();
-        let frozen = match &self.policy.cgroups {
-            Some(cgroups) => cgroups
-                .set_frozen(paused)
-                .map_err(|error| format!("{error:#}")),
-            None => Err("this Worker runs jobs without cgroups".to_owned()),
-        };
+        if !paused && self.busy {
+            return format!(
+                "Resumed: its {jobs} job(s) stay frozen while the owner's programs use the CPU."
+            );
+        }
         match (paused, frozen) {
             (true, Ok(())) => format!(
                 "Paused by its owner: {jobs} job(s) frozen; the Master sends nothing new. \
@@ -340,6 +342,37 @@ impl Executor {
             ),
             (false, Ok(())) => format!("Resumed: {jobs} job(s) go on."),
             (false, Err(_)) => "Resumed.".to_owned(),
+        }
+    }
+
+    /// Yields to the owner's programs (`owner.rs`): while they use the CPU
+    /// it is held as if paused, without a word (it changes every few seconds).
+    pub async fn set_busy(&mut self, busy: bool) {
+        if self.busy != busy {
+            self.busy = busy;
+            let _ = self.hold("its owner's programs use the CPU").await;
+        }
+    }
+
+    /// Holds or lets go of every job as the pause and the owner's use say:
+    /// running units stop (the Master places them elsewhere), jobs freeze
+    /// without losing their state and their timeouts stop counting.
+    async fn hold(&mut self, reason: &str) -> Result<(), String> {
+        let held = self.by_owner || self.busy;
+        if *self.paused.borrow() != held {
+            if held {
+                self.stop_units(reason).await;
+            }
+            self.paused.send_replace(held);
+            for job in self.running.values() {
+                job.held.send_replace(held || job.frozen);
+            }
+        }
+        match &self.policy.cgroups {
+            Some(cgroups) => cgroups
+                .set_frozen(held)
+                .map_err(|error| format!("{error:#}")),
+            None => Err("this Worker runs jobs without cgroups".to_owned()),
         }
     }
 
@@ -1921,6 +1954,30 @@ mod tests {
         // 100 ms before the pause, 600 paused, 300 after it.
         assert!(elapsed >= Duration::from_millis(1000), "{elapsed:?}");
         assert!(elapsed < Duration::from_millis(1600), "{elapsed:?}");
+    }
+
+    /// The pause and the owner's use of the CPU hold the Worker each on
+    /// its own: it goes on only when neither does.
+    #[tokio::test]
+    async fn the_owner_s_pause_and_busy_cpu_hold_it_until_both_end() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = JobRegistry::from_json("{}").expect("registry");
+        let (mut executor, _events) = executor(dir.path(), registry);
+        let held = executor.paused();
+        executor.set_busy(true).await;
+        assert!(*held.borrow());
+        assert!(executor.set_paused(true).await.starts_with("Paused"));
+        executor.set_busy(false).await;
+        assert!(*held.borrow(), "still paused");
+        let told = executor.set_paused(false).await;
+        assert!(!*held.borrow(), "{told}");
+        executor.set_busy(true).await;
+        executor.set_paused(true).await;
+        let told = executor.set_paused(false).await;
+        assert!(told.contains("stay frozen"), "{told}");
+        assert!(*held.borrow());
+        executor.set_busy(false).await;
+        assert!(!*held.borrow());
     }
 
     #[tokio::test]

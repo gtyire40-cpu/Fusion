@@ -179,7 +179,8 @@ For each application in experiment X7, seven variants are measured:
 - **Facts:**
   - Deterministic types (xz with 1 thread) are already served in binary; the comparator adds nothing.
   - Blender is where it changes most: in binary nothing is served; without metadata, what ran on the same machine; with tolerance, across CPUs too. As Blender is the expensive work, the comparator takes the servable CPU from 18 % to 89–100 % in the lab.
-  - In the real database, 8 of the 19 Blender repeats do not pass even with tolerance (why was not looked at).
+  - In the real database, 8 of the 19 Blender repeats do not pass with tolerance. Script `target/rm/x1/x1c.py` (20-12-2026): all 8 are across different machines (ASUS against X280 or T410), and they fail only on the 8/255 limit, in 1 to 3 isolated pixels per image (9, 11 and 19/255). The share of differing pixels never exceeds 0.033 %. Between runs on the same machine, the pixels are equal.
+  - **Hypothesis:** they are isolated Cycles noise pixels that come out different on another CPU. A rule allowing a few pixels above 8/255 would accept all 19. The threshold is not changed, because it would be chosen looking at these same data; it needs measuring with other scenes.
 - **Limits:** both databases are mostly tests repeated on purpose, and the L2 thresholds were chosen looking at X1's data. A tolerance comparator accepting different pixels is exactly the risk in section 4.4 of FCC.
 
 **X11, cost of the quorum (20-12-2026)** **[Fact, as a calculation]**. Script `target/rm/x1/x11.py`, with the data above. A result is served to another request only once two runs agree (FCC, section 6.2). Two ways to get the second one:

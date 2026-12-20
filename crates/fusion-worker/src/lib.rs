@@ -26,6 +26,7 @@ pub mod job_types;
 pub mod limits;
 pub mod mpi;
 pub mod net;
+pub mod owner;
 pub mod sandbox;
 pub mod upkeep;
 
@@ -327,6 +328,8 @@ struct JoinOptions {
     protocol: WorkerProtocol,
     compile_units: bool,
     allow_master_budget: bool,
+    /// Freeze the jobs while the owner's programs use the CPU (`owner.rs`).
+    yield_cpu: bool,
     /// `--files-cache`: the owner's limit for the job files kept.
     files_cache: Option<u64>,
     dashboard: Option<std::net::SocketAddr>,
@@ -505,6 +508,7 @@ pub async fn run(command: WorkerCommand) -> Result<()> {
                 .is_some_and(|address| limits::is_this_machine(address.ip));
             let policy = limits::prepare(&limits, &data_dir)?;
             join(JoinOptions {
+                yield_cpu: !limits.share_cpu && !limits.master_here,
                 base_budget: limits::budget(&limits)?,
                 master_ip,
                 master_name,
@@ -1729,6 +1733,25 @@ async fn join(options: JoinOptions) -> Result<()> {
         Arc::clone(&executor),
         options.base_budget,
     )));
+    let _yield = match &policy.cgroups {
+        Some(cgroups) if options.yield_cpu => {
+            if let Err(why) = owner::own_cores() {
+                say!(
+                    "{}",
+                    t!(
+                        "Jobs may share CPU cores with the owner's programs (no core scheduling: {why}).",
+                        "Los trabajos pueden compartir núcleos con los programas del dueño (sin planificación por núcleo: {why})."
+                    )
+                );
+            }
+            Some(AbortOnDrop(tokio::spawn(owner::follow(
+                Arc::clone(&executor),
+                PathBuf::from("/sys/fs/cgroup"),
+                cgroups.own_dir().to_path_buf(),
+            ))))
+        }
+        _ => None,
+    };
     let link = dashboard::Link::default();
     let _panel = match panel_listener {
         Some(listener) => {

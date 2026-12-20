@@ -61,7 +61,7 @@ El programa corre con bubblewrap:
 
 - sin red;
 - con el sistema en solo lectura;
-- sin ver las carpetas personales, `/root`, `/run`, `/var`, `/tmp`, `/mnt`, `/media`, `/srv` ni los datos del Worker;
+- sin ver las carpetas personales, `/root`, `/run`, `/var`, `/tmp`, `/mnt`, `/media`, `/srv`, los contadores de energía (`/sys/devices/virtual/powercap`, que delatan datos de otros programas) ni los datos del Worker;
 - con `in/` en solo lectura y `out/` para escribir, en su directorio de trabajo, como fuera de la caja.
 
 Su carpeta de instalación se ve en solo lectura (si el programa está suelto en una carpeta personal, solo el archivo). Los límites de CPU, memoria y procesos del Worker siguen aplicándose dentro. Si el equipo no tiene bubblewrap, el tipo queda apagado y el Worker avisa al arrancar.

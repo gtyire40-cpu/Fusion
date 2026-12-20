@@ -199,7 +199,7 @@ fusion worker pause                         # freezes the jobs; resume goes on
 fusion nodes drain <node>                   # on the Master: sends it nothing new (undrain gives it back)
 ```
 
-With the package installed, the Fusion icon menu has "Game mode (pause this machine)". The Worker runs with less CPU weight than the rest of the machine (`--cpu-weight`, 20 by default), so the owner comes first, and `--cpu-affinity 2-3` keeps it to some CPUs.
+With the package installed, the Fusion icon menu has "Game mode (pause this machine)". The Worker freezes its jobs while the owner uses the CPU and lets them go on a second later (`--share-cpu` turns it off), and runs with less CPU weight than the rest of the machine (`--cpu-weight`, 20 by default), and `--cpu-affinity 2-3` keeps it to some CPUs.
 
 The Worker needs a delegated cgroup; without one, it relaunches itself with `systemd-run --user --scope`. The `memory` and `pids` controllers are needed; without `cpu`, CPU is not limited. On systemd older than 252, turn `cpu` on like this:
 

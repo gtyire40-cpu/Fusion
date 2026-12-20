@@ -34,7 +34,7 @@ Todo lo de esta tabla es **[Hecho]**: está en el código actual.
 | Archivos de los trabajos por SHA-256: las entradas se descargan una vez, se reanudan si se cortan y solo se usan si su contenido coincide con su SHA-256 | [artifacts.rs](../crates/fusion-worker/src/artifacts.rs) | Integridad de los bytes |
 | Salidas subidas al Master por SHA-256 (`outputs_json`) y limpieza de los archivos que ningún trabajo necesita | `jobs.rs` | Los bytes de un resultado ya se guardan una vez |
 | Comprobación por muestreo de la compilación (1 de cada 32) y aviso al Master, que borra el objeto | [cc.rs](../crates/fusion-build/src/cc.rs), [placement.rs](../crates/fusion-master/src/placement.rs) | Un precedente de validación. El aviso solo está probado en local; en los equipos sigue pendiente |
-| Sandbox con bubblewrap, sin red, con entorno limpio y `/home`, `/root`, `/run`, `/tmp`, `/var`, `/mnt`, `/media` y `/srv` ocultos | [sandbox.rs](../crates/fusion-worker/src/sandbox.rs) | El aislamiento sobre el que se apoya la identidad (con sus límites, sección 5) |
+| Sandbox con bubblewrap, sin red, con entorno limpio y `/home`, `/root`, `/run`, `/tmp`, `/var`, `/mnt`, `/media`, `/srv` y los contadores de energía ocultos | [sandbox.rs](../crates/fusion-worker/src/sandbox.rs) | El aislamiento sobre el que se apoya la identidad (con sus límites, sección 5) |
 | `program_sha256`, versión del tipo e `idempotent` | `job-types.json`, `JobStart` | Parte de la identidad |
 | Paquete del compilador con huella (`toolchain_id`) que corre igual en cualquier Worker | `toolchain.rs` | El precedente del entorno portátil (sección 4.3) |
 

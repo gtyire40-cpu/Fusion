@@ -27,7 +27,16 @@ pub const THREAD_VARS: &[&str] = &[
 ];
 
 const HIDDEN: &[&str] = &[
-    "/home", "/root", "/run", "/tmp", "/var", "/mnt", "/media", "/srv",
+    "/home",
+    "/root",
+    "/run",
+    "/tmp",
+    "/var",
+    "/mnt",
+    "/media",
+    "/srv",
+    // Energy counters (RAPL): fine-grained power leaks other programs' data (CVE-2020-8694).
+    "/sys/devices/virtual/powercap",
 ];
 
 /// The bubblewrap that runs job sandboxes here, if it can: the namespaces
@@ -198,6 +207,9 @@ mod tests {
         assert!(joined.contains("--setenv FUSION_THREADS 2"), "{joined}");
         if Path::new("/home").is_dir() {
             assert!(joined.contains("--tmpfs /home"), "{joined}");
+        }
+        if Path::new("/sys/devices/virtual/powercap").is_dir() {
+            assert!(joined.contains("--tmpfs /sys/devices/virtual/powercap"));
         }
         assert!(joined.contains("--ro-bind /opt/blender /opt/blender"));
         assert!(joined.contains("--ro-bind /home/ana/venv /home/ana/venv"));

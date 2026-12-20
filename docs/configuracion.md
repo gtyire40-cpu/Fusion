@@ -53,6 +53,7 @@ Sin reiniciar nada:
 | `--max-job-memory` | la mitad de la RAM | Memoria de todos los trabajos juntos (`4G`). Además, el Worker deja siempre al dueño el 5 % de la RAM (al menos 512 MiB). |
 | `--max-job-pids` | 1024 | Procesos de todos los trabajos juntos. |
 | `--cpu-affinity` | cualquier CPU | Solo estas CPUs (`2-3`, `0,2,4`); las demás quedan para el dueño. |
+| `--share-cpu` | no (sí con el Master en este equipo) | Deja correr los trabajos mientras tus programas usan la CPU. Sin ella, el Worker congela sus trabajos en cuanto tus programas usan la CPU y siguen un segundo después; el tiempo congelado no cuenta. |
 | `--cpu-weight` | 20 | Peso de CPU frente a tus programas (que tienen 100): con la CPU llena, tus programas reciben 100 partes por cada 20 de Fusion. |
 | `--files-cache` | lo menor entre 5 GiB y el 10 % del disco libre | Disco para las copias de los archivos de los trabajos. |
 | `--compile-units` | no | Acepta unidades de compilación de otros equipos (necesita bubblewrap). |

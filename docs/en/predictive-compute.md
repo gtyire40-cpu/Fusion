@@ -179,6 +179,15 @@ The usual sandbox goes inside. `CPUWeight=idle` is the same as `cpu.idle` ([syst
 | Scope at the root with `CPUWeight=idle` | 0 % against all three branches |
 | The same scope, promoted to `CPUWeight=20` | 17–24 %, with the same PID |
 
+Repeated on 20-12-2026 with `target/rm/pc0/idle.sh` (10 s per case, loops pinned to core 0), on the ASUS and on the X280 (Linux 7.0, systemd 255):
+
+| Machine | Idle scope against app / session / background | Promoted to `CPUWeight=20` | Same PID |
+| --- | --- | --- | --- |
+| ASUS | 0.5 / 0.4 / 0.9 % | 29 / 19 / 40 % | yes |
+| X280 | 0.3 / 0.3 / 1.0 % | 17 / 17 / 40 % | yes |
+
+Against `background.slice` the promoted scope takes more (40 %), because that branch weighs less.
+
 **Requirements:** a systemd user manager, systemd 252 or newer, Linux 5.15 or newer and the `cpu` controller delegated to the user. If any is missing, the Worker does not speculate (for example on Alpine or Ubuntu 22.04). Yielding the CPU to system services or other users is not guaranteed.
 
 **Memory: fixed partition.** With a budget B and a speculative share S (25 % of B by default):
@@ -236,7 +245,7 @@ This **detects mismatches; it does not guarantee the program is deterministic**.
 | Layer | What it gives | What it does not |
 | --- | --- | --- |
 | cgroups v2 | CPU, memory and process limits; killing the whole group | Nothing about files or network |
-| bubblewrap (sandbox) | New namespaces, read-only `/`, hidden `/home`, `/root`, `/run`, `/tmp`, `/var`, `/mnt`, `/media` and `/srv`, clean environment, fixed working folder | No seccomp; same kernel; `/etc` and `/usr` readable |
+| bubblewrap (sandbox) | New namespaces, read-only `/`, hidden `/home`, `/root`, `/run`, `/tmp`, `/var`, `/mnt`, `/media`, `/srv` and the energy counters (`/sys/devices/virtual/powercap`), clean environment, fixed working folder | No seccomp; same kernel; `/etc` and `/usr` readable |
 
 That is why only sandboxed types can be cacheable. None of this protects against a compromised kernel.
 
@@ -341,6 +350,74 @@ Heterogeneous CPU/GPU computing is a separate line, with its own report.
 4. The E2 pilot allows doing E2 with 60 pairs or fewer.
 
 If 1 or 2 fail, only the ASUS speculates. If 3 fails, it does not go on.
+
+### Phase 0: what was measured (20-12-2026)
+
+- **Conditions 1 and 2: met** **[Fact]**. On the X280: systemd 255, Linux 7.0, `cpu` delegated, RAPL readable by the `rapl` group (udev rule), and the idle scope takes 0.3 to 1.0 % (table in section 6).
+- **E0 with xz in pieces** **[Fact, provisional]**. The lab's `xzpart` job: a 2 MiB piece of a 64 MiB file, `xz -6 -T1`, about 0.75 MiB of output. Script `target/rm/pc0/e0.sh` (5 min rest, 10 pieces).
+
+| Value | ASUS | X280 |
+| --- | --- | --- |
+| W, seconds per piece | 0.61–0.79 (median 0.71) | 0.98–1.02 plugged in (1.16–1.20 on battery) |
+| Energy per piece, idle subtracted | 1.5–6.6 J (noise: a browser in use) | 7.4–9.7 J plugged in, at 95 % (idle 1.5 W) |
+| Same output bytes | yes (same hash, xz 5.4.5) | yes |
+
+ASUS → X280 network over Wi-Fi: 8.9–9.3 MiB/s; RTT from 4.5 to 109 ms (mean 50). The X280 has now been measured plugged in. The ASUS energy is still provisional (a browser in use): it is repeated idle.
+
+- **Condition 3, the calculation** **[Hypothesis, with those values]**. s ≈ 1.4 (1.0 / 0.71). With RTT = 50 ms and 9 MiB/s:
+
+| Case | T | s·W + T (minimum lead time A) |
+| --- | --- | --- |
+| The X280 already has the 64 MiB file | 0.1 s + 0.75 MiB ≈ 0.2 s | ≈ 1.2 s |
+| Only the 2 MiB piece is sent | ≈ 0.4 s | ≈ 1.4 s |
+| The X280 lacks the file (first time) | ≈ 7.2 s | ≈ 8.2 s |
+
+A hit saves L ≈ 0.7 s (what the ASUS would take when asked). A miss costs about 8–10 J on the X280 and, in owner time, whatever E2 measures (the yielded CPU already gives ≤ 1 %). If E2 confirms the owner does not notice, p·L − (1−p)·C > 0 for any hit rate p > 0 with at least 1.2–1.4 s of lead time: **positive expected benefit**, but small per hit (0.7 s), so it only counts in batches of many pieces. With the file not yet sent, it needs 8 s of lead time.
+- **Condition 4, E2 pilot on the X280** **[Fact]**. Script `target/rm/pc0/e2pilot.sh`: a fixed owner load (`xz -6 -T0`, 2 MiB blocks, 16 MiB, about 2.9 s) alone (A) and beside one xz per CPU in the idle scope (B), ABBA pairs. Correction: in the first runs, the speculative xz got a relative path and did not find the file (a user service starts in the home folder): it was a loop starting processes nonstop. They were repeated with the full path (`e2pilot-x280-redo.out`); this table has only the repeats.
+
+| Case (8 pairs) | Owner slowdown, mean (95 % upper bound) |
+| --- | --- |
+| 1. Owner in `app.slice` with xz on all 4 CPUs | 3.1 % (4.4) |
+| 2. Owner on CPUs 0 and 1, speculative work on the same logical CPUs | 1.5 % (3.9) |
+| 3. The same, but speculative work on their sibling threads (SMT) | 27.2 % (27.9) |
+| 4. Sibling threads, with a core cookie (`PR_SCHED_CORE`, `target/rm/pc0/cookie.py`) | −0.3 % (0.6) |
+| 5. Pause-free owner (one awk pinned per CPU) | 3.6 % (6.1) |
+| 6. As 1, with the freezing watcher (`target/rm/pc0/watcher.py`) | 0.0 % (0.7) |
+| 7. As 5, with the watcher | 9.3 % (14.4); with 20 pairs (`case7.sh`): 5.1 % (9.0), 16 pairs from −1.3 to +3.3 % and 4 from 14 to 25 % |
+
+- **Facts:**
+  - `CPUWeight=idle` only yields to what runs inside the user's systemd manager. On the X280 (Linux Mint, Cinnamon), the desktop and the programs the owner opens live in `session-c6.scope`, outside that manager; only GNOME Terminal and some services are in `app.slice`. So on Cinnamon the idle scope almost never protects the owner. (The SSH run, 71 %, was done with the wrong loop; it has not been repeated.)
+  - It does not protect against SMT either: 27 % with xz on the sibling thread. Core scheduling (no administrator rights, Linux 5.14 or newer, enabled on both machines) brings it to 0.
+  - Even on the same CPUs and inside `app.slice`, 1.5–3.6 % remains on average.
+  - The watcher freezes speculative work (`cgroup.freeze`) when CPU used outside it exceeds 0.3 CPUs for two readings in a row (every 50 ms), and thaws it after 1 s of calm. It measures total use with the root cgroup's `cpu.stat` (counts in µs; `/proc/stat` counts in 10 ms ticks and gave false alarms). With the xz owner, 0.0 % (bound 0.7). Freezing takes 2 to 163 ms with all 4 CPUs full. Speculative work was thawed 12–37 % of each run, that is, only in the gaps between measurements.
+  - With the awk owner, case 7 is inconclusive: over 20 pairs, 16 stay between −1.3 and +3.3 % and 4 jump to 14–25 %; in one of them a measurement without speculative work was slow too, and the X280's real Worker did nothing. Cause unexplained. In almost every run the slowdown grows from one pair to the next, and the CPU reaches 85–87 °C.
+- **Hypothesis, unchecked:** what remains without the watcher (1.5–3.6 %) is sharing the L3 cache and memory, plus heat; neither is shared out by CPU priorities.
+- **Consequence:** without the watcher, condition 4 is not met (upper bounds from 3.9 to 27.9 %, against 3 %). With the watcher and the xz owner, it is (0.7 %); with the awk owner, a longer run is missing.
+- **Proposal (not implemented):** freeze speculative work as soon as the CPU is used outside it (this also covers Cinnamon and SSH), with its own core cookie. Before that, repeat case 7 with 20 pairs and measure how much speculative work gets done with normal laptop use.
+
+
+- **Normal Fusion jobs** **[Fact, imitating the placement]** (`target/rm/pc0/jobs.sh`, 8 pairs each). The X280 Worker puts its jobs in `app.slice/fusion-worker.service` with `CPUWeight=20` and at most 3 CPUs. Imitated with `systemd-run --user -p Slice=app.slice -p CPUWeight=20 -p CPUQuota=300%` and one xz per CPU, without the Master. Against the same xz owner:
+
+| Owner | Slowdown |
+| --- | --- |
+| In a session (`session-N.scope`, where the Cinnamon desktop and its programs live) | 119–127 % |
+| In `app.slice` | 27–36 % |
+| In a session, with the watcher freezing the job | −0.7 to +1.6 % |
+
+  - **Facts:** against a session, weight 20 does not help: `user@1000.service` competes with `session-N.scope`, at the same weight (100), and the owner gets half. Inside `app.slice`, weight 20 leaves the owner a bit over 80 % of the contended CPU, and it is still 30 % slower. With the watcher, the owner does not notice.
+  - **Limit:** it is an imitation with the same settings, not a job sent to the Master. The X280 Worker is version 0.1.0.
+  - **On the ASUS** (GNOME: the owner's programs are in `app.slice`; `jobs-asus.sh`, `shrink-asus.sh`, 8 pairs, with a browser open): with the imitated job, the owner is 42–75 % slower; with the freezing watcher, −3.2 to +0.1 %, but the jobs were thawed only 3–20 % of the time (the browser goes over 0.3 CPUs). Shrinking the jobs' `cpu.max` to "CPUs − owner − 2" instead of freezing does not help: with about 9 of 16 CPUs for the jobs, the owner was still 42–60 % slower. **Hypothesis:** on the ASUS what weighs is shared cores (SMT), cache and turbo, not the CPU share.
+  - **Implemented (20-12-2026, unreleased):** the Worker freezes its jobs while the CPU is used outside Fusion (`crates/fusion-worker/src/owner.rs`), like a pause: frozen time does not count towards the timeout, units go to another machine and the Master sends it nothing new. It carries a core cookie (`PR_SCHED_CORE`). `--share-cpu` turns it off; with the Master on the same machine it is already off. Decided with the user.
+  - **With a real batch on the X280** **[Fact]** (lab Master on the ASUS, only the X280 Worker with the new binary; 128 `xzpart` pieces; the owner, the fixed load 6 times from an SSH session):
+
+| | Owner (s per load) | Batch |
+| --- | --- | --- |
+| No batch | 2.87–3.04 | — |
+| Batch alone | — | 21.0 s |
+| Batch and owner, with the watcher | 2.89–2.97 | 46.4 s |
+| Batch and owner, with `--share-cpu` (as before) | 4.18–4.99 while the batch lasted | 25.1 s |
+
+  - **The same on the T410** **[Fact]** (Manjaro, Linux 7.3, systemd 262; 128 pieces): no batch, the owner 6.93–7.22 s; with the batch and the watcher, 6.97–7.13 s (the batch, 82.5 s; alone, 38.6 s); with `--share-cpu`, 11.43–11.81 s while the batch lasted (57.6 s).
 
 ## 15. Integration with the unified store (FCC)
 

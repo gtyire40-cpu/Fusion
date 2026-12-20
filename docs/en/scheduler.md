@@ -80,6 +80,7 @@ A type with `"idempotent": false` in `job-types.json` is never retried by itself
 
 ### Yield the CPU
 
+- **Freeze while the owner uses the CPU** (default): every 50 ms the Worker reads the CPU use of the whole machine (the root cgroup's `cpu.stat`) and of Fusion (its cgroup). If more than 0.3 CPUs are used outside Fusion in two readings in a row, it freezes all its jobs as in a pause, silently: frozen time does not count towards their timeout, compilation units go to another machine and the Master sends it nothing new. A second after the owner leaves the CPU, they go on. The Worker and its jobs also carry a core-scheduling cookie (`PR_SCHED_CORE`, Linux 5.14 or newer): they never share a core with an owner's program, though they do among themselves. `--share-cpu` turns it off (dedicated machines); with the Master on the same machine it is already off, as the jobs are its owner's. Why, measured on 20-12-2026: with the weight alone, a job made the owner 27–127 % slower on the X280 and 42–75 % on the ASUS; frozen, nothing ([predictive compute, phase 0](predictive-compute.md#phase-0-what-was-measured-20-12-2026)).
 - **Weight:** the Worker runs in its systemd scope with `CPUWeight=20` (the owner's programs have 100): with the CPU full, the owner goes first. Change it with `--cpu-weight`.
 - **Affinity:** `--cpu-affinity 2-3` (or `0,2,4`) pins the Worker, its jobs and its compilation units to those CPUs. Without `--max-job-cpus`, the budget becomes those CPUs.
 

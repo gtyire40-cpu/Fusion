@@ -68,6 +68,14 @@ pub(crate) const ACTIVE_STATES: &str = "('dispatched', 'running')";
 const UNCHOSEN: &str = "";
 /// `placement` of such a job while it waits for that choice.
 pub(crate) const CHOOSING: &str = "waiting for the Master to choose a Worker";
+/// Predictive Compute 1b: the priority of a speculative job, below `low`:
+/// it only takes free room on a Worker where its type is cacheable, never
+/// freezes or stops others, and is cancelled when its room is needed.
+pub const SPECULATIVE: i64 = -2;
+/// Predictive Compute 1c: confirmed results (distinct keys, no dispute) a
+/// cacheable type and version needs before any of them is reused. A
+/// program that is not deterministic falls in dispute first.
+pub const QUALIFIED: i64 = 3;
 /// Alfa 1c: a group member queued again waits held for its whole group,
 /// with its `after` waits back (SQL for an UPDATE of jobs).
 pub(crate) const GROUP_HOLD: &str =
@@ -116,7 +124,30 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
              data BLOB NOT NULL,
              received_ms INTEGER NOT NULL
          );
-         CREATE INDEX IF NOT EXISTS job_logs_by_job ON job_logs (job_id, seq);",
+         CREATE INDEX IF NOT EXISTS job_logs_by_job ON job_logs (job_id, seq);
+         -- Predictive Compute 1a: one row per result key K = H(R, E), and
+         -- one per run of a job with that key (see `record_result`).
+         CREATE TABLE IF NOT EXISTS results (
+             key TEXT PRIMARY KEY NOT NULL,
+             job_type TEXT NOT NULL,
+             type_version TEXT NOT NULL,
+             state TEXT NOT NULL CHECK (state IN ('unconfirmed', 'confirmed', 'disputed')),
+             output_sha256 TEXT NOT NULL,
+             outputs_json TEXT NOT NULL,
+             exit_code INTEGER NOT NULL,
+             created_ms INTEGER NOT NULL,
+             used_ms INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS results_disputed ON results (job_type, type_version)
+             WHERE state = 'disputed';
+         CREATE TABLE IF NOT EXISTS executions (
+             job_id TEXT PRIMARY KEY NOT NULL,
+             key TEXT NOT NULL,
+             node_id TEXT NOT NULL,
+             output_sha256 TEXT NOT NULL,
+             finished_ms INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS executions_by_key ON executions (key);",
     )?;
     // Phase 3b: requested and effective resource limits.
     let mut statement = connection.prepare("PRAGMA table_info(jobs)")?;
@@ -199,6 +230,16 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
         ("group_restarts", "INTEGER"),
         ("group_waits", "TEXT"),
         ("group_wait_secs", "INTEGER"),
+        // Predictive Compute 1a: its result key, and the program SHA-256
+        // that key expects (its result counts only if the Worker ran that).
+        ("result_key", "TEXT"),
+        ("result_program", "TEXT"),
+        // Predictive Compute 1b: a speculative job is cancelled after this
+        // moment unless a real request took it over (NULL: not speculative).
+        ("useful_until_ms", "INTEGER"),
+        // Predictive Compute 1b: the job running the same request that this
+        // one waits for; when it completes, this one takes its result.
+        ("waits_for", "TEXT"),
     ] {
         if !columns.iter().any(|existing| existing == column) {
             connection.execute(
@@ -295,6 +336,9 @@ pub struct SubmitOptions {
     /// Alfa 1b: the private network it joins, shared with the other jobs
     /// submitted with the same name while they run.
     pub network: Option<String>,
+    /// Predictive Compute 1b: a speculative job, useful for this many
+    /// seconds (then cancelled if nobody asked for it).
+    pub useful_for_secs: Option<u64>,
 }
 
 pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
@@ -440,6 +484,20 @@ pub(crate) fn queue_piece(
             )
         );
     }
+    let priority = match options.useful_for_secs {
+        None => options.priority,
+        Some(secs) if !(1..=7 * 86_400).contains(&secs) => {
+            bail!("--useful-for: from 1 second to 7 days")
+        }
+        Some(_) if options.node.is_some() || options.network.is_some() => bail!(
+            "{}",
+            fusion_i18n::t!(
+                "--speculative: the Master chooses its Worker (one where its type is cacheable), without --node or --network",
+                "--speculative: el Master elige su Worker (uno donde su tipo sea cacheable), sin --node ni --network"
+            )
+        ),
+        Some(_) => SPECULATIVE,
+    };
     let mut architectures = Vec::new();
     for name in &options.architectures {
         let architecture =
@@ -476,9 +534,9 @@ pub(crate) fn queue_piece(
                            req_min_cpus, req_min_memory_bytes, req_architectures,
                            timeout_default, placement, priority, retry_on, inputs_json,
                            batch_id, batch_first, batch_last, req_type_version,
-                           run_id, net_address)
+                           run_id, net_address, useful_until_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                 ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+                 ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
         params![
             job_id,
             node_id,
@@ -508,7 +566,7 @@ pub(crate) fn queue_piece(
             (!architectures.is_empty()).then(|| architectures.join(",")),
             options.timeout_secs.is_none(),
             options.node.is_none().then_some(CHOOSING),
-            options.priority,
+            priority,
             retry_on.join(","),
             (!inputs.is_empty())
                 .then(|| serde_json::to_string(&inputs))
@@ -525,6 +583,10 @@ pub(crate) fn queue_piece(
             options.type_version,
             options.network,
             net_address,
+            options
+                .useful_for_secs
+                .map(|secs| -> Result<i64> { Ok(now_unix_ms()? + i64::try_from(secs)? * 1000) })
+                .transpose()?,
         ],
     )?;
     Ok((job_id, node_name))
@@ -628,6 +690,20 @@ pub(crate) fn clean_files(data_dir: &Path) -> Result<usize> {
     let connection = open_database(data_dir)?;
     let cutoff = now_unix_ms()? - i64::try_from(KEEP_FILES.as_millis()).unwrap_or(i64::MAX);
     let mut needed = std::collections::HashSet::new();
+    // Predictive Compute 1a: a result nobody used for as long is dropped;
+    // the others keep their files. Disputes stay, without files.
+    connection.execute(
+        "DELETE FROM results WHERE state != 'disputed' AND used_ms < ?1",
+        [cutoff],
+    )?;
+    let mut kept =
+        connection.prepare("SELECT outputs_json FROM results WHERE state != 'disputed'")?;
+    for json in kept.query_map([], |row| row.get::<_, String>(0))? {
+        let entries: Vec<artifact::Entry> =
+            serde_json::from_str(&json?).context("stored results")?;
+        needed.extend(entries.into_iter().map(|entry| entry.sha256));
+    }
+    drop(kept);
     let mut statement = connection.prepare(
         "SELECT inputs_json, outputs_json FROM jobs
          WHERE (inputs_json IS NOT NULL OR outputs_json IS NOT NULL)
@@ -1192,6 +1268,7 @@ pub fn show_job(data_dir: &Path, job: &str) -> Result<()> {
         )
     );
     let priority = match row.17 {
+        SPECULATIVE => t!("speculative", "especulativa"),
         ..0 => t!("low", "baja"),
         0 => t!("normal", "normal"),
         _ => t!("high", "alta"),
@@ -2245,7 +2322,9 @@ pub async fn run_dispatcher(
                 .and_then(|features| features.jobs)
                 .map(|jobs| jobs.types)
                 .unwrap_or_default();
-            if let Err(error) = mark_not_idempotent(&connection, &commands, &types) {
+            if let Err(error) = mark_not_idempotent(&connection, &commands, &types)
+                .and_then(|()| use_results(&connection, &mut commands, &types))
+            {
                 eprintln!(
                     "{}",
                     fusion_i18n::t!(
@@ -2366,6 +2445,7 @@ fn assign_waiting(
     support: impl Fn(&str) -> Option<fusion_proto::v1::JobSupport>,
 ) -> Result<()> {
     use crate::assign::{Choice, choose, preempt};
+    expire_speculative(connection)?;
     let waiting = connection
         .prepare_cached(&format!(
             "SELECT {WAITING} FROM jobs WHERE node_id = '' AND state = 'queued' AND cancel_requested = 0
@@ -2379,6 +2459,14 @@ fn assign_waiting(
         return Ok(());
     }
     let mut candidates = load_candidates(connection, connected, support)?;
+    // shortcut: at most one speculative job per Worker; a budget S in CPU and memory if one is not enough.
+    let mut speculating: std::collections::HashSet<String> = connection
+        .prepare_cached(
+            "SELECT DISTINCT node_id FROM jobs WHERE priority = ?1 AND node_id != ''
+             AND state IN ('queued', 'dispatched', 'running')",
+        )?
+        .query_map([SPECULATIVE], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
     // Per batch: each Worker's seconds per piece, and the pieces not given yet.
     let mut paces: HashMap<String, BatchPace> = HashMap::new();
     // Whether a Worker completed a job with a file (so has it in its cache).
@@ -2429,9 +2517,45 @@ fn assign_waiting(
                 ));
             }
         }
-        let choice = match choose(&wanted, &candidates) {
-            // A copy is only a spare run: it never freezes or stops others.
-            Choice::Wait(why) if copy => Choice::Wait(why),
+        if let Some((node_id, name)) = result_holder(connection, &job_id, &wanted, &candidates)? {
+            connection.execute(
+                "UPDATE jobs SET node_id = ?2, placement = ?3
+                 WHERE job_id = ?1 AND node_id = '' AND state = 'queued'",
+                params![
+                    job_id,
+                    node_id,
+                    format!(
+                        "chosen by the Master: {name}, which has or is computing the same result"
+                    )
+                ],
+            )?;
+            continue;
+        }
+        let speculative = priority == SPECULATIVE;
+        let cacheable: Vec<crate::assign::Candidate> = if speculative {
+            candidates
+                .iter()
+                .filter(|candidate| {
+                    !speculating.contains(&candidate.node_id)
+                        && candidate.jobs.as_ref().is_some_and(|support| {
+                            support
+                                .types
+                                .iter()
+                                .any(|info| info.name == wanted.job_type && info.cacheable)
+                        })
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let choice = match choose(&wanted, if speculative { &cacheable } else { &candidates }) {
+            // A copy is only a spare run, and a speculative job uses only
+            // free room: they never freeze or stop others.
+            Choice::Wait(_) if speculative && cacheable.is_empty() => Choice::Wait(
+                "speculative: waiting for a Worker where its type is cacheable and no other speculative job runs".to_owned(),
+            ),
+            Choice::Wait(why) if copy || speculative => Choice::Wait(why),
             Choice::Wait(why) => match preempt(&wanted, priority, &candidates) {
                 Some(room) if room.stop => {
                     stop_for(connection, &job_id, &room.victims, &mut candidates)?;
@@ -2483,6 +2607,9 @@ fn assign_waiting(
                 )?;
                 if let Some((_, left, _)) = batch_id.as_ref().and_then(|id| paces.get_mut(id)) {
                     *left = left.saturating_sub(1);
+                }
+                if speculative {
+                    speculating.insert(node_id.clone());
                 }
                 reserve(&mut candidates, &node_id, &wanted);
             }
@@ -3062,14 +3189,28 @@ fn freeze_for(
     candidates: &mut [crate::assign::Candidate],
 ) -> Result<()> {
     for victim in victims {
-        connection.execute(
-            "UPDATE jobs SET freeze_wanted = 1 WHERE job_id = ?1",
+        // A speculative job is cancelled instead: that frees its memory too.
+        let cancelled = connection.execute(
+            &format!(
+                "UPDATE jobs SET cancel_requested = 1, preempted = 0
+                 WHERE job_id = ?1 AND priority = {SPECULATIVE} AND cancel_requested = 0"
+            ),
             [victim],
-        )?;
+        )? == 1;
+        if !cancelled {
+            connection.execute(
+                "UPDATE jobs SET freeze_wanted = 1 WHERE job_id = ?1",
+                [victim],
+            )?;
+        }
         append_system_log(
             connection,
             victim,
-            &format!("frozen to make room for higher-priority job {job_id}"),
+            &if cancelled {
+                format!("speculative: cancelled to make room for job {job_id}")
+            } else {
+                format!("frozen to make room for higher-priority job {job_id}")
+            },
         )?;
         for worker in candidates.iter_mut() {
             if let Some(running) = worker.running.iter_mut().find(|r| &r.job_id == victim) {
@@ -3093,7 +3234,8 @@ fn stop_for(
     for victim in victims {
         let changed = connection.execute(
             &format!(
-                "UPDATE jobs SET cancel_requested = 1, preempted = 1
+                "UPDATE jobs SET cancel_requested = 1,
+                        preempted = CASE WHEN priority = {SPECULATIVE} THEN 0 ELSE 1 END
                  WHERE job_id = ?1 AND cancel_requested = 0 AND state IN {ACTIVE_STATES}"
             ),
             [victim],
@@ -3168,6 +3310,438 @@ fn held_nodes(connection: &Connection) -> Result<HashMap<String, String>> {
 
 /// R2: remembers which jobs just sent run a type that their Worker says is
 /// not idempotent, so a failure never sends them again by itself.
+/// Predictive Compute 1b: a Worker that could run the waiting `job_id`
+/// and already has its confirmed result, or is computing it: the job goes
+/// there, to be served or to wait for that run (rule 2: only a Worker with
+/// the same environment, that meets its requirements).
+fn result_holder(
+    connection: &Connection,
+    job_id: &str,
+    wanted: &crate::assign::Wanted,
+    candidates: &[crate::assign::Candidate],
+) -> Result<Option<(String, String)>> {
+    let able: Vec<_> = candidates
+        .iter()
+        .filter_map(|candidate| {
+            let info = candidate.jobs.as_ref()?.types.iter().find(|info| {
+                info.name == wanted.job_type && info.cacheable && info.environment.len() == 64
+            })?;
+            crate::assign::check(wanted, candidate)
+                .is_ok()
+                .then_some((candidate, info))
+        })
+        .collect();
+    if able.is_empty() || wanted.network {
+        return Ok(None);
+    }
+    let (args, inputs): (String, Option<String>) = connection.query_row(
+        "SELECT args_json, inputs_json FROM jobs WHERE job_id = ?1",
+        [job_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let args: Vec<String> = serde_json::from_str(&args).context("stored job arguments")?;
+    let inputs: Vec<ArtifactEntry> = match inputs {
+        Some(json) => serde_json::from_str::<Vec<artifact::Entry>>(&json)
+            .context("stored job files")?
+            .into_iter()
+            .map(to_proto)
+            .collect(),
+        None => Vec::new(),
+    };
+    for (candidate, info) in able {
+        let key = result_key(
+            &wanted.job_type,
+            &args,
+            &inputs,
+            wanted.cpu_millicores,
+            info,
+        );
+        let found: bool = connection.query_row(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM results WHERE key = ?1 AND state = 'confirmed')
+                     OR EXISTS (SELECT 1 FROM jobs WHERE result_key = ?1 AND cancel_requested = 0
+                                AND state IN {ACTIVE_STATES})"
+            ),
+            [&key],
+            |row| row.get(0),
+        )?;
+        if found {
+            return Ok(Some((candidate.node_id.clone(), candidate.name.clone())));
+        }
+    }
+    Ok(None)
+}
+
+/// Predictive Compute 1b: speculative jobs whose `--useful-for` ended,
+/// and that no real request took over, are cancelled.
+fn expire_speculative(connection: &Connection) -> Result<()> {
+    let now = now_unix_ms()?;
+    connection.execute(
+        &format!(
+            "UPDATE jobs SET state = 'cancelled', cancel_requested = 1, finished_ms = ?1,
+                    message = 'speculative: not needed any more (its --useful-for ended)'
+             WHERE priority = {SPECULATIVE} AND useful_until_ms < ?1 AND state = 'queued'"
+        ),
+        [now],
+    )?;
+    connection.execute(
+        &format!(
+            "UPDATE jobs SET cancel_requested = 1, preempted = 0,
+                    message = 'speculative: not needed any more (its --useful-for ended)'
+             WHERE priority = {SPECULATIVE} AND useful_until_ms < ?1 AND cancel_requested = 0
+               AND state IN {ACTIVE_STATES}"
+        ),
+        [now],
+    )?;
+    Ok(())
+}
+
+/// Predictive Compute 1a: K = H(R, E) of a job sent to a Worker whose
+/// type is cacheable there. R is the request (type, declared version,
+/// arguments in order, input manifest by path, CPU limit) and E the
+/// Worker's environment for that type. Computed here, never by a client.
+fn result_key(
+    job_type: &str,
+    args: &[String],
+    inputs: &[ArtifactEntry],
+    cpu: Option<u32>,
+    info: &fusion_proto::v1::JobTypeInfo,
+) -> String {
+    use sha2::Digest;
+    let mut hash = sha2::Sha256::new();
+    let mut field = |name: &str, value: &str| {
+        for part in [name, value] {
+            hash.update((part.len() as u64).to_le_bytes());
+            hash.update(part.as_bytes());
+        }
+    };
+    // The version also stands for the fixed environment (PATH, LANG).
+    field("key", "fusion-result-1");
+    field("type", job_type);
+    field("type_version", &info.version);
+    for argument in args {
+        field("arg", argument);
+    }
+    let mut inputs: Vec<&ArtifactEntry> = inputs.iter().collect();
+    inputs.sort_by(|a, b| a.path.cmp(&b.path));
+    for input in inputs {
+        field("input", &input.path);
+        field("input_sha256", &input.sha256);
+        field("input_size", &input.size.to_string());
+        field("input_executable", if input.executable { "1" } else { "0" });
+    }
+    field(
+        "cpu_millicores",
+        &cpu.map(|cpu| cpu.to_string()).unwrap_or_default(),
+    );
+    field("environment", &info.environment);
+    hex::encode(hash.finalize())
+}
+
+/// Predictive Compute 1a: for each job about to go to a Worker whose type
+/// is cacheable there, its key. A confirmed result of that key, with its
+/// files still stored, completes the job at once and its command is not
+/// sent (rule 2: this Worker, connected and chosen for it, has that E).
+/// Otherwise the key goes with the job, for [`record_result`].
+fn use_results(
+    connection: &Connection,
+    commands: &mut Vec<MasterJobCommand>,
+    types: &[fusion_proto::v1::JobTypeInfo],
+) -> Result<()> {
+    let store = connection
+        .path()
+        .and_then(|path| Path::new(path).parent())
+        .map(artifact_store);
+    let now = now_unix_ms()?;
+    let mut served = Vec::new();
+    for command in commands.iter() {
+        let Some(Command::Submit(submit)) = &command.command else {
+            continue;
+        };
+        let Some(info) = types.iter().find(|info| {
+            info.name == submit.job_type && info.cacheable && info.environment.len() == 64
+        }) else {
+            continue;
+        };
+        if !submit.run_id.is_empty() || submit.compile.is_some() {
+            continue;
+        }
+        // Results of this type and version once disagreed: none is reused
+        // or recorded again until a new version (quarantine). Until it has
+        // QUALIFIED confirmed results it is still being qualified: results
+        // are recorded and confirmed, but not reused yet (1c).
+        let (quarantined, confirmed): (bool, i64) = connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM results WHERE job_type = ?1 AND type_version = ?2
+                     AND state = 'disputed'),
+                    (SELECT COUNT(*) FROM results WHERE job_type = ?1 AND type_version = ?2
+                     AND state = 'confirmed')",
+            params![submit.job_type, info.version],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if quarantined {
+            continue;
+        }
+        let key = result_key(
+            &submit.job_type,
+            &submit.args,
+            &submit.inputs,
+            submit
+                .limits
+                .as_ref()
+                .and_then(|limits| limits.cpu_millicores),
+            info,
+        );
+        // 1b: the same key already runs elsewhere. A real request waits for
+        // it (then reuses or confirms its result) and lends it its priority,
+        // which takes over a speculative run; a speculative one is dropped.
+        let running: Option<String> = connection
+            .query_row(
+                &format!(
+                    "SELECT job_id FROM jobs WHERE result_key = ?1 AND job_id != ?2
+                     AND state IN {ACTIVE_STATES} AND cancel_requested = 0 LIMIT 1"
+                ),
+                params![key, submit.job_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(running) = running {
+            let (priority, message): (i64, Option<String>) = connection.query_row(
+                "SELECT COALESCE(priority, 0), message FROM jobs WHERE job_id = ?1",
+                [&submit.job_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if priority == SPECULATIVE {
+                connection.execute(
+                    "UPDATE jobs SET state = 'cancelled', cancel_requested = 1, finished_ms = ?2,
+                            message = ?3 WHERE job_id = ?1 AND state = 'dispatched'",
+                    params![
+                        submit.job_id,
+                        now,
+                        format!("speculative: not needed, the same request already runs as job {running}")
+                    ],
+                )?;
+                served.push(submit.job_id.clone());
+                continue;
+            }
+            let waiting = format!(
+                "waiting for job {running}, the same request: its result is reused or confirmed"
+            );
+            if connection.execute(
+                &format!(
+                    "UPDATE jobs SET state = 'queued', dispatch_session = NULL,
+                            attempts = attempts - 1, not_before_ms = ?2, message = ?3,
+                            waits_for = ?4,
+                            node_id = CASE WHEN placement IS NULL THEN node_id ELSE '' END,
+                            placement = CASE WHEN placement IS NULL THEN NULL ELSE '{CHOOSING}' END
+                     WHERE job_id = ?1 AND state = 'dispatched' AND group_hold IS NULL"
+                ),
+                params![submit.job_id, now + 2000, waiting, running],
+            )? == 1
+            {
+                connection.execute(
+                    "UPDATE jobs SET priority = MAX(COALESCE(priority, 0), ?2),
+                            useful_until_ms = NULL WHERE job_id = ?1",
+                    params![running, priority],
+                )?;
+                if message.as_deref() != Some(waiting.as_str()) {
+                    append_system_log(connection, &submit.job_id, &waiting)?;
+                }
+                served.push(submit.job_id.clone());
+                continue;
+            }
+        }
+        let found: Option<String> = connection
+            .query_row(
+                "SELECT outputs_json FROM results WHERE key = ?1 AND state = 'confirmed'",
+                [&key],
+                |row| row.get(0),
+            )
+            .optional()?
+            .filter(|_| confirmed >= QUALIFIED);
+        if let Some(json) = found {
+            let outputs: Vec<artifact::Entry> =
+                serde_json::from_str(&json).context("stored results")?;
+            let whole = outputs.iter().all(|entry| {
+                store
+                    .as_ref()
+                    .is_some_and(|store| store.path(&entry.sha256).is_some())
+            });
+            if !whole {
+                // P14: its files are gone; it is computed again.
+                connection.execute("DELETE FROM results WHERE key = ?1", [&key])?;
+            } else if connection.execute(
+                "UPDATE jobs SET state = 'completed', outputs_json = ?2, result_key = ?3,
+                        exit_code = (SELECT exit_code FROM results WHERE key = ?3),
+                        started_ms = ?4, finished_ms = ?4, message = '',
+                        (worker_version, job_type_version, program_sha256) = (
+                            SELECT done.worker_version, done.job_type_version, done.program_sha256
+                            FROM executions JOIN jobs AS done ON done.job_id = executions.job_id
+                            WHERE executions.key = ?3 ORDER BY executions.finished_ms DESC LIMIT 1)
+                 WHERE job_id = ?1 AND state = 'dispatched'
+                   AND EXISTS (SELECT 1 FROM results WHERE key = ?3 AND state = 'confirmed')",
+                params![submit.job_id, json, key, now],
+            )? == 1
+            {
+                connection.execute(
+                    "UPDATE results SET used_ms = ?2 WHERE key = ?1",
+                    params![key, now],
+                )?;
+                append_system_log(
+                    connection,
+                    &submit.job_id,
+                    &format!(
+                        "result reused: the same request already ran twice with the same output (key {})",
+                        &key[..16]
+                    ),
+                )?;
+                cancel_twins(connection, &submit.job_id)?;
+                served.push(submit.job_id.clone());
+                continue;
+            }
+        }
+        connection.execute(
+            "UPDATE jobs SET result_key = ?2, result_program = ?3 WHERE job_id = ?1",
+            params![submit.job_id, key, info.program_sha256],
+        )?;
+    }
+    commands.retain(|command| {
+        !matches!(&command.command, Some(Command::Submit(submit)) if served.contains(&submit.job_id))
+    });
+    Ok(())
+}
+
+/// Predictive Compute 1a: a job with a result key that completed, run by
+/// the program its key expects, is an execution of that key. The first
+/// gives an unconfirmed result; a second with the same output confirms it;
+/// one with another output puts it in dispute, which quarantines its type.
+fn record_result(
+    connection: &Connection,
+    job_id: &str,
+    node_id: &str,
+    outputs: &[artifact::Entry],
+    exit_code: i32,
+    now: i64,
+) -> Result<()> {
+    let found: Option<(String, String, String, bool)> = connection
+        .query_row(
+            &format!(
+                "SELECT result_key, job_type, COALESCE(job_type_version, ''),
+                        COALESCE(priority, 0) = {SPECULATIVE} AND useful_until_ms > ?2
+                 FROM jobs
+                 WHERE job_id = ?1 AND result_key IS NOT NULL AND program_sha256 = result_program"
+            ),
+            params![job_id, now],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((key, job_type, version, speculative)) = found else {
+        return Ok(());
+    };
+    let mut sorted: Vec<&artifact::Entry> = outputs.iter().collect();
+    sorted.sort_by(|a, b| a.path.cmp(&b.path));
+    let output = {
+        use sha2::Digest;
+        let mut hash = sha2::Sha256::new();
+        hash.update(serde_json::to_vec(&sorted)?);
+        hash.update(exit_code.to_le_bytes());
+        hex::encode(hash.finalize())
+    };
+    if connection.execute(
+        "INSERT OR IGNORE INTO executions (job_id, key, node_id, output_sha256, finished_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![job_id, key, node_id, output, now],
+    )? == 0
+    {
+        return Ok(());
+    }
+    connection.execute(
+        "INSERT INTO results (key, job_type, type_version, state, output_sha256, outputs_json,
+                              exit_code, created_ms, used_ms)
+         VALUES (?1, ?2, ?3, 'unconfirmed', ?4, ?5, ?6, ?7, ?7)
+         ON CONFLICT (key) DO UPDATE SET state = CASE
+             WHEN results.state = 'disputed' OR results.output_sha256 != excluded.output_sha256
+             THEN 'disputed' ELSE 'confirmed' END",
+        params![
+            key,
+            job_type,
+            version,
+            output,
+            serde_json::to_string(&sorted)?,
+            exit_code,
+            now
+        ],
+    )?;
+    let state: String =
+        connection.query_row("SELECT state FROM results WHERE key = ?1", [&key], |row| {
+            row.get(0)
+        })?;
+    if state == "unconfirmed" && speculative {
+        // 1b: nobody asked for it yet; a second speculative run confirms it,
+        // so that the request, when it comes, gets it at once. On the same
+        // Worker: only the same environment can confirm it (rule 4).
+        // shortcut: another connected Worker with the same E would make a more independent confirmation; choose it once Workers share an E.
+        let copy = uuid::Uuid::new_v4().to_string();
+        connection.execute(
+            "INSERT INTO jobs (job_id, node_id, job_type, args_json, timeout_secs, state,
+                                   max_attempts, created_ms, memory_max_bytes, cpu_millicores,
+                                   pids_max, req_min_cpus, req_min_memory_bytes,
+                                   req_architectures, timeout_default, placement, priority,
+                                   retry_on, inputs_json, req_type_version, useful_until_ms)
+                 SELECT ?2, node_id, job_type, args_json, timeout_secs, 'queued', 1, ?3,
+                        memory_max_bytes, cpu_millicores, pids_max, req_min_cpus,
+                        req_min_memory_bytes, req_architectures, timeout_default, NULL,
+                        priority, retry_on, inputs_json, req_type_version, useful_until_ms
+                 FROM jobs WHERE job_id = ?1",
+            params![job_id, copy, now],
+        )?;
+        append_system_log(
+            connection,
+            job_id,
+            &format!("speculative: confirmation run queued as job {copy}"),
+        )?;
+    }
+    if state == "disputed" {
+        let named = if version.is_empty() {
+            job_type
+        } else {
+            format!("{job_type} {version}")
+        };
+        let message = format!(
+            "two runs of the same request gave different results: results of job type {named} are no longer reused (quarantine until a new version)"
+        );
+        append_system_log(connection, job_id, &message)?;
+        eprintln!("WARNING: {message}");
+    }
+    Ok(())
+}
+
+/// Predictive Compute 1b: the jobs that waited for `job_id`, the same
+/// request, take its result: one run serves every request for it.
+fn take_over(connection: &Connection, job_id: &str, now: i64) -> Result<()> {
+    let waiting = connection
+        .prepare_cached("SELECT job_id FROM jobs WHERE waits_for = ?1 AND state = 'queued'")?
+        .query_map([job_id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for waiter in waiting {
+        connection.execute(
+            "UPDATE jobs SET state = 'completed', message = '', started_ms = ?3, finished_ms = ?3,
+                    (node_id, outputs_json, exit_code, result_key, worker_version,
+                     job_type_version, program_sha256) = (
+                        SELECT node_id, outputs_json, exit_code, result_key, worker_version,
+                               job_type_version, program_sha256 FROM jobs WHERE job_id = ?2)
+             WHERE job_id = ?1 AND state = 'queued'",
+            params![waiter, job_id, now],
+        )?;
+        append_system_log(
+            connection,
+            &waiter,
+            &format!("result of job {job_id}, the same request, which it waited for"),
+        )?;
+        cancel_twins(connection, &waiter)?;
+    }
+    Ok(())
+}
+
 fn mark_not_idempotent(
     connection: &Connection,
     commands: &[MasterJobCommand],
@@ -3344,7 +3918,7 @@ fn collect_commands_for(
                 EXISTS (SELECT 1 FROM jobs AS twin WHERE twin.batch_id = jobs.batch_id
                         AND twin.batch_first = jobs.batch_first AND twin.job_id != jobs.job_id
                         AND twin.state = 'completed'),
-                member_name IS NOT NULL
+                member_name IS NOT NULL, COALESCE(priority, 0) = {SPECULATIVE}
          FROM jobs WHERE dispatch_session = ?1
          AND cancel_requested = 1 AND cancel_sent = 0 AND state IN {ACTIVE_STATES}"
     ))?;
@@ -3355,10 +3929,11 @@ fn collect_commands_for(
                 row.get::<_, bool>(1)?,
                 row.get::<_, bool>(2)?,
                 row.get::<_, bool>(3)?,
+                row.get::<_, bool>(4)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (job_id, preempted, twin_done, member) in job_ids {
+    for (job_id, preempted, twin_done, member, speculative) in job_ids {
         connection.execute(
             "UPDATE jobs SET cancel_sent = 1 WHERE job_id = ?1",
             [&job_id],
@@ -3373,6 +3948,8 @@ fn collect_commands_for(
                     "stopped for a higher-priority job".to_owned()
                 } else if twin_done {
                     "not needed: another run of this piece completed first".to_owned()
+                } else if speculative {
+                    "speculative: no longer useful, or its room is needed".to_owned()
                 } else {
                     "cancelled by the user".to_owned()
                 },
@@ -3663,8 +4240,17 @@ fn record_event_in(
                         params![job_id, serde_json::to_string(&outputs)?],
                     )?;
                 }
+                record_result(
+                    connection,
+                    &job_id,
+                    node_id,
+                    &outputs,
+                    complete.exit_code,
+                    now,
+                )?;
                 finish("completed", Some(complete.exit_code), "")?;
                 cancel_twins(connection, &job_id)?;
+                take_over(connection, &job_id, now)?;
             }
         }
         Event::Failed(failed) => {
@@ -4147,6 +4733,7 @@ mod tests {
             files: Vec::new(),
             type_version: None,
             network: None,
+            useful_for_secs: None,
             node: Some("worker-a".to_owned()),
             job_type: "echo".to_owned(),
             args: vec!["hi".to_owned()],
@@ -4565,6 +5152,7 @@ mod tests {
                 name: "echo".to_owned(),
                 max_timeout_secs: 0,
                 not_idempotent: false,
+                ..Default::default()
             }],
             cpu_millicores: 4000,
             memory_max_bytes: 4 << 30,
@@ -4929,6 +5517,311 @@ mod tests {
         collect_commands(&connection, "node-a", "s2")?;
         interrupt_session(&connection, "s2", false)?;
         assert_eq!(state(&connection, &job_id), "interrupted");
+        Ok(())
+    }
+
+    /// Predictive Compute 1a: one `echo` request run on worker-a, whose
+    /// `echo` is cacheable with environment `env`; it leaves `output`.
+    /// Returns its job and whether a stored result completed it.
+    fn run_cached(
+        dir: &Path,
+        connection: &Connection,
+        env: char,
+        output: &str,
+    ) -> Result<(String, bool)> {
+        let job_id = submit(dir, 0)?;
+        let mut commands = collect_commands(connection, "node-a", "s1")?;
+        let types = [fusion_proto::v1::JobTypeInfo {
+            name: "echo".to_owned(),
+            cacheable: true,
+            program_sha256: "p".repeat(64),
+            environment: env.to_string().repeat(64),
+            ..Default::default()
+        }];
+        use_results(connection, &mut commands, &types)?;
+        if commands.is_empty() {
+            return Ok((job_id, true));
+        }
+        record_event(
+            connection,
+            "node-a",
+            "s1",
+            event(Event::Start(JobStart {
+                job_id: job_id.clone(),
+                program_sha256: "p".repeat(64),
+                ..JobStart::default()
+            })),
+        )?;
+        let file = dir.join("out.txt");
+        fs::write(&file, output)?;
+        let (sha256, size) = artifact_store(dir).add_file(&file)?;
+        record_event(
+            connection,
+            "node-a",
+            "s1",
+            event(Event::Complete(JobComplete {
+                job_id: job_id.clone(),
+                outputs: vec![ArtifactEntry {
+                    path: "out.txt".to_owned(),
+                    sha256,
+                    size,
+                    executable: false,
+                }],
+                ..JobComplete::default()
+            })),
+        )?;
+        assert_eq!(state(connection, &job_id), "completed");
+        Ok((job_id, false))
+    }
+
+    /// Confirmed results of other requests of `echo`, as qualification
+    /// leaves them (keys starting with "other").
+    fn qualify(connection: &Connection, count: i64) -> Result<()> {
+        for n in 0..count {
+            connection.execute(
+                "INSERT INTO results (key, job_type, type_version, state, output_sha256,
+                                      outputs_json, exit_code, created_ms, used_ms)
+                 VALUES (?1, 'echo', '', 'confirmed', 'x', '[]', 0, 0, ?2)",
+                params![format!("other-{n}"), now_unix_ms()?],
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_result_is_reused_only_once_confirmed_and_only_with_the_same_environment() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let dir = dir.path();
+        let result_state = || -> Result<Vec<String>> {
+            let mut statement = connection
+                .prepare("SELECT state FROM results WHERE key NOT LIKE 'other-%' ORDER BY state")?;
+            let states = statement
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(states)
+        };
+        assert!(!run_cached(dir, &connection, 'a', "x")?.1);
+        assert_eq!(result_state()?, ["unconfirmed"]);
+        // P8: an unconfirmed result is not given; this run is the second.
+        assert!(!run_cached(dir, &connection, 'a', "x")?.1);
+        assert_eq!(result_state()?, ["confirmed"]);
+        // 1c: its type is not qualified yet (1 confirmed result of 3): it
+        // runs again; then, with 3, it is reused.
+        assert!(!run_cached(dir, &connection, 'a', "x")?.1);
+        assert_eq!(result_state()?, ["confirmed"]);
+        qualify(&connection, QUALIFIED - 1)?;
+        let (reused, served) = run_cached(dir, &connection, 'a', "x")?;
+        assert!(served);
+        assert_eq!(state(&connection, &reused), "completed");
+        assert_eq!(manifest(&connection, &reused, "outputs_json")?.len(), 1);
+        let program: Option<String> = connection.query_row(
+            "SELECT program_sha256 FROM jobs WHERE job_id = ?1",
+            [&reused],
+            |row| row.get(0),
+        )?;
+        assert_eq!(program, Some("p".repeat(64)), "what made the result");
+        // P21: a Worker with another environment never gets it.
+        assert!(!run_cached(dir, &connection, 'b', "x")?.1);
+        // P14: its files are gone, so it runs again (and starts over).
+        let stored = manifest(&connection, &reused, "outputs_json")?;
+        fs::remove_file(artifact_store(dir).path(&stored[0].sha256).unwrap())?;
+        assert!(!run_cached(dir, &connection, 'a', "x")?.1);
+        assert_eq!(result_state()?, ["unconfirmed", "unconfirmed"]);
+        // Another output for the same key: dispute, and the type is no
+        // longer reused nor recorded.
+        assert!(!run_cached(dir, &connection, 'a', "y")?.1);
+        assert_eq!(result_state()?, ["disputed", "unconfirmed"]);
+        let (after, served) = run_cached(dir, &connection, 'b', "x")?;
+        assert!(!served);
+        let key: Option<String> = connection.query_row(
+            "SELECT result_key FROM jobs WHERE job_id = ?1",
+            [&after],
+            |row| row.get(0),
+        )?;
+        assert_eq!(key, None);
+        let runs: i64 =
+            connection.query_row("SELECT COUNT(*) FROM executions", [], |row| row.get(0))?;
+        assert_eq!(runs, 6);
+        Ok(())
+    }
+
+    #[test]
+    fn the_same_request_waits_for_the_one_running_and_takes_over_a_speculative_one() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let dir = dir.path();
+        qualify(&connection, QUALIFIED)?;
+        let types = [fusion_proto::v1::JobTypeInfo {
+            name: "echo".to_owned(),
+            cacheable: true,
+            program_sha256: "p".repeat(64),
+            environment: "a".repeat(64),
+            ..Default::default()
+        }];
+        let column = |job: &str, name: &str| -> Result<Option<i64>> {
+            Ok(connection.query_row(
+                &format!("SELECT {name} FROM jobs WHERE job_id = ?1"),
+                [job],
+                |row| row.get(0),
+            )?)
+        };
+        // Refused: a speculative job goes where the Master chooses.
+        let speculative = |node: Option<&str>| SubmitOptions {
+            node: node.map(str::to_owned),
+            useful_for_secs: Some(600),
+            ..options(0)
+        };
+        assert!(submit_job(dir, speculative(Some("worker-a"))).is_err());
+        // A speculative job, placed on worker-a, runs there with its key.
+        let early = submit_job(dir, speculative(None))?;
+        assert_eq!(column(&early, "priority")?, Some(SPECULATIVE));
+        connection.execute(
+            "UPDATE jobs SET node_id = 'node-a' WHERE job_id = ?1",
+            [&early],
+        )?;
+        let mut commands = collect_commands(&connection, "node-a", "s1")?;
+        use_results(&connection, &mut commands, &types)?;
+        assert_eq!(commands.len(), 1);
+        // The real request waits for it and takes it over: its priority,
+        // and no expiry any more.
+        let real = submit(dir, 0)?;
+        let mut commands = collect_commands(&connection, "node-a", "s1")?;
+        use_results(&connection, &mut commands, &types)?;
+        assert!(commands.is_empty());
+        assert_eq!(state(&connection, &real), "queued");
+        assert_eq!(column(&early, "priority")?, Some(0));
+        assert_eq!(column(&early, "useful_until_ms")?, None);
+        expire_speculative(&connection)?;
+        assert_eq!(state(&connection, &early), "dispatched");
+        // Another speculative copy of what already runs is dropped.
+        let late = submit_job(dir, speculative(None))?;
+        connection.execute(
+            "UPDATE jobs SET node_id = 'node-a' WHERE job_id = ?1",
+            [&late],
+        )?;
+        let mut commands = collect_commands(&connection, "node-a", "s1")?;
+        use_results(&connection, &mut commands, &types)?;
+        assert!(commands.is_empty());
+        assert_eq!(state(&connection, &late), "cancelled");
+        let start = |job: &str| {
+            event(Event::Start(JobStart {
+                job_id: job.to_owned(),
+                program_sha256: "p".repeat(64),
+                ..JobStart::default()
+            }))
+        };
+        // When it ends, the real one takes its result without running.
+        record_event(&connection, "node-a", "s1", start(&early))?;
+        record_event(&connection, "node-a", "s1", complete(&early))?;
+        assert_eq!(state(&connection, &real), "completed");
+        assert_eq!(column(&real, "attempts")?, Some(0));
+        let queued = || -> Result<Vec<String>> {
+            let mut statement =
+                connection.prepare("SELECT job_id FROM jobs WHERE state = 'queued'")?;
+            let jobs = statement
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(jobs)
+        };
+        assert!(queued()?.is_empty(), "taken over: no confirmation run");
+        // A speculative run nobody asked for queues its confirmation run,
+        // which confirms the result; then a request gets it at once.
+        let other = |speculative: bool| SubmitOptions {
+            node: (!speculative).then(|| "worker-a".to_owned()),
+            useful_for_secs: speculative.then_some(600),
+            args: vec!["other".to_owned()],
+            ..options(0)
+        };
+        let ahead = submit_job(dir, other(true))?;
+        for round in 0..2 {
+            let job = queued()?.pop().expect("a speculative run waits");
+            assert!(round == 1 || job == ahead);
+            connection.execute(
+                "UPDATE jobs SET node_id = 'node-a' WHERE job_id = ?1",
+                [&job],
+            )?;
+            let mut commands = collect_commands(&connection, "node-a", "s1")?;
+            use_results(&connection, &mut commands, &types)?;
+            assert_eq!(commands.len(), 1, "round {round}");
+            record_event(&connection, "node-a", "s1", start(&job))?;
+            record_event(&connection, "node-a", "s1", complete(&job))?;
+        }
+        assert!(queued()?.is_empty(), "confirmed: no third run");
+        let asked = submit_job(dir, other(false))?;
+        let mut commands = collect_commands(&connection, "node-a", "s1")?;
+        use_results(&connection, &mut commands, &types)?;
+        assert!(commands.is_empty());
+        assert_eq!(state(&connection, &asked), "completed");
+        Ok(())
+    }
+
+    #[test]
+    fn a_speculative_job_expires_and_is_cancelled_instead_of_frozen() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let options = || SubmitOptions {
+            node: None,
+            useful_for_secs: Some(600),
+            ..options(0)
+        };
+        let queued = submit_job(dir.path(), options())?;
+        let running = submit_job(dir.path(), options())?;
+        connection.execute(
+            "UPDATE jobs SET node_id = 'node-a', state = 'running' WHERE job_id = ?1",
+            [&running],
+        )?;
+        let normal = submit(dir.path(), 0)?;
+        connection.execute(
+            "UPDATE jobs SET state = 'running' WHERE job_id = ?1",
+            [&normal],
+        )?;
+        freeze_for(
+            &connection,
+            "urgent",
+            &[running.clone(), normal.clone()],
+            &mut [],
+        )?;
+        let flags = |job: &str| -> Result<(bool, bool)> {
+            Ok(connection.query_row(
+                "SELECT cancel_requested, COALESCE(freeze_wanted, 0) FROM jobs WHERE job_id = ?1",
+                [job],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        };
+        assert_eq!(flags(&running)?, (true, false));
+        assert_eq!(flags(&normal)?, (false, true));
+        connection.execute(
+            "UPDATE jobs SET useful_until_ms = 1 WHERE job_id = ?1",
+            [&queued],
+        )?;
+        expire_speculative(&connection)?;
+        assert_eq!(state(&connection, &queued), "cancelled");
+        Ok(())
+    }
+
+    #[test]
+    fn a_result_keeps_its_files_until_nobody_used_it_for_a_week() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let (job, _) = run_cached(dir.path(), &connection, 'a', "x")?;
+        let stored = manifest(&connection, &job, "outputs_json")?;
+        let file = artifact_store(dir.path()).path(&stored[0].sha256).unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
+        fs::File::options()
+            .write(true)
+            .open(&file)?
+            .set_modified(old)?;
+        let day = 86_400_000i64;
+        connection.execute(
+            "UPDATE jobs SET finished_ms = ?1",
+            [now_unix_ms()? - 8 * day],
+        )?;
+        assert_eq!(clean_files(dir.path())?, 0, "a result's file went");
+        connection.execute(
+            "UPDATE results SET used_ms = ?1",
+            [now_unix_ms()? - 8 * day],
+        )?;
+        assert_eq!(clean_files(dir.path())?, 1);
+        let left: i64 =
+            connection.query_row("SELECT COUNT(*) FROM results", [], |row| row.get(0))?;
+        assert_eq!(left, 0);
         Ok(())
     }
 
@@ -5457,6 +6350,7 @@ mod tests {
             name: "echo".to_owned(),
             max_timeout_secs: 0,
             not_idempotent: true,
+            ..Default::default()
         }];
         mark_not_idempotent(&connection, &commands, &types)?;
         interrupt_session(&connection, "s1", false)?;

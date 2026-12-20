@@ -250,7 +250,7 @@ With these conditions Blender, Python and Ray stay out for now, as predictive co
 | **Results** (index) | K → manifest and state | Does not exist | No: a small SQLite with its own page cache |
 | **Metadata** | E fingerprints, equivalences, read manifests | Partly, in the Master's hub | No |
 
-**[Proposal]** No RAM layer is built unless X10 shows that lookup or transfer dominate the time of a hit.
+**[Proposal]** No RAM layer is built unless X10 shows that lookup or transfer dominate the time of a hit. **[Fact, 20-12-2026]** X10 on the ASUS: finding and reading a hit costs about 5 ms, with the kernel's cache cold or warm; it does not dominate ([details](computational-architecture.md#44-results)).
 
 ## 12. What stays out
 

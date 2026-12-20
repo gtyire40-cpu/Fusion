@@ -4,7 +4,7 @@
 
 Use the CPU nobody uses on the Workers to compute ahead of time what will probably be asked for, and serve it at once only if the request is exactly the same computation.
 
-**Status:** in design; nothing is implemented. Phase 0 (measuring the machines and the network) is approved. Phase 1 (prototype) starts when Phase 0 meets the [four conditions](#conditions-to-start-phase-1). Tracking in the [ROADMAP](../../ROADMAP.md#investigación-cálculo-anticipado-predictive-compute) (Spanish).
+**Status:** in design; nothing is implemented. Phase 0 (measuring the machines and the network) is closed (20-12-2026): the four conditions are met, with the watcher that freezes speculative work. Phase 1 (prototype) starts when Phase 0 meets the [four conditions](#conditions-to-start-phase-1). Tracking in the [ROADMAP](../../ROADMAP.md#investigación-cálculo-anticipado-predictive-compute) (Spanish).
 
 **Result store:** the store this document describes (key, tables, confirmation and disputes) is the same as the [computational cache](computational-cache.md) (FCC): it is built once and shared. This document produces results; FCC identifies, validates, keeps and serves them. See [section 15](#15-integration-with-the-unified-store-fcc) and the [computational architecture](computational-architecture.md).
 
@@ -163,6 +163,9 @@ Invariants, checked in the tests and at start-up:
 **When the Master starts**, before accepting requests and again at the end of the grace period: an entry without an active job goes to `No result` (or `unconfirmed` if it left outputs); a done entry without its files goes to `No result`; an expired speculative one with no interested parties is cancelled; hints are dropped; disputes and quarantines are kept.
 
 ## 6. CPU, memory and promotion on the Worker
+
+**Change decided on 20-12-2026, after phase 0:** the per-job idle scope does not protect the owner on its own (desktops outside the user manager, SMT, cache), and the Worker already freezes all its jobs while the owner uses the CPU ([`owner.rs`](../../crates/fusion-worker/src/owner.rs)). So, in phase 1, a speculative job is **a normal job with priority −2** inside the Worker's jobs cgroup: the same watcher protects it, and **promoting it means changing its priority on the Master**, without touching the Worker. Per-job scopes and promotion through `systemctl` are not needed, and tests P1, P2 and P20 go away. The rest of this section stays as the earlier design, in case measurements force a return to it; the memory partition and cancellation remain.
+
 
 **Idle CPU.** Each speculative job runs in its own systemd scope, at the root of the user manager, with `CPUWeight=idle`:
 
@@ -332,6 +335,10 @@ If E2, E3 or E4 fail, the predictive part does not go on.
 | `JobTypeInfo` | Program SHA-256 and library fingerprint when registering; an old Worker leaves them empty and its types are not cacheable |
 | `limits.rs` | One scope per speculative job and `jobs/` at B − S |
 
+**Done in Phase 1a (20-12-2026, code and CI only):** `cacheable` and `hardware_sensitive` in `job-types.json`; the Worker computes E at start (program SHA-256, libraries `ldd` resolves, `fixed_args`, architecture) and announces it in `JobTypeInfo`; the Master computes K when it sends each job (R also includes the CPU limit) and, if a confirmed result with its files exists, completes the job without sending it. It is served only on the Worker the job was going to, so rule 2 holds. Tables `results` and `executions`, schema 5 (copied before the change). A dispute quarantines the type and its version. A result unused for 7 days is deleted. Known limits: E is computed once when the Worker starts (a library updated without a restart shows only as a dispute); the thread count without a CPU limit is not in K (it would also show as a dispute). No `interests` or qualification: they move to 1b.
+
+**Done in Phase 1b (20-12-2026):** `fusion job submit --speculative --useful-for 10m`, with internal priority −2 (schema 6, copied before the change). A speculative job goes only to a Worker where its type is cacheable (at most one per Worker), uses only free room and never freezes or stops others. When its room is needed it is cancelled (which frees its memory too), and also when `--useful-for` ends. If it ends before anyone asked for it, it queues the confirmation run on the same Worker, so the real request gets the result at once. A request with the same key as one already running waits for that run, lends it its priority (that is promotion, without a restart) and gets its output. So several identical requests at once cost a single run. The Master sends each request to the Worker that already has or is computing its result, if it meets the requirements. No qualification (moved to 1c). Known limits: the speculative budget S is "one speculative job per Worker"; the confirmation goes to the same Worker even if another one has the same E.
+
 ## 14. Plan
 
 1. **Phase 0: measure, without touching the code.** E0, choose the real load, check the X280's requirements and RAPL, repeat the idle-CPU measurement there, compare the two machines' E, the E2 pilot and a literature search before claiming anything new.
@@ -358,13 +365,13 @@ If 1 or 2 fail, only the ASUS speculates. If 3 fails, it does not go on.
 
 | Value | ASUS | X280 |
 | --- | --- | --- |
-| W, seconds per piece | 0.61–0.79 (median 0.71) | 0.98–1.02 plugged in (1.16–1.20 on battery) |
-| Energy per piece, idle subtracted | 1.5–6.6 J (noise: a browser in use) | 7.4–9.7 J plugged in, at 95 % (idle 1.5 W) |
+| W, seconds per piece | 0.43–0.59 (median 0.46) idle (0.61–0.79 with a browser in use) | 0.98–1.02 plugged in (1.16–1.20 on battery) |
+| Energy per piece, idle subtracted | 3.9–4.8 J idle (two readings of 7.1 and 11.4 J; idle 9.1 W) | 7.4–9.7 J plugged in, at 95 % (idle 1.5 W) |
 | Same output bytes | yes (same hash, xz 5.4.5) | yes |
 
-ASUS → X280 network over Wi-Fi: 8.9–9.3 MiB/s; RTT from 4.5 to 109 ms (mean 50). The X280 has now been measured plugged in. The ASUS energy is still provisional (a browser in use): it is repeated idle.
+ASUS → X280 network over Wi-Fi: 8.9–9.3 MiB/s; RTT from 4.5 to 109 ms (mean 50). Both machines are now measured plugged in and idle (the ASUS with the browser closed: `e0-asus-idle.out`).
 
-- **Condition 3, the calculation** **[Hypothesis, with those values]**. s ≈ 1.4 (1.0 / 0.71). With RTT = 50 ms and 9 MiB/s:
+- **Condition 3, the calculation** **[Hypothesis, with those values]**. s ≈ 2.2 (1.0 / 0.46). With RTT = 50 ms and 9 MiB/s:
 
 | Case | T | s·W + T (minimum lead time A) |
 | --- | --- | --- |
@@ -372,7 +379,7 @@ ASUS → X280 network over Wi-Fi: 8.9–9.3 MiB/s; RTT from 4.5 to 109 ms (mean 
 | Only the 2 MiB piece is sent | ≈ 0.4 s | ≈ 1.4 s |
 | The X280 lacks the file (first time) | ≈ 7.2 s | ≈ 8.2 s |
 
-A hit saves L ≈ 0.7 s (what the ASUS would take when asked). A miss costs about 8–10 J on the X280 and, in owner time, whatever E2 measures (the yielded CPU already gives ≤ 1 %). If E2 confirms the owner does not notice, p·L − (1−p)·C > 0 for any hit rate p > 0 with at least 1.2–1.4 s of lead time: **positive expected benefit**, but small per hit (0.7 s), so it only counts in batches of many pieces. With the file not yet sent, it needs 8 s of lead time.
+A hit saves L ≈ 0.46 s (what the ASUS would take when asked). A miss costs about 8–10 J on the X280 and, in owner time, whatever E2 measures (the yielded CPU already gives ≤ 1 %). If E2 confirms the owner does not notice, p·L − (1−p)·C > 0 for any hit rate p > 0 with at least 1.2–1.4 s of lead time: **positive expected benefit**, but small per hit (0.46 s), so it only counts in batches of many pieces. With the watcher, E2 gives 0.4 % (bound 1.3 %): condition 3 is met. **To watch in E5:** the X280 spends about 8.5 J per piece and the ASUS about 4.3 J; each second saved costs about 18 J on the X280, nearly the ASUS's power while computing (about 18 W), and misses make it worse. With the file not yet sent, it needs 8 s of lead time.
 - **Condition 4, E2 pilot on the X280** **[Fact]**. Script `target/rm/pc0/e2pilot.sh`: a fixed owner load (`xz -6 -T0`, 2 MiB blocks, 16 MiB, about 2.9 s) alone (A) and beside one xz per CPU in the idle scope (B), ABBA pairs. Correction: in the first runs, the speculative xz got a relative path and did not find the file (a user service starts in the home folder): it was a loop starting processes nonstop. They were repeated with the full path (`e2pilot-x280-redo.out`); this table has only the repeats.
 
 | Case (8 pairs) | Owner slowdown, mean (95 % upper bound) |
@@ -390,9 +397,9 @@ A hit saves L ≈ 0.7 s (what the ASUS would take when asked). A miss costs abou
   - It does not protect against SMT either: 27 % with xz on the sibling thread. Core scheduling (no administrator rights, Linux 5.14 or newer, enabled on both machines) brings it to 0.
   - Even on the same CPUs and inside `app.slice`, 1.5–3.6 % remains on average.
   - The watcher freezes speculative work (`cgroup.freeze`) when CPU used outside it exceeds 0.3 CPUs for two readings in a row (every 50 ms), and thaws it after 1 s of calm. It measures total use with the root cgroup's `cpu.stat` (counts in µs; `/proc/stat` counts in 10 ms ticks and gave false alarms). With the xz owner, 0.0 % (bound 0.7). Freezing takes 2 to 163 ms with all 4 CPUs full. Speculative work was thawed 12–37 % of each run, that is, only in the gaps between measurements.
-  - With the awk owner, case 7 is inconclusive: over 20 pairs, 16 stay between −1.3 and +3.3 % and 4 jump to 14–25 %; in one of them a measurement without speculative work was slow too, and the X280's real Worker did nothing. Cause unexplained. In almost every run the slowdown grows from one pair to the next, and the CPU reaches 85–87 °C.
+  - With the awk owner, case 7 is inconclusive: over 20 pairs, 16 stay between −1.3 and +3.3 % and 4 jump to 14–25 %; in one of them a measurement without speculative work was slow too, and the X280's real Worker did nothing. Repeated with 20 more pairs, logging each measurement (`case7b.sh`, `probe.sh`): mean 1.4 % (upper bound 3.2 %). The spikes do not match speculative CPU (the slowest, 3.12 s, with 0 ms of speculative CPU; the 5 measurements with 31–62 ms are ordinary ones), nor frequency (2.33–2.51 GHz in all), nor heat (53–71 °C), nor thermal throttling (0). There are similar spikes without speculative work (A: deviation 108 ms; B: 160 ms). Cause unexplained. **With 60 pairs** (E2's maximum; `case7.sh 60`, `e2pilot-x280-case7-60.out`): mean 0.4 %, upper bound 1.3 %, no pair above 10 %. With the watcher, condition 4 is met. In almost every run the slowdown grows from one pair to the next, and the CPU reaches 85–87 °C.
 - **Hypothesis, unchecked:** what remains without the watcher (1.5–3.6 %) is sharing the L3 cache and memory, plus heat; neither is shared out by CPU priorities.
-- **Consequence:** without the watcher, condition 4 is not met (upper bounds from 3.9 to 27.9 %, against 3 %). With the watcher and the xz owner, it is (0.7 %); with the awk owner, a longer run is missing.
+- **Consequence:** without the watcher, condition 4 is not met (upper bounds from 3.9 to 27.9 %, against 3 %). With the watcher, it is: 0.7 % with the xz owner and 1.3 % with the awk owner (60 pairs). Speculative work must always run under the watcher.
 - **Proposal (not implemented):** freeze speculative work as soon as the CPU is used outside it (this also covers Cinnamon and SSH), with its own core cookie. Before that, repeat case 7 with 20 pairs and measure how much speculative work gets done with normal laptop use.
 
 
@@ -418,6 +425,23 @@ A hit saves L ≈ 0.7 s (what the ASUS would take when asked). A miss costs abou
 | Batch and owner, with `--share-cpu` (as before) | 4.18–4.99 while the batch lasted | 25.1 s |
 
   - **The same on the T410** **[Fact]** (Manjaro, Linux 7.3, systemd 262; 128 pieces): no batch, the owner 6.93–7.22 s; with the batch and the watcher, 6.97–7.13 s (the batch, 82.5 s; alone, 38.6 s); with `--share-cpu`, 11.43–11.81 s while the batch lasted (57.6 s).
+
+### Phase 0: literature search (20-12-2026)
+
+Web search, not exhaustive. **[Fact]** = the sources say so; the rest is marked.
+
+| What we did or measured | Already exists | Source |
+| --- | --- | --- |
+| Freezing jobs while the owner uses the machine and going on after | Yes, for decades. Condor suspends jobs when the owner returns (keyboard or load), resumes them if they leave and evicts them if they stay. BOINC has "suspend when non-BOINC CPU usage is above X %" (25 % by default) | [Condor, how to suspend](https://research.cs.wisc.edu/htcondor/wiki-archive/pages/HowToSuspendJobs/), [Condor, the owner returns](https://research.cs.wisc.edu/htcondor/tutorials/infn-admin/tsld070.htm), [BOINC forum](https://boinc.berkeley.edu/forum_thread.php?id=13095) |
+| With a low threshold, a machine in use hardly works (the ASUS with a browser: 3–20 % thawed) | Yes: a known BOINC complaint with 25 % on small machines | [BOINC forum](https://boinc.berkeley.edu/forum_thread.php?id=13095) |
+| `cpu.idle` shares CPU time, but not the cache, memory or the shared core | Yes: `cpu.idle` is SCHED_IDLE for cgroups (2021). The job colocation literature (Heracles, PerfIso, Holmes) already measures interference through L3 cache, bandwidth and SMT, and controls it with more mechanisms than priority | [cpu.idle patch](https://lore.kernel.org/lkml/20210608231132.32012-1-joshdon@google.com/), [Heracles](https://research.google/pubs/heracles-improving-resource-efficiency-at-scale/), [PerfIso](https://www.usenix.org/conference/atc18/presentation/iorgulescu), [Holmes](https://par.nsf.gov/servlets/purl/10337154) |
+| Shrinking cores is not enough; free cores must be kept | PerfIso always keeps idle cores as headroom for the main service and says fixed core or cycle limits are not enough | [PerfIso](https://www.usenix.org/conference/atc18/presentation/iorgulescu) |
+| Core scheduling so as not to share a core with the owner | It exists in Linux, meant for security; the documentation warns of its cost and asks to measure each workload | [Core scheduling](https://docs.kernel.org/next/admin-guide/hw-vuln/core-scheduling.html) |
+| Keeping results identified by the program that makes them and reusing them | Nectar (OSDI 2010), besides build caches | [Nectar](https://www.usenix.org/conference/osdi10/nectar-automatic-management-data-and-computation-datacenters) |
+| Computing ahead of time on idle machines | Speculative tasks the user declares and cancels (CMU, for Condor), speculative prefetching of the next job (MIT), patents on idle-time precomputation and "Information Batteries" (2021) | [CMU](https://www.pdl.cmu.edu/ftp/Scheduling/sc05.pdf), [MIT memo 442](https://csg.csail.mit.edu/pubs/memos/Memo-442/memo-442.pdf), [Information Batteries](https://arxiv.org/pdf/2108.01035) |
+
+- **Consequence:** neither freezing, nor the measured interference, nor the result cache, nor computing ahead is a new idea, and none is presented as one. What is Fusion's own are the measurements on these machines and how the pieces are put together.
+- **Not found (which does not mean it does not exist):** a system that predicts on its own the next jobs of arbitrary programs on home machines and hands out results through a content-confirmed cache. **[Hypothesis]** it may be the only distinct part; more searching is needed before saying so.
 
 ## 15. Integration with the unified store (FCC)
 

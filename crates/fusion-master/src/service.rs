@@ -240,6 +240,7 @@ pub fn start(
                 },
                 type_version: spec.version.clone(),
                 network: Some(id.clone()),
+                useful_for_secs: None,
             };
             let queued =
                 jobs::queue_piece(data_dir, &connection, options, None).and_then(|(job_id, _)| {

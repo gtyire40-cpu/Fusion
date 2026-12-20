@@ -200,6 +200,16 @@ Por cada aplicación del experimento X7 se miden siete variantes:
 - **Propuesta (no implementada):** confirmar con la segunda petición natural, no con una ejecución extra. Solo merecería la pena una confirmación anticipada en tipos que se sabe que se repiten mucho.
 - **Límite:** los mismos que arriba. Con historial de uso real, el cálculo se repite con el mismo guion.
 
+**X10, caché caliente (20-12-2026)** **[Hecho]**. Guion `target/rm/x10/x10.py`, en el ASUS (NVMe), sobre el Master del laboratorio (7326 trabajos, base de 415 MB), solo lectura. Para las 60 recetas repetidas más recientes: buscar la última ejecución por su receta en SQLite (sin índice para eso: recorre la tabla) y leer y descomprimir sus archivos (11,7 MiB en total). Primera pasada justo tras vaciar la caché del kernel (`echo 3 > /proc/sys/vm/drop_caches`, lo ejecutó el usuario), segunda enseguida:
+
+| | Buscar | Leer |
+| --- | --- | --- |
+| Caché fría | 2,3 ms (p95 3,1) | 2,6 ms (p95 3,3) |
+| Caché caliente | 2,2 ms (p95 2,8) | 2,0 ms (p95 2,5) |
+
+- **Hecho:** un acierto cuesta unos 5 ms, frente a unos 700 ms de calcular un trozo de xz en el ASUS. Ni la búsqueda ni la lectura dominan, así que no se construye una capa en RAM.
+- **Límites:** son sobre todo salidas pequeñas (trozos de xz, unos 0,2 MiB por acierto); no hay renders grandes en la muestra. No incluye enviar el resultado por la red, que por Wi-Fi (unos 9 MiB/s) costaría más que buscarlo y leerlo.
+
 **X2, determinismo (19-12-2026)** **[Hecho]**. Guiones y datos en `target/rm/x2/` (`x2.sh`, `x2b.sh`, `x2_report.py`). Las mismas entradas (comprobadas por SHA-256), 3 repeticiones por configuración. ASUS y X280 tienen las mismas versiones de xz 5.4.5, zstd 1.5.5, GCC 13.3 y Python 3.12, con CPUs distintas (AMD e Intel). El T410 (xz 5.8, zstd 1.5.7, GCC 16.2, ffmpeg 9.0, Python 3.14) se apagó a mitad; su parte de xz y zstd se repitió el 19-12-2026.
 
 | Herramienta | Mismo equipo y configuración | Según los hilos | Entre equipos |

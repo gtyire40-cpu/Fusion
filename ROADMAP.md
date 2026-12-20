@@ -315,18 +315,29 @@ Lo que queda en el ASUS y con red mala (unos 0,3 s por build) es el trabajo prop
 
 Calcular por adelantado, con la CPU que nadie usa, lo que probablemente se va a pedir, y entregarlo solo si es exactamente el mismo cálculo. Diseño en [docs/computo-predictivo.md](docs/computo-predictivo.md).
 
-- [ ] **Fase 0: medir los equipos y la red** (sin tocar el código).
+- [x] **Fase 0: medir los equipos y la red** (sin tocar el código).
+  - 20-12-2026: cerrada. Las cuatro condiciones de la fase 1 se cumplen, con el vigilante que congela lo especulativo. La búsqueda bibliográfica muestra que congelar (Condor, BOINC), la interferencia por caché y SMT (Heracles, PerfIso, Holmes), la caché de resultados (Nectar) y calcular por adelantado ya existen; no se presentan como nuevos. Detalle en [docs/computo-predictivo.md](docs/computo-predictivo.md#fase-0-búsqueda-bibliográfica-20-12-2026).
   - [x] ASUS: un ámbito systemd en la raíz del gestor de usuario con `CPUWeight=idle` cede toda la CPU al dueño y se promueve con el mismo PID. RAPL legible.
   - [x] X280: requisitos (systemd 252, Linux 5.15, controlador `cpu` delegado, RAPL) y la misma medida de CPU ociosa.
     - 20-12-2026: systemd 255, Linux 7.0 y `cpu` delegado. El ámbito idle se lleva del 0,3 al 1,0 % frente a las tres ramas del dueño, y mantiene el PID al promoverse (ASUS repetido: 0,4–0,9 %). RAPL legible sin root con una regla udev que lo abre solo al grupo `rapl` (`target/rm/pc0/99-fusion-rapl.rules`); en el ASUS lo lee cualquier usuario.
-  - [ ] Elegir un tipo de trabajo con beneficio esperado positivo (E0) y comparar su entorno en los dos equipos.
+  - [x] Elegir un tipo de trabajo con beneficio esperado positivo (E0) y comparar su entorno en los dos equipos.
     - 20-12-2026: xz en trozos da los mismos bytes en los dos equipos; s ≈ 1,4, y compensa con 1,2–1,4 s de antelación si el X280 ya tiene el archivo (8 s si no). Beneficio positivo solo si E2 se cumple; falta repetir la energía del ASUS en reposo.
-  - [ ] Piloto de E2: que el ruido permita hacer E2 con 60 pares o menos.
+    - 20-12-2026, el ASUS en reposo (navegador cerrado): 0,46 s y unos 4,3 J por trozo (s ≈ 2,2). Con E2 cumplido, el beneficio esperado es positivo. Ojo para E5: el X280 gasta unos 8,5 J por trozo, el doble.
+    - [x] Piloto de E2: que el ruido permita hacer E2 con 60 pares o menos.
+    - 20-12-2026, con el vigilante que congela, 60 pares en el X280: media 0,4 %, límite superior 1,3 % (frente al 3 %). Lo especulativo tiene que ir siempre bajo el vigilante.
     - 20-12-2026, en el X280 (repetido tras corregir un error del guion): sin más, lo especulativo frena al dueño un 1,5–3,6 % de media, y un 27 % desde el hilo hermano del núcleo (SMT; la marca de núcleo `PR_SCHED_CORE` lo deja en 0). En Cinnamon, el escritorio vive fuera del gestor de usuario y el ámbito idle no lo protege. Con un vigilante que congela lo especulativo cuando se usa la CPU: 0,0 % (límite 0,7 %) con un dueño de xz; con otro dueño, sin concluir. Sin cumplir; detalle en [docs/computo-predictivo.md](docs/computo-predictivo.md#fase-0-lo-medido-20-12-2026).
     - 20-12-2026, los trabajos normales de Fusion (imitando su colocación en el X280): el dueño va un 119–127 % más lento si su programa vive en una sesión (el escritorio Cinnamon) y un 27–36 % en `app.slice`; con el vigilante, −0,7 a +1,6 %. Afecta a Fusion entero, no solo al cálculo anticipado.
     - 20-12-2026, implementado sin publicar: el Worker congela sus trabajos mientras el dueño usa la CPU (como una pausa; `--share-cpu` lo desactiva, y con el Master en el mismo equipo ya está desactivado) y les pone marca de núcleo. Con un lote real en el X280: el dueño 2,89–2,97 s frente a 2,87–3,04 sin lote (con `--share-cpu`, 4,18–4,99); el lote, 46 s en vez de 21. En el T410, lo mismo: 6,97–7,13 s frente a 6,93–7,22 (con `--share-cpu`, 11,43–11,81). Falta publicarlo.
 - [ ] **Fase 1: prototipo.** Empieza cuando la fase 0 cumpla esas cuatro condiciones.
   - Su almacén de resultados es el de la caché computacional: se construye una sola vez.
+  - 20-12-2026, decidido: lo especulativo es un trabajo normal con prioridad −2 (lo protege el vigilante del Worker) y promoverlo es cambiar su prioridad en el Master; sin ámbitos por trabajo. Se parte en tres:
+  - [x] 1a: almacén de resultados (FCC mínimo): tipos `cacheable`, entorno E de cada Worker, clave K = H(R, E), tablas `results`, `executions` e `interests`, confirmación con dos ejecuciones, entregar aciertos confirmados, conservar sus archivos.
+    - 20-12-2026: código y pruebas automáticas hechos (P4, P5, P8, P14, P21 y P22 en CI). Falta probarlo en los equipos (1c). `interests` (deduplicar peticiones a la vez) y la calificación de 10 ejecuciones pasan a 1b.
+    - 20-12-2026, laboratorio (Master ASUS, Workers X280 y T410, tipo `zst` = zstd -19): la 1.ª y 2.ª ejecución corren (17–30 s), la 3.ª se entrega en 0,28 s también tras reiniciar el Master; el archivo entregado se descomprime igual que la entrada. El zstd del T410 da otros bytes que el del X280 y cada uno solo recibe el suyo. Otra entrada, otro argumento u otro límite de CPU dan otra clave. Un tipo no determinista (`cp` de un UUID) queda en disputa y en cuarentena, sin afectar a `zst`. Migración al esquema 5 con copia automática.
+    - Riesgos comprobados el mismo día: 4 peticiones iguales a la vez se ejecutan las 4 (sin errores; queda confirmado con 4 salidas iguales y la 5.ª se entrega al instante; deduplicar es de 1b). Un Worker anterior a 1a rechaza un `job-types.json` con `cacheable` y dice por qué; sin ese campo se conecta, sus trabajos corren normal y nunca reciben ni registran resultados.
+  - [x] 1b: modo especulativo: `--speculative --useful-for`, prioridad −2, promover, cancelar en vez de congelar, presupuesto especulativo.
+    - 20-12-2026, código y CI (deduplicar, promover, caducar, cancelar en vez de congelar, confirmación automática, expulsión que libera memoria). Laboratorio (Master ASUS, Workers X280 y T410, `zst`): especular → 2 ejecuciones en el mismo Worker → confirmado en 20 s → la petición real recibe el resultado en 0,27 s; petición real con el especulativo en marcha → lo promueve (prioridad normal, sin caducidad) y recibe su salida en 7,2 s en vez de unos 10 s, sin ejecutarse; `--useful-for 4s` → cancelado en el Worker a los 4,3 s; dos trabajos altos a la vez → el especulativo del T410 se cancela (no se congela) en 0,6 s y el alto entra allí. Calificación de 10 ejecuciones y deduplicar entre Workers con distinto E: pasan a 1c.
+  - [ ] 1c: pruebas en los equipos y experimentos E1–E8.
 
 ## Investigación: caché computacional (FCC)
 
@@ -340,9 +351,10 @@ Reutilizar el resultado de un trabajo completo cuando se vuelve a pedir exactame
   - 19-12-2026, X4 en el ASUS: xz, zstd, gcc, ffmpeg, Python y Blender dan la misma salida en una raíz cerrada sacada de su propia traza. Entradas ocultas: `/etc/localtime`, `/etc/passwd`, `/proc/meminfo`, CPUs en línea. Un archivo de menos colgó Blender: la raíz cerrada necesita límite de tiempo.
   - 19-12-2026, X4 en el X280 y con otra entrada: igual en el X280; con otra entrada, gcc y Python fallan en la raíz sacada de la primera (cabeceras y módulos que no usó). La raíz tiene que ser el paquete completo. En el T410, lo mismo.
   - 19-12-2026, X5 en los tres equipos: una huella "de paquete" (sin las cachés de cada equipo) coincide entre ASUS y X280 justo donde coincide la salida, y nunca coincide con una salida distinta. Con un entorno portátil (los archivos del ASUS), el T410 da los mismos bytes que el ASUS también en zstd y gcc.
-- [ ] X10–X11: caché caliente y coste del quórum.
+- [x] X10–X11: caché caliente y coste del quórum.
+  - 20-12-2026, X10 en el ASUS: buscar y leer un acierto cuesta unos 5 ms con la caché del kernel fría (2,3 + 2,6 ms) o caliente (2,2 + 2,0 ms), frente a unos 700 ms de calcularlo: no se construye una capa en RAM. Muestra de salidas pequeñas y sin la red.
   - 20-12-2026, X1 con comparador (sobre copias de solo lectura): en la base real, de 19 repeticiones de Blender se servirían 0 en binario, 4 sin metadatos del PNG y 11 con tolerancia; en el laboratorio, la CPU servible pasa del 18 % (binario) al 89–100 % (sin metadatos o con tolerancia), casi toda de Blender.
-  - 20-12-2026, X11 como cálculo con esos datos: confirmar con una ejecución extra pierde en la base real con igualdad binaria (−2455 s); confirmar con la segunda petición natural nunca pierde y gana más en todos los casos. X10 sigue sin hacer (necesita vaciar la caché del kernel con permisos de administrador).
+  - 20-12-2026, X11 como cálculo con esos datos: confirmar con una ejecución extra pierde en la base real con igualdad binaria (−2455 s); confirmar con la segunda petición natural nunca pierde y gana más en todos los casos.
 - [ ] Prototipo: almacén mínimo, el mismo de la fase 1 del cálculo anticipado.
 
 ## Investigación: gestor de núcleos (FCM)

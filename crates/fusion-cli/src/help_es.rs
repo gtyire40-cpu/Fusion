@@ -238,6 +238,12 @@ fn es(en: &str) -> Option<&'static str> {
         "Queue again a job that failed, timed out, was interrupted, rejected or cancelled (one more attempt)" => {
             "Volver a poner en cola un trabajo que falló, se pasó de tiempo, se interrumpió, se rechazó o se canceló (un intento más)"
         }
+        "Compute it ahead, in case it is asked for later: it only uses free room on a Worker where its type is cacheable, is cancelled when that room is needed or after --useful-for, and the same request submitted later takes it over or reuses its result" => {
+            "Calcularlo por adelantado, por si se pide luego: solo usa sitio libre en un Worker donde su tipo sea cacheable, se cancela cuando ese sitio hace falta o tras --useful-for, y la misma petición enviada después lo toma o reutiliza su resultado"
+        }
+        "With --speculative: how long it may be useful (e.g. 90s, 10m, 1h). Default: 10m" => {
+            "Con --speculative: cuánto tiempo puede ser útil (p. ej. 90s, 10m, 1h). Por defecto: 10m"
+        }
         "Queue priority: higher goes first, then older" => {
             "Prioridad en la cola: primero la más alta y, a igualdad, el más antiguo"
         }

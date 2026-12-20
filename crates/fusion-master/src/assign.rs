@@ -201,7 +201,8 @@ pub(crate) fn preempt(job: &Wanted, priority: i64, workers: &[Candidate]) -> Opt
         let mut trial = worker.clone();
         let free = |trial: &mut Candidate, running: &Running| {
             trial.used_millicores = trial.used_millicores.saturating_sub(running.millicores);
-            if stop {
+            // A speculative job is cancelled, not frozen: its memory frees too.
+            if stop || running.priority == crate::jobs::SPECULATIVE {
                 trial.used_memory_bytes = trial.used_memory_bytes.saturating_sub(running.memory);
             }
         };
@@ -346,7 +347,7 @@ pub(crate) fn slots(job: &Wanted, worker: &Candidate) -> f64 {
 
 /// `Err`: it can never take the job as things are. `Ok(None)`: not now,
 /// its budget is taken. `Ok(Some(free))`: its free share of CPU.
-fn check(job: &Wanted, worker: &Candidate) -> Result<Option<f64>, String> {
+pub(crate) fn check(job: &Wanted, worker: &Candidate) -> Result<Option<f64>, String> {
     if let Some(why) = &worker.held {
         return Err(why.clone());
     }
@@ -551,6 +552,7 @@ mod tests {
                         name: (*name).to_owned(),
                         max_timeout_secs: *max,
                         not_idempotent: false,
+                        ..Default::default()
                     })
                     .collect(),
                 cpu_millicores: cpus * 1000,
@@ -649,6 +651,28 @@ mod tests {
         plain.running = vec![stoppable("low", 2)];
         let room = preempt(&urgent, 1, &[plain, frozen]).expect("no room");
         assert_eq!((room.node_id.as_str(), room.stop), ("id-zz-freezer", false));
+    }
+
+    #[test]
+    fn a_speculative_job_makes_room_in_memory_too_as_it_is_cancelled() {
+        let urgent = Wanted {
+            cpu_millicores: Some(1000),
+            memory_max_bytes: Some(GIB),
+            ..job("echo")
+        };
+        // Its memory is all taken by one job: freezing would not free it.
+        let mut full = worker("full", &[("echo", 0)], 4, 2, (1, 2));
+        full.running = vec![Running {
+            memory: 2 * GIB,
+            ..running("low", -1, 1, false)
+        }];
+        assert_eq!(frozen_for(&urgent, 1, &[full.clone()]), None);
+        full.running[0].priority = crate::jobs::SPECULATIVE;
+        let (node, victims) = frozen_for(&urgent, 1, &[full]).expect("no room made");
+        assert_eq!(
+            (node.as_str(), victims),
+            ("id-full", vec!["low".to_owned()])
+        );
     }
 
     #[test]

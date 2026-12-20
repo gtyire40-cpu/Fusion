@@ -61,6 +61,15 @@ pub struct JobTypeSpec {
     /// holds the Worker's own data.
     #[serde(default)]
     pub read_only: Vec<PathBuf>,
+    /// Predictive Compute 1a: its results may be reused for the same
+    /// request on a Worker with the same environment. Only an ELF program
+    /// with `"sandbox": true`, `"files": true`, no adapter and no read_only.
+    #[serde(default)]
+    pub cacheable: Option<bool>,
+    /// Its result depends on the CPU: the CPU model and flags join its
+    /// environment, so only identical CPUs share results.
+    #[serde(default)]
+    pub hardware_sensitive: Option<bool>,
 }
 
 impl JobTypeSpec {
@@ -81,6 +90,8 @@ impl JobTypeSpec {
 #[derive(Clone, Debug)]
 pub struct JobRegistry {
     types: BTreeMap<String, JobTypeSpec>,
+    /// The cacheable types' program SHA-256 and environment E (hex).
+    environments: BTreeMap<String, (String, String)>,
     /// bubblewrap, for the types that run in a sandbox.
     bwrap: Option<PathBuf>,
 }
@@ -137,6 +148,7 @@ impl JobRegistry {
             }
         }
         registry.prepare_sandbox();
+        registry.prepare_environments();
         Ok(registry)
     }
 
@@ -181,6 +193,28 @@ impl JobRegistry {
         self.bwrap = sandbox.ok();
     }
 
+    /// Computes each cacheable type's environment; one that cannot have it
+    /// runs, but its results are never reused, with a warning.
+    fn prepare_environments(&mut self) {
+        for (name, spec) in &self.types {
+            if spec.cacheable != Some(true) {
+                continue;
+            }
+            match environment(spec) {
+                Ok(found) => {
+                    self.environments.insert(name.clone(), found);
+                }
+                Err(error) => eprintln!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "WARNING: the results of job type {name:?} are not reused: {error:#}",
+                        "AVISO: los resultados del tipo de trabajo {name:?} no se reutilizan: {error:#}"
+                    )
+                ),
+            }
+        }
+    }
+
     /// The `benchmark` type: this same binary with the hidden argument.
     fn add_benchmark(&mut self, program: PathBuf) {
         self.types
@@ -196,6 +230,8 @@ impl JobRegistry {
                 adapter: None,
                 sandbox: None,
                 read_only: Vec::new(),
+                cacheable: None,
+                hardware_sensitive: None,
             });
     }
 
@@ -215,10 +251,16 @@ impl JobRegistry {
                     adapter: None,
                     sandbox: None,
                     read_only: Vec::new(),
+                    cacheable: None,
+                    hardware_sensitive: None,
                 },
             );
         }
-        Self { types, bwrap: None }
+        Self {
+            types,
+            environments: BTreeMap::new(),
+            bwrap: None,
+        }
     }
 
     pub fn from_json(contents: &str) -> Result<Self> {
@@ -240,6 +282,19 @@ impl JobRegistry {
                 bail!(
                     "job type {name:?}: read_only takes at most 16 absolute folders, not / itself"
                 );
+            }
+            if spec.cacheable == Some(true)
+                && (spec.sandbox != Some(true)
+                    || spec.files != Some(true)
+                    || spec.adapter.is_some()
+                    || !spec.read_only.is_empty())
+            {
+                bail!(
+                    "job type {name:?}: \"cacheable\" needs \"sandbox\": true and \"files\": true, without adapter or read_only"
+                );
+            }
+            if spec.hardware_sensitive.is_some() && spec.cacheable != Some(true) {
+                bail!("job type {name:?}: \"hardware_sensitive\" is for a \"cacheable\" type");
             }
             if !spec.read_only.is_empty() && !spec.sandboxed() {
                 bail!("job type {name:?}: read_only is for a type with \"sandbox\": true");
@@ -272,7 +327,11 @@ impl JobRegistry {
                 }
             }
         }
-        Ok(Self { types, bwrap: None })
+        Ok(Self {
+            types,
+            environments: BTreeMap::new(),
+            bwrap: None,
+        })
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
@@ -284,12 +343,19 @@ impl JobRegistry {
     pub fn announced(&self) -> Vec<fusion_proto::v1::JobTypeInfo> {
         self.types
             .iter()
-            .map(|(name, spec)| fusion_proto::v1::JobTypeInfo {
-                name: name.clone(),
-                max_timeout_secs: spec.max_timeout_secs.unwrap_or(0),
-                not_idempotent: spec.idempotent == Some(false),
-                files: spec.files == Some(true) || spec.adapter.is_some(),
-                version: spec.version.clone().unwrap_or_default(),
+            .map(|(name, spec)| {
+                let (program_sha256, environment) =
+                    self.environments.get(name).cloned().unwrap_or_default();
+                fusion_proto::v1::JobTypeInfo {
+                    name: name.clone(),
+                    max_timeout_secs: spec.max_timeout_secs.unwrap_or(0),
+                    not_idempotent: spec.idempotent == Some(false),
+                    files: spec.files == Some(true) || spec.adapter.is_some(),
+                    version: spec.version.clone().unwrap_or_default(),
+                    cacheable: !environment.is_empty(),
+                    program_sha256,
+                    environment,
+                }
             })
             .collect()
     }
@@ -616,9 +682,151 @@ fn validate_argument(argument: &str) -> Result<()> {
     Ok(())
 }
 
+/// Predictive Compute 1a: the program's SHA-256 and the environment E of a
+/// cacheable type, both in hex. E covers the program, every library the
+/// loader resolves for it, its fixed_args, the architecture and, if
+/// `hardware_sensitive`, the CPU model and flags.
+// shortcut: computed when the Worker starts; a library updated while it runs keeps the old E until it restarts (a changed output then shows as a dispute and stops reuse).
+fn environment(spec: &JobTypeSpec) -> Result<(String, String)> {
+    use sha2::{Digest, Sha256};
+    let hex = fusion_build::compiler::hex;
+    let program =
+        fs::read(&spec.program).with_context(|| format!("reading {}", spec.program.display()))?;
+    if !program.starts_with(b"\x7fELF") {
+        bail!(
+            "{} is not an ELF program (a script's result also depends on its interpreter)",
+            spec.program.display()
+        );
+    }
+    let program_sha256 = hex(&Sha256::digest(&program));
+    let mut hash = Sha256::new();
+    key_field(&mut hash, "key", b"fusion-environment-1");
+    key_field(&mut hash, "program", program_sha256.as_bytes());
+    for library in libraries(&spec.program)? {
+        let bytes = fs::read(&library).with_context(|| format!("reading {}", library.display()))?;
+        key_field(&mut hash, "library", library.as_os_str().as_encoded_bytes());
+        key_field(
+            &mut hash,
+            "library_sha256",
+            hex(&Sha256::digest(&bytes)).as_bytes(),
+        );
+    }
+    for argument in &spec.fixed_args {
+        key_field(&mut hash, "fixed_arg", argument.as_bytes());
+    }
+    key_field(&mut hash, "arch", std::env::consts::ARCH.as_bytes());
+    if spec.hardware_sensitive == Some(true) {
+        let cpuinfo = fs::read_to_string("/proc/cpuinfo").context("reading /proc/cpuinfo")?;
+        for wanted in ["model name", "flags"] {
+            let line = cpuinfo
+                .lines()
+                .find(|line| line.split(':').next().map(str::trim) == Some(wanted))
+                .unwrap_or_default();
+            key_field(&mut hash, wanted, line.as_bytes());
+        }
+    }
+    Ok((program_sha256, hex(&hash.finalize())))
+}
+
+/// A field of a key: its name and value, each after its length.
+fn key_field(hash: &mut sha2::Sha256, name: &str, value: &[u8]) {
+    use sha2::Digest;
+    for part in [name.as_bytes(), value] {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part);
+    }
+}
+
+/// The libraries the loader resolves for a program (none if static).
+fn libraries(program: &Path) -> Result<Vec<PathBuf>> {
+    let output = std::process::Command::new("ldd")
+        .arg(program)
+        .env("LC_ALL", "C")
+        .output()
+        .context("running ldd")?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if text.contains("not a dynamic executable") || text.contains("statically linked") {
+        return Ok(Vec::new());
+    }
+    if !output.status.success() || text.contains("not found") {
+        bail!("ldd {}: {}", program.display(), text.trim());
+    }
+    let mut found: Vec<PathBuf> = text
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let path = line
+                .split_once("=>")
+                .map_or(line, |(_, after)| after.trim());
+            let path = path.split_whitespace().next()?;
+            path.starts_with('/').then(|| PathBuf::from(path))
+        })
+        .collect();
+    found.sort();
+    found.dedup();
+    Ok(found)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cacheable(program: &str, fixed: &[&str]) -> JobTypeSpec {
+        let mut spec = JobRegistry::defaults().types["echo"].clone();
+        spec.program = PathBuf::from(program);
+        spec.fixed_args = fixed.iter().map(|arg| (*arg).to_owned()).collect();
+        spec.sandbox = Some(true);
+        spec.files = Some(true);
+        spec.cacheable = Some(true);
+        spec
+    }
+
+    #[test]
+    fn a_cacheable_type_s_environment_covers_program_libraries_and_fixed_args() {
+        let (program, plain) = environment(&cacheable("/bin/sh", &[])).unwrap();
+        assert_eq!(program.len(), 64);
+        assert_eq!(environment(&cacheable("/bin/sh", &[])).unwrap().1, plain);
+        assert_ne!(
+            environment(&cacheable("/bin/sh", &["-e"])).unwrap().1,
+            plain
+        );
+        assert_ne!(environment(&cacheable("/bin/ls", &[])).unwrap().1, plain);
+        // P4: what the loader resolves is part of it.
+        assert!(!libraries(Path::new("/bin/sh")).unwrap().is_empty());
+        let mut sensitive = cacheable("/bin/sh", &[]);
+        sensitive.hardware_sensitive = Some(true);
+        assert_ne!(environment(&sensitive).unwrap().1, plain);
+    }
+
+    #[test]
+    fn a_script_or_a_type_outside_the_sandbox_is_never_cacheable() {
+        // P5: a script's result also depends on its interpreter.
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("run.sh");
+        fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+        let error = environment(&cacheable(script.to_str().unwrap(), &[])).unwrap_err();
+        assert!(format!("{error:#}").contains("not an ELF"));
+        for json in [
+            r#"{"x": {"program": "/bin/sh", "files": true, "cacheable": true}}"#,
+            r#"{"x": {"program": "/bin/sh", "sandbox": true, "cacheable": true}}"#,
+            r#"{"x": {"program": "/bin/sh", "hardware_sensitive": true}}"#,
+        ] {
+            assert!(JobRegistry::from_json(json).is_err(), "{json}");
+        }
+        let mut registry = JobRegistry::from_json(
+            r#"{"x": {"program": "/bin/sh", "sandbox": true, "files": true, "cacheable": true},
+                "y": {"program": "/bin/sh", "sandbox": true, "files": true}}"#,
+        )
+        .unwrap();
+        registry.prepare_environments();
+        let announced = registry.announced();
+        assert!(announced[0].cacheable && announced[0].environment.len() == 64);
+        assert!(!announced[1].cacheable && announced[1].environment.is_empty());
+    }
 
     #[test]
     fn the_report_says_which_types_are_off_and_which_are_risky() {

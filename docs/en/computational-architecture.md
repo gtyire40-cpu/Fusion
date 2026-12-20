@@ -200,6 +200,16 @@ For each application in experiment X7, seven variants are measured:
 - **Proposal (not implemented):** confirm with the second natural request, not with an extra run. An eager confirmation would only pay for types known to repeat a lot.
 - **Limit:** the same as above. With real usage history, the calculation is repeated with the same script.
 
+**X10, warm cache (20-12-2026)** **[Fact]**. Script `target/rm/x10/x10.py`, on the ASUS (NVMe), over the lab Master (7326 jobs, a 415 MB database), read-only. For the 60 most recent repeated recipes: find the latest run by its recipe in SQLite (no index for it: it scans the table) and read and decompress its files (11.7 MiB in all). First pass right after dropping the kernel's cache (`echo 3 > /proc/sys/vm/drop_caches`, run by the user), second at once:
+
+| | Lookup | Read |
+| --- | --- | --- |
+| Cold cache | 2.3 ms (p95 3.1) | 2.6 ms (p95 3.3) |
+| Warm cache | 2.2 ms (p95 2.8) | 2.0 ms (p95 2.5) |
+
+- **Fact:** a hit costs about 5 ms, against about 700 ms to compute an xz piece on the ASUS. Neither the lookup nor the read dominates, so no RAM layer is built.
+- **Limits:** mostly small outputs (xz pieces, about 0.2 MiB per hit); no large renders in the sample. It leaves out sending the result over the network, which over Wi-Fi (about 9 MiB/s) would cost more than finding and reading it.
+
 **X2, determinism (19-12-2026)** **[Fact]**. Scripts and data in `target/rm/x2/` (`x2.sh`, `x2b.sh`, `x2_report.py`). The same inputs (checked by SHA-256), 3 repetitions per configuration. The ASUS and the X280 have the same versions of xz 5.4.5, zstd 1.5.5, GCC 13.3 and Python 3.12, with different CPUs (AMD and Intel). The T410 (xz 5.8, zstd 1.5.7, GCC 16.2, ffmpeg 9.0, Python 3.14) switched off halfway; its xz and zstd part was repeated on 19-12-2026.
 
 | Tool | Same machine and configuration | By threads | Across machines |

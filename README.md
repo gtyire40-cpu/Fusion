@@ -172,6 +172,7 @@ Las opciones van antes del tipo de trabajo:
 | `--min-cpus`, `--min-memory`, `--architectures x86_64,aarch64` | Requisitos: dónde puede ejecutarse |
 | `--timeout <s>` | Tiempo máximo (por defecto, el del tipo de trabajo o 3600 s) |
 | `--priority low\|normal\|high` | Orden en la cola. Si no hay sitio, un trabajo urgente congela los de menor prioridad |
+| `--speculative --useful-for 10m` | Calcularlo por adelantado, por si se pide luego. Solo con tipos `cacheable` ([cálculo anticipado](docs/computo-predictivo.md)) |
 | `--retries <n>` y `--retry-on disconnect,error,exit,timeout,oom,rejected` | Qué fallos se reintentan, con espera creciente |
 | `--file RUTA[=NOMBRE]` | Archivos de entrada, en solo lectura en `in/`. Lo que el trabajo deja en `out/` se recoge con `fusion job fetch <id>` |
 | `--range 1-100 --per 5 <tipo> {first} {last}` | Lote: parte el trabajo en trozos que reparte entre los Workers libres (`fusion batch show\|fetch\|cancel`) |

@@ -554,6 +554,7 @@ impl Dashboard {
                         files: Vec::new(),
                         type_version: None,
                         network: None,
+                        useful_for_secs: None,
                         node: chosen,
                         job_type: asked.job_type.trim().to_owned(),
                         args: asked.args.clone(),

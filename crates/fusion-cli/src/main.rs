@@ -236,6 +236,15 @@ enum JobCommand {
         /// Queue priority: higher goes first, then older.
         #[arg(long, default_value = "normal", value_parser = ["low", "normal", "high"])]
         priority: String,
+        /// Compute it ahead, in case it is asked for later: it only uses free
+        /// room on a Worker where its type is cacheable, is cancelled when that
+        /// room is needed or after --useful-for, and the same request submitted
+        /// later takes it over or reuses its result.
+        #[arg(long, conflicts_with_all = ["node", "priority", "network"])]
+        speculative: bool,
+        /// With --speculative: how long it may be useful (e.g. 90s, 10m, 1h). Default: 10m.
+        #[arg(long, value_name = "TIME", requires = "speculative")]
+        useful_for: Option<String>,
         /// Memory limit for the job (e.g. 512M, 2G). Default: the Worker budget.
         #[arg(long, value_name = "SIZE")]
         memory: Option<String>,
@@ -944,6 +953,24 @@ async fn run() -> Result<()> {
     }
 }
 
+/// `90`, `90s`, `10m` or `1h`, in seconds.
+fn parse_secs(text: &str) -> Result<u64> {
+    let text = text.trim();
+    let (number, unit) = match text.strip_suffix(['s', 'm', 'h']) {
+        Some(number) => (number, &text[number.len()..]),
+        None => (text, "s"),
+    };
+    let number: u64 = number
+        .parse()
+        .map_err(|_| anyhow::anyhow!("{text:?}: use seconds, or a number with s, m or h"))?;
+    Ok(number
+        * match unit {
+            "m" => 60,
+            "h" => 3600,
+            _ => 1,
+        })
+}
+
 async fn run_job_command(command: JobCommand) -> Result<()> {
     use fusion_master::{jobs, resolve_data_dir};
     match command {
@@ -953,6 +980,8 @@ async fn run_job_command(command: JobCommand) -> Result<()> {
             retries,
             retry_on,
             priority,
+            speculative,
+            useful_for,
             memory,
             cpus,
             pids,
@@ -1000,6 +1029,9 @@ async fn run_job_command(command: JobCommand) -> Result<()> {
                 files: files.iter().map(|file| jobs::file_argument(file)).collect(),
                 type_version: None,
                 network,
+                useful_for_secs: speculative
+                    .then(|| parse_secs(useful_for.as_deref().unwrap_or("10m")))
+                    .transpose()?,
             };
             match range {
                 Some(range) => fusion_master::batch::submit_batch(

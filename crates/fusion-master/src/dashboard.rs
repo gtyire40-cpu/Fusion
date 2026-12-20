@@ -1331,6 +1331,7 @@ impl Dashboard {
                         files: Vec::new(),
                         type_version: None,
                         network: None,
+                        useful_for_secs: None,
                         node: Some(id),
                         job_type: BENCHMARK_TYPE.to_owned(),
                         args: Vec::new(),

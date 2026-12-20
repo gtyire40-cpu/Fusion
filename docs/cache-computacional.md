@@ -250,7 +250,7 @@ Con estas condiciones, Blender, Python y Ray quedan fuera de momento, como ya de
 | **Resultados** (índice) | K → manifiesto y estado | No existe | No: SQLite pequeño, con su propia caché de páginas |
 | **Metadatos** | Huellas E, equivalencias, manifiestos de lecturas | En parte, en el hub del Master | No |
 
-**[Propuesta]** No se construye ninguna capa en RAM salvo que X10 demuestre que la búsqueda o la transferencia dominan el tiempo de un acierto.
+**[Propuesta]** No se construye ninguna capa en RAM salvo que X10 demuestre que la búsqueda o la transferencia dominan el tiempo de un acierto. **[Hecho, 20-12-2026]** X10 en el ASUS: buscar y leer un acierto cuesta unos 5 ms, con la caché del kernel fría o caliente; no domina ([detalle](arquitectura-computacional.md#44-resultados)).
 
 ## 12. Lo que queda fuera
 

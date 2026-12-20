@@ -102,6 +102,7 @@ pub fn render(data_dir: &Path, options: RenderOptions) -> Result<()> {
         files: vec![(scene.clone(), name.clone())],
         type_version: Some(version),
         network: None,
+        useful_for_secs: None,
     };
     let mut submit = submit;
     let per = match options.per {

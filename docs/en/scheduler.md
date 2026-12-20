@@ -39,6 +39,8 @@ If the Master is on the same machine (`fusion worker join 127.0.0.1`), the defau
 
 `fusion job submit --priority low|normal|high` (default `normal`). Jobs leave by priority and, when equal, by age.
 
+**Speculative** (`--speculative --useful-for 10m`, [Predictive Compute](predictive-compute.md)): an internal priority below `low`. They go only to a Worker where their type is `cacheable`, at most one per Worker, use only free room and never freeze others. When another job needs their room they are cancelled instead of frozen, and also when `--useful-for` ends. The same request submitted later waits for the one already running, lends it its priority and gets its output.
+
 **Limit:** a waiting high-priority job does not reserve the Worker. Small jobs (with `--cpus` and `--memory`) that fit a gap can take it first. That is what preemption is for (section 4).
 
 ### Retries by cause

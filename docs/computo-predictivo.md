@@ -4,7 +4,7 @@
 
 Usar la CPU que nadie usa en los Workers para calcular por adelantado lo que probablemente se va a pedir, y servirlo al instante solo si la petición es exactamente el mismo cálculo.
 
-**Estado:** en diseño; no hay nada implementado. La fase 0 (medir los equipos y la red) está aprobada. La fase 1 (prototipo) empieza cuando la fase 0 cumpla las [cuatro condiciones](#condiciones-para-empezar-la-fase-1). Seguimiento en el [ROADMAP](../ROADMAP.md#investigación-cálculo-anticipado-predictive-compute).
+**Estado:** en diseño; no hay nada implementado. La fase 0 (medir los equipos y la red) está cerrada (20-12-2026): las cuatro condiciones se cumplen, con el vigilante que congela lo especulativo. La fase 1 (prototipo) empieza cuando la fase 0 cumpla las [cuatro condiciones](#condiciones-para-empezar-la-fase-1). Seguimiento en el [ROADMAP](../ROADMAP.md#investigación-cálculo-anticipado-predictive-compute).
 
 **Almacén de resultados:** el almacén que describe este documento (clave, tablas, confirmación y disputas) es el mismo que el de la [caché computacional](cache-computacional.md) (FCC): se construye una sola vez y lo comparten. Este documento produce resultados; FCC los identifica, valida, guarda y sirve. Ver la [sección 15](#15-integración-con-el-almacén-unificado-fcc) y la [arquitectura computacional](arquitectura-computacional.md).
 
@@ -163,6 +163,9 @@ Invariantes, que se comprueban en las pruebas y al arrancar:
 **Al arrancar el Master**, antes de aceptar peticiones y otra vez al terminar el periodo de gracia: una entrada sin trabajo activo pasa a `Sin resultado` (o a `sin confirmar` si dejó salidas); una entrada hecha sin sus archivos pasa a `Sin resultado`; un especulativo caducado sin interesados se cancela; las pistas se descartan; las disputas y cuarentenas se conservan.
 
 ## 6. CPU, memoria y promoción en el Worker
+
+**Cambio decidido el 20-12-2026, tras la fase 0:** el ámbito idle por trabajo no protege solo al dueño (escritorios fuera del gestor de usuario, SMT, caché), y el Worker ya congela todos sus trabajos mientras el dueño usa la CPU ([`owner.rs`](../crates/fusion-worker/src/owner.rs)). Por eso, en la fase 1, un trabajo especulativo es **un trabajo normal con prioridad −2** dentro del cgroup de trabajos del Worker: lo protege el mismo vigilante, y **promoverlo es cambiar su prioridad en el Master**, sin tocar el Worker. No hacen falta los ámbitos por trabajo ni la promoción con `systemctl`, y las pruebas P1, P2 y P20 desaparecen. Lo que sigue en esta sección queda como diseño anterior, por si la medida obliga a volver a él; la partición de memoria y la cancelación se mantienen.
+
 
 **CPU ociosa.** Cada trabajo especulativo corre en un ámbito systemd propio, en la raíz del gestor de usuario, con `CPUWeight=idle`:
 
@@ -332,6 +335,10 @@ Si E2, E3 o E4 no se cumplen, no se sigue con la parte predictiva.
 | `JobTypeInfo` | SHA-256 del programa y huella de librerías al registrarse; un Worker antiguo los deja vacíos y sus tipos no son cacheables |
 | `limits.rs` | Ámbito por trabajo especulativo y `jobs/` en B − S |
 
+**Hecho en la fase 1a (20-12-2026, solo en código y CI):** `cacheable` y `hardware_sensitive` en `job-types.json`; el Worker calcula E al arrancar (SHA-256 del programa, librerías que da `ldd`, `fixed_args`, arquitectura) y lo anuncia en `JobTypeInfo`; el Master calcula K al enviar cada trabajo (R incluye además el límite de CPU) y, si hay un resultado confirmado con sus archivos, completa el trabajo sin enviarlo. Solo se sirve en el Worker al que iba el trabajo, así que se cumple la regla 2. Tablas `results` y `executions`, esquema 5 (con copia antes del cambio). Una disputa deja en cuarentena el tipo y su versión. Un resultado sin usar 7 días se borra. Límites conocidos: E se calcula una vez al arrancar el Worker (una librería actualizada sin reiniciar se nota solo como disputa); el número de hilos sin límite de CPU no entra en K (también se notaría como disputa). Sin `interests` ni calificación: pasan a 1b.
+
+**Hecho en la fase 1b (20-12-2026):** `fusion job submit --speculative --useful-for 10m`, con prioridad interna −2 (esquema 6, con copia antes del cambio). Un especulativo solo va a un Worker donde su tipo sea cacheable (como mucho uno por Worker), solo usa sitio libre y nunca congela ni para a otros. Si su sitio hace falta, se cancela (también libera la memoria), y también se cancela al acabar `--useful-for`. Si termina sin que nadie lo haya pedido, lanza en el mismo Worker la ejecución de confirmación, así que la petición real recibe el resultado al instante. Una petición con la misma clave que otra en marcha espera a esa ejecución, le presta su prioridad (eso es promover: sin reiniciarla) y recibe su salida. Así, varias peticiones iguales a la vez cuestan una sola ejecución. El Master manda cada petición al Worker que ya tiene o está calculando su resultado, si cumple los requisitos. Sin calificación (pasa a 1c). Límites conocidos: el presupuesto especulativo S es «un especulativo por Worker»; la confirmación va al mismo Worker aunque haya otro con el mismo E.
+
 ## 14. Plan
 
 1. **Fase 0: medir, sin tocar el código.** E0, elegir la carga real, comprobar los requisitos y RAPL del X280, repetir allí la medida de CPU ociosa, comparar el E de los dos equipos, piloto de E2 y una búsqueda bibliográfica antes de afirmar nada nuevo.
@@ -358,13 +365,13 @@ Si fallan la 1 o la 2, solo especula el ASUS. Si falla la 3, no se sigue.
 
 | Valor | ASUS | X280 |
 | --- | --- | --- |
-| W, segundos por trozo | 0,61–0,79 (mediana 0,71) | 0,98–1,02 enchufado (1,16–1,20 con batería) |
-| Energía por trozo, restando el reposo | 1,5–6,6 J (ruido: un navegador en uso) | 7,4–9,7 J enchufado, al 95 % (reposo 1,5 W) |
+| W, segundos por trozo | 0,43–0,59 (mediana 0,46) en reposo (0,61–0,79 con un navegador en uso) | 0,98–1,02 enchufado (1,16–1,20 con batería) |
+| Energía por trozo, restando el reposo | 3,9–4,8 J en reposo (dos medidas de 7,1 y 11,4 J; reposo 9,1 W) | 7,4–9,7 J enchufado, al 95 % (reposo 1,5 W) |
 | Mismos bytes de salida | sí (misma huella, xz 5.4.5) | sí |
 
-Red ASUS → X280 por Wi-Fi: 8,9–9,3 MiB/s; RTT de 4,5 a 109 ms (media 50). El X280 ya se ha medido enchufado. La energía del ASUS sigue provisional (un navegador en uso): se repite en reposo.
+Red ASUS → X280 por Wi-Fi: 8,9–9,3 MiB/s; RTT de 4,5 a 109 ms (media 50). Los dos equipos ya están medidos enchufados y en reposo (el ASUS, con el navegador cerrado: `e0-asus-idle.out`).
 
-- **Condición 3, el cálculo** **[Hipótesis, con esos valores]**. s ≈ 1,4 (1,0 / 0,71). Con RTT = 50 ms y 9 MiB/s:
+- **Condición 3, el cálculo** **[Hipótesis, con esos valores]**. s ≈ 2,2 (1,0 / 0,46). Con RTT = 50 ms y 9 MiB/s:
 
 | Caso | T | s·W + T (antelación mínima A) |
 | --- | --- | --- |
@@ -372,7 +379,7 @@ Red ASUS → X280 por Wi-Fi: 8,9–9,3 MiB/s; RTT de 4,5 a 109 ms (media 50). El
 | Solo se envía el trozo de 2 MiB | ≈ 0,4 s | ≈ 1,4 s |
 | El X280 no tiene el archivo (primera vez) | ≈ 7,2 s | ≈ 8,2 s |
 
-Un acierto ahorra L ≈ 0,7 s (lo que tardaría el ASUS al pedirlo). Un fallo cuesta unos 8–10 J en el X280 y, en tiempo del dueño, lo que mida E2 (la CPU cedida ya da ≤ 1 %). Si E2 confirma que el dueño no lo nota, p·L − (1−p)·C > 0 para cualquier acierto p > 0 con al menos 1,2–1,4 s de antelación: **beneficio esperado positivo**, pero pequeño por acierto (0,7 s), así que solo cuenta en lotes de muchos trozos. Con el archivo sin enviar, hace falta 8 s de antelación.
+Un acierto ahorra L ≈ 0,46 s (lo que tardaría el ASUS al pedirlo). Un fallo cuesta unos 8–10 J en el X280 y, en tiempo del dueño, lo que mida E2 (la CPU cedida ya da ≤ 1 %). Si E2 confirma que el dueño no lo nota, p·L − (1−p)·C > 0 para cualquier acierto p > 0 con al menos 1,2–1,4 s de antelación: **beneficio esperado positivo**, pero pequeño por acierto (0,46 s), así que solo cuenta en lotes de muchos trozos. Con el vigilante, E2 da 0,4 % (límite 1,3 %): la condición 3 se cumple. **A vigilar en E5:** el X280 gasta unos 8,5 J por trozo y el ASUS unos 4,3 J; cada segundo ahorrado cuesta unos 18 J en el X280, casi la potencia del ASUS calculando (unos 18 W), y los fallos lo empeoran. Con el archivo sin enviar, hace falta 8 s de antelación.
 - **Condición 4, piloto de E2 en el X280** **[Hecho]**. Guion `target/rm/pc0/e2pilot.sh`: carga fija del dueño (`xz -6 -T0`, bloques de 2 MiB, 16 MiB, unos 2,9 s) sola (A) y junto a un xz por CPU en el ámbito idle (B), pares ABBA. Corrección: en las primeras tandas, el xz especulativo recibía una ruta relativa y no encontraba el archivo (un servicio de usuario arranca en la carpeta personal): era un bucle que arrancaba procesos sin parar. Se repitieron con la ruta completa (`e2pilot-x280-redo.out`); esta tabla solo tiene las repetidas.
 
 | Caso (8 pares) | Ralentización del dueño, media (límite superior 95 %) |
@@ -390,9 +397,9 @@ Un acierto ahorra L ≈ 0,7 s (lo que tardaría el ASUS al pedirlo). Un fallo cu
   - Tampoco protege del SMT: 27 % con xz en el hilo hermano. La planificación por núcleo (sin permisos de administrador, Linux 5.14 o más nuevo, activa en los dos equipos) lo deja en 0.
   - Aun en las mismas CPUs y dentro de `app.slice`, queda un 1,5–3,6 % de media.
   - El vigilante congela lo especulativo (`cgroup.freeze`) cuando la CPU usada fuera de él pasa de 0,3 CPUs dos lecturas seguidas (cada 50 ms), y lo descongela tras 1 s de calma. Mide el uso total con el `cpu.stat` del cgroup raíz (cuenta en µs; `/proc/stat` cuenta en saltos de 10 ms y daba falsos avisos). Con el dueño de xz, 0,0 % (límite 0,7). Congelar tarda de 2 a 163 ms con las 4 CPUs llenas. Lo especulativo estuvo descongelado un 12–37 % de cada tanda, es decir, solo en los huecos entre medidas.
-  - Con el dueño de awk, el caso 7 no es concluyente: en 20 pares, 16 quedan entre −1,3 y +3,3 % y 4 saltan al 14–25 %; en uno de ellos también fue lenta una medida sin lo especulativo, y el Worker real del X280 no hizo nada. Causa sin explicar. En casi todas las tandas, la molestia crece de un par al siguiente, y la CPU llega a 85–87 °C.
+  - Con el dueño de awk, el caso 7 no es concluyente: en 20 pares, 16 quedan entre −1,3 y +3,3 % y 4 saltan al 14–25 %; en uno de ellos también fue lenta una medida sin lo especulativo, y el Worker real del X280 no hizo nada. Repetido con 20 pares más, registrando cada medida (`case7b.sh`, `probe.sh`): media 1,4 % (límite superior 3,2 %). Los picos no coinciden con CPU especulativa (el más lento, 3,12 s, con 0 ms de CPU especulativa; las 5 medidas con 31–62 ms son de las normales), ni con la frecuencia (2,33–2,51 GHz en todas), ni con el calor (53–71 °C) ni con limitaciones térmicas (0). Hay picos parecidos sin lo especulativo (A: desviación 108 ms; B: 160 ms). Causa sin explicar. **Con 60 pares** (el máximo de E2; `case7.sh 60`, `e2pilot-x280-case7-60.out`): media 0,4 %, límite superior 1,3 %, ningún par por encima del 10 %. Con el vigilante, la condición 4 se cumple. En casi todas las tandas, la molestia crece de un par al siguiente, y la CPU llega a 85–87 °C.
 - **Hipótesis, sin comprobar:** el resto que queda sin vigilante (1,5–3,6 %) es compartir la caché L3 y la memoria, más el calor; ninguna se reparte con prioridades de CPU.
-- **Consecuencia:** sin vigilante, la condición 4 no se cumple (límites superiores de 3,9 a 27,9 %, frente al 3 %). Con vigilante y dueño de xz, sí (0,7 %); con dueño de awk, falta una tanda más larga.
+- **Consecuencia:** sin vigilante, la condición 4 no se cumple (límites superiores de 3,9 a 27,9 %, frente al 3 %). Con vigilante, sí: 0,7 % con el dueño de xz y 1,3 % con el de awk (60 pares). Lo especulativo tiene que ir siempre bajo el vigilante.
 - **Propuesta (no implementada):** congelar lo especulativo en cuanto se usa la CPU fuera de él (sirve también para Cinnamon y SSH), con marca de núcleo propia. Antes, repetir el caso 7 con 20 pares y medir cuánto trabajo especulativo sale con un uso normal del portátil.
 
 
@@ -418,6 +425,23 @@ Un acierto ahorra L ≈ 0,7 s (lo que tardaría el ASUS al pedirlo). Un fallo cu
 | Lote y dueño, con `--share-cpu` (como antes) | 4,18–4,99 mientras duró el lote | 25,1 s |
 
   - **Lo mismo en el T410** **[Hecho]** (Manjaro, Linux 7.3, systemd 262; 128 trozos): sin lote, el dueño 6,93–7,22 s; con el lote y el vigilante, 6,97–7,13 s (el lote, 82,5 s; solo, 38,6 s); con `--share-cpu`, 11,43–11,81 s mientras duró el lote (57,6 s).
+
+### Fase 0: búsqueda bibliográfica (20-12-2026)
+
+Búsqueda web, no exhaustiva. **[Hecho]** = lo dicen las fuentes; lo demás se marca.
+
+| Lo que hemos hecho o medido | Ya existe | Fuente |
+| --- | --- | --- |
+| Congelar los trabajos cuando el dueño usa el equipo y seguir después | Sí, desde hace décadas. Condor suspende los trabajos cuando vuelve el dueño (teclado o carga), los reanuda si se va y los expulsa si se queda. BOINC tiene «suspender cuando el uso de CPU ajeno pase del X %» (25 % por defecto) | [Condor, cómo suspender](https://research.cs.wisc.edu/htcondor/wiki-archive/pages/HowToSuspendJobs/), [Condor, el dueño vuelve](https://research.cs.wisc.edu/htcondor/tutorials/infn-admin/tsld070.htm), [foro de BOINC](https://boinc.berkeley.edu/forum_thread.php?id=13095) |
+| Con un umbral bajo, un equipo en uso apenas trabaja (el ASUS con un navegador: 3–20 % descongelado) | Sí: es una queja conocida de BOINC con el 25 % en equipos pequeños | [foro de BOINC](https://boinc.berkeley.edu/forum_thread.php?id=13095) |
+| `cpu.idle` reparte el tiempo de CPU, pero no la caché, la memoria ni el núcleo compartido | Sí: `cpu.idle` es SCHED_IDLE para cgroups (2021). La literatura de colocación de trabajos (Heracles, PerfIso, Holmes) ya mide la interferencia por caché L3, ancho de banda y SMT, y la controla con más mecanismos que la prioridad | [parche cpu.idle](https://lore.kernel.org/lkml/20210608231132.32012-1-joshdon@google.com/), [Heracles](https://research.google/pubs/heracles-improving-resource-efficiency-at-scale/), [PerfIso](https://www.usenix.org/conference/atc18/presentation/iorgulescu), [Holmes](https://par.nsf.gov/servlets/purl/10337154) |
+| Recortar núcleos no basta; hay que dejar núcleos libres | PerfIso deja siempre núcleos ociosos de margen al servicio principal y dice que los límites fijos de núcleos o ciclos no bastan | [PerfIso](https://www.usenix.org/conference/atc18/presentation/iorgulescu) |
+| Planificación por núcleo para no compartir núcleo con el dueño | Existe en Linux, pensada para seguridad; la documentación avisa de su coste y pide medir cada carga | [Core scheduling](https://docs.kernel.org/next/admin-guide/hw-vuln/core-scheduling.html) |
+| Guardar resultados identificados por el programa que los produce y reutilizarlos | Nectar (OSDI 2010), además de las cachés de compilación | [Nectar](https://www.usenix.org/conference/osdi10/nectar-automatic-management-data-and-computation-datacenters) |
+| Calcular por adelantado en equipos ociosos | Tareas especulativas que el usuario declara y cancela (CMU, para Condor), precarga especulativa del siguiente trabajo (MIT), patentes de precálculo en tiempo ocioso y «Information Batteries» (2021) | [CMU](https://www.pdl.cmu.edu/ftp/Scheduling/sc05.pdf), [MIT memo 442](https://csg.csail.mit.edu/pubs/memos/Memo-442/memo-442.pdf), [Information Batteries](https://arxiv.org/pdf/2108.01035) |
+
+- **Consecuencia:** ni congelar, ni la interferencia medida, ni la caché de resultados, ni calcular por adelantado son ideas nuevas, y no se presentan como tales. Lo propio de Fusion son las medidas en estos equipos y cómo se juntan las piezas.
+- **No encontrado (no significa que no exista):** un sistema que prediga solo los siguientes trabajos de programas cualesquiera en los equipos de casa y entregue los resultados con una caché confirmada por contenido. **[Hipótesis]** puede ser lo único distinto; habría que buscar más antes de decirlo.
 
 ## 15. Integración con el almacén unificado (FCC)
 

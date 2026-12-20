@@ -2107,7 +2107,10 @@ fn node_status(node_id: String, node_name: String, last_seen: i64) -> NodeStatus
 /// batch and type-version columns, `preempted` (Phase 5d without cgroups)
 /// and the node column `download_bps` (Phase 5).
 /// 4: the job columns `run_id` and `net_address` (Alfa 1b).
-const SCHEMA_VERSION: i64 = 4;
+/// 5: the tables `results` and `executions` and the job columns
+/// `result_key` and `result_program` (Predictive Compute 1a).
+/// 6: the job column `useful_until_ms` (Predictive Compute 1b).
+const SCHEMA_VERSION: i64 = 6;
 
 /// Copies a database with data before its schema changes.
 fn backup_before_migration(connection: &Connection, data_dir: &Path) -> Result<()> {
@@ -2481,6 +2484,7 @@ mod tests {
                     files: Vec::new(),
                     type_version: None,
                     network: None,
+                    useful_for_secs: None,
                     node: Some(node.to_owned()),
                     job_type: "echo".to_owned(),
                     args: Vec::new(),
@@ -2625,6 +2629,7 @@ mod tests {
                     files: Vec::new(),
                     type_version: None,
                     network: None,
+                    useful_for_secs: None,
                     node: Some(node.to_owned()),
                     job_type: "echo".to_owned(),
                     args: Vec::new(),

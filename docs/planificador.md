@@ -39,6 +39,8 @@ Si el Master está en el mismo equipo (`fusion worker join 127.0.0.1`), el presu
 
 `fusion job submit --priority low|normal|high` (por defecto `normal`). Los trabajos salen por prioridad y, a igualdad, por antigüedad.
 
+**Especulativos** (`--speculative --useful-for 10m`, [cálculo anticipado](computo-predictivo.md)): prioridad interna por debajo de `low`. Solo van a un Worker donde su tipo sea `cacheable`, como mucho uno por Worker, solo usan sitio libre y nunca congelan a otros. Si otro trabajo necesita su sitio, se cancelan en vez de congelarse, y también se cancelan al acabar `--useful-for`. La misma petición enviada después espera a la que ya corre, le presta su prioridad y recibe su salida.
+
 **Límite:** un trabajo de prioridad alta que espera no reserva el Worker. Trabajos pequeños (con `--cpus` y `--memory`) que caben en un hueco pueden ocuparlo antes. Para eso está la expropiación (sección 4).
 
 ### Reintentos por causa

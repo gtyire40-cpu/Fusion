@@ -201,6 +201,13 @@ message JobTypeInfo {
   // Protocol 7: its version (D2), e.g. the Blender of blender-render, for
   // jobs that need one (empty: none declared).
   string version = 5;
+  // Predictive Compute 1a: its results may be reused (`cacheable`), with
+  // the SHA-256 of its program and its environment E (program, libraries
+  // the loader resolves, fixed_args, architecture and, if declared, CPU
+  // model and flags). Older Workers leave them empty: never reused.
+  bool cacheable = 6;
+  string program_sha256 = 7;
+  string environment = 8;
 }
 
 message CompileSupport {

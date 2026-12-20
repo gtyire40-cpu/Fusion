@@ -45,6 +45,8 @@ The Worker reads the file when it starts: restart it after changing it. First, c
 | `files` | `true`: it receives files in `in/` (read-only) and returns what it leaves in `out/`. |
 | `sandbox` | `true`: it runs in a bubblewrap sandbox (section 5). |
 | `read_only` | With `sandbox`: folders shown inside the sandbox, read-only and at the same path (for example a Python environment in your home). Up to 16; never one that holds the Worker's data. |
+| `cacheable` | `true`: the Master may reuse its result for the same request on a Worker with the same environment, once two runs gave the same output (see [Predictive Compute](predictive-compute.md)). Only for an ELF program with `sandbox` and `files` set to `true`, without adapter or `read_only`. The files in `out/` are reused, not the console output. |
+| `hardware_sensitive` | With `cacheable`: its result depends on the CPU; only Workers with the same CPU model and flags share results. |
 | `adapter` | A Fusion adapter for one program. Today, `"blender"` (see the README) and `"mpi"` (see [services.md](services.md)). |
 
 ## 4. How arguments arrive

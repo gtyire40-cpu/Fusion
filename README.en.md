@@ -172,6 +172,7 @@ Options go before the job type:
 | `--min-cpus`, `--min-memory`, `--architectures x86_64,aarch64` | Requirements: where it can run |
 | `--timeout <s>` | Maximum time (by default, the job type's or 3600 s) |
 | `--priority low\|normal\|high` | Queue order. With no room, an urgent job freezes lower-priority ones |
+| `--speculative --useful-for 10m` | Compute it ahead, in case it is asked for later. Only for `cacheable` types ([Predictive Compute](docs/en/predictive-compute.md)) |
 | `--retries <n>` and `--retry-on disconnect,error,exit,timeout,oom,rejected` | Which failures are retried, with growing waits |
 | `--file PATH[=NAME]` | Input files, read-only in `in/`. What the job leaves in `out/` is collected with `fusion job fetch <id>` |
 | `--range 1-100 --per 5 <type> {first} {last}` | Batch: splits the job into pieces shared among the free Workers (`fusion batch show\|fetch\|cancel`) |

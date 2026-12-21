@@ -4,7 +4,7 @@
 
 Aprovechar mejor los núcleos disponibles, en un equipo y entre Workers, también con aplicaciones Linux que usan uno o pocos hilos, sin modificar su código fuente cuando sea posible.
 
-**Estado:** en diseño e investigación; no hay nada implementado. Forma parte de la [arquitectura computacional](arquitectura-computacional.md), con la [caché computacional](cache-computacional.md) y el [cálculo anticipado](computo-predictivo.md). Ninguna parte se da por terminada sin una prueba en los equipos reales.
+**Estado:** en diseño e investigación. Está hecho y probado el prototipo A1 (hilos desde los límites del trabajo); el resto no está implementado. Forma parte de la [arquitectura computacional](arquitectura-computacional.md), con la [caché computacional](cache-computacional.md) y el [cálculo anticipado](computo-predictivo.md). Ninguna parte se da por terminada sin una prueba en los equipos reales.
 
 | Marca | Significa |
 | --- | --- |
@@ -40,6 +40,7 @@ Todo lo de esta tabla es **[Hecho]**.
 | Presupuesto de CPU, memoria y procesos por Worker, afinidad y prioridad | [fusion-resources](../crates/fusion-resources/src/lib.rs), [planificador](planificador.md) | — |
 | Calibración de la velocidad de cada equipo | `calibration.rs` | T410: 1,43 s; ASUS: 0,44 s |
 | Velocidad de descarga medida por Worker (`download_bps`) | `jobs.rs` | — |
+| A1: hilos de cada trabajo desde sus límites efectivos (`OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `FUSION_THREADS`, `{threads}` en los argumentos, `--threads` en Blender) | [sandbox.rs](../crates/fusion-worker/src/sandbox.rs), [job_types.rs](../crates/fusion-worker/src/job_types.rs) | Con `--cpus 2`: OpenMP de 1,19× a 1,65×; Blender de 1,5× a 1,8× (tres equipos, 19-12-2026) |
 
 ## 3. Los tres niveles
 
@@ -48,9 +49,9 @@ Todo lo de esta tabla es **[Hecho]**.
 | Técnica | Qué hace | Evidencia | Límite |
 | --- | --- | --- | --- |
 | **A1. Dimensionar los hilos de runtimes ya paralelos** | Dar a OpenMP, OpenBLAS, MKL, TBB, `ffmpeg -threads`, `xz -T`, `zstd -T` o `make -j` el número de hilos que de verdad tiene el trabajo | **[Hecho]** En un caso de XGBoost, OpenMP creó tantos hilos como CPUs tenía el equipo, no como permitía la cuota del contenedor, y con 1 núcleo iba unas 90 veces más lento | Solo sirve a programas que ya son paralelos. Puede cambiar la salida (sección 7) |
-| **A2. Adaptadores de partición** | Partir la entrada (rangos, fotogramas, archivos) y ejecutar el programa original sobre cada trozo | **[Hecho]** Render con dos portátiles, 1,71× | Un adaptador por programa; hace falta saber unir los trozos |
+| **A2. Adaptadores de partición** | Partir la entrada (rangos, fotogramas, archivos) y ejecutar el programa original sobre cada trozo | **[Hecho]** Render con dos portátiles, 1,71×. xz de 64 MiB en 32 trozos con lotes normales: de 51,2 s a 2,8 s (18×) en los tres equipos (V5, 19-12-2026) | Un adaptador por programa; hace falta saber unir los trozos |
 | **A3. Interceptar órdenes** | Generalizar la interceptación de `cc` a otras órdenes que un programa lanza muchas veces de forma independiente | **[Hecho]** Funciona con compiladores | Solo para programas que lanzan muchos procesos hijos |
-| **A4. Cambiar el backend de una librería** | Usar una versión paralela u optimizada de la misma interfaz | **[Hecho]** FlexiBLAS cambia de BLAS/LAPACK sin recompilar, si el programa enlaza con FlexiBLAS. Sus autores advierten que `LD_PRELOAD` y `LD_LIBRARY_PATH` solo sirven con implementaciones de un archivo e interfaz idéntica (no con MKL ni con ATLAS) | No sirve con binarios estáticos (muchos programas en Go o Rust) ni con setuid. Solo acelera la parte que está en esa librería |
+| **A4. Cambiar el backend de una librería** | Usar una versión paralela u optimizada de la misma interfaz | **[Hecho]** numpy en el ASUS con OpenBLAS por `LD_LIBRARY_PATH`, sin instalar: de 12× a 15× solo por cambiar la BLAS, y hasta 54× con 8 hilos (19-12-2026). FlexiBLAS cambia de BLAS/LAPACK sin recompilar, si el programa enlaza con FlexiBLAS. Sus autores advierten que `LD_PRELOAD` y `LD_LIBRARY_PATH` solo sirven con implementaciones de un archivo e interfaz idéntica (no con MKL ni con ATLAS) | No sirve con binarios estáticos (muchos programas en Go o Rust) ni con setuid. Solo acelera la parte que está en esa librería |
 
 **Variables de A1**: el Worker ya pasa `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS` y `FUSION_THREADS` a cada trabajo, con sandbox y sin él (**[Hecho]**, probado en los tres equipos el 19-12-2026). El adaptador de Blender recibe `--threads` (**[Hecho]**, de 1,5× a 1,8× más rápido con `--cpus 2`). Los demás tipos ponen `{threads}` donde su programa lo espera (`-T{threads}`, `-threads {threads}`) (**[Hecho]**, probado con xz en los tres equipos el 19-12-2026). El número sale de los límites efectivos del trabajo (cuota de `cpu.max` y afinidad), **nunca de `nproc`**.
 
@@ -77,6 +78,8 @@ Todo lo de esta tabla es **[Hecho]**.
 - Se publican también los resultados negativos: qué programas, qué técnica, por qué no funcionó.
 - Corre en el laboratorio, nunca en los Workers de producción, y nada del nivel C llega a producción sin pasar los mismos criterios que el nivel A.
 - **Señal para invertir más:** un acelerón reproducible en un programa real, con salida idéntica a la del programa original, en nuestros equipos.
+
+**[Hecho] Primera revisión de C1 (V6, 19/20-12-2026, en los tres equipos):** Janus compila y funciona (en un contenedor con Ubuntu 18.04 para analizar). Con Polybench llega a 3,3×, pero no acelera gzip, xz ni x264 (de 0,78× a 1,0×, mismos bytes): en gzip y xz no encuentra bucles seguros y en x264 solo bucles de 16 vueltas. Su modo rápido da salidas incorrectas o se cuelga. Siguiente revisión (X12): bucles DOACROSS o especulativos, o portar Janus a un DynamoRIO moderno.
 
 ## 4. Arquitectura
 
@@ -159,12 +162,13 @@ Se ejecuta en otro Worker solo si:
 con W = trabajo total en el equipo local, N = núcleos libres, s = cuántas veces más lento es el Worker, T = transferencia (con `download_bps` medido), O = coste fijo por trabajo.
 
 - El Master decide con el historial de cada tipo, como ya hace con el ritmo de los lotes, y con histéresis para no saltar de un sitio a otro.
-- **[Hipótesis]** Los umbrales concretos; se miden en X9.
+- **[Hecho] X9, en los tres equipos (19-12-2026):** en núcleos locales sale a cuenta desde unidades de 10 ms (arrancar un proceso cuesta 0,7–1,4 ms). Un trabajo de Fusion añade 36–137 ms de principio a fin, y 64 MiB de datos otros 130–340 ms, así que en Workers sale a cuenta desde unidades de alrededor de 1 s.
+- **[Hipótesis]** Los umbrales exactos de cada tipo y la histéresis: falta el modelo de coste.
 
 ## 7. Corrección
 
 - La salida de una variante paralela se compara con la del programa original con 1 hilo: **iguales en bytes**, o equivalentes según un comparador declarado.
-- **[Hecho]** Algunas herramientas cambian sus bytes con el número de hilos (`xz`). En ese caso, el número de hilos entra en la receta de la [caché computacional](cache-computacional.md#42-receta-r-identidad-de-entradas).
+- **[Hecho]** Algunas herramientas cambian sus bytes con el número de hilos (`xz`, `gzip` en paralelo, numpy con OpenBLAS; ffmpeg da una salida equivalente con el comparador `vq-1`). En ese caso, el número de hilos entra en la receta de la [caché computacional](cache-computacional.md#42-receta-r-identidad-de-entradas).
 - En coma flotante, sumar en otro orden cambia los bits. Una variante paralela de un programa numérico solo se acepta con un comparador declarado y documentado.
 
 ## 8. Limitaciones conocidas
@@ -180,18 +184,19 @@ con W = trabajo total en el equipo local, N = núcleos libres, s = cuántas vece
 
 1. Perfiles sin código fuente para elegir adaptadores (B1).
 2. Interceptar llamadas a librerías (B3).
-3. Paralelización dinámica de binarios con Janus y DynamoRIO (C1), primero con bucles simples y después con una herramienta real.
-4. Especulación por hilos sin ayuda del hardware (C2): revisar si existen implementaciones utilizables.
-5. Copias especulativas de procesos (C3), unidas al cálculo anticipado.
+3. Ejecución transparente de programas y scripts (A3 ampliada): seguridad, entorno reproducible, dependencias, validación, comunicación y paralelismo, en [ejecucion-transparente.md](ejecucion-transparente.md).
+4. Paralelización dinámica de binarios con Janus y DynamoRIO (C1), primero con bucles simples y después con una herramienta real.
+5. Especulación por hilos sin ayuda del hardware (C2): revisar si existen implementaciones utilizables.
+6. Copias especulativas de procesos (C3), unidas al cálculo anticipado.
 
 ## 10. Cambios previstos en Fusion
 
-**[Propuesta]**: nada de esto existe.
+Las dos primeras filas están **[Hecho]** (A1); el resto es **[Propuesta]** y no existe.
 
 | Pieza | Cambio |
 | --- | --- |
-| `job-types.json` | Cómo fijar los hilos de cada tipo (variable o argumento) |
-| `executor.rs` | Calcular los hilos desde los límites efectivos y pasarlos al programa |
+| `job-types.json` | **[Hecho]** `{threads}` en los argumentos de cualquier tipo |
+| `executor.rs` y `sandbox.rs` | **[Hecho]** Hilos calculados desde los límites efectivos (cuota de `cpu.max` y afinidad, nunca `nproc`) y pasados al programa |
 | `fusion-resources` | Sub-cgroups dentro del cgroup de un trabajo |
 | `fusion-build` | Interceptor de órdenes generalizado |
 | `assign.rs` y lotes | Modelo de coste por tipo para elegir dónde ejecutar |

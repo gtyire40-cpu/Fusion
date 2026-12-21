@@ -15,9 +15,11 @@ use std::time::{Duration, Instant};
 const POLL: Duration = Duration::from_millis(50);
 /// CPUs used outside Fusion above which the owner counts as busy.
 const BUSY_CPUS: f64 = 0.3;
-/// Readings in a row above it before freezing: right after a thaw one
-/// reading is often above it, from the thaw itself.
-const POLLS: u32 = 2;
+/// Readings in a row above it before freezing (250 ms): right after a
+/// thaw one reading is often above it, from the thaw itself, and desktop
+/// helpers make short bursts (on the X280 a panel applet ran `sensors`
+/// for ~200 ms every 5 s, which froze the jobs a quarter of the time).
+const POLLS: u32 = 5;
 /// Time without the owner using the CPU before the jobs go on.
 const QUIET: Duration = Duration::from_secs(1);
 
@@ -144,7 +146,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_owner_is_busy_after_two_readings_and_free_after_a_quiet_second() {
+    fn the_owner_is_busy_after_five_readings_and_free_after_a_quiet_second() {
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
         let mut watch = Watch::new(start);
@@ -152,9 +154,16 @@ mod tests {
         // One reading above it (as right after a thaw) is not enough.
         assert_eq!(watch.step(0.5, at(100)), None);
         assert_eq!(watch.step(0.0, at(150)), None);
-        assert_eq!(watch.step(2.0, at(200)), None);
-        assert_eq!(watch.step(2.0, at(250)), Some(true));
-        assert_eq!(watch.step(2.0, at(300)), None);
+        // A 200 ms burst (four readings) is not either.
+        for ms in [200, 250, 300, 350] {
+            assert_eq!(watch.step(2.0, at(ms)), None);
+        }
+        assert_eq!(watch.step(0.0, at(400)), None);
+        for ms in [450, 500, 550, 600] {
+            assert_eq!(watch.step(2.0, at(ms)), None);
+        }
+        assert_eq!(watch.step(2.0, at(650)), Some(true));
+        assert_eq!(watch.step(2.0, at(700)), None);
         // Calm, but not for a second yet; a blip starts the second again.
         assert_eq!(watch.step(0.0, at(800)), None);
         assert_eq!(watch.step(0.4, at(900)), None);

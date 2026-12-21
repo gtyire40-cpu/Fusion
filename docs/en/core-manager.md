@@ -4,7 +4,7 @@
 
 Make better use of the available cores, on one machine and across Workers, also with Linux applications that use one or few threads, without changing their source code where possible.
 
-**Status:** in design and research; nothing is implemented. It is part of the [computational architecture](computational-architecture.md), with the [computational cache](computational-cache.md) and [predictive compute](predictive-compute.md). No part counts as done without a test on the real machines.
+**Status:** in design and research. The A1 prototype (threads from the job's limits) is done and tested; the rest is not implemented. It is part of the [computational architecture](computational-architecture.md), with the [computational cache](computational-cache.md) and [predictive compute](predictive-compute.md). No part counts as done without a test on the real machines.
 
 | Mark | Means |
 | --- | --- |
@@ -40,6 +40,7 @@ Everything in this table is **[Fact]**.
 | CPU, memory and process budget per Worker, affinity and priority | [fusion-resources](../../crates/fusion-resources/src/lib.rs), [scheduler](scheduler.md) | — |
 | Speed calibration of each machine | `calibration.rs` | T410: 1.43 s; ASUS: 0.44 s |
 | Download speed measured per Worker (`download_bps`) | `jobs.rs` | — |
+| A1: each job's threads from its effective limits (`OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `FUSION_THREADS`, `{threads}` in the arguments, `--threads` for Blender) | [sandbox.rs](../../crates/fusion-worker/src/sandbox.rs), [job_types.rs](../../crates/fusion-worker/src/job_types.rs) | With `--cpus 2`: OpenMP 1.19× to 1.65×; Blender 1.5× to 1.8× (three machines, 19-12-2026) |
 
 ## 3. The three levels
 
@@ -48,9 +49,9 @@ Everything in this table is **[Fact]**.
 | Technique | What it does | Evidence | Limit |
 | --- | --- | --- | --- |
 | **A1. Size the threads of runtimes that are already parallel** | Give OpenMP, OpenBLAS, MKL, TBB, `ffmpeg -threads`, `xz -T`, `zstd -T` or `make -j` the number of threads the job really has | **[Fact]** In an XGBoost case, OpenMP made as many threads as the machine had CPUs, not as the container's quota allowed, and with 1 core it ran about 90 times slower | Only helps programs that are already parallel. May change the output (section 7) |
-| **A2. Partition adapters** | Split the input (ranges, frames, files) and run the original program on each piece | **[Fact]** Render with two laptops, 1.71× | One adapter per program; the pieces must be joined |
+| **A2. Partition adapters** | Split the input (ranges, frames, files) and run the original program on each piece | **[Fact]** Render with two laptops, 1.71×. xz of 64 MiB in 32 pieces with normal batches: from 51.2 s to 2.8 s (18×) on the three machines (V5, 19-12-2026) | One adapter per program; the pieces must be joined |
 | **A3. Intercept commands** | Generalize the `cc` interception to other commands a program starts many times independently | **[Fact]** Works with compilers | Only for programs that start many child processes |
-| **A4. Swap a library's backend** | Use a parallel or optimized version of the same interface | **[Fact]** FlexiBLAS switches BLAS/LAPACK without recompiling, if the program links against FlexiBLAS. Its authors warn that `LD_PRELOAD` and `LD_LIBRARY_PATH` only work with single-file implementations with an identical interface (not MKL or ATLAS) | Does not work with static binaries (many Go or Rust programs) or setuid. Only speeds up the part inside that library |
+| **A4. Swap a library's backend** | Use a parallel or optimized version of the same interface | **[Fact]** numpy on the ASUS with OpenBLAS through `LD_LIBRARY_PATH`, without installing: 12× to 15× just by changing the BLAS, and up to 54× with 8 threads (19-12-2026). FlexiBLAS switches BLAS/LAPACK without recompiling, if the program links against FlexiBLAS. Its authors warn that `LD_PRELOAD` and `LD_LIBRARY_PATH` only work with single-file implementations with an identical interface (not MKL or ATLAS) | Does not work with static binaries (many Go or Rust programs) or setuid. Only speeds up the part inside that library |
 
 **A1 variables**: the Worker already gives each job `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS` and `FUSION_THREADS`, with and without the sandbox (**[Fact]**, tested on all three machines on 19-12-2026). The Blender adapter gets `--threads` (**[Fact]**, 1.5× to 1.8× faster with `--cpus 2`). Other types put `{threads}` where their program expects it (`-T{threads}`, `-threads {threads}`) (**[Fact]**, tested with xz on all three machines on 19-12-2026). The number comes from the job's effective limits (`cpu.max` quota and affinity), **never from `nproc`**.
 
@@ -77,6 +78,8 @@ Everything in this table is **[Fact]**.
 - Negative results are published too: which programs, which technique, why it did not work.
 - It runs in the lab, never on production Workers, and nothing from level C reaches production without passing the same criteria as level A.
 - **Signal to invest more:** a reproducible speedup on a real program, with output identical to the original program's, on our machines.
+
+**[Fact] First C1 review (V6, 19/20-12-2026, on the three machines):** Janus builds and works (in an Ubuntu 18.04 container for the analysis). It reaches 3.3× on Polybench but does not speed up gzip, xz or x264 (0.78× to 1.0×, same bytes): in gzip and xz it finds no safe loops and in x264 only 16-iteration loops. Its fast mode gives wrong outputs or hangs. Next review (X12): DOACROSS or speculative loops, or porting Janus to a modern DynamoRIO.
 
 ## 4. Architecture
 
@@ -159,12 +162,13 @@ Work runs on another Worker only if:
 with W = total work on the local machine, N = free cores, s = how many times slower the Worker is, T = transfer (with the measured `download_bps`), O = fixed cost per job.
 
 - The Master decides with each type's history, as it already does with batch pace, and with hysteresis so it does not jump between places.
-- **[Hypothesis]** The actual thresholds; they are measured in X9.
+- **[Fact] X9, on the three machines (19-12-2026):** on local cores it pays off from 10 ms units (starting a process costs 0.7–1.4 ms). A Fusion job adds 36–137 ms end to end, and 64 MiB of data another 130–340 ms, so on Workers it pays off from units of about 1 s.
+- **[Hypothesis]** The exact thresholds per type and the hysteresis: the cost model is missing.
 
 ## 7. Correctness
 
 - The output of a parallel variant is compared with the original program's with 1 thread: **equal in bytes**, or equivalent by a declared comparator.
-- **[Fact]** Some tools change their bytes with the number of threads (`xz`). In that case the number of threads goes into the [computational cache](computational-cache.md#42-recipe-r-input-identity) recipe.
+- **[Fact]** Some tools change their bytes with the number of threads (`xz`, parallel `gzip`, numpy with OpenBLAS; ffmpeg gives an equivalent output with the `vq-1` comparator). In that case the number of threads goes into the [computational cache](computational-cache.md#42-recipe-r-input-identity) recipe.
 - In floating point, adding in another order changes the bits. A parallel variant of a numerical program is only accepted with a declared, documented comparator.
 
 ## 8. Known limitations
@@ -186,12 +190,12 @@ with W = total work on the local machine, N = free cores, s = how many times slo
 
 ## 10. Planned changes in Fusion
 
-**[Proposal]**: none of this exists.
+The first two rows are **[Fact]** (A1); the rest is **[Proposal]** and does not exist.
 
 | Piece | Change |
 | --- | --- |
-| `job-types.json` | How to set each type's threads (variable or argument) |
-| `executor.rs` | Compute the threads from the effective limits and pass them to the program |
+| `job-types.json` | **[Fact]** `{threads}` in the arguments of any type |
+| `executor.rs` and `sandbox.rs` | **[Fact]** Threads computed from the effective limits (`cpu.max` quota and affinity, never `nproc`) and passed to the program |
 | `fusion-resources` | Sub-cgroups inside a job's cgroup |
 | `fusion-build` | Generalized command interceptor |
 | `assign.rs` and batches | Cost model per type to choose where to run |

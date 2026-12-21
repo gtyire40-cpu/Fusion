@@ -2473,11 +2473,15 @@ impl Session {
                         }
                         None => (None, None),
                     };
+                    // Read on its own: a borrow held across the await below
+                    // blocks the owner watcher's send_replace, which blocks
+                    // a runtime thread, and the Worker hung (21-12-2026).
+                    let paused_now = *paused.borrow();
                     let answer = tokio::time::timeout(
                         HEARTBEAT_TIMEOUT,
                         node_client.heartbeat(HeartbeatRequest {
                             node_id: self.node_id.clone(),
-                            paused: *paused.borrow(),
+                            paused: paused_now,
                             budget: Some({
                                 let budget = *budget.borrow();
                                 JobBudget {

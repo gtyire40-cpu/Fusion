@@ -2303,20 +2303,22 @@ pub async fn run_dispatcher(
             let protocol = hub
                 .features(&node_id)
                 .map_or(protocol::LEGACY_PROTOCOL, |features| features.protocol);
-            let mut commands = match collect_commands_for(&connection, &node_id, &session, protocol)
-            {
-                Ok(commands) => commands,
-                Err(error) => {
-                    eprintln!(
-                        "{}",
-                        fusion_i18n::t!(
-                            "Job dispatch failed for {node_id}: {error:#}",
-                            "Falló el envío de trabajos a {node_id}: {error:#}"
-                        )
-                    );
-                    continue;
-                }
-            };
+            // A paused node still gets its jobs here, so stored results can
+            // be served (that does not use the Worker); the rest go back.
+            let mut commands =
+                match collect_commands_for(&connection, &node_id, &session, protocol, true) {
+                    Ok(commands) => commands,
+                    Err(error) => {
+                        eprintln!(
+                            "{}",
+                            fusion_i18n::t!(
+                                "Job dispatch failed for {node_id}: {error:#}",
+                                "Falló el envío de trabajos a {node_id}: {error:#}"
+                            )
+                        );
+                        continue;
+                    }
+                };
             let types = hub
                 .features(&node_id)
                 .and_then(|features| features.jobs)
@@ -2324,6 +2326,7 @@ pub async fn run_dispatcher(
                 .unwrap_or_default();
             if let Err(error) = mark_not_idempotent(&connection, &commands, &types)
                 .and_then(|()| use_results(&connection, &mut commands, &types))
+                .and_then(|()| requeue_if_paused(&connection, &node_id, &mut commands))
             {
                 eprintln!(
                     "{}",
@@ -3326,7 +3329,13 @@ fn result_holder(
             let info = candidate.jobs.as_ref()?.types.iter().find(|info| {
                 info.name == wanted.job_type && info.cacheable && info.environment.len() == 64
             })?;
-            crate::assign::check(wanted, candidate)
+            // Held (paused) is checked below: its stored results are
+            // still served (requeue_if_paused).
+            let free = crate::assign::Candidate {
+                held: None,
+                ..candidate.clone()
+            };
+            crate::assign::check(wanted, &free)
                 .is_ok()
                 .then_some((candidate, info))
         })
@@ -3356,13 +3365,29 @@ fn result_holder(
             wanted.cpu_millicores,
             info,
         );
+        // A held node only for a result it can be served now: confirmed,
+        // of a qualified type that is not in quarantine (as use_results).
         let found: bool = connection.query_row(
             &format!(
-                "SELECT EXISTS (SELECT 1 FROM results WHERE key = ?1 AND state = 'confirmed')
+                "SELECT CASE WHEN ?2 THEN
+                     EXISTS (SELECT 1 FROM results WHERE key = ?1 AND state = 'confirmed')
+                     AND NOT EXISTS (SELECT 1 FROM results WHERE job_type = ?3
+                                     AND type_version = ?4 AND state = 'disputed')
+                     AND (SELECT COUNT(*) FROM results WHERE job_type = ?3
+                          AND type_version = ?4 AND state = 'confirmed') >= ?5
+                 ELSE
+                     EXISTS (SELECT 1 FROM results WHERE key = ?1 AND state = 'confirmed')
                      OR EXISTS (SELECT 1 FROM jobs WHERE result_key = ?1 AND cancel_requested = 0
-                                AND state IN {ACTIVE_STATES})"
+                                AND state IN {ACTIVE_STATES})
+                 END"
             ),
-            [&key],
+            params![
+                &key,
+                candidate.held.is_some(),
+                wanted.job_type,
+                info.version,
+                QUALIFIED
+            ],
             |row| row.get(0),
         )?;
         if found {
@@ -3769,16 +3794,52 @@ fn collect_commands(
     node_id: &str,
     session: &str,
 ) -> Result<Vec<MasterJobCommand>> {
-    collect_commands_for(connection, node_id, session, protocol::MAX_PROTOCOL)
+    collect_commands_for(connection, node_id, session, protocol::MAX_PROTOCOL, false)
+}
+
+/// After [`use_results`] on a paused node: the jobs it did not serve go
+/// back to the queue as if never sent.
+fn requeue_if_paused(
+    connection: &Connection,
+    node_id: &str,
+    commands: &mut Vec<MasterJobCommand>,
+) -> Result<()> {
+    let paused: bool = connection
+        .query_row(
+            "SELECT paused FROM nodes WHERE node_id = ?1",
+            [node_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !paused {
+        return Ok(());
+    }
+    let mut requeue = connection.prepare_cached(
+        "UPDATE jobs SET state = 'queued', dispatch_session = NULL, attempts = attempts - 1
+         WHERE job_id = ?1 AND state = 'dispatched'",
+    )?;
+    let mut kept = Vec::new();
+    for command in commands.drain(..) {
+        if let Some(Command::Submit(submit)) = &command.command {
+            requeue.execute([&submit.job_id])?;
+        } else {
+            kept.push(command);
+        }
+    }
+    *commands = kept;
+    Ok(())
 }
 
 /// `protocol`: what the node negotiated; jobs with files wait for one
-/// that speaks [`protocol::ARTIFACTS`].
+/// that speaks [`protocol::ARTIFACTS`]. `paused_too`: also take jobs of
+/// a paused node (see [`requeue_if_paused`]).
 fn collect_commands_for(
     connection: &Connection,
     node_id: &str,
     session: &str,
     protocol: u32,
+    paused_too: bool,
 ) -> Result<Vec<MasterJobCommand>> {
     let mut commands = Vec::new();
     let files = protocol >= protocol::ARTIFACTS;
@@ -3814,43 +3875,46 @@ fn collect_commands_for(
               AND (?4 OR run_id IS NULL) AND wait_members IS NULL
               AND COALESCE(group_hold, 0) = 0
               AND NOT EXISTS (SELECT 1 FROM nodes WHERE nodes.node_id = ?1
-                              AND (drained = 1 OR paused = 1))
+                              AND (drained = 1 OR (paused = 1 AND NOT ?5)))
          ORDER BY COALESCE(priority, 0) DESC, created_ms LIMIT 16",
     )?;
     let jobs = queued
-        .query_map(params![node_id, now_unix_ms()?, files, networks], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, Option<i64>>(4)?,
-                row.get::<_, Option<u32>>(5)?,
-                row.get::<_, Option<i64>>(6)?,
-                JobRequirements {
-                    min_logical_cpus: row.get(7)?,
-                    min_available_memory_bytes: row
-                        .get::<_, Option<i64>>(8)?
-                        .and_then(|value| u64::try_from(value).ok()),
-                    architectures: row
-                        .get::<_, Option<String>>(9)?
-                        .map(|value| {
-                            value
-                                .split(',')
-                                .filter(|name| !name.is_empty())
-                                .map(str::to_owned)
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                },
-                row.get::<_, bool>(10)?,
-                row.get::<_, Option<String>>(11)?,
-                row.get::<_, Option<String>>(12)?.unwrap_or_default(),
-                row.get::<_, Option<String>>(13)?.unwrap_or_default(),
-                row.get::<_, Option<String>>(14)?.unwrap_or_default(),
-                row.get::<_, Option<String>>(15)?.unwrap_or_default(),
-            ))
-        })?
+        .query_map(
+            params![node_id, now_unix_ms()?, files, networks, paused_too],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, Option<u32>>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                    JobRequirements {
+                        min_logical_cpus: row.get(7)?,
+                        min_available_memory_bytes: row
+                            .get::<_, Option<i64>>(8)?
+                            .and_then(|value| u64::try_from(value).ok()),
+                        architectures: row
+                            .get::<_, Option<String>>(9)?
+                            .map(|value| {
+                                value
+                                    .split(',')
+                                    .filter(|name| !name.is_empty())
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    },
+                    row.get::<_, bool>(10)?,
+                    row.get::<_, Option<String>>(11)?,
+                    row.get::<_, Option<String>>(12)?.unwrap_or_default(),
+                    row.get::<_, Option<String>>(13)?.unwrap_or_default(),
+                    row.get::<_, Option<String>>(14)?.unwrap_or_default(),
+                    row.get::<_, Option<String>>(15)?.unwrap_or_default(),
+                ))
+            },
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (
         job_id,
@@ -4876,7 +4940,8 @@ mod tests {
             },
         )?;
         // Not to a Worker before protocol 7, which is told why it waits.
-        let old = collect_commands_for(&connection, "node-a", "s1", protocol::OUTPUT_OFFSETS)?;
+        let old =
+            collect_commands_for(&connection, "node-a", "s1", protocol::OUTPUT_OFFSETS, false)?;
         assert!(dispatched(&old).is_empty());
         let read = || {
             connection.query_row(
@@ -5642,6 +5707,66 @@ mod tests {
         let runs: i64 =
             connection.query_row("SELECT COUNT(*) FROM executions", [], |row| row.get(0))?;
         assert_eq!(runs, 6);
+        Ok(())
+    }
+
+    #[test]
+    fn a_paused_node_is_still_served_stored_results_and_nothing_else() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let dir = dir.path();
+        run_cached(dir, &connection, 'a', "x")?;
+        run_cached(dir, &connection, 'a', "x")?;
+        qualify(&connection, QUALIFIED - 1)?;
+        connection.execute("UPDATE nodes SET paused = 1 WHERE node_id = 'node-a'", [])?;
+        let hit = submit(dir, 0)?;
+        let other = submit_job(
+            dir,
+            SubmitOptions {
+                args: vec!["other".to_owned()],
+                ..options(0)
+            },
+        )?;
+        let types = [fusion_proto::v1::JobTypeInfo {
+            name: "echo".to_owned(),
+            cacheable: true,
+            program_sha256: "p".repeat(64),
+            environment: "a".repeat(64),
+            ..Default::default()
+        }];
+        let mut commands =
+            collect_commands_for(&connection, "node-a", "s1", protocol::MAX_PROTOCOL, true)?;
+        use_results(&connection, &mut commands, &types)?;
+        requeue_if_paused(&connection, "node-a", &mut commands)?;
+        assert!(commands.is_empty(), "nothing is sent to a paused Worker");
+        assert_eq!(state(&connection, &hit), "completed");
+        assert_eq!(state(&connection, &other), "queued");
+        let attempts: i64 = connection.query_row(
+            "SELECT attempts FROM jobs WHERE job_id = ?1",
+            [&other],
+            |row| row.get(0),
+        )?;
+        assert_eq!(attempts, 0);
+        // Not pinned: the Master still picks the paused node for a result
+        // it can serve, and nobody for one it would have to run.
+        let support = |_: &str| {
+            let mut jobs = budget();
+            jobs.types = types.to_vec();
+            Some(jobs)
+        };
+        let unpinned = |args: &str| {
+            submit_job(
+                dir,
+                SubmitOptions {
+                    node: None,
+                    args: vec![args.to_owned()],
+                    ..options(0)
+                },
+            )
+        };
+        let (served, waiting) = (unpinned("hi")?, unpinned("new")?);
+        assign_waiting(&connection, &["node-a".to_owned()], support)?;
+        assert_eq!(node_of(&connection, &served).0, "node-a");
+        assert_eq!(node_of(&connection, &waiting).0, "", "not assigned");
         Ok(())
     }
 

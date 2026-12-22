@@ -702,6 +702,15 @@ fn environment(spec: &JobTypeSpec) -> Result<(String, String)> {
     let mut hash = Sha256::new();
     key_field(&mut hash, "key", b"fusion-environment-1");
     key_field(&mut hash, "program", program_sha256.as_bytes());
+    // Multi-call programs (busybox on Alpine) act on the name they run as.
+    key_field(
+        &mut hash,
+        "program_name",
+        spec.program
+            .file_name()
+            .unwrap_or_default()
+            .as_encoded_bytes(),
+    );
     for library in libraries(&spec.program)? {
         let bytes = fs::read(&library).with_context(|| format!("reading {}", library.display()))?;
         key_field(&mut hash, "library", library.as_os_str().as_encoded_bytes());

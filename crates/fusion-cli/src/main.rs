@@ -653,8 +653,10 @@ fn quiet_broken_pipe() {
 #[tokio::main]
 async fn run() -> Result<()> {
     let cli = if fusion_i18n::is_es() {
-        Cli::from_arg_matches(&help_es::translate(Cli::command()).get_matches())
-            .unwrap_or_else(|error| error.exit())
+        let matches = help_es::translate(Cli::command())
+            .try_get_matches()
+            .unwrap_or_else(|error| help_es::exit(error));
+        Cli::from_arg_matches(&matches).unwrap_or_else(|error| help_es::exit(error))
     } else {
         Cli::parse()
     };

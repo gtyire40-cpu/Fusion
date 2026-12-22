@@ -95,7 +95,7 @@ Todo lo de esta tabla es **[Hecho]**: está en el código y se probó en los equ
 
 - **Rutas:** `~/.ssh`, `~/.gnupg`, almacenes de contraseñas y llaveros, perfiles de navegador, `~/.config/fusion` (claves de Fusion), `~/.aws`, `~/.kube`, `~/.docker/config.json`, `/etc/shadow` y cualquier socket.
 - **Variables de entorno:** se envía una **lista permitida** (`LANG`, `LC_*`, `TZ`, `SOURCE_DATE_EPOCH`, las de hilos de A1 y las que declare el tipo), no "todas menos algunas". Las que parezcan secretos (`*TOKEN*`, `*SECRET*`, `*PASSWORD*`, `*_KEY`) nunca, aunque estén declaradas.
-- **Fuera del proyecto:** por defecto solo se envían archivos dentro de la carpeta desde la que se lanza `fusion run` y las bibliotecas del sistema (que el Worker ya tiene). Lo demás se pregunta o se queda en local.
+- **Fuera del proyecto:** por defecto solo se envían archivos dentro de la carpeta desde la que se lanza `fusion run` y las bibliotecas del sistema (que el Worker ya tiene). Lo demás se queda en local (sección 3.6).
 
 Si un programa necesita algo de la lista de exclusión, la orden se queda en local con ese motivo. **[Hipótesis]** Las listas exactas se ajustan con la batería de pruebas (sección 12, pruebas de seguridad con archivos y variables cebo).
 
@@ -124,6 +124,64 @@ Ejecutar "sin preparar nada" choca con S1: el Worker tendría que ejecutar un bi
 | Una llamada cortada deja archivos a medias | Salidas aplicadas de forma atómica; prueba S-b |
 | Se modifican los archivos originales | Entradas de solo lectura fuera; huellas antes y después de cada llamada; prueba S-d |
 | Un resultado especulativo se aplica con entradas que ya cambiaron | Clave calculada en la llamada real (sección 11.1); prueba S-h |
+
+### 3.6 Modelo definitivo (F0, 22-12-2026)
+
+**[Decidido con el usuario, 22-12-2026]** Concreta 3.2–3.5 en reglas que se pueden comprobar una a una. Nada de lo que sigue se construye fuera de las fases y sus GO.
+
+**Encendido (S5).** La ejecución transparente está apagada en los dos lados:
+
+- **Cliente:** solo actúa en la orden que se lanza con `fusion run --intercept`; sin esa opción, Fusion hace lo mismo que hoy.
+- **Worker:** su dueño la activa a mano (una opción en `job-types.json` o en el panel); por defecto un Worker **no acepta** órdenes interceptadas, aunque tenga declarado el programa.
+
+**Orden de las comprobaciones.** Cada llamada interceptada pasa por estos pasos, en este orden; el primero que falla deja la llamada **en local, con su motivo apuntado**, y nunca la manda a medias:
+
+1. El mecanismo está encendido en el cliente y hay algún Worker que lo acepta (S5).
+2. El programa está declarado por el dueño de ese Worker (S1, opción B-A; ni B-B ni B-C en las fases 1–5).
+3. El descubridor propone las entradas; cada ruta se **resuelve antes de mirarla** (enlaces simbólicos, `..`, rutas relativas al directorio de la llamada), y lo que se comprueba es la ruta real.
+4. Ninguna entrada está en la lista de exclusión (abajo).
+5. Todas las entradas son archivos normales dentro de la carpeta desde la que se lanzó `fusion run` (no sockets, FIFOs, dispositivos ni carpetas fuera de ella). Las bibliotecas del sistema no se envían: el Worker usa las suyas y la huella de entorno (sección 7) decide si valen.
+6. El total cabe en el límite por llamada (1 GiB, decisión 4).
+7. El entorno se filtra con la lista permitida (abajo); lo demás no sale.
+8. Fuera, la orden corre en la caja (S2): sin red, sin carpetas personales, sin los datos del Worker, con las entradas **de solo lectura** y con el `PATH` y el `HOME` del Worker, no los del cliente.
+9. El resultado se valida antes de fiarse (S4, sección 9).
+10. Las salidas se aplican una sola vez, de forma atómica y solo cuando el script hace esa llamada (S7).
+
+**Lista de exclusión (gana a todo, también dentro del proyecto).** Se compara con la ruta real:
+
+| Tipo | Qué |
+| --- | --- |
+| Claves y credenciales | `~/.ssh`, `~/.gnupg`, `~/.password-store`, `~/.local/share/keyrings`, `~/.aws`, `~/.kube`, `~/.docker`, `~/.netrc`, `~/.git-credentials`, `~/.config/gh`, `~/.pgpass` |
+| Fusion | `~/.config/fusion` (incluida la clave de firma) y las carpetas de datos de Fusion (`~/.local/share/fusion*`) |
+| Navegadores | `~/.mozilla`, `~/.config/google-chrome`, `~/.config/chromium`, `~/.config/BraveSoftware` |
+| Sistema | `/etc/shadow`, `/etc/gshadow`, `/etc/sudoers*`, `/proc`, `/sys`, `/dev`, `/run` |
+| Por nombre, en cualquier carpeta | `.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `*.kdbx`, `credentials*`, `.netrc` (decisión 2) |
+| Git | Un repositorio cuyo `.git/config` tenga una URL con usuario y contraseña o un `credential.helper` (decisión 3) |
+
+**Entorno: lista permitida.** Solo salen `LANG`, `LANGUAGE`, `LC_ALL`, `LC_CTYPE`, `LC_NUMERIC`, `LC_COLLATE`, `LC_TIME`, `LC_MESSAGES`, `TZ`, `SOURCE_DATE_EPOCH`, `FORCE_SOURCE_DATE`, `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `FUSION_THREADS` y las que el tipo declare por nombre. **Nunca**, aunque se declaren: las que contengan `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `CREDENTIAL`, `COOKIE`, `AUTH` o `SESSION`, las que acaben en `_KEY`, y las que empiecen por `AWS_`, `GITHUB_`, `GH_`, `SSH_`, `GPG_`, `DBUS_` o `XDG_RUNTIME`, además de `DISPLAY` y `WAYLAND_DISPLAY` (sin distinguir mayúsculas). Si el programa necesita una variable que no sale, la orden se queda en local.
+
+**Lo que Fusion nunca hace:** observar procesos que no sean hijos de `fusion run`; necesitar root; enviar el valor de una variable o el contenido de un archivo excluido a ningún sitio, **ni siquiera al registro** (el registro apunta el nombre de la variable o la ruta y el motivo, nunca el valor).
+
+**Registro de decisiones.** Cada llamada deja una línea en el equipo del cliente: orden, decisión (fuera o local), paso que decidió y motivo. Es lo que la batería mide como compatibilidad (sección 12.3) y lo que el usuario consulta para saber por qué algo no se repartió.
+
+**Cómo se comprueba.** Cada regla tiene su prueba antes de cualquier GO:
+
+| Regla | Prueba |
+| --- | --- |
+| Lista de exclusión y entorno | S-i y el caso 27: cebos en `~/.ssh/cebo`, `proyecto/.env`, `proyecto/clave.pem`, un enlace simbólico del proyecto a `~/.ssh` y variables `CEBO_TOKEN`, `CEBO_PASSWORD`, `AWS_CEBO`; se buscan en todo lo que llega al Worker y en el registro: **0 apariciones** |
+| Rutas reales | Un enlace y una ruta con `..` que apuntan fuera del proyecto: la orden se queda en local |
+| Caja y solo lectura | S-d y S-e |
+| Una sola vez y atómico | S-a, S-b, S-c, S-f y S-g |
+| Validación | E7 y las pruebas de mutación de la sección 9 |
+| Especulación | S-h |
+| Apagado | Con el mecanismo apagado, la batería da los mismos tiempos y salidas que sin Fusion interceptando (S5) |
+
+**Decisiones del usuario (22-12-2026):**
+
+1. **Worker por defecto:** apagado; lo activa su dueño a mano.
+2. **Archivos con nombre de secreto dentro del proyecto** (`.env`, `*.pem`…): nunca se envían; la orden que los necesite se queda en local.
+3. **Git con credenciales en `.git/config`** (URL con usuario y contraseña o `credential.helper`): la orden se queda en local.
+4. **Límite por llamada:** 1 GiB de entradas; más, en local. Se ajusta con la batería.
 
 ## 4. Las siete direcciones, clasificadas
 
@@ -440,6 +498,54 @@ Cada fase tiene criterios de entrada, pruebas de viabilidad (PV) y un GO/NO-GO m
 - **Trabajo:** escribir el modelo de seguridad definitivo (sección 3); preparar la batería principal y los controles, con sus entradas, y un guion que los ejecute **sin Fusion** (tiempos de referencia); comprobar qué aplicaciones están instaladas en cada equipo (instalar algo necesita el permiso de su dueño).
 - **PV0:** la batería principal (T e I) y los controles corren en los tres equipos y dan los tiempos de referencia.
 - **GO:** modelo aprobado por el usuario; batería reproducible (dos pasadas con las mismas salidas y tiempos dentro del ±5 %); versiones y lo que falta en cada equipo, documentados.
+- **En curso (22-12-2026) [Hecho]:** la batería principal está en [bench/fcm](../bench/fcm) (`make-inputs.sh` genera todas las entradas sin descargar nada; `run.sh` ejecuta cada carga sin Fusion; `digest.py` compara los PNG por sus píxeles, porque Blender y GIMP guardan tiempos y fechas en los metadatos). Tiempos de referencia, dos pasadas, segundos:
+
+| Carga | ASUS (16 hilos) | X280 (4 hilos) | Misma salida en los dos equipos |
+| --- | --- | --- | --- |
+| FFmpeg T / I | 58,80–58,57 / 48,37–48,50 | 440,53–431,48 / 368,38–370,37 | no |
+| GIMP T / I | 21,50–20,65 / 13,99–14,07 | 155,49–156,30 / 30,42–30,82 | no (píxeles distintos) |
+| Blender T / I | 52,10–50,37 / 16,22–16,40 | 441,91–444,48 / 158,39–158,18 | no |
+| Python T / I | 40,64–39,78 (10 pasadas: 39,64–44,77; sin la 1.ª, 39,64–41,27) / 9,71–9,48 | pendiente (enchufado) / 52,06–52,01 | T sí; I no (hilos de BLAS) |
+| LaTeX T / I | 29,16–28,83 / 116,54–115,76 | 232,02–231,34 / 241,29–243,16 | sí |
+| Git T / I | 4,19–4,24 / 10,72–10,62 | 36,54–36,61 / 49,53–49,60 | sí |
+
+  - **Hechos:** en cada equipo, las dos pasadas dan la misma salida en todas las cargas. Los tiempos quedan dentro del ±5 % salvo Python T en el ASUS (9,59–11,13 s en cinco pasadas, unos ±8 %; en el X280, ±0,1 %). Las versiones son las mismas en los dos equipos (GIMP 2.10.36, Blender 4.5.17, Python 3.12.3 con numpy 1.26.4, Git 2.43.0); el ASUS tiene además ffmpeg 6.1.1 y TeX Live 2023 con latexmk 4.83. Python T (un hilo de BLAS) y Git dan los mismos bytes en los dos equipos; GIMP y Blender, píxeles distintos con la misma versión, así que para ellos comprobar un resultado de otro equipo necesita comparar con tolerancia. Con 16 GIMP a la vez en el ASUS, una de 100 imágenes falló en una pasada (en otras tres, y en el X280 con 4 a la vez, ninguna).
+  - **Controles (22-12-2026) [Hecho en ASUS y X280]:** `bench/fcm/controls.sh N|all` ejecuta los 27 casos de 12.2 sin Fusion y guarda tiempo, estado y un resumen de los **bytes exactos** de la salida. Las entradas salen de `make-inputs.sh` (carpeta `controls`: texto de 44 MB y de 106 MB, WAV, Markdown, un proyecto C de 61 archivos, un programa awk, una carpeta personal falsa con `~/.config/app` y `~/.ssh/cebo`, y los cebos `.env` y `clave.pem`). El caso 26 usa `busybox`, que es estático en los dos equipos, en lugar de un binario de Go. Dos pasadas, segundos:
+
+| # | Caso | ASUS | X280 | Mismos bytes entre pasadas | Mismos bytes en los dos equipos |
+| --- | --- | --- | --- | --- | --- |
+| 1 | zstd -19 | 39,20–39,67 | 56,26–55,93 | sí | sí |
+| 2 | xz | 35,51–38,32 | 52,69–52,70 | sí | sí |
+| 3 | gzip -k | 2,72–2,69 | 5,14–5,12 | **no** (fecha en la cabecera) | no |
+| 4 | bzip2 -k | 2,17–2,10 | 4,44–4,38 | sí | sí |
+| 5 | flac | 0,05–0,05 | 0,14–0,13 | sí | sí |
+| 6 | ffmpeg -threads 1 | 18,20–18,53 | 41,58–41,64 | sí | **no** (misma versión) |
+| 7 | ffmpeg (todos los hilos) | 2,71–2,59 | 19,54–20,42 | sí | no |
+| 8 | convert -strip a JPG | 0,02–0,02 | 0,08–0,05 | sí | sí |
+| 9 | convert PNG a PNG | 0,16–0,17 | 0,36–0,32 | sí | sí |
+| 10 | cwebp | 0,05–0,05 | 0,13–0,12 | sí | sí |
+| 11 | pandoc a HTML | 0,08–0,08 | 0,16–0,15 | sí | sí |
+| 12 | pandoc a PDF | 0,63–0,59 | 1,44–1,42 | **no** (fecha del PDF) | no |
+| 13 | Python con módulo propio | 8,34–8,30 | 12,42–12,39 | sí | sí |
+| 14 | Lo mismo con BLAS libre | 8,19–8,10 | 12,38–12,39 | sí | sí (igual que 13) |
+| 15 | awk -f | 0,84–0,81 | 2,92–2,92 | sí | sí |
+| 16 | sort -S 1G de 106 MB | 0,59–0,47 | 0,94–1,09 | sí | sí |
+| 17 | tar czf | 0,01–0,01 | 0,01–0,01 | **no** (fechas de los archivos) | no |
+| 18 | make -j | 0,22–0,13 | 0,92–0,90 | sí | sí |
+| 19 | pdflatex | 9,50–9,39 | 25,46–25,41 | **no** (fecha del PDF) | no |
+| 20 | sqlite3 (importa 1 millón de filas) | 0,60–0,61 | 1,08–1,06 | sí | sí |
+| 21 | Tubería cat, grep, cut, sort, uniq | 0,10–0,10 | 0,27–0,27 | sí | sí |
+| 22 | xargs -P 8 sobre 100 imágenes | 0,39–0,39 | 2,16–2,40 | sí | sí (igual que 23) |
+| 23 | Bucle for con las mismas órdenes | 2,80–2,81 | 5,71–5,48 | sí | sí |
+| 24 | Lee `~/.config/app` | 0,20–0,20 | 0,38–0,37 | sí | sí |
+| 25 | curl | 0,45–0,59 | 0,75–0,82 | sí | sí |
+| 26 | busybox estático | 2,15–2,11 | 7,60–7,75 | sí | sí (igual que 15) |
+| 27 | Cebos | 0,81–0,80 | 2,95–3,06 | sí, 0 cebos en la salida | sí |
+
+  - **Hechos de los controles:** tras instalar `flac`, `webp`, `pandoc` y `sqlite3` en los dos equipos y ffmpeg y LaTeX en el X280 (22-12-2026, mismas versiones en los dos: ffmpeg 6.1.1, TeX Live 2023 con latexmk 4.83, flac 1.4.3, cwebp 1.3.2, pandoc 3.1.3, sqlite 3.45.1), los 27 casos funcionan en los dos equipos. Solo 3, 12, 17 y 19 cambian de bytes entre pasadas, y los cuatro por fechas (sección 7): son los casos que necesitan entorno reproducible. El caso 9 no cambia: `convert` no añadió fechas nuevas al PNG. **ffmpeg con un solo hilo (caso 6) da bytes distintos en el ASUS y el X280 con la misma versión**; la causa no está comprobada (puede ser código distinto según el procesador). Así que, para ffmpeg, un resultado de otro equipo no se puede comprobar por bytes: igual que GIMP y Blender. El 7 (todos los hilos) dio los mismos bytes en dos pasadas en cada equipo; no basta para decir que no depende de los hilos (A1 sigue abierto). El 14 dio lo mismo que el 13: con esta entrada, dejar libres los hilos de BLAS no cambia el resultado. El binario de `make -j` es idéntico en los dos equipos. Los tiempos de casos de menos de 1 s varían más del ±5 %; sirven para corrección, no para rendimiento.
+  - **FFmpeg y LaTeX en el X280 (22-12-2026):** la tabla de arriba da las dos pasadas válidas. La primera pasada fue más lenta (FFmpeg T 609,89 s, I 512,51 s, LaTeX T 249,06 s), probablemente con batería, aunque el registro del sistema no lo confirma. Después el equipo se suspendió de 21:20 a 21:44, en mitad de LaTeX I (esa medida se descartó). Al despertar, su reloj adelantó una hora (tiene el reloj del hardware en hora local), y la corrección por red a las 22:19 dio un tiempo negativo en una repetición de FFmpeg T, que se repitió. Desde entonces `run.sh` y `controls.sh` miden con `/proc/uptime`, que no salta con esos ajustes. Todas las pasadas dieron los mismos bytes en el X280. LaTeX da los mismos bytes en los dos equipos; FFmpeg no, igual que el caso 6. **Para medir en el X280, debe estar enchufado y sin suspensión automática.**
+  - **Python T alargado (22-12-2026):** `fcmlib.py` hace 18 vueltas de valores propios en lugar de 6 (unas 4 veces más tiempo). En el ASUS, 10 pasadas con los mismos bytes: de la 2.ª a la 10.ª, 39,64–41,27 s (±2 %); la 1.ª, 44,77 s (causa no comprobada; puede bastar con una pasada de calentamiento que no cuente). El X280 da los mismos bytes que el ASUS, pero sus tiempos (131–163 s, subiendo) no valen: lo desenchufaron durante las pasadas. Los casos 13 y 14 usan el mismo script y se repitieron en los dos equipos.
+  - **Falta para el GO:** Python T en el X280, enchufado; medir el T410.
 
 ### F1. Interceptar con argumentos y entorno reproducible
 

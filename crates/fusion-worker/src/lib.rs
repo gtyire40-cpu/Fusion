@@ -148,6 +148,10 @@ const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 /// Announced addresses tried per Master and attempt.
 const MAX_ANNOUNCED_ADDRESSES: usize = 8;
+/// Free places in the event queue before handling a command (it sends a
+/// few events itself), and how long to wait for them.
+const EVENT_ROOM: usize = 16;
+const EVENT_WAIT: Duration = Duration::from_secs(60);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The least memory the Master may leave for this Worker's jobs.
 const MIN_MASTER_BUDGET_MEMORY: u64 = 64 * 1024 * 1024;
@@ -2452,7 +2456,18 @@ impl Session {
                                 let _ = answers.send(WorkerJobEvent { event: Some(event) }).await;
                             });
                         }
-                        Some(command) => executor.lock().await.handle(command).await,
+                        Some(command) => {
+                            // Its events leave through this session. If they
+                            // stopped (the Master closed it while this Worker
+                            // was stopped), handling it would wait forever
+                            // with the executor locked: reconnect instead
+                            // (22-12-2026).
+                            let room = self.answers.reserve_many(EVENT_ROOM);
+                            if tokio::time::timeout(EVENT_WAIT, room).await.is_err() {
+                                bail!("{}", fusion_i18n::t!("job events stopped leaving for the Master", "los eventos de trabajos dejaron de llegar al Master"));
+                            }
+                            executor.lock().await.handle(command).await
+                        }
                         None => bail!("{}", fusion_i18n::t!("the Master closed the job channel", "el Master cerró el canal de trabajos")),
                     }
                 }

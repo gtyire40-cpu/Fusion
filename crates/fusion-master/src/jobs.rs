@@ -37,6 +37,9 @@ use crate::{
     REVOKED_MESSAGE, is_revoked, now_unix_ms, open_database, peer_node_id, reject_revoked,
 };
 
+/// Free places a Worker's command channel needs to be sent more: one
+/// round collects up to 16 jobs, plus cancels and freezes.
+const ROOM_TO_SEND: usize = 32;
 const DISPATCH_INTERVAL: Duration = Duration::from_millis(500);
 
 /// A job ended: the dispatcher runs now instead of at its next tick, so a
@@ -2287,9 +2290,7 @@ pub async fn run_dispatcher(
                 // Revoked while connected: tell the Worker why (it stops
                 // instead of reconnecting) and close its channel. The
                 // session end handler then cancels its running jobs.
-                let _ = sender
-                    .send(Err(Status::permission_denied(REVOKED_MESSAGE)))
-                    .await;
+                let _ = sender.try_send(Err(Status::permission_denied(REVOKED_MESSAGE)));
                 workers.remove_session(&node_id, &session);
                 println!(
                     "{}",
@@ -2298,6 +2299,12 @@ pub async fn run_dispatcher(
                         "Cerrado el canal de trabajos del nodo revocado {node_id}."
                     )
                 );
+                continue;
+            }
+            // A Worker that stopped reading fills its channel: it gets
+            // nothing new, and the others still get theirs (sending never
+            // waits below).
+            if sender.capacity() < ROOM_TO_SEND {
                 continue;
             }
             let protocol = hub
@@ -2341,11 +2348,27 @@ pub async fn run_dispatcher(
                     command: Some(Command::Budget(budget)),
                 });
             }
-            for command in commands {
-                // On failure the session is closing; its end handler will
-                // interrupt or requeue the job.
-                if sender.send(Ok(command)).await.is_err() {
-                    break;
+            let mut commands = commands.into_iter();
+            while let Some(command) = commands.next() {
+                match sender.try_send(Ok(command)) {
+                    Ok(()) => {}
+                    // Full: what did not fit is taken back, to be sent again.
+                    Err(mpsc::error::TrySendError::Full(Ok(command))) => {
+                        let rest: Vec<_> = std::iter::once(command).chain(commands).collect();
+                        if let Err(error) = unsend(&connection, &rest) {
+                            eprintln!(
+                                "{}",
+                                fusion_i18n::t!(
+                                    "Job dispatch failed for {node_id}: {error:#}",
+                                    "Falló el envío de trabajos a {node_id}: {error:#}"
+                                )
+                            );
+                        }
+                        break;
+                    }
+                    // Closed: the session is ending; its end handler will
+                    // interrupt or requeue the jobs.
+                    Err(_) => break,
                 }
             }
         }
@@ -3815,19 +3838,36 @@ fn requeue_if_paused(
     if !paused {
         return Ok(());
     }
-    let mut requeue = connection.prepare_cached(
-        "UPDATE jobs SET state = 'queued', dispatch_session = NULL, attempts = attempts - 1
-         WHERE job_id = ?1 AND state = 'dispatched'",
-    )?;
-    let mut kept = Vec::new();
-    for command in commands.drain(..) {
-        if let Some(Command::Submit(submit)) = &command.command {
-            requeue.execute([&submit.job_id])?;
-        } else {
-            kept.push(command);
-        }
-    }
+    let (submits, kept): (Vec<_>, Vec<_>) = commands
+        .drain(..)
+        .partition(|command| matches!(command.command, Some(Command::Submit(_))));
+    unsend(connection, &submits)?;
     *commands = kept;
+    Ok(())
+}
+
+/// Takes back collected commands that were not sent: jobs go back to the
+/// queue as if never sent, cancels and freezes are collected again.
+fn unsend(connection: &Connection, commands: &[MasterJobCommand]) -> Result<()> {
+    for command in commands {
+        match &command.command {
+            Some(Command::Submit(submit)) => connection.execute(
+                "UPDATE jobs SET state = 'queued', dispatch_session = NULL,
+                        attempts = attempts - 1
+                 WHERE job_id = ?1 AND state = 'dispatched'",
+                [&submit.job_id],
+            )?,
+            Some(Command::Cancel(cancel)) => connection.execute(
+                "UPDATE jobs SET cancel_sent = 0 WHERE job_id = ?1",
+                [&cancel.job_id],
+            )?,
+            Some(Command::Freeze(freeze)) => connection.execute(
+                "UPDATE jobs SET freeze_sent = ?2 WHERE job_id = ?1",
+                params![freeze.job_id, !freeze.frozen],
+            )?,
+            _ => 0,
+        };
+    }
     Ok(())
 }
 
@@ -5707,6 +5747,43 @@ mod tests {
         let runs: i64 =
             connection.query_row("SELECT COUNT(*) FROM executions", [], |row| row.get(0))?;
         assert_eq!(runs, 6);
+        Ok(())
+    }
+
+    #[test]
+    fn commands_that_did_not_fit_are_taken_back_and_collected_again() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let running = submit(dir.path(), 0)?;
+        collect_commands(&connection, "node-a", "s1")?;
+        record_event(
+            &connection,
+            "node-a",
+            "s1",
+            event(Event::Start(JobStart {
+                job_id: running.clone(),
+                ..JobStart::default()
+            })),
+        )?;
+        connection.execute(
+            "UPDATE jobs SET cancel_requested = 1 WHERE job_id = ?1",
+            [&running],
+        )?;
+        let queued = submit(dir.path(), 0)?;
+        let commands = collect_commands(&connection, "node-a", "s1")?;
+        assert_eq!(commands.len(), 2, "the cancel and the new job");
+        unsend(&connection, &commands)?;
+        assert_eq!(state(&connection, &queued), "queued");
+        let attempts: i64 = connection.query_row(
+            "SELECT attempts FROM jobs WHERE job_id = ?1",
+            [&queued],
+            |row| row.get(0),
+        )?;
+        assert_eq!(attempts, 0);
+        assert_eq!(
+            collect_commands(&connection, "node-a", "s1")?.len(),
+            2,
+            "both again"
+        );
         Ok(())
     }
 

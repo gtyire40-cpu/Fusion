@@ -136,7 +136,8 @@ fn checked(role: Role, mut args: Vec<String>) -> Result<Checked> {
     let mut full = vec!["fusion".to_owned()];
     full.extend(role.subcommand().map(str::to_owned));
     full.extend(args.iter().cloned());
-    let parsed = crate::Cli::try_parse_from(&full).map_err(|error| anyhow::anyhow!("{error}"))?;
+    let parsed = crate::Cli::try_parse_from(&full)
+        .map_err(|error| anyhow::anyhow!("{}", crate::help_es::text(error)))?;
     let (data_dir, cpu_weight) = match parsed.command {
         crate::Command::Worker {
             command:

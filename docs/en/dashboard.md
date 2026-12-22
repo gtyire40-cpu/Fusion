@@ -190,6 +190,7 @@ Below 960 px wide, the sidebar moves to the top, cards go to one column and tabl
 
 - On opening it asks where to show the panel: in the window (about 500 MB of memory, because of WebKit) or in the usual browser (one more tab). The choice can be saved (`~/.config/fusion/open-in`) and is changed in Settings.
 - It looks for this machine's Master dashboard (`127.0.0.1:50055`) and, if there is none, the Worker panel (`127.0.0.1:50056`). `fusion-app URL` opens another address. If neither answers, it says how to turn one on and keeps looking.
+- While it waits, it lists the Masters it sees on the local network (mDNS). With the code from `fusion master pair` and the **Join** button, it joins this machine as a Worker (`fusion worker join --code`) and installs it as a service (`fusion worker install`), without a terminal. Done on 22-12-2026; still to be tested on a clean machine.
 - To build it separately: `cd apps/fusion-app && cargo build --release` (needs `libwebkit2gtk-4.1-dev`). `fusion` and Workers without a desktop do not need it.
 
 ## 10. Pending

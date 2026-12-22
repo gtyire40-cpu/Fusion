@@ -523,11 +523,257 @@ fn es(en: &str) -> Option<&'static str> {
     })
 }
 
+/// Ends the command with clap's error in Spanish; help and version are
+/// printed as they are (their text is translated already).
+pub fn exit(error: clap::Error) -> ! {
+    use clap::error::ErrorKind::*;
+    match error.kind() {
+        DisplayHelp | DisplayHelpOnMissingArgumentOrSubcommand | DisplayVersion | Io | Format => {
+            error.exit()
+        }
+        _ => error.apply::<Spanish>().exit(),
+    }
+}
+
+/// clap's error as text, in the chosen language.
+pub fn text(error: clap::Error) -> String {
+    if fusion_i18n::is_es() {
+        error.apply::<Spanish>().to_string()
+    } else {
+        error.to_string()
+    }
+}
+
+/// clap's messages (clap_builder's RichFormatter) rebuilt in Spanish from
+/// the error's context; without colours.
+struct Spanish;
+
+impl clap::error::ErrorFormatter for Spanish {
+    fn format_error(error: &clap::error::Error<Self>) -> clap::builder::StyledStr {
+        use clap::error::{ContextKind as K, ContextValue as V};
+        let mut out = format!("error: {}", message(error));
+        let mut first = true;
+        for (kind, one, many) in [
+            (
+                K::SuggestedSubcommand,
+                "existe un subcomando parecido",
+                "existen subcomandos parecidos",
+            ),
+            (
+                K::SuggestedArg,
+                "existe un argumento parecido",
+                "existen argumentos parecidos",
+            ),
+            (
+                K::SuggestedValue,
+                "existe un valor parecido",
+                "existen valores parecidos",
+            ),
+        ] {
+            let similar = match error.get(kind) {
+                Some(V::String(value)) => format!("{one}: '{value}'"),
+                Some(V::Strings(values)) if values.len() == 1 => format!("{one}: '{}'", values[0]),
+                Some(V::Strings(values)) if !values.is_empty() => {
+                    format!("{many}: '{}'", values.join("', '"))
+                }
+                _ => continue,
+            };
+            out.push_str(if first { "\n\n" } else { "\n" });
+            first = false;
+            out.push_str(&format!("  consejo: {similar}"));
+        }
+        if let Some(V::StyledStrs(tips)) = error.get(K::Suggested) {
+            if first {
+                out.push('\n');
+            }
+            for tip in tips {
+                let tip = tip
+                    .to_string()
+                    .replace("to pass '", "para pasar '")
+                    .replace("' as a value, use '", "' como valor, usa '");
+                out.push_str(&format!("\n  consejo: {tip}"));
+            }
+        }
+        if let Some(V::StyledStr(usage)) = error.get(K::Usage) {
+            out.push_str("\n\n");
+            out.push_str(&usage.to_string().replacen("Usage:", "Uso:", 1));
+        }
+        out.push_str("\n\nPara más información, prueba '--help'.\n");
+        out.into()
+    }
+}
+
+fn message(error: &clap::error::Error<Spanish>) -> String {
+    use clap::error::{ContextKind as K, ContextValue as V, ErrorKind::*};
+    let text = |kind| match error.get(kind) {
+        Some(V::String(value)) => Some(value.clone()),
+        _ => None,
+    };
+    let number = |kind| match error.get(kind) {
+        Some(V::Number(value)) => Some(*value),
+        _ => None,
+    };
+    let given = |n: isize| {
+        if n == 1 {
+            "se dio 1".to_owned()
+        } else {
+            format!("se dieron {n}")
+        }
+    };
+    let list = |kind, name: &str| match error.get(kind) {
+        Some(V::Strings(values)) if !values.is_empty() => {
+            format!("\n  [{name}: {}]", values.join(", "))
+        }
+        _ => String::new(),
+    };
+    let arg = text(K::InvalidArg);
+    let value = text(K::InvalidValue);
+    let said = match error.kind() {
+        UnknownArgument => arg.map(|arg| format!("argumento inesperado '{arg}'")),
+        InvalidSubcommand => {
+            text(K::InvalidSubcommand).map(|sub| format!("subcomando desconocido '{sub}'"))
+        }
+        NoEquals => arg.map(|arg| format!("hace falta un signo igual para dar valores a '{arg}'")),
+        InvalidValue => match (arg, value) {
+            (Some(arg), Some(value)) if value.is_empty() => {
+                Some(format!("'{arg}' necesita un valor y no se dio ninguno"))
+            }
+            (Some(arg), Some(value)) => Some(format!(
+                "valor no válido '{value}' para '{arg}'{}",
+                list(K::ValidValue, "valores posibles")
+            )),
+            _ => None,
+        },
+        ValueValidation => match (arg, value) {
+            (Some(arg), Some(value)) => Some(match std::error::Error::source(error) {
+                Some(source) => format!("valor no válido '{value}' para '{arg}': {source}"),
+                None => format!("valor no válido '{value}' para '{arg}'"),
+            }),
+            _ => None,
+        },
+        MissingRequiredArgument => match error.get(K::InvalidArg) {
+            Some(V::Strings(args)) => Some(format!(
+                "faltan estos argumentos obligatorios:\n  {}",
+                args.join("\n  ")
+            )),
+            _ => None,
+        },
+        MissingSubcommand => text(K::InvalidSubcommand).map(|sub| {
+            format!(
+                "'{sub}' necesita un subcomando y no se dio ninguno{}",
+                list(K::ValidSubcommand, "subcomandos")
+            )
+        }),
+        TooManyValues => match (arg, value) {
+            (Some(arg), Some(value)) => Some(format!(
+                "valor inesperado '{value}' para '{arg}'; no se esperaban más"
+            )),
+            _ => None,
+        },
+        TooFewValues => match (arg, number(K::ActualNumValues), number(K::MinValues)) {
+            (Some(arg), Some(actual), Some(min)) => Some(format!(
+                "'{arg}' necesita {min} valores; solo {}",
+                given(actual)
+            )),
+            _ => None,
+        },
+        WrongNumberOfValues => match (
+            arg,
+            number(K::ActualNumValues),
+            number(K::ExpectedNumValues),
+        ) {
+            (Some(arg), Some(actual), Some(expected)) => Some(format!(
+                "'{arg}' necesita {expected} valores, pero {}",
+                given(actual)
+            )),
+            _ => None,
+        },
+        ArgumentConflict => {
+            let mut prior = error.get(K::PriorArg);
+            let start = match (&arg, text(K::InvalidSubcommand)) {
+                (Some(arg), _) if prior == Some(&V::String(arg.clone())) => {
+                    prior = None;
+                    Some(format!(
+                        "el argumento '{arg}' no se puede usar más de una vez"
+                    ))
+                }
+                (Some(arg), _) => Some(format!("el argumento '{arg}' no se puede usar con")),
+                (None, Some(sub)) => Some(format!("el subcomando '{sub}' no se puede usar con")),
+                (None, None) => None,
+            };
+            start.map(|start| match prior {
+                Some(V::Strings(values)) => {
+                    format!("{start}:\n  {}", values.join("\n  "))
+                }
+                Some(V::String(value)) => format!("{start} '{value}'"),
+                Some(_) => format!("{start} alguno de los otros argumentos dados"),
+                None => start,
+            })
+        }
+        _ => None,
+    };
+    said.unwrap_or_else(|| {
+        match error.kind() {
+            InvalidUtf8 => "un argumento no es UTF-8 válido",
+            ArgumentConflict => "un argumento no se puede usar con otro dado",
+            MissingRequiredArgument => "falta un argumento obligatorio",
+            _ => "la orden no es válida",
+        }
+        .to_owned()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use clap::CommandFactory;
 
     use super::*;
+
+    fn error_for(args: &[&str]) -> String {
+        let error = translate(crate::Cli::command())
+            .try_get_matches_from(args)
+            .expect_err("these arguments are wrong");
+        error.apply::<Spanish>().to_string()
+    }
+
+    #[test]
+    fn clap_errors_come_out_in_spanish() {
+        let unknown = error_for(&["fusion", "--nope"]);
+        assert!(
+            unknown.starts_with("error: argumento inesperado '--nope'"),
+            "{unknown}"
+        );
+        assert!(unknown.contains("\n\nUso: fusion <COMANDO>"), "{unknown}");
+        assert!(
+            unknown.ends_with("Para más información, prueba '--help'.\n"),
+            "{unknown}"
+        );
+
+        let similar = error_for(&["fusion", "worker", "budget", "--cpu", "2"]);
+        assert!(
+            similar.contains("consejo: existe un argumento parecido: '--cpus'"),
+            "{similar}"
+        );
+
+        let sub = error_for(&["fusion", "master", "stat"]);
+        assert!(
+            sub.starts_with("error: subcomando desconocido 'stat'"),
+            "{sub}"
+        );
+        assert!(sub.contains("existen subcomandos parecidos"), "{sub}");
+
+        let empty = error_for(&["fusion", "worker", "join", "1.2.3.4", "--code"]);
+        assert!(
+            empty.contains("necesita un valor y no se dio ninguno"),
+            "{empty}"
+        );
+
+        for text in [unknown, similar, sub, empty] {
+            for english in ["Usage", "tip:", "For more", "found", "unexpected"] {
+                assert!(!text.contains(english), "{english} in {text}");
+            }
+        }
+    }
 
     fn texts(cmd: &Command, out: &mut Vec<String>) {
         out.extend(cmd.get_about().map(ToString::to_string));

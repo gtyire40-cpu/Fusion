@@ -190,6 +190,7 @@ Por debajo de 960 px de ancho, la barra lateral pasa arriba, las tarjetas a una 
 
 - Al abrirse pregunta dónde mostrar el panel: en la ventana (unos 500 MB de memoria, por WebKit) o en el navegador de siempre (una pestaña más). La elección se puede guardar (`~/.config/fusion/open-in`) y se cambia en Ajustes.
 - Busca la dashboard del Master de este equipo (`127.0.0.1:50055`) y, si no hay, el panel del Worker (`127.0.0.1:50056`). `fusion-app URL` abre otra dirección. Si no contesta ninguno, dice cómo encenderlo y sigue buscando.
+- Mientras espera, lista los Masters que ve en la red local (mDNS). Con el código de `fusion master pair` y el botón **Unirse**, une este equipo como Worker (`fusion worker join --code`) y lo deja como servicio (`fusion worker install`), sin terminal. Hecho el 22-12-2026; falta probarlo en un equipo limpio.
 - Compilarla aparte: `cd apps/fusion-app && cargo build --release` (necesita `libwebkit2gtk-4.1-dev`). `fusion` y los Workers sin escritorio no la necesitan.
 
 ## 10. Pendiente

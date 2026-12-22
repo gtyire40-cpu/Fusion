@@ -11,6 +11,7 @@ description = "Fusion's dashboard in a window of its own"
 [workspace]
 
 [dependencies]
+fusion-discovery = { path = "../../crates/fusion-discovery" }
 fusion-i18n = { path = "../../crates/fusion-i18n" }
 tao = "0.34"
 wry = "0.53"

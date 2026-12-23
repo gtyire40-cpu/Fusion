@@ -11,15 +11,28 @@
 //! scaled exactly) and the other ancillary chunks as they are (gamma,
 //! colour profile, physical size...): all but text (`tEXt`, `zTXt`,
 //! `iTXt`) and the time (`tIME`).
+//!
+//! `png-pixels-2` (block 4) is the same but for text: a text chunk counts
+//! whole unless its keyword is in the closed list of [`volatile`] ones.
+//! The rules of `png-pixels-1` never change: it is part of stored keys.
 
-use std::io::Read;
-use std::sync::OnceLock;
+use std::cell::Cell;
+use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use miniz_oxide::inflate::stream::{InflateState, inflate};
 use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 use sha2::{Digest, Sha256};
 
 pub const NAME: &str = "png-pixels-1";
+pub const NAME_2: &str = "png-pixels-2";
+
+/// The comparator `name` as this file knows it, if it is one of its own.
+pub fn known(name: &str) -> Option<&'static str> {
+    [NAME, NAME_2].into_iter().find(|known| *known == name)
+}
 
 const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 /// Decompressed image data (filter bytes included) it reads at most: a
@@ -30,10 +43,203 @@ const MAX_ROW_BYTES: u64 = 64 << 20;
 /// An interlaced image is put together whole before it is hashed.
 const MAX_IMAGE_BYTES: u64 = 256 << 20;
 const PIECE: usize = 64 << 10;
+/// L5: pixels of one image (16K × 16K).
+const MAX_PIXELS: u64 = 1 << 28;
+/// L6: wall time to decode one file once it has its turn.
+pub(crate) const FILE_TIME: Duration = Duration::from_secs(10);
+/// L3: how long a file waits for its turn before it goes by bytes.
+const TURN_WAIT: Duration = Duration::from_secs(60);
+
+/// L7: set when the Master stops: every decoding gives up.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
+/// Makes every decoding under way give up (the Master is stopping).
+pub(crate) fn stop_all() {
+    STOPPING.store(true, Ordering::Relaxed);
+}
+
+/// What one decoding may use (L2, L6, L7).
+pub(crate) struct Limits<'a> {
+    /// L2: decompressed image data this file may use (at most 1 GiB).
+    pub max_data: u64,
+    /// L2: pixels it may have: hashing them (8 bytes each, as RGBA16) is
+    /// most of the work, more than inflating.
+    pub max_pixels: u64,
+    /// L6: wall time once it has its turn.
+    pub time: Duration,
+    /// L7: the caller sets it to stop (the Worker's channel closed).
+    pub cancel: &'a AtomicBool,
+}
+
+/// How a limited decoding ended.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// The digest, the decompressed bytes and the pixels it took.
+    Pixels(String, u64, u64),
+    /// Not a PNG this decoder reads whole: the same answer every time.
+    NotPng,
+    /// A limit stopped it: compared by bytes this time, not remembered.
+    Stopped,
+}
+
+/// A shared budget that callers wait on: bytes of memory (L4) or turns
+/// to decode (L3).
+struct Budget {
+    total: u64,
+    used: Mutex<u64>,
+    freed: Condvar,
+}
+
+impl Budget {
+    const fn new(total: u64) -> Budget {
+        Budget {
+            total,
+            used: Mutex::new(0),
+            freed: Condvar::new(),
+        }
+    }
+
+    /// Takes `amount`, waiting while `go_on` says so.
+    fn take(&self, amount: u64, go_on: impl Fn() -> bool) -> Option<Taken<'_>> {
+        if amount > self.total {
+            return None;
+        }
+        let mut used = self.used.lock().ok()?;
+        while *used + amount > self.total {
+            if !go_on() {
+                return None;
+            }
+            used = self
+                .freed
+                .wait_timeout(used, Duration::from_millis(20))
+                .ok()?
+                .0;
+        }
+        *used += amount;
+        Some(Taken {
+            budget: self,
+            amount,
+        })
+    }
+}
+
+struct Taken<'a> {
+    budget: &'a Budget,
+    amount: u64,
+}
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut used) = self.budget.used.lock() {
+            *used -= self.amount;
+        }
+        self.budget.freed.notify_all();
+    }
+}
+
+/// L3 and L4, sized from this machine: turns max(1, min(4, CPUs/4));
+/// memory min(512 MiB, RAM/8).
+static TURNS: LazyLock<Budget> = LazyLock::new(|| {
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get() as u64);
+    Budget::new((cpus / 4).clamp(1, 4))
+});
+static MEMORY: LazyLock<Budget> = LazyLock::new(|| {
+    let ram = fusion_resources::machine_size().map_or(4 << 30, |(ram, _)| ram);
+    Budget::new((512 << 20).min(ram / 8))
+});
+
+/// One decoding's limits as it goes.
+struct Run<'a> {
+    limits: &'a Limits<'a>,
+    /// The comparator whose rules it follows: [`NAME`] or [`NAME_2`].
+    rules: &'static str,
+    deadline: Instant,
+    stopped: Cell<bool>,
+}
+
+impl Run<'_> {
+    /// Whether it may go on; once it may not, it is stopped for good.
+    fn go_on(&self) -> bool {
+        if self.limits.cancel.load(Ordering::Relaxed)
+            || STOPPING.load(Ordering::Relaxed)
+            || Instant::now() > self.deadline
+        {
+            self.stopped.set(true);
+        }
+        !self.stopped.get()
+    }
+}
+
+/// Reads through, but fails once the decoding has to stop (L6, L7):
+/// checked at every read, which is at most 64 KiB of the file.
+struct Guarded<'a, R> {
+    inner: R,
+    run: &'a Run<'a>,
+}
+
+impl<R: Read> Read for Guarded<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !self.run.go_on() {
+            return Err(io::Error::other("decoding stopped"));
+        }
+        self.inner.read(buf)
+    }
+}
+
+/// The digest of a PNG's decoded pixels within `limits`: waits for its
+/// turn (L3), then decodes in `limits.time` at most.
+pub(crate) fn digest_limited(reader: impl Read, rules: &'static str, limits: &Limits) -> Outcome {
+    let waiting = Run {
+        limits,
+        rules,
+        deadline: Instant::now() + TURN_WAIT,
+        stopped: Cell::new(false),
+    };
+    let Some(_turn) = TURNS.take(1, || waiting.go_on()) else {
+        return Outcome::Stopped;
+    };
+    let run = Run {
+        limits,
+        rules,
+        deadline: Instant::now() + limits.time,
+        stopped: Cell::new(false),
+    };
+    let found = decode(
+        Guarded {
+            inner: reader,
+            run: &run,
+        },
+        &run,
+    );
+    match found {
+        _ if run.stopped.get() => Outcome::Stopped,
+        Some((digest, data, pixels)) => Outcome::Pixels(digest, data, pixels),
+        None => Outcome::NotPng,
+    }
+}
 
 /// The digest of a PNG's decoded pixels, or `None` if `reader` is not a
 /// PNG that this decoder reads whole and finds correct.
-pub fn digest(mut reader: impl Read) -> Option<String> {
+pub fn digest(reader: impl Read) -> Option<String> {
+    digest_as(NAME, reader)
+}
+
+/// As [`digest`], with the rules of `rules` ([`NAME`] or [`NAME_2`]).
+pub fn digest_as(rules: &'static str, reader: impl Read) -> Option<String> {
+    let cancel = AtomicBool::new(false);
+    let limits = Limits {
+        max_data: MAX_DATA_BYTES,
+        max_pixels: MAX_PIXELS,
+        time: Duration::from_secs(3600),
+        cancel: &cancel,
+    };
+    match digest_limited(reader, rules, &limits) {
+        Outcome::Pixels(digest, ..) => Some(digest),
+        _ => None,
+    }
+}
+
+fn decode(mut reader: impl Read, run: &Run) -> Option<(String, u64, u64)> {
     let mut signature = [0u8; 8];
     reader.read_exact(&mut signature).ok()?;
     if signature != SIGNATURE {
@@ -123,7 +329,7 @@ pub fn digest(mut reader: impl Read) -> Option<String> {
                     if header.color == 3 && palette.is_none() {
                         return None;
                     }
-                    pixels = Some(Pixels::new(header, palette.take(), trns.take())?);
+                    pixels = Some(Pixels::new(header, palette.take(), trns.take(), run)?);
                     stage = 1;
                 }
                 let decoder = pixels.as_mut()?;
@@ -140,6 +346,22 @@ pub fn digest(mut reader: impl Read) -> Option<String> {
                     return None;
                 }
                 break;
+            }
+            // png-pixels-2: text counts unless its keyword is volatile. The
+            // keyword comes first, uncompressed: nothing is inflated.
+            b"tEXt" | b"zTXt" | b"iTXt" if run.rules == NAME_2 => {
+                let (mut start, mut whole) = (Vec::new(), Sha256::new());
+                stream(&mut reader, length, &mut crc, |piece| {
+                    let room = piece.len().min(80 - start.len());
+                    start.extend_from_slice(&piece[..room]);
+                    whole.update(piece);
+                    Some(())
+                })?;
+                if !volatile(&start) {
+                    extra.update(kind);
+                    extra.update(length.to_be_bytes());
+                    extra.update(whole.finalize());
+                }
             }
             // Text and time: what Blender and GIMP change on every run.
             b"tEXt" | b"zTXt" | b"iTXt" | b"tIME" => {
@@ -162,9 +384,11 @@ pub fn digest(mut reader: impl Read) -> Option<String> {
             check_crc(&mut reader, crc)?;
         }
     }
-    let mut hash = pixels?.finish()?;
+    let pixels = pixels?;
+    let (data, count) = (pixels.data, pixels.pixels());
+    let mut hash = pixels.finish()?;
     hash.update(extra.finalize());
-    Some(hex::encode(hash.finalize()))
+    Some((hex::encode(hash.finalize()), data, count))
 }
 
 #[derive(Clone, Debug)]
@@ -294,35 +518,69 @@ struct Pixels {
     previous: Vec<u8>,
     image: Option<Vec<u8>>,
     hash: Sha256,
+    /// Decompressed bytes the image has in all (L2).
+    data: u64,
+    /// L4: the memory it may use, taken before it allocates any.
+    _memory: Taken<'static>,
 }
 
 impl Pixels {
-    fn new(header: Header, palette: Option<Vec<[u8; 3]>>, trns: Option<Vec<u8>>) -> Option<Pixels> {
+    fn new(
+        header: Header,
+        palette: Option<Vec<[u8; 3]>>,
+        trns: Option<Vec<u8>>,
+        run: &Run,
+    ) -> Option<Pixels> {
+        let pixels = u64::from(header.width) * u64::from(header.height);
+        if pixels > MAX_PIXELS {
+            return None;
+        }
+        if pixels > run.limits.max_pixels {
+            run.stopped.set(true);
+            return None;
+        }
         let passes = passes(&header);
-        let mut data = 0u64;
+        let (mut data, mut widest_row, mut widest_pixels) = (0u64, 0u64, 0u64);
         for pass in &passes {
             let row = 1 + header.row_bytes(pass.width);
             if row > MAX_ROW_BYTES {
                 return None;
             }
+            widest_row = widest_row.max(row);
+            widest_pixels = widest_pixels.max(pass.width * header.unit() as u64);
             data = data.checked_add(row.checked_mul(pass.height)?)?;
         }
         if data > MAX_DATA_BYTES {
             return None;
         }
-        let image = if header.interlaced {
+        if data > run.limits.max_data {
+            run.stopped.set(true);
+            return None;
+        }
+        let image_bytes = if header.interlaced {
             let bytes = u64::from(header.width)
                 .checked_mul(u64::from(header.height))?
                 .checked_mul(header.unit() as u64)?;
             if bytes > MAX_IMAGE_BYTES {
                 return None;
             }
-            Some(vec![0u8; bytes as usize])
+            bytes
         } else {
-            None
+            0
         };
+        // The whole image if interlaced, this row and the one above, the
+        // row unpacked, and the fixed pieces (output, input, inflater, hash).
+        let memory = image_bytes + 2 * widest_row + widest_pixels + 4 * PIECE as u64;
+        if memory > MEMORY.total {
+            return None;
+        }
+        let Some(taken) = MEMORY.take(memory, || run.go_on()) else {
+            run.stopped.set(true);
+            return None;
+        };
+        let image = header.interlaced.then(|| vec![0u8; image_bytes as usize]);
         let mut hash = Sha256::new();
-        hash.update(NAME);
+        hash.update(run.rules);
         hash.update(header.width.to_be_bytes());
         hash.update(header.height.to_be_bytes());
         let first = header.row_bytes(passes[0].width) as usize;
@@ -342,6 +600,8 @@ impl Pixels {
             image,
             hash,
             header,
+            data,
+            _memory: taken,
         })
     }
 
@@ -468,6 +728,10 @@ impl Pixels {
         Some(())
     }
 
+    fn pixels(&self) -> u64 {
+        u64::from(self.header.width) * u64::from(self.header.height)
+    }
+
     /// The pixel hash, once every row arrived and the stream ended.
     fn finish(mut self) -> Option<Sha256> {
         while !self.ended {
@@ -558,8 +822,13 @@ fn hash_row(
         }
     };
     let key = |i: usize| u16::from_be_bytes([trns[2 * i], trns[2 * i + 1]]);
-    let mut out = Vec::with_capacity(row.len() / (samples * size) * 8);
+    // In pieces of PIECE bytes: a wide row must not double its memory.
+    let mut out = Vec::with_capacity(PIECE);
     for pixel in row.chunks(samples * size) {
+        if out.len() + 8 > PIECE {
+            hash.update(&out);
+            out.clear();
+        }
         let rgba: [u16; 4] = match header.color {
             0 => {
                 let gray = sample(pixel, 0);
@@ -610,6 +879,35 @@ fn hash_row(
     }
     hash.update(&out);
     Some(())
+}
+
+/// png-pixels-2: whether a text chunk starting with `start` (its first 80
+/// bytes at most) has a volatile keyword: one that changes on every run
+/// and says nothing about the image. Closed list, each one justified in
+/// the design (section 10); any other keyword counts.
+fn volatile(start: &[u8]) -> bool {
+    // A keyword is 1-79 bytes followed by a zero byte.
+    let Some(end) = start.iter().position(|&byte| byte == 0) else {
+        return false;
+    };
+    let key = &start[..end];
+    let cycles_time = [".render_time", ".total_time", ".synchronization_time"]
+        .iter()
+        .any(|time| {
+            key.len() > "cycles.".len() + time.len()
+                && key.starts_with(b"cycles.")
+                && key.ends_with(time.as_bytes())
+        });
+    cycles_time
+        || matches!(
+            key,
+            // Blender: when the render ended, and how long it took.
+            b"Date" | b"RenderTime"
+            // The PNG specification's keyword for the time of creation.
+            | b"Creation Time"
+            // ImageMagick: the dates of its input file, and of the conversion.
+            | b"date:create" | b"date:modify" | b"date:timestamp"
+        )
 }
 
 fn read_u32(reader: &mut impl Read) -> Option<u32> {
@@ -872,6 +1170,81 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn png_pixels_2_ignores_only_the_volatile_metadata() {
+        let of2 = |png: &Png| digest_as(NAME_2, png.encode().as_slice());
+        let with = |chunks: &[(&'static [u8; 4], &[u8])]| {
+            let mut png = Png::rgba(21, 17, 3);
+            png.before.push((b"tEXt", b"Frame\x001".to_vec()));
+            for (kind, data) in chunks {
+                png.after.push((*kind, data.to_vec()));
+            }
+            png
+        };
+        let base = of2(&with(&[])).expect("a valid PNG");
+        assert_ne!(
+            Some(&base),
+            of(&with(&[]).encode()).as_ref(),
+            "another name"
+        );
+        // A zTXt that would inflate to 64 MiB: never inflated, as volatile or not.
+        let mut bomb = b"Date\x00\x00".to_vec();
+        bomb.extend(miniz_oxide::deflate::compress_to_vec_zlib(
+            &vec![0; 64 << 20],
+            1,
+        ));
+        let mut bomb_xmp = b"XML:com.adobe.xmp\x00\x01\x00\x00\x00".to_vec();
+        bomb_xmp.extend_from_slice(&bomb[6..]);
+        let same: [&[(&'static [u8; 4], &[u8])]; 8] = [
+            &[(b"tIME", &[7, 234, 12, 23, 1, 0, 0])],
+            &[(b"tEXt", b"Date\x002026/12/23 01:00:00")],
+            &[(b"zTXt", &bomb)],
+            &[(b"tEXt", b"RenderTime\x0000:01.25")],
+            &[(b"tEXt", b"cycles.ViewLayer.render_time\x0000:01.20")],
+            &[(
+                b"iTXt",
+                b"cycles.View Layer.synchronization_time\x00\x00\x00\x00\x000.01",
+            )],
+            &[(b"tEXt", b"Creation Time\x00today")],
+            &[
+                (b"tEXt", b"date:create\x002026-12-23T18:00:00+00:00"),
+                (b"tEXt", b"date:modify\x002026-12-23T18:00:00+00:00"),
+                (b"tEXt", b"date:timestamp\x002026-12-23T18:00:01+00:00"),
+            ],
+        ];
+        for chunks in same {
+            assert_eq!(of2(&with(chunks)).as_ref(), Some(&base), "{chunks:?}");
+        }
+        let other: [&[(&'static [u8; 4], &[u8])]; 9] = [
+            &[(b"tEXt", b"parameters\x00a cat, seed 7")],
+            &[(b"iTXt", b"XML:com.adobe.xmp\x00\x00\x00\x00\x00<x:xmpmeta/>")],
+            &[(b"zTXt", &bomb_xmp)],
+            &[(b"tEXt", b"Camera\x00Camera.001")],
+            &[(b"tEXt", b"Frame\x002")],
+            &[(b"eXIf", b"MM\x00\x2a\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00\x06\x00\x00\x00\x00\x00\x00")],
+            &[(b"iCCP", b"sRGB\x00\x00x\x9c\x03\x00\x00\x00\x00\x01")],
+            // Only the end like a Cycles time, or no keyword end: counts.
+            &[(b"tEXt", b"mine.render_time\x001")],
+            &[(b"tEXt", &[b'D'; 90])],
+        ];
+        for chunks in other {
+            let digest = of2(&with(chunks)).expect("a valid PNG");
+            assert_ne!(digest, base, "{chunks:?}");
+            // png-pixels-1 still ignores every text.
+            if chunks
+                .iter()
+                .all(|(kind, _)| kind.starts_with(b"t") || kind.ends_with(b"TXt"))
+            {
+                assert_eq!(of(&with(chunks).encode()), of(&with(&[]).encode()));
+            }
+        }
+        // A volatile text left out counts as equal; one that counts, not.
+        let mut without = Png::rgba(21, 17, 3);
+        assert_ne!(of2(&without), Some(base.clone()));
+        without.before.push((b"tEXt", b"Frame\x001".to_vec()));
+        assert_eq!(of2(&without), Some(base));
+    }
+
+    #[test]
     fn interlacing_and_palettes_give_the_same_pixels() {
         let plain = Png::rgba(19, 13, 4);
         let base = of(&plain.encode()).unwrap();
@@ -1019,8 +1392,21 @@ pub(crate) mod tests {
             color: 6,
             interlaced: false,
         };
-        assert!(Pixels::new(header(16_800), None, None).is_none());
-        assert!(Pixels::new(header(16_700), None, None).is_some());
+        let cancel = AtomicBool::new(false);
+        let limits = Limits {
+            max_data: MAX_DATA_BYTES,
+            max_pixels: MAX_PIXELS,
+            time: Duration::from_secs(60),
+            cancel: &cancel,
+        };
+        let run = Run {
+            limits: &limits,
+            rules: NAME,
+            deadline: Instant::now() + limits.time,
+            stopped: Cell::new(false),
+        };
+        assert!(Pixels::new(header(16_800), None, None, &run).is_none());
+        assert!(Pixels::new(header(16_700), None, None, &run).is_some());
         // A row larger than the limit.
         let mut wide = Png::rgba(1, 1, 0);
         wide.width = 0x7fff_ffff;
@@ -1069,5 +1455,230 @@ pub(crate) mod tests {
             changed.filter = (state % 6) as u8;
             assert_ne!(of(&changed.encode()).unwrap(), original);
         }
+    }
+
+    fn limited(bytes: &[u8], max_data: u64, time: Duration, cancel: bool) -> Outcome {
+        let cancel = AtomicBool::new(cancel);
+        let limits = Limits {
+            max_data,
+            max_pixels: MAX_PIXELS,
+            time,
+            cancel: &cancel,
+        };
+        digest_limited(bytes, NAME, &limits)
+    }
+
+    #[test]
+    fn each_limit_stops_a_decoding_without_remembering_it() {
+        let png = Png::rgba(32, 32, 3).encode();
+        let long = Duration::from_secs(60);
+        let Outcome::Pixels(digest, data, pixels) = limited(&png, MAX_DATA_BYTES, long, false)
+        else {
+            panic!("a small PNG decodes");
+        };
+        assert_eq!(Some(digest), of(&png));
+        assert_eq!((data, pixels), (32 * (1 + 32 * 4), 32 * 32));
+        // L2: the job has fewer pixels left than this image has.
+        let cancel = AtomicBool::new(false);
+        let few = Limits {
+            max_data: MAX_DATA_BYTES,
+            max_pixels: pixels - 1,
+            time: long,
+            cancel: &cancel,
+        };
+        assert_eq!(digest_limited(png.as_slice(), NAME, &few), Outcome::Stopped);
+        // L2: the job has less decoding left than this image needs.
+        assert_eq!(limited(&png, data - 1, long, false), Outcome::Stopped);
+        assert!(matches!(
+            limited(&png, data, long, false),
+            Outcome::Pixels(..)
+        ));
+        // L6: no time left.
+        assert_eq!(
+            limited(&png, MAX_DATA_BYTES, Duration::ZERO, false),
+            Outcome::Stopped
+        );
+        // L7: cancelled (the Worker went away).
+        assert_eq!(limited(&png, MAX_DATA_BYTES, long, true), Outcome::Stopped);
+        // Not a PNG is a lasting answer, not a stop.
+        assert_eq!(
+            limited(b"not a png", MAX_DATA_BYTES, long, false),
+            Outcome::NotPng
+        );
+    }
+
+    #[test]
+    fn too_many_pixels_are_refused_from_the_header() {
+        // L5: 2^28 + 16384 pixels of 1 bit (32 MiB of data): refused
+        // before a byte of image data is read.
+        let mut big = Png::rgba(1, 1, 0);
+        big.color = 0;
+        big.depth = 1;
+        big.width = 16_384;
+        big.height = 16_385;
+        let started = Instant::now();
+        assert_eq!(of(&big.encode_with(&[0u8; 16])), None);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_budget_waits_for_room_and_gives_it_back() {
+        let budget = Budget::new(10);
+        assert!(budget.take(11, || true).is_none(), "never fits");
+        let first = budget.take(6, || true).unwrap();
+        // Does not fit while the first is held: waits, then gives up.
+        let tries = Cell::new(0);
+        assert!(
+            budget
+                .take(6, || {
+                    tries.set(tries.get() + 1);
+                    tries.get() < 3
+                })
+                .is_none()
+        );
+        assert_eq!(tries.get(), 3);
+        drop(first);
+        let again = budget
+            .take(6, || false)
+            .expect("room once it was given back");
+        drop(again);
+        assert_eq!(*budget.used.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn an_image_larger_than_the_memory_budget_goes_by_bytes() {
+        // L4: an interlaced 16K x 16K RGBA image needs 1 GiB put together
+        // (over 256 MiB too): refused before allocating it.
+        let mut huge = Png::rgba(1, 1, 0);
+        huge.width = 16_384;
+        huge.height = 16_384;
+        huge.interlaced = true;
+        assert_eq!(
+            limited(
+                &huge.encode_with(&[0u8; 16]),
+                MAX_DATA_BYTES,
+                Duration::from_secs(60),
+                false
+            ),
+            Outcome::NotPng
+        );
+    }
+
+    #[test]
+    fn a_wide_row_is_hashed_in_pieces_as_one() {
+        // 70 000 pixels of 1 bit: 560 000 bytes as RGBA16, many pieces.
+        let mut wide = Png::rgba(1, 1, 0);
+        wide.color = 0;
+        wide.depth = 1;
+        wide.width = 70_000;
+        wide.height = 2;
+        wide.rows = (0..2)
+            .map(|y| {
+                (0..70_000 / 8)
+                    .map(|i| (i as u8).wrapping_mul(37) ^ y)
+                    .collect()
+            })
+            .collect();
+        let mut expected = Sha256::new();
+        expected.update(NAME);
+        expected.update(70_000u32.to_be_bytes());
+        expected.update(2u32.to_be_bytes());
+        for row in &wide.rows {
+            for x in 0..70_000usize {
+                let bit = (row[x / 8] >> (7 - x % 8)) & 1;
+                let gray: u16 = if bit == 1 { 65535 } else { 0 };
+                for value in [gray, gray, gray, 65535] {
+                    expected.update(value.to_be_bytes());
+                }
+            }
+        }
+        expected.update(Sha256::new().finalize());
+        assert_eq!(of(&wide.encode()), Some(hex::encode(expected.finalize())));
+    }
+
+    /// What png-pixels-1 should give for `bytes`, worked out with another
+    /// decoder (the `png` crate) and a chunk walk of its own.
+    fn reference(bytes: &[u8]) -> Option<String> {
+        let mut decoder = png::Decoder::new(bytes);
+        decoder.set_transformations(png::Transformations::EXPAND);
+        let mut reader = decoder.read_info().ok()?;
+        let mut buffer = vec![0u8; reader.output_buffer_size()];
+        let frame = reader.next_frame(&mut buffer).ok()?;
+        let (width, height) = (frame.width, frame.height);
+        let wide = frame.bit_depth == png::BitDepth::Sixteen;
+        let channels = frame.color_type.samples();
+        let sample = |at: usize| -> u16 {
+            if wide {
+                u16::from_be_bytes([buffer[2 * at], buffer[2 * at + 1]])
+            } else {
+                u16::from(buffer[at]) * 257
+            }
+        };
+        let mut hash = Sha256::new();
+        hash.update(NAME);
+        hash.update(width.to_be_bytes());
+        hash.update(height.to_be_bytes());
+        for pixel in 0..(width as usize * height as usize) {
+            let at = pixel * channels;
+            let rgba = match channels {
+                1 => [sample(at), sample(at), sample(at), 65535],
+                2 => [sample(at), sample(at), sample(at), sample(at + 1)],
+                3 => [sample(at), sample(at + 1), sample(at + 2), 65535],
+                _ => [sample(at), sample(at + 1), sample(at + 2), sample(at + 3)],
+            };
+            for value in rgba {
+                hash.update(value.to_be_bytes());
+            }
+        }
+        // Ancillary chunks as they are, but text and time; a palette only
+        // for a true-colour image; tRNS is in the pixels.
+        let color = bytes[25];
+        let mut extra = Sha256::new();
+        let mut at = 8;
+        while at + 8 <= bytes.len() {
+            let length = u32::from_be_bytes(bytes[at..at + 4].try_into().ok()?) as usize;
+            let kind = &bytes[at + 4..at + 8];
+            let data = bytes.get(at + 8..at + 8 + length)?;
+            let skip = matches!(kind, b"IHDR" | b"IDAT" | b"IEND" | b"tRNS")
+                || matches!(kind, b"tEXt" | b"zTXt" | b"iTXt" | b"tIME")
+                || (kind == b"PLTE" && color == 3);
+            if !skip {
+                extra.update(kind);
+                extra.update((length as u32).to_be_bytes());
+                extra.update(data);
+            }
+            at += 12 + length;
+        }
+        hash.update(extra.finalize());
+        Some(hex::encode(hash.finalize()))
+    }
+
+    /// PngSuite (every colour type, depth, interlacing, ancillary chunk and
+    /// broken file): the same digest as the other decoder for each good
+    /// file, none for each broken one ("x*").
+    #[test]
+    fn pngsuite_matches_another_decoder() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/pngsuite");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(&dir).expect("PngSuite").flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.ends_with(".png") {
+                continue;
+            }
+            let bytes = std::fs::read(entry.path()).unwrap();
+            let ours = of(&bytes);
+            if name.starts_with('x') {
+                assert_eq!(ours, None, "{name}: a broken file must not get a digest");
+            } else {
+                assert!(ours.is_some(), "{name}: a good file must get a digest");
+                assert_eq!(
+                    ours,
+                    reference(&bytes),
+                    "{name}: not the pixels of the other decoder"
+                );
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 176);
     }
 }

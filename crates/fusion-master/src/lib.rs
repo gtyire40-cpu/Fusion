@@ -6,7 +6,8 @@ pub mod code_pairing;
 pub mod dashboard;
 pub mod jobs;
 pub mod placement;
-mod png_pixels;
+#[doc(hidden)]
+pub mod png_pixels;
 mod relay;
 pub mod render;
 pub mod service;
@@ -1298,6 +1299,7 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
         result = tokio::signal::ctrl_c() => {
             result.with_context(|| fusion_i18n::t!("waiting for shutdown signal", "esperando la señal de apagado"))?;
             println!("{}", t!("Stopping Fusion Master.", "Parando el Master de Fusion."));
+            png_pixels::stop_all();
             Ok(())
         }
     };

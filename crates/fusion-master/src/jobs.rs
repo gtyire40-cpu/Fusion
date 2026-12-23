@@ -766,9 +766,9 @@ pub(crate) fn clean_files(data_dir: &Path) -> Result<usize> {
     artifact::remove_stale(store.dir(), young, |name| {
         name.starts_with("upload-") || name.starts_with(".tmp")
     });
-    let Ok(entries) = fs::read_dir(store.dir()) else {
+    if !store.dir().is_dir() {
         return Ok(0);
-    };
+    }
     let connection = open_database(data_dir)?;
     let cutoff = now_unix_ms()? - i64::try_from(KEEP_FILES.as_millis()).unwrap_or(i64::MAX);
     let mut needed = std::collections::HashSet::new();
@@ -806,27 +806,7 @@ pub(crate) fn clean_files(data_dir: &Path) -> Result<usize> {
             needed.extend(entries.into_iter().map(|entry| entry.sha256));
         }
     }
-    let mut deleted = 0;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".zst")) else {
-            continue;
-        };
-        let recent = entry
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|modified| modified.elapsed().ok())
-            .is_none_or(|age| age < young);
-        if artifact::is_id(id)
-            && !needed.contains(id)
-            && !recent
-            && fs::remove_file(entry.path()).is_ok()
-        {
-            deleted += 1;
-        }
-    }
-    Ok(deleted)
+    store.remove_unneeded(young, |id| needed.contains(id))
 }
 
 /// Where the Master keeps job files (Alfa 1a).
@@ -2186,13 +2166,31 @@ impl JobService for JobApi {
                         // FCC: PNG results decoded here, not inside the
                         // write transaction that every other writer waits for.
                         if let Some(Event::Complete(complete)) = &event.event {
-                            let outputs = png_outputs(&connection, complete);
-                            if !outputs.is_empty() {
+                            if let Some((rules, outputs)) =
+                                png_outputs(&connection, &node_id, &session, complete)
+                            {
                                 let data_dir = data_dir.clone();
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    prepare_png_digests(&data_dir, &outputs)
-                                })
-                                .await;
+                                let node = (node_id.clone(), node_name.clone());
+                                let cancel =
+                                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                                let stop = std::sync::Arc::clone(&cancel);
+                                let mut decoding = tokio::task::spawn_blocking(move || {
+                                    prepare_png_digests(
+                                        &data_dir,
+                                        (&node.0, &node.1),
+                                        rules,
+                                        &outputs,
+                                        &stop,
+                                    )
+                                });
+                                // L7: a Worker that went away stops its decoding.
+                                tokio::select! {
+                                    _ = &mut decoding => {}
+                                    () = own_commands.closed() => {
+                                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        let _ = decoding.await;
+                                    }
+                                }
                             }
                         }
                         let recorded = record_event(&connection, &node_id, &session, event);
@@ -3650,7 +3648,7 @@ fn expire_speculative(connection: &Connection) -> Result<()> {
 fn reusable(info: &fusion_proto::v1::JobTypeInfo) -> bool {
     info.cacheable
         && info.environment.len() == 64
-        && (info.comparator.is_empty() || info.comparator == crate::png_pixels::NAME)
+        && (info.comparator.is_empty() || crate::png_pixels::known(&info.comparator).is_some())
 }
 
 /// Predictive Compute, hint brake: `(hits, scored)` when the type's hints
@@ -3868,6 +3866,7 @@ fn use_results(
                 connection.execute("DELETE FROM results WHERE key = ?1", [&key])?;
             } else if connection.execute(
                 "UPDATE jobs SET state = 'completed', outputs_json = ?2, result_key = ?3,
+                        result_comparator = ?5,
                         exit_code = (SELECT exit_code FROM results WHERE key = ?3),
                         started_ms = ?4, finished_ms = ?4, message = '',
                         (worker_version, job_type_version, program_sha256) = (
@@ -3876,7 +3875,7 @@ fn use_results(
                             WHERE executions.key = ?3 ORDER BY executions.finished_ms DESC LIMIT 1)
                  WHERE job_id = ?1 AND state = 'dispatched'
                    AND EXISTS (SELECT 1 FROM results WHERE key = ?3 AND state = 'confirmed')",
-                params![submit.job_id, json, key, now],
+                params![submit.job_id, json, key, now, info.comparator],
             )? == 1
             {
                 connection.execute(
@@ -3947,14 +3946,33 @@ fn record_result(
     };
     let mut sorted: Vec<&artifact::Entry> = outputs.iter().collect();
     sorted.sort_by(|a, b| a.path.cmp(&b.path));
-    let compared = compared_outputs(connection, &sorted, &comparator);
-    let output = {
+    let form = |entries: &[&artifact::Entry], exit_code: i32| -> Result<String> {
         use sha2::Digest;
         let mut hash = sha2::Sha256::new();
-        hash.update(serde_json::to_vec(&compared)?);
+        hash.update(serde_json::to_vec(&compared_outputs(entries, &comparator))?);
         hash.update(exit_code.to_le_bytes());
-        hex::encode(hash.finalize())
+        Ok(hex::encode(hash.finalize()))
     };
+    let mut output = form(&sorted, exit_code)?;
+    // FCC: the stored result is compared again with what is known now. A
+    // file decoded since it was stored (another job's budget left it by its
+    // bytes then) must not make the same files differ.
+    if !comparator.is_empty() {
+        let stored: Option<(String, String, i32)> = connection
+            .query_row(
+                "SELECT output_sha256, outputs_json, exit_code FROM results WHERE key = ?1",
+                [&key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if let Some((stored, json, stored_exit)) = stored {
+            let first: Vec<artifact::Entry> =
+                serde_json::from_str(&json).context("stored results")?;
+            if form(&first.iter().collect::<Vec<_>>(), stored_exit)? == output {
+                output = stored;
+            }
+        }
+    }
     if connection.execute(
         "INSERT OR IGNORE INTO executions (job_id, key, node_id, output_sha256, finished_ms)
          VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -3991,14 +4009,18 @@ fn record_result(
             |row| row.get(0),
         )?;
         if first != serde_json::to_string(&sorted)? {
-            append_system_log(
-                connection,
-                job_id,
-                &t!(
+            let note = if comparator == crate::png_pixels::NAME_2 {
+                t!(
+                    "result confirmed by {comparator}: the same pixels, other bytes (compression, or dates and render times, ignored)",
+                    "resultado confirmado por {comparator}: los mismos píxeles, otros bytes (compresión, o fechas y tiempos de render, ignorados)"
+                )
+            } else {
+                t!(
                     "result confirmed by {comparator}: the same pixels, other bytes (metadata or compression ignored)",
                     "resultado confirmado por {comparator}: los mismos píxeles, otros bytes (metadatos o compresión ignorados)"
-                ),
-            )?;
+                )
+            };
+            append_system_log(connection, job_id, &note)?;
         }
     }
     if state == "unconfirmed" && speculative {
@@ -4110,6 +4132,11 @@ pub(crate) fn result_origin(connection: &Connection, job_id: &str) -> Result<Opt
                 )?;
                 let how = if comparator.is_empty() {
                     String::new()
+                } else if comparator == crate::png_pixels::NAME_2 {
+                    t!(
+                        " (compared with {comparator}; dates and render times not confirmed)",
+                        " (comparado con {comparator}; fechas y tiempos de render sin confirmar)"
+                    )
                 } else {
                     t!(
                         " (compared with {comparator})",
@@ -4165,10 +4192,19 @@ pub(crate) fn result_origin(connection: &Connection, job_id: &str) -> Result<Opt
                 )
                 .optional()?
                 .filter(|_| kept == outputs);
+            // png-pixels-2 delivers that run's file: its dates are its own.
+            let dates = if comparator == crate::png_pixels::NAME_2 {
+                t!(
+                    "; its dates and render times are that run's, not confirmed",
+                    "; sus fechas y tiempos de render son los de esa ejecución, sin confirmar"
+                )
+            } else {
+                String::new()
+            };
             match source {
                 Some((source, node)) => t!(
-                    "reused from the cache: computed by job {source} on {node}; nothing ran for this job (key {short})",
-                    "reutilizado de la caché: lo calculó el trabajo {source} en {node}; para este trabajo no se ejecutó nada (clave {short})"
+                    "reused from the cache: computed by job {source} on {node}; nothing ran for this job{dates} (key {short})",
+                    "reutilizado de la caché: lo calculó el trabajo {source} en {node}; para este trabajo no se ejecutó nada{dates} (clave {short})"
                 ),
                 None => t!(
                     "reused from the cache; that stored result was removed later (key {short})",
@@ -4185,94 +4221,246 @@ pub(crate) fn result_origin(connection: &Connection, job_id: &str) -> Result<Opt
     Ok(Some(origin))
 }
 
-/// FCC: png-pixels-1 digests of stored files, by SHA-256. A stored file
-/// never changes, so an entry never goes stale.
-static PNG_DIGESTS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Option<String>>>> =
+/// FCC: PNG digests of stored files, by comparator and SHA-256
+/// (`<comparator>:<sha256>`; L9: the 4096 used last). A stored file never
+/// changes, so an entry never goes stale.
+static PNG_DIGESTS: std::sync::LazyLock<std::sync::Mutex<Recent>> =
     std::sync::LazyLock::new(Default::default);
 
-fn png_digest(store: &artifact::Store, sha256: &str) -> Option<String> {
-    if let Some(known) = PNG_DIGESTS.lock().ok()?.get(sha256) {
-        return known.clone();
+/// L9: a small table that forgets the entry used longest ago.
+#[derive(Default)]
+struct Recent {
+    entries: HashMap<String, (Option<String>, u64)>,
+    clock: u64,
+}
+
+impl Recent {
+    const SIZE: usize = 4096;
+
+    fn get(&mut self, sha256: &str) -> Option<Option<String>> {
+        self.clock += 1;
+        let entry = self.entries.get_mut(sha256)?;
+        entry.1 = self.clock;
+        Some(entry.0.clone())
     }
-    let digest = store
-        .path(sha256)
-        .and_then(|path| std::fs::File::open(path).ok())
-        .and_then(|file| zstd::stream::read::Decoder::new(file).ok())
-        .and_then(crate::png_pixels::digest);
-    if let Ok(mut known) = PNG_DIGESTS.lock() {
-        // shortcut: forgets everything at 4096 files; an LRU if Masters keep many more PNG results in use.
-        if known.len() >= 4096 {
-            known.clear();
+
+    fn insert(&mut self, sha256: &str, digest: Option<String>) {
+        self.clock += 1;
+        if self.entries.len() >= Self::SIZE && !self.entries.contains_key(sha256) {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                self.entries.remove(&oldest);
+            }
         }
-        known.insert(sha256.to_owned(), digest.clone());
+        self.entries.insert(sha256.to_owned(), (digest, self.clock));
     }
-    digest
+}
+
+/// The digest of a stored file if it was already worked out: inside a
+/// write transaction nothing is decoded.
+fn known_png_digest(rules: &str, sha256: &str) -> Option<String> {
+    PNG_DIGESTS
+        .lock()
+        .ok()?
+        .get(&format!("{rules}:{sha256}"))
+        .flatten()
+}
+
+/// L2: what one job's results may make the Master decode.
+const PNG_JOB_FILES: usize = 256;
+const PNG_JOB_BYTES: u64 = 4 << 30;
+/// Hashing 2^31 pixels takes about 14 s on the ASUS (6.7 ns each,
+/// measured); 256 frames of 4K fit.
+const PNG_JOB_PIXELS: u64 = 1 << 31;
+/// L8: decoding time one Worker may use per minute, and for how long it
+/// goes by bytes once it used more.
+const PNG_NODE_TIME: Duration = Duration::from_secs(30);
+const PNG_NODE_PAUSE: Duration = Duration::from_secs(300);
+
+/// L8: each Worker's decoding time in the current minute.
+struct NodeDecoding {
+    since: std::time::Instant,
+    used: Duration,
+    paused_until: Option<std::time::Instant>,
+}
+
+static PNG_NODES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, NodeDecoding>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// L8: whether `node_id` may make the Master decode now.
+fn node_may_decode(node_id: &str) -> bool {
+    let Ok(mut nodes) = PNG_NODES.lock() else {
+        return false;
+    };
+    let node = nodes.entry(node_id.to_owned()).or_insert(NodeDecoding {
+        since: std::time::Instant::now(),
+        used: Duration::ZERO,
+        paused_until: None,
+    });
+    match node.paused_until {
+        Some(until) if std::time::Instant::now() < until => false,
+        _ => {
+            node.paused_until = None;
+            true
+        }
+    }
+}
+
+/// L8: counts `spent` for `node_id`; past the limit, it goes by bytes.
+fn node_decoded(node_id: &str, node_name: &str, spent: Duration) {
+    let Ok(mut nodes) = PNG_NODES.lock() else {
+        return;
+    };
+    let Some(node) = nodes.get_mut(node_id) else {
+        return;
+    };
+    if node.since.elapsed() > Duration::from_secs(60) {
+        node.since = std::time::Instant::now();
+        node.used = Duration::ZERO;
+    }
+    node.used += spent;
+    if node.used > PNG_NODE_TIME && node.paused_until.is_none() {
+        node.paused_until = Some(std::time::Instant::now() + PNG_NODE_PAUSE);
+        eprintln!(
+            "{}",
+            t!(
+                "WARNING: the PNG results of Worker {node_name} took more than {}s of decoding in a minute; for {} min they are compared by their bytes.",
+                "AVISO: los resultados PNG del Worker {node_name} pasaron de {}s de decodificación en un minuto; durante {} min se comparan por sus bytes.",
+                PNG_NODE_TIME.as_secs(),
+                PNG_NODE_PAUSE.as_secs() / 60
+            )
+        );
+    }
 }
 
 /// FCC: decodes a completed job's PNG results before its event is
 /// recorded, so the write transaction (which every other writer waits
 /// for) does not wait for the decoding: an 8K frame takes about 270 ms.
 /// Run it off the async threads; `record_result` then finds the digests.
-pub(crate) fn prepare_png_digests(data_dir: &Path, outputs: &[String]) {
+/// Within L2 (per job), L8 (per Worker) and the decoder's limits; a file
+/// left out is compared by its bytes.
+pub(crate) fn prepare_png_digests(
+    data_dir: &Path,
+    (node_id, node_name): (&str, &str),
+    rules: &'static str,
+    outputs: &[String],
+    cancel: &std::sync::atomic::AtomicBool,
+) {
     let store = artifact_store(data_dir);
-    for sha256 in outputs {
-        png_digest(&store, sha256);
+    let (mut data_left, mut pixels_left) = (PNG_JOB_BYTES, PNG_JOB_PIXELS);
+    for sha256 in outputs.iter().take(PNG_JOB_FILES) {
+        let entry = format!("{rules}:{sha256}");
+        if PNG_DIGESTS
+            .lock()
+            .is_ok_and(|mut known| known.get(&entry).is_some())
+        {
+            continue;
+        }
+        if !node_may_decode(node_id) {
+            return;
+        }
+        let Some(file) = store
+            .path(sha256)
+            .and_then(|path| fs::File::open(path).ok())
+        else {
+            continue;
+        };
+        let Ok(reader) = zstd::stream::read::Decoder::new(file) else {
+            continue;
+        };
+        let limits = crate::png_pixels::Limits {
+            max_data: data_left.min(1 << 30),
+            max_pixels: pixels_left,
+            time: crate::png_pixels::FILE_TIME,
+            cancel,
+        };
+        let started = std::time::Instant::now();
+        let outcome = crate::png_pixels::digest_limited(reader, rules, &limits);
+        node_decoded(node_id, node_name, started.elapsed());
+        let digest = match outcome {
+            crate::png_pixels::Outcome::Pixels(digest, data, pixels) => {
+                data_left = data_left.saturating_sub(data);
+                pixels_left = pixels_left.saturating_sub(pixels);
+                Some(digest)
+            }
+            crate::png_pixels::Outcome::NotPng => None,
+            crate::png_pixels::Outcome::Stopped => continue,
+        };
+        if let Ok(mut known) = PNG_DIGESTS.lock() {
+            known.insert(&entry, digest);
+        }
     }
 }
 
-/// The SHA-256 of the results of `complete` that `png-pixels-1` will
-/// compare, if its job uses that comparator (read outside a transaction).
+/// L1: the PNG comparator of `complete`'s job and the results it will
+/// compare, only if the job runs on this Worker's session and uses one
+/// (read outside a transaction), in the order of their paths. Each path's
+/// stored result for the same key comes before it: both sides are decoded
+/// or neither (L2), so identical work is never told apart by a budget.
 pub(crate) fn png_outputs(
     connection: &Connection,
+    node_id: &str,
+    session: &str,
     complete: &fusion_proto::v1::JobComplete,
-) -> Vec<String> {
-    let comparator: Option<String> = connection
+) -> Option<(&'static str, Vec<String>)> {
+    let (comparator, stored): (Option<String>, Option<String>) = connection
         .query_row(
-            "SELECT result_comparator FROM jobs WHERE job_id = ?1",
-            [&complete.job_id],
-            |row| row.get(0),
+            &format!(
+                "SELECT result_comparator,
+                        (SELECT outputs_json FROM results WHERE key = jobs.result_key)
+                 FROM jobs WHERE job_id = ?1 AND node_id = ?2
+                 AND dispatch_session = ?3 AND state IN {ACTIVE_STATES}"
+            ),
+            params![complete.job_id, node_id, session],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .ok()
-        .flatten()
-        .flatten();
-    if comparator.as_deref() != Some(crate::png_pixels::NAME) {
-        return Vec::new();
+        .flatten()?;
+    let rules = crate::png_pixels::known(comparator.as_deref()?)?;
+    let stored: HashMap<String, String> = stored
+        .and_then(|json| serde_json::from_str::<Vec<artifact::Entry>>(&json).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|entry| (entry.path, entry.sha256))
+        .collect();
+    let mut outputs: Vec<_> = complete.outputs.iter().collect();
+    outputs.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut files = Vec::new();
+    for entry in outputs {
+        if let Some(first) = stored
+            .get(&entry.path)
+            .filter(|first| **first != entry.sha256)
+        {
+            files.push(first.clone());
+        }
+        files.push(entry.sha256.clone());
     }
-    complete
-        .outputs
-        .iter()
-        .map(|entry| entry.sha256.clone())
-        .collect()
+    Some((rules, files))
 }
 
-/// FCC: the outputs as `comparator` compares them. With png-pixels-1 a
-/// stored file that is a PNG it reads whole counts by its decoded pixels
-/// (`png-pixels-1:<digest>`, size 0); any other file, by its bytes. The
+/// FCC: the outputs as `comparator` compares them. With png-pixels-1 or -2
+/// a stored file that is a PNG it reads whole counts by its decoded pixels
+/// (`<comparator>:<digest>`, size 0); any other file, by its bytes. The
 /// stored files are only read; most were decoded before the transaction
 /// (see `prepare_png_digests`).
-fn compared_outputs(
-    connection: &Connection,
-    sorted: &[&artifact::Entry],
-    comparator: &str,
-) -> Vec<artifact::Entry> {
-    let store = (comparator == crate::png_pixels::NAME)
-        .then(|| connection.path().and_then(|path| Path::new(path).parent()))
-        .flatten()
-        .map(artifact_store);
+fn compared_outputs(sorted: &[&artifact::Entry], comparator: &str) -> Vec<artifact::Entry> {
+    let rules = crate::png_pixels::known(comparator);
     sorted
         .iter()
         .map(|entry| {
-            let pixels = store
-                .as_ref()
-                .and_then(|store| png_digest(store, &entry.sha256));
-            match pixels {
-                Some(digest) => artifact::Entry {
-                    sha256: format!("{}:{digest}", crate::png_pixels::NAME),
+            let pixels = rules.and_then(|rules| known_png_digest(rules, &entry.sha256));
+            match (rules, pixels) {
+                (Some(rules), Some(digest)) => artifact::Entry {
+                    sha256: format!("{rules}:{digest}"),
                     size: 0,
                     ..(*entry).clone()
                 },
-                None => (*entry).clone(),
+                _ => (*entry).clone(),
             }
         })
         .collect()
@@ -6259,19 +6447,39 @@ mod tests {
             ..JobComplete::default()
         };
         // As the job channel does: PNG digests before the transaction.
-        let prepared = png_outputs(connection, &complete);
-        let png = comparator == crate::png_pixels::NAME;
-        assert_eq!(
-            prepared,
-            if png {
-                vec![sha256.clone()]
-            } else {
-                Vec::new()
-            }
-        );
-        prepare_png_digests(dir, &prepared);
-        if png {
-            let known = PNG_DIGESTS.lock().unwrap().contains_key(&sha256);
+        // L1: another Worker or session gets nothing decoded.
+        assert!(png_outputs(connection, "node-b", "s1", &complete).is_none());
+        assert!(png_outputs(connection, "node-a", "s0", &complete).is_none());
+        let prepared = png_outputs(connection, "node-a", "s1", &complete);
+        let png = crate::png_pixels::known(comparator);
+        // The stored result's file for the same path comes first, if other.
+        let stored: Option<String> = connection
+            .query_row(
+                "SELECT json_extract(results.outputs_json, '$[0].sha256') FROM jobs
+                 JOIN results ON results.key = jobs.result_key WHERE jobs.job_id = ?1",
+                [&job_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let mut expected: Vec<String> = stored
+            .into_iter()
+            .filter(|first| *first != sha256)
+            .collect();
+        expected.push(sha256.clone());
+        assert_eq!(prepared, png.map(|rules| (rules, expected)));
+        if let Some((rules, outputs)) = prepared {
+            prepare_png_digests(
+                dir,
+                ("node-a", "worker-a"),
+                rules,
+                &outputs,
+                &std::sync::atomic::AtomicBool::new(false),
+            );
+            let known = PNG_DIGESTS
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&format!("{rules}:{sha256}"));
             assert!(known, "the digest is ready before the transaction");
         }
         record_event(connection, "node-a", "s1", event(Event::Complete(complete)))?;
@@ -6471,6 +6679,126 @@ mod tests {
             })?,
             "disputed"
         );
+        Ok(())
+    }
+
+    /// Found on hardware (40 identical bombs, 23-12-2026): a file the first
+    /// run left by its bytes (L2) and the second run decoded made the same
+    /// files a dispute. The stored result is compared again with what is
+    /// known now.
+    #[test]
+    fn identical_files_are_never_told_apart_by_what_was_decoded() -> Result<()> {
+        use crate::png_pixels::tests::Png;
+        let (dir, connection) = setup()?;
+        let dir = dir.path();
+        let frame = Png::rgba(13, 7, 9).encode();
+        let (first, _) = run_compared(dir, &connection, 'a', "png-pixels-1", &frame)?;
+        // As if the first run had been compared by its bytes (no digest yet).
+        let (key, json): (String, String) = connection.query_row(
+            "SELECT result_key, outputs_json FROM jobs WHERE job_id = ?1",
+            [&first],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let bytes = {
+            use sha2::Digest;
+            let entries: Vec<artifact::Entry> = serde_json::from_str(&json)?;
+            let mut hash = sha2::Sha256::new();
+            hash.update(serde_json::to_vec(&entries)?);
+            hash.update(0i32.to_le_bytes());
+            hex::encode(hash.finalize())
+        };
+        connection.execute(
+            "UPDATE results SET output_sha256 = ?2 WHERE key = ?1",
+            params![key, bytes],
+        )?;
+        connection.execute(
+            "UPDATE executions SET output_sha256 = ?2 WHERE key = ?1",
+            params![key, bytes],
+        )?;
+        run_compared(dir, &connection, 'a', "png-pixels-1", &frame)?;
+        let state: String =
+            connection.query_row("SELECT state FROM results WHERE key = ?1", [&key], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(state, "confirmed");
+        let runs: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM executions WHERE key = ?1 AND output_sha256 = ?2",
+            params![key, bytes],
+            |row| row.get(0),
+        )?;
+        assert_eq!(runs, 2, "both runs count for the stored result");
+        Ok(())
+    }
+
+    /// Block 4: png-pixels-2 confirms a render whose date changed, but not
+    /// one whose frame text changed, and says what it did not confirm.
+    #[test]
+    fn png_pixels_2_confirms_other_dates_but_not_other_text() -> Result<()> {
+        use crate::png_pixels::tests::Png;
+        let (dir, connection) = setup()?;
+        let dir = dir.path();
+        let render = |date: &str, frame: &str| {
+            let mut png = Png::rgba(17, 9, 1);
+            png.after = vec![
+                (b"tEXt", format!("Date\0{date}").into_bytes()),
+                (b"tEXt", format!("Frame\0{frame}").into_bytes()),
+            ];
+            png.encode()
+        };
+        let state = |key: &str| -> Result<String> {
+            Ok(
+                connection.query_row("SELECT state FROM results WHERE key = ?1", [key], |row| {
+                    row.get(0)
+                })?,
+            )
+        };
+        let (job, _) = run_compared(dir, &connection, 'a', "png-pixels-2", &render("01:00", "1"))?;
+        let key: String = connection.query_row(
+            "SELECT result_key FROM jobs WHERE job_id = ?1",
+            [&job],
+            |row| row.get(0),
+        )?;
+        let (again, _) =
+            run_compared(dir, &connection, 'a', "png-pixels-2", &render("01:05", "1"))?;
+        assert_eq!(state(&key)?, "confirmed");
+        let log: String = connection.query_row(
+            "SELECT group_concat(CAST(data AS TEXT), '') FROM job_logs
+             WHERE job_id = ?1 AND stream = 'system'",
+            [&again],
+            |row| row.get(0),
+        )?;
+        assert!(log.contains("png-pixels-2"), "{log}");
+        let origin = result_origin(&connection, &again)?.unwrap();
+        assert!(origin.contains("png-pixels-2"), "{origin}");
+        // Reused once qualified: the file is the first run's, dates and all.
+        qualify(&connection, QUALIFIED)?;
+        let (reused, served) =
+            run_compared(dir, &connection, 'a', "png-pixels-2", &render("01:20", "1"))?;
+        assert!(served);
+        let origin = result_origin(&connection, &reused)?.unwrap();
+        assert!(
+            origin.contains(&job) && origin.contains("not confirmed"),
+            "{origin}"
+        );
+        // The same request with png-pixels-1 has another key.
+        let (first, _) =
+            run_compared(dir, &connection, 'b', "png-pixels-1", &render("01:00", "1"))?;
+        let first_key: String = connection.query_row(
+            "SELECT result_key FROM jobs WHERE job_id = ?1",
+            [&first],
+            |row| row.get(0),
+        )?;
+        assert_ne!(first_key, key);
+        // Another frame text: another result, as with bytes (another
+        // environment, so the request runs instead of being reused).
+        let (job, _) = run_compared(dir, &connection, 'c', "png-pixels-2", &render("01:00", "1"))?;
+        let key: String = connection.query_row(
+            "SELECT result_key FROM jobs WHERE job_id = ?1",
+            [&job],
+            |row| row.get(0),
+        )?;
+        run_compared(dir, &connection, 'c', "png-pixels-2", &render("01:10", "2"))?;
+        assert_eq!(state(&key)?, "disputed");
         Ok(())
     }
 
@@ -7897,6 +8225,85 @@ mod tests {
         assert!(system_log(&connection, &member).contains("its whole group starts again"));
         assert_ne!(state(&connection, &plain), "queued");
         assert_ne!(state(&connection, &plain), "interrupted");
+        Ok(())
+    }
+
+    /// Block 3: L2 (files per job), L8 (time per Worker), L9 (the table
+    /// forgets the entry used longest ago) and nothing decoded inside the
+    /// transaction for a file that was not prepared.
+    #[test]
+    fn png_decoding_is_limited_per_job_worker_and_table() -> Result<()> {
+        use crate::png_pixels::tests::Png;
+        let (dir, _connection) = setup()?;
+        let store = artifact_store(dir.path());
+        let mut outputs = Vec::new();
+        for i in 0..=PNG_JOB_FILES {
+            let file = dir.path().join("frame.png");
+            fs::write(&file, Png::rgba(2 + (i / 200) as u32, 2, i as u8).encode())?;
+            outputs.push(store.add_file(&file)?.0);
+        }
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let rules = crate::png_pixels::NAME;
+        prepare_png_digests(dir.path(), ("node-l2", "l2"), rules, &outputs, &cancel);
+        let known = |sha256: &String| {
+            PNG_DIGESTS
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&format!("{rules}:{sha256}"))
+        };
+        assert!(outputs[..PNG_JOB_FILES].iter().all(known));
+        assert!(
+            !known(&outputs[PNG_JOB_FILES]),
+            "file 257 of a job is not decoded"
+        );
+
+        // Inside the transaction, a file not prepared counts by its bytes.
+        let entry = artifact::Entry {
+            path: "frame.png".to_owned(),
+            sha256: outputs[PNG_JOB_FILES].clone(),
+            size: 1,
+            executable: false,
+        };
+        let compared = compared_outputs(&[&entry], crate::png_pixels::NAME);
+        assert_eq!(compared, vec![entry.clone()]);
+        assert!(
+            !known(&outputs[PNG_JOB_FILES]),
+            "nothing decoded in the transaction"
+        );
+
+        // L8: a Worker that used its minute goes by bytes.
+        assert!(node_may_decode("node-l8"));
+        node_decoded("node-l8", "l8", PNG_NODE_TIME + Duration::from_secs(1));
+        assert!(!node_may_decode("node-l8"));
+        prepare_png_digests(
+            dir.path(),
+            ("node-l8", "l8"),
+            rules,
+            &outputs[PNG_JOB_FILES..],
+            &cancel,
+        );
+        assert!(!known(&outputs[PNG_JOB_FILES]));
+        // Another Worker is not affected.
+        prepare_png_digests(
+            dir.path(),
+            ("node-l8b", "l8b"),
+            rules,
+            &outputs[PNG_JOB_FILES..],
+            &cancel,
+        );
+        assert!(known(&outputs[PNG_JOB_FILES]));
+
+        // L9.
+        let mut recent = Recent::default();
+        for i in 0..Recent::SIZE {
+            recent.insert(&format!("k{i}"), None);
+        }
+        assert!(recent.get("k0").is_some());
+        recent.insert("new", None);
+        assert_eq!(recent.entries.len(), Recent::SIZE);
+        assert!(recent.get("k0").is_some(), "used lately: kept");
+        assert!(recent.get("k1").is_none(), "used longest ago: forgotten");
         Ok(())
     }
 }

@@ -26,6 +26,16 @@ pub const THREAD_VARS: &[&str] = &[
     "FUSION_THREADS",
 ];
 
+/// The value of one of THREAD_VARS: FUSION_THREADS is the job's threads,
+/// the libraries' ones what the type gives them (`inner_threads`).
+pub fn thread_value<'a>(var: &str, threads: &'a str, library_threads: &'a str) -> &'a str {
+    if var == "FUSION_THREADS" {
+        threads
+    } else {
+        library_threads
+    }
+}
+
 const HIDDEN: &[&str] = &[
     "/home",
     "/root",
@@ -72,6 +82,7 @@ pub fn sandbox_args(
     work_dir: &Path,
     job_id: &str,
     threads: &str,
+    library_threads: &str,
     read_only: &[PathBuf],
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = [
@@ -102,7 +113,8 @@ pub fn sandbox_args(
     .map(OsString::from)
     .collect();
     for var in THREAD_VARS {
-        args.extend(["--setenv".into(), (*var).into(), threads.into()]);
+        let value = thread_value(var, threads, library_threads);
+        args.extend(["--setenv".into(), (*var).into(), value.into()]);
     }
     let mut tmpfs = |path: &Path| {
         args.push("--tmpfs".into());
@@ -194,6 +206,7 @@ mod tests {
             Path::new("/home/ana/.local/share/fusion/jobs/1234"),
             "1234",
             "2",
+            "1",
             &[PathBuf::from("/home/ana/venv")],
         );
         let text: Vec<String> = args
@@ -203,7 +216,12 @@ mod tests {
         let joined = text.join(" ");
         assert!(joined.starts_with("--unshare-all"), "{joined}");
         assert!(joined.contains("--clearenv"));
-        assert!(joined.contains("--setenv OMP_NUM_THREADS 2"), "{joined}");
+        // inner_threads 1: the libraries get it, the job its own 2.
+        assert!(joined.contains("--setenv OMP_NUM_THREADS 1"), "{joined}");
+        assert!(
+            joined.contains("--setenv OPENBLAS_NUM_THREADS 1"),
+            "{joined}"
+        );
         assert!(joined.contains("--setenv FUSION_THREADS 2"), "{joined}");
         if Path::new("/home").is_dir() {
             assert!(joined.contains("--tmpfs /home"), "{joined}");
@@ -227,11 +245,18 @@ mod tests {
     #[test]
     fn a_program_right_in_a_home_does_not_show_the_home() {
         let joined = |program: &str| {
-            sandbox_args(Path::new(program), Path::new("/data/jobs/1"), "1", "1", &[])
-                .iter()
-                .map(|arg| arg.to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join(" ")
+            sandbox_args(
+                Path::new(program),
+                Path::new("/data/jobs/1"),
+                "1",
+                "1",
+                "1",
+                &[],
+            )
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ")
         };
         let home = joined("/home/ana/blender");
         assert!(home.contains("--ro-bind /home/ana/blender /home/ana/blender"));

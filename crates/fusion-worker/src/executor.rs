@@ -227,6 +227,9 @@ struct PreparedJob {
     /// The threads it may really use (A1): this Worker's CPUs (its
     /// affinity) within its CPU limit (X8: more only slow it down).
     threads: String,
+    /// What its libraries are told: the type's inner_threads, at most
+    /// `threads`, or `threads`.
+    library_threads: String,
 }
 
 impl Executor {
@@ -668,6 +671,7 @@ impl Executor {
                 required_input: None,
                 read_only: Vec::new(),
                 threads_arg: None,
+                inner_threads: None,
             },
             None => self
                 .registry
@@ -819,8 +823,12 @@ impl Executor {
         let threads = crate::slots_within(
             std::thread::available_parallelism().map_or(1, usize::from),
             enforced_limits(&limits, controllers).cpu_millicores,
-        )
-        .to_string();
+        );
+        let library_threads = resolved
+            .inner_threads
+            .map_or(threads, |inner| inner.min(threads))
+            .to_string();
+        let threads = threads.to_string();
         let mut args: Vec<OsString> = resolved
             .args
             .into_iter()
@@ -845,6 +853,7 @@ impl Executor {
             paused: self.paused.subscribe(),
             output: None,
             threads,
+            library_threads,
         })
     }
 
@@ -1379,6 +1388,7 @@ async fn run_job(
         paused,
         output,
         threads,
+        library_threads,
     } = prepared;
     // Alfa 1b: its place in its private network, while it runs.
     let mut _member = None;
@@ -1486,8 +1496,14 @@ async fn run_job(
             // this machine to show for it ("/" has none).
             let ours = program == Path::new(crate::net::SHIM);
             let shown_program = if ours { Path::new("/") } else { real.as_path() };
-            let mut wrapped =
-                crate::sandbox::sandbox_args(shown_program, work_dir, job_id, &threads, &read_only);
+            let mut wrapped = crate::sandbox::sandbox_args(
+                shown_program,
+                work_dir,
+                job_id,
+                &threads,
+                &library_threads,
+                &read_only,
+            );
             // Called by its own name: a multi-call program (busybox as
             // /bin/sh) acts on it. In a hidden folder the real file is
             // mounted there (bubblewrap cannot mount on a visible link).
@@ -1544,11 +1560,12 @@ async fn run_job(
         .env("PATH", "/usr/local/bin:/usr/bin:/bin")
         .env("LANG", "C.UTF-8")
         .env("FUSION_JOB_ID", job_id)
-        .envs(
-            crate::sandbox::THREAD_VARS
-                .iter()
-                .map(|var| (var, &threads)),
-        )
+        .envs(crate::sandbox::THREAD_VARS.iter().map(|var| {
+            (
+                var,
+                crate::sandbox::thread_value(var, &threads, &library_threads),
+            )
+        }))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2188,6 +2205,47 @@ mod tests {
         // {threads} in its arguments, fixed or sent, becomes the same count
         assert!(output.contains(&format!("FIXED={threads}\n")), "{output}");
         assert!(output.contains(&format!("SENT=-T{threads}\n")), "{output}");
+    }
+
+    /// FCM A1: `inner_threads` goes to the libraries only, never above the
+    /// job's threads; the job itself still learns all of them.
+    #[tokio::test]
+    async fn inner_threads_go_to_the_libraries_only() {
+        let Ok(env) = fusion_build::compiler::resolve(std::ffi::OsStr::new("env")) else {
+            return;
+        };
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        for (inner, libraries) in [(1, 1), (100_000, threads)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let registry = JobRegistry::from_json(&format!(
+                r#"{{ "env": {{ "program": "{}", "fixed_args": ["FIXED={{threads}}"], "inner_threads": {inner} }} }}"#,
+                env.display()
+            ))
+            .expect("registry");
+            let (mut executor, mut events) = executor(dir.path(), registry);
+            executor
+                .handle(submit(&uuid::Uuid::new_v4().to_string(), "env", &[], 10))
+                .await;
+            let (seen, last) = collect_until_terminal(&mut events).await;
+            assert!(matches!(last, Event::Complete(_)), "{last:?}");
+            let output: Vec<u8> = seen
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Progress(progress) => Some(progress.data.clone()),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            let output = String::from_utf8_lossy(&output);
+            for var in ["OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"] {
+                assert!(output.contains(&format!("{var}={libraries}\n")), "{output}");
+            }
+            assert!(
+                output.contains(&format!("FUSION_THREADS={threads}\n")),
+                "{output}"
+            );
+            assert!(output.contains(&format!("FIXED={threads}\n")), "{output}");
+        }
     }
 
     #[tokio::test]

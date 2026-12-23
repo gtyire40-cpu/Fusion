@@ -40,3 +40,5 @@ miniz_oxide.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+# Block 3: only to check png-pixels-1 against another decoder (PngSuite).
+png = "0.17"

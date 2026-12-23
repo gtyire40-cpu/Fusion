@@ -241,6 +241,48 @@ impl Write for HashSink {
     }
 }
 
+/// Writes into a hasher and into `out` at the same time.
+struct Tee<'a> {
+    sink: HashSink,
+    out: &'a mut dyn Write,
+}
+
+impl Write for Tee<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.out.write_all(data)?;
+        self.sink.write(data)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
+/// Copies `input` into `out` in 256 KiB reads, refusing a file larger than
+/// [`MAX_FILE_BYTES`].
+fn copy_limited(input: &mut dyn Read, out: &mut dyn Write, source: &Path) -> Result<()> {
+    let mut buffer = vec![0u8; 256 << 10];
+    let mut size = 0u64;
+    loop {
+        let read = input
+            .read(&mut buffer)
+            .with_context(|| format!("reading {}", source.display()))?;
+        if read == 0 {
+            return Ok(());
+        }
+        size += read as u64;
+        ensure!(
+            size <= MAX_FILE_BYTES,
+            "{}",
+            fusion_i18n::t!(
+                "{} is too large (at most {MAX_FILE_BYTES} bytes)",
+                "{} es demasiado grande (como mucho {MAX_FILE_BYTES} bytes)",
+                source.display()
+            )
+        );
+        out.write_all(&buffer[..read])?;
+    }
+}
+
 /// Decompresses `compressed` into `out` (at most `max` bytes) and checks
 /// that the result is `id`. Returns its size.
 fn decompress_checked(compressed: &Path, id: &str, max: u64, out: &mut dyn Write) -> Result<u64> {
@@ -318,44 +360,118 @@ impl Store {
             .filter(|path| path.is_file())
     }
 
-    /// Stores a local file; returns its SHA-256 and size.
-    pub fn add_file(&self, source: &Path) -> Result<(String, u64)> {
+    /// Takes the store's cleanup lock: shared to reuse a stored file,
+    /// exclusive to delete. It is what keeps the cleanup (in the Master)
+    /// from deleting a file that another process has just found.
+    pub fn lock(&self, exclusive: bool) -> Result<nix::fcntl::Flock<fs::File>> {
+        use nix::fcntl::{Flock, FlockArg};
         fs::create_dir_all(&self.dir)?;
-        let mut input =
-            fs::File::open(source).with_context(|| format!("opening {}", source.display()))?;
-        let temp = tempfile::NamedTempFile::new_in(&self.dir)?;
-        let mut encoder = zstd::stream::write::Encoder::new(temp, 3)?;
-        let mut hasher = Sha256::new();
-        let mut size = 0u64;
-        let mut buffer = vec![0u8; 256 << 10];
-        loop {
-            let read = input
-                .read(&mut buffer)
-                .with_context(|| format!("reading {}", source.display()))?;
-            if read == 0 {
-                break;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.dir.join(".gc.lock"))?;
+        let arg = if exclusive {
+            FlockArg::LockExclusive
+        } else {
+            FlockArg::LockShared
+        };
+        Flock::lock(file, arg).map_err(|(_, error)| anyhow::anyhow!("locking the store: {error}"))
+    }
+
+    /// With the shared lock held: whether `<id>.zst` is stored, renewing its
+    /// date so that the cleanup counts it as new.
+    fn reuse(&self, id: &str) -> bool {
+        fs::File::open(self.dir.join(format!("{id}.zst")))
+            .and_then(|file| file.set_modified(std::time::SystemTime::now()))
+            .is_ok()
+    }
+
+    /// Stores a local file; returns its SHA-256 and size. A file already
+    /// stored is found by its SHA-256 and not compressed again.
+    pub fn add_file(&self, source: &Path) -> Result<(String, u64)> {
+        self.add_from(source, || fs::File::open(source))
+    }
+
+    fn add_from<R: Read>(
+        &self,
+        source: &Path,
+        open: impl Fn() -> io::Result<R>,
+    ) -> Result<(String, u64)> {
+        let reading = || format!("reading {}", source.display());
+        for _ in 0..2 {
+            let mut sink = HashSink {
+                hasher: Sha256::new(),
+                size: 0,
+            };
+            copy_limited(&mut open().with_context(reading)?, &mut sink, source)?;
+            let (id, size) = (hex(&sink.hasher.finalize()), sink.size);
+            if self.reuse_locked(&id)? {
+                return Ok((id, size));
             }
-            size += read as u64;
-            ensure!(
-                size <= MAX_FILE_BYTES,
-                "{}",
-                fusion_i18n::t!(
-                    "{} is too large (at most {MAX_FILE_BYTES} bytes)",
-                    "{} es demasiado grande (como mucho {MAX_FILE_BYTES} bytes)",
-                    source.display()
-                )
-            );
-            hasher.update(&buffer[..read]);
-            encoder.write_all(&buffer[..read])?;
-        }
-        let temp = encoder.finish()?;
-        let id = hex(&hasher.finalize());
-        let target = self.dir.join(format!("{id}.zst"));
-        if !target.is_file() {
+            // Second pass: the SHA-256 of exactly the bytes compressed.
+            let temp = tempfile::NamedTempFile::new_in(&self.dir)?;
+            let mut encoder = zstd::stream::write::Encoder::new(temp, 3)?;
+            let mut tee = Tee {
+                sink: HashSink {
+                    hasher: Sha256::new(),
+                    size: 0,
+                },
+                out: &mut encoder,
+            };
+            copy_limited(&mut open().with_context(reading)?, &mut tee, source)?;
+            if hex(&tee.sink.hasher.finalize()) != id {
+                continue; // The file changed while it was read: once more.
+            }
+            let temp = encoder.finish()?;
+            decompress_checked(temp.path(), &id, MAX_FILE_BYTES, &mut io::sink())?;
             temp.as_file().sync_all()?;
-            temp.persist(&target)?;
+            let _lock = self.lock(false)?;
+            if !self.reuse(&id) {
+                temp.persist(self.dir.join(format!("{id}.zst")))?;
+            }
+            return Ok((id, size));
         }
-        Ok((id, size))
+        bail!(fusion_i18n::t!(
+            "{} changed while it was being read",
+            "{} cambió mientras se leía",
+            source.display()
+        ))
+    }
+
+    fn reuse_locked(&self, id: &str) -> Result<bool> {
+        let _lock = self.lock(false)?;
+        Ok(self.reuse(id))
+    }
+
+    /// Deletes the stored files older than `young` that `needed` does not
+    /// want; their age is read with the exclusive lock held. Returns how
+    /// many it deleted.
+    pub fn remove_unneeded(
+        &self,
+        young: std::time::Duration,
+        needed: impl Fn(&str) -> bool,
+    ) -> Result<usize> {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return Ok(0);
+        };
+        let _lock = self.lock(true)?;
+        let mut deleted = 0;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".zst")) else {
+                continue;
+            };
+            let recent = fs::metadata(entry.path())
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_none_or(|age| age < young);
+            if is_id(id) && !needed(id) && !recent && fs::remove_file(entry.path()).is_ok() {
+                deleted += 1;
+            }
+        }
+        Ok(deleted)
     }
 
     /// Takes a received `<id>.zst` (moved into the store) after checking it
@@ -367,12 +483,11 @@ impl Store {
             fusion_i18n::t!("invalid artifact id", "id de archivo no válido")
         );
         let size = decompress_checked(received, id, max, &mut io::sink())?;
-        fs::create_dir_all(&self.dir)?;
-        let target = self.dir.join(format!("{id}.zst"));
-        if target.is_file() {
+        let _lock = self.lock(false)?;
+        if self.reuse(id) {
             let _ = fs::remove_file(received);
         } else {
-            fs::rename(received, &target)?;
+            fs::rename(received, self.dir.join(format!("{id}.zst")))?;
         }
         Ok(size)
     }
@@ -474,6 +589,293 @@ mod tests {
         fs::write(&cut, &whole[..whole.len() / 2])?;
         assert!(unpack(&cut, &id, MAX_FILE_BYTES, &dir.path().join("never")).is_err());
         assert!(!dir.path().join("never").exists());
+        Ok(())
+    }
+
+    fn age(path: &Path, seconds: u64) -> Result<()> {
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(seconds);
+        fs::File::open(path)?.set_modified(old)?;
+        Ok(())
+    }
+
+    fn leftovers(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".tmp"))
+            .count()
+    }
+
+    #[test]
+    fn a_stored_file_is_reused_and_its_date_renewed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("in.bin");
+        fs::write(&source, vec![7u8; 100_000])?;
+        let store = Store::new(dir.path().join("store"));
+        let (id, _) = store.add_file(&source)?;
+        let stored = store.path(&id).unwrap();
+        let before = fs::read(&stored)?;
+        age(&stored, 7200)?;
+        assert_eq!(store.add_file(&source)?.0, id);
+        let elapsed = fs::metadata(&stored)?.modified()?.elapsed()?;
+        assert!(elapsed.as_secs() < 60, "date not renewed: {elapsed:?}");
+        assert_eq!(fs::read(&stored)?, before);
+        assert_eq!(leftovers(store.dir()), 0);
+        // The same for a file received from a Worker.
+        age(&stored, 7200)?;
+        let received = dir.path().join("store/upload-x");
+        fs::write(&received, &before)?;
+        store.add_compressed(&received, &id, MAX_FILE_BYTES)?;
+        assert!(!received.exists());
+        assert!(fs::metadata(&stored)?.modified()?.elapsed()?.as_secs() < 60);
+        // Old and not needed: the cleanup deletes it; needed: it stays.
+        age(&stored, 7200)?;
+        let young = std::time::Duration::from_secs(3600);
+        assert_eq!(store.remove_unneeded(young, |other| other == id)?, 0);
+        assert_eq!(store.remove_unneeded(young, |_| false)?, 1);
+        assert!(store.path(&id).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_that_changes_while_read_is_stored_as_read_or_refused() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().join("store"));
+        let source = Path::new("changing");
+        // Different contents at every read: never two equal passes.
+        let reads = std::cell::Cell::new(0u8);
+        let changing = || {
+            reads.set(reads.get() + 1);
+            Ok(io::Cursor::new(vec![reads.get(); 1000]))
+        };
+        let error = store.add_from(source, changing).unwrap_err();
+        assert!(format!("{error:#}").contains("changed while"), "{error:#}");
+        assert_eq!(reads.get(), 4);
+        assert_eq!(leftovers(store.dir()), 0);
+        assert_eq!(fs::read_dir(store.dir())?.count(), 1); // Only the lock.
+        // Changes once (between the first two reads): stored on the retry,
+        // under the SHA-256 of what was compressed.
+        reads.set(0);
+        let once = || {
+            reads.set(reads.get() + 1);
+            Ok(io::Cursor::new(vec![u8::from(reads.get() > 1); 1000]))
+        };
+        let (id, _) = store.add_from(source, once)?;
+        assert_eq!(id, hex(&Sha256::digest(vec![1u8; 1000])));
+        let out = dir.path().join("out");
+        store.extract(&id, &out)?;
+        assert_eq!(fs::read(&out)?, vec![1u8; 1000]);
+        Ok(())
+    }
+
+    #[test]
+    fn eight_threads_storing_one_new_file_leave_one_good_copy() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("in.bin");
+        let data: Vec<u8> = (0..2_000_000u32).map(|i| (i % 253) as u8).collect();
+        fs::write(&source, &data)?;
+        let store = Store::new(dir.path().join("store"));
+        let ids: Vec<String> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| store.add_file(&source).unwrap().0))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert!(ids.iter().all(|id| *id == ids[0]));
+        let stored: Vec<_> = fs::read_dir(store.dir())?
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".zst"))
+            .collect();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(leftovers(store.dir()), 0);
+        let out = dir.path().join("out");
+        store.extract(&ids[0], &out)?;
+        assert_eq!(fs::read(&out)?, data);
+        Ok(())
+    }
+
+    #[test]
+    fn storing_waits_for_the_cleanup_lock() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("in.bin");
+        fs::write(&source, b"waits")?;
+        let store = Store::new(dir.path().join("store"));
+        let (id, _) = store.add_file(&source)?;
+        let held = store.lock(true)?;
+        let adder = std::thread::spawn({
+            let store = store.clone();
+            move || store.add_file(&source).unwrap()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            !adder.is_finished(),
+            "add_file did not wait for the cleanup"
+        );
+        fs::remove_file(store.path(&id).unwrap())?; // The cleanup deletes it.
+        drop(held);
+        assert_eq!(adder.join().unwrap().0, id);
+        assert!(store.path(&id).is_some(), "stored again after the cleanup");
+        Ok(())
+    }
+
+    /// The race of the review: the cleanup deletes an old file while a
+    /// client finds it. Whatever the order, a file the client was given
+    /// back is there afterwards.
+    #[test]
+    fn the_cleanup_never_deletes_a_file_just_reused() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("in.bin");
+        fs::write(&source, vec![3u8; 4096])?;
+        let store = Store::new(dir.path().join("store"));
+        let young = std::time::Duration::from_secs(3600);
+        let (mut deleted, mut runs) = (0, 1000);
+        if let Ok(value) = std::env::var("FUSION_RACE_RUNS") {
+            runs = value.parse()?;
+        }
+        for _ in 0..runs {
+            let (id, _) = store.add_file(&source)?;
+            age(&store.path(&id).unwrap(), 7200)?;
+            let barrier = std::sync::Barrier::new(2);
+            let (added, removed) = std::thread::scope(|scope| {
+                let cleaner = scope.spawn(|| {
+                    barrier.wait();
+                    store.remove_unneeded(young, |_| false).unwrap()
+                });
+                barrier.wait();
+                let added = store.add_file(&source).unwrap().0;
+                (added, cleaner.join().unwrap())
+            });
+            assert_eq!(added, id);
+            assert!(
+                store.path(&id).is_some(),
+                "the file was deleted after reuse"
+            );
+            deleted += removed;
+        }
+        // Both orders happened (with 1000 runs it is all but certain).
+        eprintln!("cleanup went first in {deleted} of {runs} runs");
+        Ok(())
+    }
+
+    /// A helper process for the test below, not a test on its own: for each
+    /// line on stdin it runs one step of its role and answers one line.
+    #[test]
+    #[ignore = "run by the_race_holds_between_processes"]
+    fn race_helper() -> Result<()> {
+        let Ok(role) = std::env::var("FUSION_RACE_ROLE") else {
+            return Ok(());
+        };
+        let dir = PathBuf::from(std::env::var("FUSION_RACE_DIR")?);
+        let store = Store::new(dir.join("store"));
+        let young = std::time::Duration::from_secs(3600);
+        let mut out = io::stdout();
+        // A Worker's result: an upload, received before the round starts.
+        let upload = store.dir().join(format!("upload-{}", std::process::id()));
+        let receive = || fs::copy(dir.join("result.zst"), &upload);
+        if role == "upload" {
+            receive()?;
+        }
+        for line in io::stdin().lines() {
+            line?;
+            let answer = match role.as_str() {
+                "clean" => store.remove_unneeded(young, |_| false)?.to_string(),
+                "file" => store.add_file(&dir.join("in.bin"))?.0,
+                _ => {
+                    let id = fs::read_to_string(dir.join("result.id"))?;
+                    store.add_compressed(&upload, &id, MAX_FILE_BYTES)?;
+                    receive()?;
+                    id
+                }
+            };
+            writeln!(out, "R {answer}")?;
+            out.flush()?;
+        }
+        let _ = fs::remove_file(&upload);
+        Ok(())
+    }
+
+    /// The race of the review between independent processes, as on the
+    /// Master (cleanup) and a client or an upload (reuse): every round the
+    /// stored file is old and not needed, and both start at once.
+    #[test]
+    fn the_race_holds_between_processes() -> Result<()> {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().join("store"));
+        fs::write(dir.path().join("in.bin"), vec![5u8; 8192])?;
+        let (file_id, _) = store.add_file(&dir.path().join("in.bin"))?;
+        let result = dir.path().join("result.bin");
+        fs::write(&result, vec![9u8; 8192])?;
+        let (result_id, _) = store.add_file(&result)?;
+        fs::copy(
+            store.path(&result_id).unwrap(),
+            dir.path().join("result.zst"),
+        )?;
+        fs::write(dir.path().join("result.id"), &result_id)?;
+        let runs: usize = std::env::var("FUSION_RACE_RUNS").map_or(Ok(1000), |v| v.parse())?;
+        let spawn = |role: &str| -> Result<std::process::Child> {
+            Ok(Command::new(std::env::current_exe()?)
+                .args(["--ignored", "--exact", "artifact::tests::race_helper"])
+                .args(["--nocapture", "--test-threads=1", "-q"])
+                .env("FUSION_RACE_ROLE", role)
+                .env("FUSION_RACE_DIR", dir.path())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?)
+        };
+        for (role, id) in [("file", &file_id), ("upload", &result_id)] {
+            let mut cleaner = spawn("clean")?;
+            let mut adder = spawn(role)?;
+            let answers = |child: &mut std::process::Child| {
+                io::BufReader::new(child.stdout.take().unwrap())
+                    .lines()
+                    .map_while(|line| line.ok())
+                    .filter_map(|line| line.strip_prefix("R ").map(str::to_owned))
+            };
+            let (mut cleaned, mut added) = (answers(&mut cleaner), answers(&mut adder));
+            let (mut to_cleaner, mut to_adder) =
+                (cleaner.stdin.take().unwrap(), adder.stdin.take().unwrap());
+            let mut first = 0;
+            for round in 0..runs {
+                let path = store.dir().join(format!("{id}.zst"));
+                if !path.exists() {
+                    store.add_file(&dir.path().join(if role == "file" {
+                        "in.bin"
+                    } else {
+                        "result.bin"
+                    }))?;
+                }
+                age(&path, 7200)?;
+                writeln!(to_cleaner, "{round}")?;
+                writeln!(to_adder, "{round}")?;
+                let removed: usize = cleaned.next().context("cleaner ended")?.parse()?;
+                assert_eq!(added.next().context("adder ended")?, *id);
+                assert!(
+                    path.is_file(),
+                    "{role}: deleted after reuse in round {round}"
+                );
+                assert_eq!(
+                    hash_file(&{
+                        let out = dir.path().join("check");
+                        store.extract(id, &out)?;
+                        out
+                    })?
+                    .0,
+                    *id
+                );
+                first += removed;
+            }
+            drop((to_cleaner, to_adder));
+            assert!(cleaner.wait()?.success() && adder.wait()?.success());
+            eprintln!("{role}: cleanup went first in {first} of {runs} rounds");
+            let leftovers: Vec<_> = fs::read_dir(store.dir())?
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with(".tmp") || name.starts_with("upload-"))
+                .collect();
+            assert!(leftovers.is_empty(), "{leftovers:?}");
+        }
         Ok(())
     }
 }

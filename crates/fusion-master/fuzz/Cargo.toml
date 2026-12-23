@@ -1,0 +1,25 @@
+[package]
+name = "fusion-master-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.fusion-master]
+path = ".."
+
+# Not part of the main workspace: built only with nightly, for fuzzing.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "png_digest"
+path = "fuzz_targets/png_digest.rs"
+test = false
+doc = false
+bench = false

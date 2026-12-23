@@ -388,6 +388,8 @@ Si fallan la 1 o la 2, solo especula el ASUS. Si falla la 3, no se sigue.
 
 Red ASUS → X280 por Wi-Fi: 8,9–9,3 MiB/s; RTT de 4,5 a 109 ms (media 50). Los dos equipos ya están medidos enchufados y en reposo (el ASUS, con el navegador cerrado: `e0-asus-idle.out`).
 
+Corrección del 23-12-2026 (X280 con batería, orientativo): el resultado viaja en la otra dirección, X280 → ASUS, y esa va más lenta: 3,3–3,9 MiB/s, frente a 5,9–6,1 MiB/s hacia el X280 en la misma sesión (32 MiB por ssh, tres veces). Fusion sube los resultados a esa misma velocidad: el trabajo menos el programa es 0,03 s sin salida y 0,24 s con 790 KB (`target/rm/x280/e1ext/dry-x280-battery.csv`). El T de la fórmula usó la velocidad de bajada. El guion de E1 (`target/rm/x280/e1.py`) mide ahora la subida antes de las tandas y da la diferencia con las dos velocidades. El criterio de E1 no cambia sin decidirlo.
+
 - **Condición 3, el cálculo** **[Hipótesis, con esos valores]**. s ≈ 2,2 (1,0 / 0,46). Con RTT = 50 ms y 9 MiB/s:
 
 | Caso | T | s·W + T (antelación mínima A) |

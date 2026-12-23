@@ -21,7 +21,6 @@ pub const THREADS_MARK: &str = "{threads}";
 const MAX_ARG_BYTES: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct JobTypeSpec {
     /// Absolute path of the program to execute.
     pub program: PathBuf,
@@ -74,6 +73,18 @@ pub struct JobTypeSpec {
     /// outputs equal when their decoded pixels are). None: byte for byte.
     #[serde(default)]
     pub comparator: Option<String>,
+    /// FCM A1: threads for the libraries it uses (OpenMP, OpenBLAS, MKL),
+    /// at most the job's threads. For a program that already starts one
+    /// process per CPU (a multiprocessing Pool): with every library at the
+    /// job's threads each process would start that many more (measured on
+    /// the T410: 5x slower). FUSION_THREADS and {threads} keep the job's.
+    #[serde(default)]
+    pub inner_threads: Option<u32>,
+    /// Block 5: keys this Fusion does not know (a newer one's, or a typo).
+    /// Any turns the whole type off: a key it skipped could be a stricter
+    /// rule, and the type would run with fewer guarantees.
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, serde_json::Value>,
 }
 
 impl JobTypeSpec {
@@ -98,6 +109,9 @@ pub struct JobRegistry {
     environments: BTreeMap<String, (String, String)>,
     /// bubblewrap, for the types that run in a sandbox.
     bwrap: Option<PathBuf>,
+    /// Block 5: types left out as they were read, and why (a key, a
+    /// comparator or an adapter this Fusion does not know).
+    off: BTreeMap<String, String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -117,6 +131,8 @@ pub struct ResolvedJob {
     /// The argument that gives it its thread count, put first (A1: an
     /// adapter whose program does not read OMP_NUM_THREADS).
     pub threads_arg: Option<&'static str>,
+    /// The type's `inner_threads`.
+    pub inner_threads: Option<u32>,
 }
 
 impl JobRegistry {
@@ -151,6 +167,15 @@ impl JobRegistry {
                     data_dir.display()
                 ));
             }
+        }
+        for (name, why) in &registry.off {
+            eprintln!(
+                "{}",
+                fusion_i18n::t!(
+                    "WARNING: job type {name:?} is off: {why}",
+                    "AVISO: el tipo de trabajo {name:?} queda apagado: {why}"
+                )
+            );
         }
         registry.prepare_sandbox();
         registry.prepare_environments();
@@ -238,6 +263,8 @@ impl JobRegistry {
                 cacheable: None,
                 hardware_sensitive: None,
                 comparator: None,
+                inner_threads: None,
+                unknown: BTreeMap::new(),
             });
     }
 
@@ -260,6 +287,8 @@ impl JobRegistry {
                     cacheable: None,
                     hardware_sensitive: None,
                     comparator: None,
+                    inner_threads: None,
+                    unknown: BTreeMap::new(),
                 },
             );
         }
@@ -267,11 +296,50 @@ impl JobRegistry {
             types,
             environments: BTreeMap::new(),
             bwrap: None,
+            off: BTreeMap::new(),
         }
     }
 
     pub fn from_json(contents: &str) -> Result<Self> {
-        let types: BTreeMap<String, JobTypeSpec> = serde_json::from_str(contents)?;
+        let mut types: BTreeMap<String, JobTypeSpec> = serde_json::from_str(contents)?;
+        // Block 5: what this Fusion does not know turns that type off, not
+        // the Worker: a newer Fusion's file still runs every other type.
+        let mut off = BTreeMap::new();
+        for (name, spec) in &types {
+            let keys: Vec<String> = spec.unknown.keys().map(|key| format!("`{key}`")).collect();
+            let why = if !keys.is_empty() {
+                fusion_i18n::t!(
+                    "unknown key(s) {} (from a newer Fusion, or a typo)",
+                    "clave(s) desconocida(s) {} (de un Fusion más nuevo, o una errata)",
+                    keys.join(", ")
+                )
+            } else if let Some(other) = spec
+                .comparator
+                .as_deref()
+                .filter(|known| !["png-pixels-1", "png-pixels-2"].contains(known))
+            {
+                fusion_i18n::t!(
+                    "unknown comparator {other:?} (known: \"png-pixels-1\", \"png-pixels-2\")",
+                    "comparador desconocido {other:?} (conocidos: \"png-pixels-1\", \"png-pixels-2\")"
+                )
+            } else if let Some(other) = spec
+                .adapter
+                .as_deref()
+                .filter(|known| !["blender", "mpi"].contains(known))
+            {
+                fusion_i18n::t!(
+                    "unknown adapter {other:?} (known: \"blender\", \"mpi\")",
+                    "adaptador desconocido {other:?} (conocidos: \"blender\", \"mpi\")"
+                )
+            } else {
+                continue;
+            };
+            off.insert(name.clone(), why);
+        }
+        types.retain(|name, _| !off.contains_key(name));
+        for name in off.keys() {
+            validate_type_name(name)?;
+        }
         for (name, spec) in &types {
             validate_type_name(name)?;
             if !spec.program.is_absolute() {
@@ -310,22 +378,26 @@ impl JobRegistry {
             }
             match spec.comparator.as_deref() {
                 None => {}
-                Some("png-pixels-1") if spec.cacheable == Some(true) => {}
-                Some("png-pixels-1") => {
+                Some("png-pixels-1" | "png-pixels-2") if spec.cacheable == Some(true) => {}
+                Some("png-pixels-1" | "png-pixels-2") => {
                     bail!(fusion_i18n::t!(
                         "job type {name:?}: \"comparator\" is for a \"cacheable\" type",
                         "tipo de trabajo {name:?}: \"comparator\" es para un tipo \"cacheable\""
                     ))
                 }
-                Some(other) => bail!(fusion_i18n::t!(
-                    "job type {name:?}: unknown comparator {other:?} (known: \"png-pixels-1\")",
-                    "tipo de trabajo {name:?}: comparador desconocido {other:?} (conocidos: \"png-pixels-1\")"
-                )),
+                // Unknown ones were turned off above.
+                Some(_) => {}
             }
             if spec.hardware_sensitive.is_some() && spec.cacheable != Some(true) {
                 bail!(fusion_i18n::t!(
                     "job type {name:?}: \"hardware_sensitive\" is for a \"cacheable\" type",
                     "tipo de trabajo {name:?}: \"hardware_sensitive\" es para un tipo \"cacheable\""
+                ));
+            }
+            if spec.inner_threads == Some(0) {
+                bail!(fusion_i18n::t!(
+                    "job type {name:?}: \"inner_threads\" must be 1 or more",
+                    "tipo de trabajo {name:?}: \"inner_threads\" tiene que ser 1 o más"
                 ));
             }
             if !spec.read_only.is_empty() && !spec.sandboxed() {
@@ -358,18 +430,15 @@ impl JobRegistry {
                         );
                     }
                 }
-                Some(other) => {
-                    bail!(fusion_i18n::t!(
-                        "job type {name:?}: unknown adapter {other:?} (use \"blender\" or \"mpi\")",
-                        "tipo de trabajo {name:?}: adaptador desconocido {other:?} (usa \"blender\" o \"mpi\")"
-                    ))
-                }
+                // Unknown ones were turned off above.
+                Some(_) => {}
             }
         }
         Ok(Self {
             types,
             environments: BTreeMap::new(),
             bwrap: None,
+            off,
         })
     }
 
@@ -479,6 +548,7 @@ impl JobRegistry {
                 required_input,
                 read_only: spec.read_only.clone(),
                 threads_arg: None,
+                inner_threads: spec.inner_threads,
             });
         }
         if spec.adapter.is_some() {
@@ -499,6 +569,7 @@ impl JobRegistry {
                 required_input: Some(scene.to_owned()),
                 read_only: Vec::new(),
                 threads_arg: Some(fusion_build::blender::THREADS_ARG),
+                inner_threads: spec.inner_threads,
             });
         }
         Ok(ResolvedJob {
@@ -511,6 +582,7 @@ impl JobRegistry {
             required_input: None,
             read_only: spec.read_only.clone(),
             threads_arg: None,
+            inner_threads: spec.inner_threads,
         })
     }
 }
@@ -555,7 +627,16 @@ impl JobRegistry {
             .values()
             .any(JobTypeSpec::sandboxed)
             .then(crate::sandbox::probe);
-        let mut reports = Vec::new();
+        let mut reports: Vec<TypeReport> = registry
+            .off
+            .iter()
+            .map(|(name, why)| TypeReport {
+                name: name.clone(),
+                problems: vec![why.clone()],
+                notes: Vec::new(),
+                warnings: Vec::new(),
+            })
+            .collect();
         for (name, spec) in &registry.types {
             let mut report = TypeReport {
                 name: name.clone(),
@@ -788,6 +869,10 @@ fn environment(spec: &JobTypeSpec) -> Result<(String, String)> {
         key_field(&mut hash, "fixed_arg", argument.as_bytes());
     }
     key_field(&mut hash, "arch", std::env::consts::ARCH.as_bytes());
+    // Only when set, so every E from before stays the same.
+    if let Some(inner) = spec.inner_threads {
+        key_field(&mut hash, "inner_threads", inner.to_string().as_bytes());
+    }
     if spec.hardware_sensitive == Some(true) {
         let cpuinfo = fs::read_to_string("/proc/cpuinfo").context("reading /proc/cpuinfo")?;
         for wanted in ["model name", "flags"] {
@@ -859,6 +944,23 @@ mod tests {
     }
 
     #[test]
+    fn inner_threads_is_read_checked_and_joins_the_environment_only_when_set() {
+        let registry =
+            JobRegistry::from_json(r#"{"x": {"program": "/bin/sh", "inner_threads": 1}}"#).unwrap();
+        assert_eq!(
+            registry.resolve("x", &[], 10, true).unwrap().inner_threads,
+            Some(1)
+        );
+        assert!(
+            JobRegistry::from_json(r#"{"x": {"program": "/bin/sh", "inner_threads": 0}}"#).is_err()
+        );
+        let plain = environment(&cacheable("/bin/sh", &[])).unwrap().1;
+        let mut inner = cacheable("/bin/sh", &[]);
+        inner.inner_threads = Some(1);
+        assert_ne!(environment(&inner).unwrap().1, plain);
+    }
+
+    #[test]
     fn a_cacheable_type_s_environment_covers_program_libraries_and_fixed_args() {
         let (program, plain) = environment(&cacheable("/bin/sh", &[])).unwrap();
         assert_eq!(program.len(), 64);
@@ -888,15 +990,16 @@ mod tests {
             r#"{"x": {"program": "/bin/sh", "sandbox": true, "cacheable": true}}"#,
             r#"{"x": {"program": "/bin/sh", "hardware_sensitive": true}}"#,
             r#"{"x": {"program": "/bin/sh", "comparator": "png-pixels-1"}}"#,
-            r#"{"x": {"program": "/bin/sh", "sandbox": true, "files": true, "cacheable": true,
-                      "comparator": "png-close-enough"}}"#,
+            r#"{"x": {"program": "/bin/sh", "comparator": "png-pixels-2"}}"#,
         ] {
             assert!(JobRegistry::from_json(json).is_err(), "{json}");
         }
         let mut registry = JobRegistry::from_json(
             r#"{"x": {"program": "/bin/sh", "sandbox": true, "files": true, "cacheable": true,
                       "comparator": "png-pixels-1"},
-                "y": {"program": "/bin/sh", "sandbox": true, "files": true}}"#,
+                "y": {"program": "/bin/sh", "sandbox": true, "files": true},
+                "z": {"program": "/bin/sh", "sandbox": true, "files": true, "cacheable": true,
+                      "comparator": "png-pixels-2"}}"#,
         )
         .unwrap();
         registry.prepare_environments();
@@ -905,6 +1008,7 @@ mod tests {
         assert!(!announced[1].cacheable && announced[1].environment.is_empty());
         assert_eq!(announced[0].comparator, "png-pixels-1");
         assert_eq!(announced[1].comparator, "");
+        assert_eq!(announced[2].comparator, "png-pixels-2");
     }
 
     #[test]
@@ -1031,10 +1135,55 @@ mod tests {
     fn relative_programs_and_bad_names_are_invalid() {
         assert!(JobRegistry::from_json(r#"{ "x": { "program": "echo" } }"#).is_err());
         assert!(JobRegistry::from_json(r#"{ "Bad Name": { "program": "/bin/echo" } }"#).is_err());
+    }
+
+    /// Block 5: a key, comparator or adapter this Fusion does not know
+    /// turns that type off (never runs it without the key), not the Worker.
+    #[test]
+    fn what_this_fusion_does_not_know_turns_only_that_type_off() {
+        let registry = JobRegistry::from_json(
+            r#"{ "ok": { "program": "/bin/echo" },
+                 "typo": { "program": "/bin/sh", "sandbx": true, "allow_args": true },
+                 "newer": { "program": "/bin/echo", "gpu": "any", "cacheable": true },
+                 "cmp": { "program": "/bin/sh", "sandbox": true, "files": true,
+                          "cacheable": true, "comparator": "png-close-enough" },
+                 "adapt": { "program": "/bin/sh", "adapter": "maya" } }"#,
+        )
+        .expect("only those types are off");
+        assert_eq!(registry.names().collect::<Vec<_>>(), ["ok"]);
         assert!(
-            JobRegistry::from_json(r#"{ "x": { "program": "/bin/echo", "shell": true } }"#)
+            registry.resolve("typo", &[], 10, true).is_err(),
+            "never run outside the sandbox"
+        );
+        assert!(registry.off["typo"].contains("`sandbx`"));
+        assert!(registry.off["newer"].contains("`gpu`"));
+        assert!(registry.off["cmp"].contains("png-close-enough"));
+        assert!(registry.off["adapt"].contains("maya"));
+        assert!(registry.announced().iter().all(|info| info.name != "typo"));
+        // A wrong value of a known key, or a bad name, still stops it.
+        assert!(
+            JobRegistry::from_json(r#"{ "x": { "program": "/bin/echo", "files": 3 } }"#).is_err()
+        );
+        assert!(
+            JobRegistry::from_json(r#"{ "Bad Name": { "program": "/bin/echo", "x": 1 } }"#)
                 .is_err()
         );
+        // `fusion worker types` shows them and says they would not work.
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            dir.path().join(JOB_TYPES_FILE),
+            r#"{ "ok": { "program": "/bin/echo" }, "typo": { "program": "/bin/echo", "sandbx": true } }"#,
+        )
+        .unwrap();
+        let (_, reports) = JobRegistry::report(dir.path()).expect("report");
+        let typo = reports
+            .iter()
+            .find(|report| report.name == "typo")
+            .expect("listed");
+        assert!(typo.problems[0].contains("`sandbx`"));
+        assert!(print_report(dir.path()).is_err());
+        let loaded = JobRegistry::load(dir.path()).expect("the Worker starts");
+        assert!(loaded.names().all(|name| name != "typo"));
     }
 
     #[test]

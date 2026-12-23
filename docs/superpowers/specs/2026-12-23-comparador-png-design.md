@@ -149,3 +149,38 @@ Las claves del ASUS para esos fotogramas son `dce2f2b56f09` y `6bc5ed35c60a`: el
 
 Queda opcional: el recuento de X1 con el comparador sobre una copia de la base.
 
+
+## 10. `png-pixels-2`: solo los metadatos volátiles no cuentan
+
+**Por qué.** `png-pixels-1` no cuenta **ningún** texto del PNG. Pero los textos pueden tener significado: XMP puede llevar la orientación, el recorte o el color; los generadores de imágenes guardan ahí sus parámetros y los vuelven a leer; en Blender, `Frame`, `Camera` o `Scene` dicen qué imagen es. Píxeles iguales no es lo mismo que archivos equivalentes.
+
+**Decidido el 23-12-2026:**
+- lista cerrada de metadatos volátiles, cada uno justificado aparte;
+- `png-pixels-1` se queda como está; cualquier cambio de reglas lleva un nombre nuevo, porque el comparador entra en la clave K;
+- los metadatos desconocidos se comparan;
+- los tipos no pueden añadir claves volátiles propias.
+
+**Reglas de `png-pixels-2`** (`crates/fusion-master/src/png_pixels.rs`). Son las de `png-pixels-1` con un cambio: los textos (`tEXt`, `zTXt`, `iTXt`) cuentan enteros (tipo de bloque, longitud y bytes, en su orden), salvo los de la lista de abajo. `tIME` sigue sin contar. La huella empieza por `png-pixels-2`, así que nunca coincide con una de `png-pixels-1`.
+
+| Clave del texto | Quién la escribe | Por qué no cuenta |
+| --- | --- | --- |
+| `Date` | Blender | Fecha y hora del render: cambia en cada ejecución y no dice nada de la imagen. Medido: cambia de una pasada a otra (sección 9). |
+| `RenderTime` | Blender | Lo que tardó el render: depende de la carga del equipo. |
+| `cycles.<capa>.render_time`, `.total_time`, `.synchronization_time` | Blender (Cycles) | Tiempos de render por capa de vista; el nombre de la capa va en medio. Solo con el prefijo `cycles.`: un texto que solo acaba igual cuenta. |
+| `Creation Time` | Clave estándar del PNG (11.3.4.2) | Fecha de creación: lo mismo que `tIME`, que ya no contaba. |
+| `date:create`, `date:modify` | ImageMagick | Fechas del archivo de entrada que ve ImageMagick. Fusion copia las entradas en cada ejecución, así que cambian aunque la entrada sea la misma. |
+| `date:timestamp` | ImageMagick | Cuándo se hizo la conversión. |
+
+**Lo que sí cuenta en Blender:** `File`, `Time` (código de tiempo del fotograma), `Frame`, `Camera`, `Scene` y `cycles.<capa>.samples`.
+
+**Cómo se lee la clave.** En los tres tipos de texto, la clave va al principio, sin comprimir, y termina en un byte 0. `zTXt` e `iTXt` **no se descomprimen**: así no se abre otra vía para bombas de compresión. Una clave vacía, sin byte 0 en los primeros 80 bytes o fuera de la lista, cuenta.
+
+**Qué se entrega.** El archivo de una de las ejecuciones, byte a byte. Sus metadatos volátiles son los de esa ejecución y nadie los ha confirmado. Los mensajes lo dicen: el registro del trabajo pone «fechas y tiempos de render ignorados», y la línea «Resultado:» de `fusion job show`, «fechas y tiempos de render sin confirmar».
+
+**Compatibilidad.**
+- Un Worker anterior no conoce `png-pixels-2`: rechaza un `job-types.json` que lo pida y dice por qué, como con cualquier comparador desconocido (bloque 5).
+- Un Master anterior que recibe un tipo con `png-pixels-2`:
+  - si conoce el campo `comparator`, no le da clave: sus trabajos corren normal y no usan la caché;
+  - si es anterior al campo, no lo ve y compara byte a byte.
+  - En ningún caso compara con reglas más flojas.
+- Lo guardado con `png-pixels-1` sigue valiendo para los tipos que siguen con `png-pixels-1`.

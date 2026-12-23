@@ -70,6 +70,10 @@ pub struct JobTypeSpec {
     /// environment, so only identical CPUs share results.
     #[serde(default)]
     pub hardware_sensitive: Option<bool>,
+    /// FCC: how the Master compares its results ("png-pixels-1": PNG
+    /// outputs equal when their decoded pixels are). None: byte for byte.
+    #[serde(default)]
+    pub comparator: Option<String>,
 }
 
 impl JobTypeSpec {
@@ -140,11 +144,12 @@ impl JobRegistry {
                 let shown = real(shown);
                 data.starts_with(&shown) || shown.starts_with(&data)
             }) {
-                bail!(
+                bail!(fusion_i18n::t!(
                     "job type {name:?}: read_only {} shows this Worker's own data ({})",
+                    "tipo de trabajo {name:?}: read_only {} deja ver los datos de este Worker ({})",
                     shown.display(),
                     data_dir.display()
-                );
+                ));
             }
         }
         registry.prepare_sandbox();
@@ -232,6 +237,7 @@ impl JobRegistry {
                 read_only: Vec::new(),
                 cacheable: None,
                 hardware_sensitive: None,
+                comparator: None,
             });
     }
 
@@ -253,6 +259,7 @@ impl JobRegistry {
                     read_only: Vec::new(),
                     cacheable: None,
                     hardware_sensitive: None,
+                    comparator: None,
                 },
             );
         }
@@ -268,10 +275,16 @@ impl JobRegistry {
         for (name, spec) in &types {
             validate_type_name(name)?;
             if !spec.program.is_absolute() {
-                bail!("job type {name:?}: program must be an absolute path");
+                bail!(fusion_i18n::t!(
+                    "job type {name:?}: program must be an absolute path",
+                    "tipo de trabajo {name:?}: program tiene que ser una ruta absoluta"
+                ));
             }
             if spec.fixed_args.len() > MAX_ARGS {
-                bail!("job type {name:?}: too many fixed arguments");
+                bail!(fusion_i18n::t!(
+                    "job type {name:?}: too many fixed arguments",
+                    "tipo de trabajo {name:?}: demasiados argumentos fijos"
+                ));
             }
             if spec.read_only.len() > 16
                 || spec
@@ -279,9 +292,10 @@ impl JobRegistry {
                     .iter()
                     .any(|path| !path.is_absolute() || path.parent().is_none())
             {
-                bail!(
-                    "job type {name:?}: read_only takes at most 16 absolute folders, not / itself"
-                );
+                bail!(fusion_i18n::t!(
+                    "job type {name:?}: read_only takes at most 16 absolute folders, not / itself",
+                    "tipo de trabajo {name:?}: read_only admite como mucho 16 carpetas absolutas, y no / entera"
+                ));
             }
             if spec.cacheable == Some(true)
                 && (spec.sandbox != Some(true)
@@ -289,15 +303,36 @@ impl JobRegistry {
                     || spec.adapter.is_some()
                     || !spec.read_only.is_empty())
             {
-                bail!(
-                    "job type {name:?}: \"cacheable\" needs \"sandbox\": true and \"files\": true, without adapter or read_only"
-                );
+                bail!(fusion_i18n::t!(
+                    "job type {name:?}: \"cacheable\" needs \"sandbox\": true and \"files\": true, without adapter or read_only",
+                    "tipo de trabajo {name:?}: \"cacheable\" necesita \"sandbox\": true y \"files\": true, sin adapter ni read_only"
+                ));
+            }
+            match spec.comparator.as_deref() {
+                None => {}
+                Some("png-pixels-1") if spec.cacheable == Some(true) => {}
+                Some("png-pixels-1") => {
+                    bail!(fusion_i18n::t!(
+                        "job type {name:?}: \"comparator\" is for a \"cacheable\" type",
+                        "tipo de trabajo {name:?}: \"comparator\" es para un tipo \"cacheable\""
+                    ))
+                }
+                Some(other) => bail!(fusion_i18n::t!(
+                    "job type {name:?}: unknown comparator {other:?} (known: \"png-pixels-1\")",
+                    "tipo de trabajo {name:?}: comparador desconocido {other:?} (conocidos: \"png-pixels-1\")"
+                )),
             }
             if spec.hardware_sensitive.is_some() && spec.cacheable != Some(true) {
-                bail!("job type {name:?}: \"hardware_sensitive\" is for a \"cacheable\" type");
+                bail!(fusion_i18n::t!(
+                    "job type {name:?}: \"hardware_sensitive\" is for a \"cacheable\" type",
+                    "tipo de trabajo {name:?}: \"hardware_sensitive\" es para un tipo \"cacheable\""
+                ));
             }
             if !spec.read_only.is_empty() && !spec.sandboxed() {
-                bail!("job type {name:?}: read_only is for a type with \"sandbox\": true");
+                bail!(fusion_i18n::t!(
+                    "job type {name:?}: read_only is for a type with \"sandbox\": true",
+                    "tipo de trabajo {name:?}: read_only es para un tipo con \"sandbox\": true"
+                ));
             }
             for argument in &spec.fixed_args {
                 validate_argument(argument)
@@ -308,7 +343,10 @@ impl JobRegistry {
                     || version.len() > 128
                     || version.chars().any(char::is_control)
                 {
-                    bail!("job type {name:?}: version must be 1-128 printable characters");
+                    bail!(fusion_i18n::t!(
+                        "job type {name:?}: version must be 1-128 printable characters",
+                        "tipo de trabajo {name:?}: version tiene que tener de 1 a 128 caracteres imprimibles"
+                    ));
                 }
             }
             match spec.adapter.as_deref() {
@@ -321,9 +359,10 @@ impl JobRegistry {
                     }
                 }
                 Some(other) => {
-                    bail!(
-                        "job type {name:?}: unknown adapter {other:?} (use \"blender\" or \"mpi\")"
-                    )
+                    bail!(fusion_i18n::t!(
+                        "job type {name:?}: unknown adapter {other:?} (use \"blender\" or \"mpi\")",
+                        "tipo de trabajo {name:?}: adaptador desconocido {other:?} (usa \"blender\" o \"mpi\")"
+                    ))
                 }
             }
         }
@@ -354,6 +393,11 @@ impl JobRegistry {
                     version: spec.version.clone().unwrap_or_default(),
                     cacheable: !environment.is_empty(),
                     program_sha256,
+                    comparator: if environment.is_empty() {
+                        String::new()
+                    } else {
+                        spec.comparator.clone().unwrap_or_default()
+                    },
                     environment,
                 }
             })
@@ -373,16 +417,25 @@ impl JobRegistry {
             .get(job_type)
             .with_context(|| format!("job type {job_type:?} is not allowed on this Worker"))?;
         if !args.is_empty() && !spec.allow_args && spec.adapter.is_none() {
-            bail!("job type {job_type:?} does not accept arguments");
+            bail!(fusion_i18n::t!(
+                "job type {job_type:?} does not accept arguments",
+                "el tipo de trabajo {job_type:?} no acepta argumentos"
+            ));
         }
         if spec.fixed_args.len() + args.len() > MAX_ARGS {
-            bail!("too many arguments (maximum {MAX_ARGS})");
+            bail!(fusion_i18n::t!(
+                "too many arguments (maximum {MAX_ARGS})",
+                "demasiados argumentos (como mucho {MAX_ARGS})"
+            ));
         }
         for argument in args {
             validate_argument(argument)?;
         }
         if timeout_secs == 0 {
-            bail!("timeout must be greater than zero");
+            bail!(fusion_i18n::t!(
+                "timeout must be greater than zero",
+                "el tiempo límite tiene que ser mayor que cero"
+            ));
         }
         // Nobody asked for the default: the type's maximum is what it allows.
         let timeout_secs = match spec.max_timeout_secs {
@@ -398,10 +451,11 @@ impl JobRegistry {
             }
         }
         if !spec.program.is_file() {
-            bail!(
+            bail!(fusion_i18n::t!(
                 "program {} for job type {job_type:?} does not exist on this Worker",
+                "el programa {} del tipo de trabajo {job_type:?} no existe en este Worker",
                 spec.program.display()
-            );
+            ));
         }
         let sandbox = if spec.sandboxed() {
             Some(
@@ -667,17 +721,26 @@ fn validate_type_name(name: &str) -> Result<()> {
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_.".contains(&byte)
         })
     {
-        bail!("invalid job type name {name:?} (use 1-64 characters: a-z, 0-9, '-', '_', '.')");
+        bail!(fusion_i18n::t!(
+            "invalid job type name {name:?} (use 1-64 characters: a-z, 0-9, '-', '_', '.')",
+            "nombre de tipo de trabajo no válido {name:?} (usa de 1 a 64 caracteres: a-z, 0-9, '-', '_', '.')"
+        ));
     }
     Ok(())
 }
 
 fn validate_argument(argument: &str) -> Result<()> {
     if argument.len() > MAX_ARG_BYTES {
-        bail!("argument exceeds {MAX_ARG_BYTES} bytes");
+        bail!(fusion_i18n::t!(
+            "argument exceeds {MAX_ARG_BYTES} bytes",
+            "un argumento pasa de {MAX_ARG_BYTES} bytes"
+        ));
     }
     if argument.contains('\0') {
-        bail!("argument contains a NUL byte");
+        bail!(fusion_i18n::t!(
+            "argument contains a NUL byte",
+            "un argumento lleva un byte NUL"
+        ));
     }
     Ok(())
 }
@@ -693,10 +756,11 @@ fn environment(spec: &JobTypeSpec) -> Result<(String, String)> {
     let program =
         fs::read(&spec.program).with_context(|| format!("reading {}", spec.program.display()))?;
     if !program.starts_with(b"\x7fELF") {
-        bail!(
+        bail!(fusion_i18n::t!(
             "{} is not an ELF program (a script's result also depends on its interpreter)",
+            "{} no es un programa ELF (el resultado de un script depende también de su intérprete)",
             spec.program.display()
-        );
+        ));
     }
     let program_sha256 = hex(&Sha256::digest(&program));
     let mut hash = Sha256::new();
@@ -823,11 +887,15 @@ mod tests {
             r#"{"x": {"program": "/bin/sh", "files": true, "cacheable": true}}"#,
             r#"{"x": {"program": "/bin/sh", "sandbox": true, "cacheable": true}}"#,
             r#"{"x": {"program": "/bin/sh", "hardware_sensitive": true}}"#,
+            r#"{"x": {"program": "/bin/sh", "comparator": "png-pixels-1"}}"#,
+            r#"{"x": {"program": "/bin/sh", "sandbox": true, "files": true, "cacheable": true,
+                      "comparator": "png-close-enough"}}"#,
         ] {
             assert!(JobRegistry::from_json(json).is_err(), "{json}");
         }
         let mut registry = JobRegistry::from_json(
-            r#"{"x": {"program": "/bin/sh", "sandbox": true, "files": true, "cacheable": true},
+            r#"{"x": {"program": "/bin/sh", "sandbox": true, "files": true, "cacheable": true,
+                      "comparator": "png-pixels-1"},
                 "y": {"program": "/bin/sh", "sandbox": true, "files": true}}"#,
         )
         .unwrap();
@@ -835,6 +903,8 @@ mod tests {
         let announced = registry.announced();
         assert!(announced[0].cacheable && announced[0].environment.len() == 64);
         assert!(!announced[1].cacheable && announced[1].environment.is_empty());
+        assert_eq!(announced[0].comparator, "png-pixels-1");
+        assert_eq!(announced[1].comparator, "");
     }
 
     #[test]

@@ -117,7 +117,10 @@ pub(crate) fn taken(asked: Option<u64>, budget: u64) -> u64 {
 
 pub(crate) fn choose(job: &Wanted, workers: &[Candidate]) -> Choice {
     if workers.is_empty() {
-        return Choice::Wait("waiting for a Worker: none is connected".to_owned());
+        return Choice::Wait(fusion_i18n::t!(
+            "waiting for a Worker: none is connected",
+            "esperando un Worker: no hay ninguno conectado"
+        ));
     }
     let mut fits = Vec::new();
     let mut busy = Vec::new();
@@ -154,15 +157,31 @@ pub(crate) fn choose(job: &Wanted, workers: &[Candidate]) -> Choice {
     let Some(((chosen, _), others)) = fits.split_first() else {
         let mut parts = busy_text
             .iter()
-            .map(|text| format!("{text}, not enough for this job"))
+            .map(|text| {
+                fusion_i18n::t!(
+                    "{text}, not enough for this job",
+                    "{text}, no basta para este trabajo"
+                )
+            })
             .collect::<Vec<_>>();
         parts.extend(unable);
-        return Choice::Wait(format!("waiting for a Worker: {}", parts.join("; ")));
+        return Choice::Wait(fusion_i18n::t!(
+            "waiting for a Worker: {}",
+            "esperando un Worker: {}",
+            parts.join("; ")
+        ));
     };
-    let mut why = format!("chosen by the Master: {}", room(chosen));
+    let mut why = fusion_i18n::t!(
+        "chosen by the Master: {}",
+        "elegido por el Master: {}",
+        room(chosen)
+    );
     if network {
         if let Some(secs) = arrival(job, chosen) {
-            why.push_str(&format!(", its files arrive there in about {secs:.0} s"));
+            why.push_str(&fusion_i18n::t!(
+                ", its files arrive there in about {secs:.0} s",
+                ", sus archivos llegan allí en unos {secs:.0} s"
+            ));
         }
     }
     let also = others
@@ -170,15 +189,23 @@ pub(crate) fn choose(job: &Wanted, workers: &[Candidate]) -> Choice {
         .map(|(worker, _)| worker.name.as_str())
         .collect::<Vec<_>>();
     if !also.is_empty() {
-        why.push_str(&format!("; also possible: {}", also.join(", ")));
+        why.push_str(&fusion_i18n::t!(
+            "; also possible: {}",
+            "; también posible: {}",
+            also.join(", ")
+        ));
     }
     let not = busy_text
         .into_iter()
-        .map(|text| format!("{text}, not enough"))
+        .map(|text| fusion_i18n::t!("{text}, not enough", "{text}, no basta"))
         .chain(unable)
         .collect::<Vec<_>>();
     if !not.is_empty() {
-        why.push_str(&format!("; not chosen: {}", not.join("; ")));
+        why.push_str(&fusion_i18n::t!(
+            "; not chosen: {}",
+            "; no elegidos: {}",
+            not.join("; ")
+        ));
     }
     Choice::Chosen(chosen.node_id.clone(), why)
 }
@@ -354,44 +381,56 @@ pub(crate) fn check(job: &Wanted, worker: &Candidate) -> Result<Option<f64>, Str
     if let Some((_, why)) = job.avoid.iter().find(|(node, _)| *node == worker.node_id) {
         return Err(why.clone());
     }
-    let support = worker
-        .jobs
-        .as_ref()
-        .ok_or("an older Fusion that does not list its job types (use --node)")?;
+    let support = worker.jobs.as_ref().ok_or_else(|| {
+        fusion_i18n::t!(
+            "an older Fusion that does not list its job types (use --node)",
+            "un Fusion antiguo que no dice sus tipos de trabajo (usa --node)"
+        )
+    })?;
     let kind = support
         .types
         .iter()
         .find(|kind| kind.name == job.job_type)
-        .ok_or_else(|| format!("does not run {:?}", job.job_type))?;
+        .ok_or_else(|| fusion_i18n::t!("does not run {:?}", "no ejecuta {:?}", job.job_type))?;
     if job.files && !kind.files {
-        return Err(format!("its {:?} does not take files", job.job_type));
+        return Err(fusion_i18n::t!(
+            "its {:?} does not take files",
+            "su {:?} no admite archivos",
+            job.job_type
+        ));
     }
     if job.network && !support.networks {
         let why = &support.networks_blocked;
         return Err(if why.is_empty() {
-            "an older Fusion without private networks".to_owned()
+            fusion_i18n::t!(
+                "an older Fusion without private networks",
+                "un Fusion antiguo sin redes privadas"
+            )
         } else {
-            format!("no private networks: {why}")
+            fusion_i18n::t!("no private networks: {why}", "sin redes privadas: {why}")
         });
     }
     if let Some(wanted) = &job.type_version {
         if &kind.version != wanted {
             let has = if kind.version.is_empty() {
-                "no declared version".to_owned()
+                fusion_i18n::t!("no declared version", "ninguna versión declarada")
             } else {
-                format!("version {}", kind.version)
+                fusion_i18n::t!("version {}", "la versión {}", kind.version)
             };
-            return Err(format!(
+            return Err(fusion_i18n::t!(
                 "its {:?} has {has}; the job needs {wanted}",
+                "su {:?} tiene {has}; el trabajo necesita {wanted}",
                 job.job_type
             ));
         }
     }
     if let Some(timeout) = job.timeout_secs {
         if kind.max_timeout_secs > 0 && timeout > kind.max_timeout_secs {
-            return Err(format!(
+            return Err(fusion_i18n::t!(
                 "allows at most {} s for {:?}",
-                kind.max_timeout_secs, job.job_type
+                "permite como mucho {} s para {:?}",
+                kind.max_timeout_secs,
+                job.job_type
             ));
         }
     }
@@ -401,43 +440,58 @@ pub(crate) fn check(job: &Wanted, worker: &Candidate) -> Result<Option<f64>, Str
         .cpu_millicores
         .is_some_and(|asked| u64::from(asked) > budget_cpu)
     {
-        return Err(format!("its budget is {} CPUs", cores(budget_cpu)));
+        return Err(fusion_i18n::t!(
+            "its budget is {} CPUs",
+            "su presupuesto es de {} CPU",
+            cores(budget_cpu)
+        ));
     }
     if job
         .memory_max_bytes
         .is_some_and(|asked| asked > budget_memory)
     {
-        return Err(format!(
+        return Err(fusion_i18n::t!(
             "its budget is {} of memory",
+            "su presupuesto es de {} de memoria",
             format_bytes(budget_memory)
         ));
     }
     let wants_hardware =
         job.min_cpus.is_some() || job.min_memory_bytes.is_some() || !job.architectures.is_empty();
     if wants_hardware {
-        let hardware = worker
-            .hardware
-            .as_ref()
-            .ok_or("has not reported its hardware yet")?;
+        let hardware = worker.hardware.as_ref().ok_or_else(|| {
+            fusion_i18n::t!(
+                "has not reported its hardware yet",
+                "aún no ha enviado su hardware"
+            )
+        })?;
         if !job.architectures.is_empty() {
             let arch = fusion_discovery::normalize_architecture(&hardware.cpu.architecture)
                 .unwrap_or_else(|_| hardware.cpu.architecture.clone());
             if !job.architectures.contains(&arch) {
-                return Err(format!("its architecture is {arch}"));
+                return Err(fusion_i18n::t!(
+                    "its architecture is {arch}",
+                    "su arquitectura es {arch}"
+                ));
             }
         }
         if job
             .min_cpus
             .is_some_and(|cpus| cpus > hardware.cpu.logical_threads)
         {
-            return Err(format!("has {} logical CPUs", hardware.cpu.logical_threads));
+            return Err(fusion_i18n::t!(
+                "has {} logical CPUs",
+                "tiene {} CPU lógicas",
+                hardware.cpu.logical_threads
+            ));
         }
         if job
             .min_memory_bytes
             .is_some_and(|memory| memory > hardware.memory.available_bytes)
         {
-            return Err(format!(
+            return Err(fusion_i18n::t!(
                 "has {} available memory",
+                "tiene {} de memoria disponible",
                 format_bytes(hardware.memory.available_bytes)
             ));
         }
@@ -474,13 +528,19 @@ pub(crate) fn check(job: &Wanted, worker: &Candidate) -> Result<Option<f64>, Str
             // Kept for jobs given to it and not started yet: also a group's
             // other members, while the Master tries to place them all.
             let rest = if worker.pending_memory_bytes > 0 || headroom > 0 {
-                "the rest is used by its owner's programs or kept for jobs just given to it \
-                 or still growing"
+                fusion_i18n::t!(
+                    "the rest is used by its owner's programs or kept for jobs just given to it or still growing",
+                    "el resto lo usan los programas de su dueño o está guardado para trabajos recién dados o que aún crecen"
+                )
             } else {
-                "its owner's programs use the rest"
+                fusion_i18n::t!(
+                    "its owner's programs use the rest",
+                    "el resto lo usan los programas de su dueño"
+                )
             };
-            return Err(format!(
+            return Err(fusion_i18n::t!(
                 "only {} of memory is free there now for jobs ({rest}); a smaller --memory may fit",
+                "allí solo quedan libres {} de memoria para trabajos ({rest}); puede caber con un --memory menor",
                 format_bytes(room)
             ));
         }
@@ -506,8 +566,9 @@ fn room(worker: &Candidate) -> String {
         return worker.name.clone();
     };
     let budget_cpu = u64::from(support.cpu_millicores);
-    format!(
+    fusion_i18n::t!(
         "{} with {} of {} CPUs and {} of {} memory free",
+        "{} con {} de {} CPU y {} de {} de memoria libres",
         worker.name,
         cores(budget_cpu.saturating_sub(worker.used_millicores)),
         cores(budget_cpu),

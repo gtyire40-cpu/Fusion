@@ -25,6 +25,14 @@ use crate::{
 
 /// Most pieces in one batch.
 const MAX_PIECES: u64 = 10_000;
+/// `--per auto` aims at pieces this long: with the worst cost per job
+/// measured (X9: 137 ms) about 5 % goes to handing them out.
+const PIECE_TARGET_MS: f64 = 3000.0;
+/// ...but never fewer pieces than this per thread of the Workers, so that
+/// the last pieces still spread out (see batch_pace).
+const PIECES_PER_THREAD: u64 = 4;
+/// Earlier completed pieces of the type that `--per auto` looks at.
+const HISTORY_PIECES: u32 = 200;
 
 /// `FIRST-LAST`, or one number.
 pub fn parse_range(text: &str) -> Result<(u64, u64)> {
@@ -37,12 +45,19 @@ pub fn parse_range(text: &str) -> Result<(u64, u64)> {
     };
     let (first, last) = (parse(first)?, parse(last)?);
     if first > last {
-        bail!("--range {text:?}: the first number is larger than the last");
+        bail!(fusion_i18n::t!(
+            "--range {text:?}: the first number is larger than the last",
+            "--range {text:?}: el primer número es mayor que el último"
+        ));
     }
     // The database keeps them as i64; also keeps the piece count below from
     // overflowing.
     if last > i64::MAX as u64 {
-        bail!("--range {text:?}: at most {}", i64::MAX);
+        bail!(fusion_i18n::t!(
+            "--range {text:?}: at most {}",
+            "--range {text:?}: como mucho {}",
+            i64::MAX
+        ));
     }
     Ok((first, last))
 }
@@ -61,21 +76,86 @@ fn pieces(first: u64, last: u64, per: u64) -> Vec<(u64, u64)> {
     }
 }
 
-/// Queues a batch; returns its ID.
+/// `--per auto` (FCM, granularity): numbers per piece so that a piece
+/// lasts about [`PIECE_TARGET_MS`] going by the median of `unit_ms` (ms
+/// per number in the type's last pieces), with at least
+/// [`PIECES_PER_THREAD`] pieces per thread. Without history, 1.
+fn choose_per(unit_ms: Option<f64>, numbers: u64, threads: u64) -> u64 {
+    let spread = numbers.div_ceil(PIECES_PER_THREAD * threads.max(1)).max(1);
+    let per = match unit_ms {
+        Some(ms) => ((PIECE_TARGET_MS / ms.max(0.001)).round() as u64).clamp(1, spread),
+        None => 1,
+    };
+    per.max(numbers.div_ceil(MAX_PIECES))
+}
+
+/// [`choose_per`] from the database, and why, for the user.
+// shortcut: one median for the whole type, whatever this batch's arguments or Workers; measure this batch first (a probe piece) if types vary that much.
+fn auto_per(data_dir: &Path, job_type: &str, numbers: u64) -> Result<(u64, String)> {
+    let connection = open_database(data_dir)?;
+    let mut units: Vec<f64> = connection
+        .prepare(
+            "SELECT (finished_ms - started_ms) * 1.0 / (batch_last - batch_first + 1) FROM jobs
+             WHERE job_type = ?1 AND batch_id IS NOT NULL AND state = 'completed'
+               AND finished_ms > started_ms
+             ORDER BY finished_ms DESC LIMIT ?2",
+        )?
+        .query_map(rusqlite::params![job_type, HISTORY_PIECES], |row| {
+            row.get(0)
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    units.sort_by(f64::total_cmp);
+    let median = units.get(units.len() / 2).copied();
+    let threads: u64 = connection.query_row(
+        "SELECT COALESCE(SUM(json_extract(capabilities_json, '$.cpu.logical_threads')), 0)
+         FROM nodes WHERE last_seen_ms > ?1",
+        [crate::now_unix_ms()? - 120_000],
+        |row| row.get::<_, i64>(0),
+    )? as u64;
+    let per = choose_per(median, numbers, threads);
+    let why = match median {
+        Some(unit) => {
+            let (pieces, secs) = (units.len(), unit * per as f64 / 1000.0);
+            t!(
+                "--per auto: {per} (about {unit:.1} ms per number in the last {pieces} pieces of this type: pieces of about {secs:.2} s; at least {PIECES_PER_THREAD} pieces per thread of {threads})",
+                "--per auto: {per} (unos {unit:.1} ms por número en los últimos {pieces} trozos de este tipo: trozos de unos {secs:.2} s; al menos {PIECES_PER_THREAD} trozos por hilo de {threads})"
+            )
+        }
+        None => t!(
+            "--per auto: {per} (no earlier pieces of this type yet; its next batch adjusts)",
+            "--per auto: {per} (aún no hay trozos anteriores de este tipo; su próximo lote se ajusta)"
+        ),
+    };
+    Ok((per, why))
+}
+
+/// Queues a batch; returns its ID. `per` None: `--per auto`.
 pub fn submit_batch(
     data_dir: &Path,
     options: SubmitOptions,
     (first, last): (u64, u64),
-    per: u64,
+    per: Option<u64>,
 ) -> Result<String> {
+    let per = match per {
+        Some(per) => per,
+        None => {
+            let (per, why) = auto_per(data_dir, &options.job_type, last - first + 1)?;
+            println!("{why}");
+            per
+        }
+    };
     if per == 0 {
-        bail!("--per must be greater than zero");
+        bail!(fusion_i18n::t!(
+            "--per must be greater than zero",
+            "--per tiene que ser mayor que cero"
+        ));
     }
     let count = (last - first) / per + 1;
     if count > MAX_PIECES {
-        bail!(
-            "--range {first}-{last} --per {per} makes {count} pieces (at most {MAX_PIECES}); use a larger --per"
-        );
+        bail!(fusion_i18n::t!(
+            "--range {first}-{last} --per {per} makes {count} pieces (at most {MAX_PIECES}); use a larger --per",
+            "--range {first}-{last} --per {per} da {count} trozos (como mucho {MAX_PIECES}); usa un --per mayor"
+        ));
     }
     // Without them every piece would do the same work.
     if !options
@@ -139,7 +219,10 @@ pub fn submit_batch(
 /// A batch ID, or a unique prefix of one.
 fn resolve_batch(connection: &rusqlite::Connection, batch: &str) -> Result<String> {
     if batch.len() < 4 || !batch.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
-        bail!("{batch:?} is not a batch ID (or the start of one, at least 4 characters)");
+        bail!(fusion_i18n::t!(
+            "{batch:?} is not a batch ID (or the start of one, at least 4 characters)",
+            "{batch:?} no es un ID de lote (ni el principio de uno, de al menos 4 caracteres)"
+        ));
     }
     let mut statement = connection
         .prepare("SELECT DISTINCT batch_id FROM jobs WHERE batch_id LIKE ?1 || '%' LIMIT 2")?;
@@ -149,7 +232,10 @@ fn resolve_batch(connection: &rusqlite::Connection, batch: &str) -> Result<Strin
     match found.as_slice() {
         [one] => Ok(one.clone()),
         [] => bail!("no batch {batch}"),
-        _ => bail!("{batch} is the start of more than one batch: give more of it"),
+        _ => bail!(fusion_i18n::t!(
+            "{batch} is the start of more than one batch: give more of it",
+            "{batch} es el principio de más de un lote: da más caracteres"
+        )),
     }
 }
 
@@ -279,7 +365,7 @@ pub fn show_batch(data_dir: &Path, batch: &str) -> Result<()> {
     );
     let states: Vec<String> = by_state
         .iter()
-        .map(|(state, count)| format!("{count} {state}"))
+        .map(|(state, count)| crate::jobs::state_count(state, *count))
         .collect();
     println!(
         "{}",
@@ -418,5 +504,22 @@ mod tests {
         assert_eq!(all.first().unwrap().0, 1);
         assert_eq!(all.last().unwrap().1, 100);
         assert!(all.windows(2).all(|pair| pair[0].1 + 1 == pair[1].0));
+    }
+
+    #[test]
+    fn per_auto_aims_at_pieces_of_seconds_but_keeps_them_spread() {
+        // No history: one at a time, as without --per.
+        assert_eq!(choose_per(None, 2000, 20), 1);
+        // 10 ms per number: 300 would make 7 pieces; 4 per thread of 20
+        // asks for 80 at least, so 25.
+        assert_eq!(choose_per(Some(10.0), 2000, 20), 25);
+        // With a million numbers the 3 s target wins.
+        assert_eq!(choose_per(Some(10.0), 1_000_000, 20), 300);
+        // Long numbers (5 s each): one per piece.
+        assert_eq!(choose_per(Some(5000.0), 40, 20), 1);
+        // No Worker seen: still a number, never zero.
+        assert_eq!(choose_per(Some(10.0), 10, 0), 3);
+        // Never more pieces than a batch may have.
+        assert_eq!(choose_per(Some(1e9), 1_000_000, 20), 100);
     }
 }

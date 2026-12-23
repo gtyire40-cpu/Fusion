@@ -122,10 +122,12 @@ pub fn is_calibration(args: &[String], cxx: bool, source: &[u8]) -> bool {
 pub fn measure_local(compiler: &Path) -> Result<f64> {
     let work = tempfile::tempdir()?;
     fs::write(work.path().join(remote::input_name(false)), source())?;
-    let work_text = work
-        .path()
-        .to_str()
-        .context("temporary path is not UTF-8")?;
+    let work_text = work.path().to_str().with_context(|| {
+        fusion_i18n::t!(
+            "temporary path is not UTF-8",
+            "la ruta temporal no es UTF-8"
+        )
+    })?;
     let args: Vec<String> = ARGS.iter().map(|arg| (*arg).to_owned()).collect();
     let args = remote::compile_args(&args, false, work_text);
     let budget = Instant::now();
@@ -140,9 +142,13 @@ pub fn measure_local(compiler: &Path) -> Result<f64> {
         let took = started.elapsed();
         ensure!(
             output.status.success(),
-            "the calibration unit did not compile with {}: {}",
-            compiler.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
+            "{}",
+            fusion_i18n::t!(
+                "the calibration unit did not compile with {}: {}",
+                "la unidad de calibración no compiló con {}: {}",
+                compiler.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            )
         );
         times.push(took);
         if stable(&times) || budget.elapsed() >= TIME_BUDGET {

@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+fusion-i18n = { path = "../fusion-i18n" }
 if-addrs.workspace = true
 mdns-sd.workspace = true
 serde.workspace = true

@@ -394,7 +394,11 @@ impl Relay {
             let real = std::fs::canonicalize(&compiler)?;
             anyhow::ensure!(
                 fusion_build::compiler::identity_uncached(&real)? == wanted,
-                "the compiler changed while the build started"
+                "{}",
+                fusion_i18n::t!(
+                    "the compiler changed while the build started",
+                    "el compilador cambió mientras empezaba la compilación"
+                )
             );
             let store = data_dir.join("build-toolchains");
             let toolchain_id = match toolchain::find_by_identity(&store, &wanted)? {
@@ -454,7 +458,13 @@ impl Relay {
             tokio::spawn(async move {
                 let _upload = guard;
                 if let Err(reason) = relay.upload(&channel, &id).await {
-                    say!("The compiler package did not reach the Master: {reason}");
+                    say!(
+                        "{}",
+                        fusion_i18n::t!(
+                            "The compiler package did not reach the Master: {reason}",
+                            "El paquete del compilador no llegó al Master: {reason}"
+                        )
+                    );
                 }
             });
         }
@@ -466,7 +476,10 @@ impl Relay {
         if self.on_master(id) {
             return Ok(());
         }
-        Err("the compiler package is still on its way to the Master".to_owned())
+        Err(fusion_i18n::t!(
+            "the compiler package is still on its way to the Master",
+            "el paquete del compilador aún va de camino al Master"
+        ))
     }
 
     fn on_master(&self, id: &str) -> bool {
@@ -506,9 +519,13 @@ impl Relay {
                     .map_err(|error| format!("reading {}: {error}", path.display()))?,
             );
             say!(
-                "Sending compiler package {} to the Master ({:.1} MB)…",
-                id.get(..12).unwrap_or(id),
-                data.len() as f64 / 1e6
+                "{}",
+                fusion_i18n::t!(
+                    "Sending compiler package {} to the Master ({:.1} MB)…",
+                    "Mandando el paquete del compilador {} al Master ({:.1} MB)…",
+                    id.get(..12).unwrap_or(id),
+                    data.len() as f64 / 1e6
+                )
             );
             let count = data.len().div_ceil(CHUNK_BYTES).max(1);
             let id_first = id.to_owned();
@@ -542,7 +559,10 @@ impl Relay {
     fn describe(&self, status: &Status) -> String {
         let reason = match status.code() {
             tonic::Code::Unimplemented => {
-                "the Master runs a Fusion without builds from other nodes".to_owned()
+                fusion_i18n::t!(
+                    "the Master runs a Fusion without builds from other nodes",
+                    "el Master usa un Fusion sin compilaciones de otros nodos"
+                )
             }
             _ => status.message().to_owned(),
         };
@@ -559,9 +579,12 @@ impl Relay {
     /// client got anything from the Master.
     /// The channel and the compiler package, once the Master has it.
     async fn ready(&self, request: &PlaceRequest) -> Result<(Channel, Prepared), String> {
-        let channel = self
-            .channel()
-            .ok_or_else(|| "this Worker is not connected to its Master".to_owned())?;
+        let channel = self.channel().ok_or_else(|| {
+            fusion_i18n::t!(
+                "this Worker is not connected to its Master",
+                "este Worker no está conectado a su Master"
+            )
+        })?;
         let prepared = self
             .prepare(&request.compiler, &request.compiler_identity)
             .await?;
@@ -583,7 +606,10 @@ impl Relay {
                 .looks_worth(prepared.local_seconds, Instant::now())
         });
         if !worth {
-            return Err("the link to the Master is slower than compiling here".to_owned());
+            return Err(fusion_i18n::t!(
+                "the link to the Master is slower than compiling here",
+                "la conexión con el Master es más lenta que compilar aquí"
+            ));
         }
         Ok(())
     }
@@ -609,7 +635,10 @@ impl Relay {
                 Instant::now(),
             );
             if !worth {
-                return Err("the link to the Master is slower than compiling here".to_owned());
+                return Err(fusion_i18n::t!(
+                    "the link to the Master is slower than compiling here",
+                    "la conexión con el Master es más lenta que compilar aquí"
+                ));
             }
         }
         // Against what the Master kept of this compiler's units: most of a
@@ -787,9 +816,10 @@ impl BuildService for Relay {
         &self,
         _request: Request<UnitRequest>,
     ) -> Result<Response<UnitResult>, Status> {
-        Err(Status::unimplemented(
+        Err(Status::unimplemented(fusion_i18n::t!(
             "single units are compiled from the Master (fusion unit compile)",
-        ))
+            "las unidades sueltas se compilan desde el Master (fusion unit compile)"
+        )))
     }
 
     /// This machine's processors and, if its Master answers in a moment,
@@ -859,9 +889,10 @@ impl BuildService for Relay {
             Some(place_message::Kind::Request(request)) => (request, false),
             Some(place_message::Kind::Ask(request)) => (request, true),
             _ => {
-                return Err(Status::invalid_argument(
+                return Err(Status::invalid_argument(fusion_i18n::t!(
                     "the first message must be the unit",
-                ));
+                    "el primer mensaje tiene que ser la unidad"
+                )));
             }
         };
         let (out, replies) = mpsc::channel(2);
@@ -918,7 +949,10 @@ impl Relay {
         // The link carries as many units as it takes in good time; the
         // rest compile here.
         let reason = match self.admit() {
-            None => "the link to the Master is busy or slow".to_owned(),
+            None => fusion_i18n::t!(
+                "the link to the Master is busy or slow",
+                "la conexión con el Master está ocupada o es lenta"
+            ),
             Some(in_flight) => match self.relay(request, &mut inbound, &out, in_flight).await {
                 Ok(()) => return,
                 Err(reason) => reason,
@@ -979,10 +1013,16 @@ fn pack(
     mut unit: fusion_proto::v1::CompileUnit,
 ) -> Result<(fusion_proto::v1::CompileUnit, Option<String>), String> {
     if !unit.source_base.is_empty() || unit.keep_as_base {
-        return Err("fusion cc sent a unit compressed against another".to_owned());
+        return Err(fusion_i18n::t!(
+            "fusion cc sent a unit compressed against another",
+            "fusion cc mandó una unidad comprimida respecto a otra"
+        ));
     }
     if unit.source_size > MAX_UNIT_SOURCE {
-        return Err("the preprocessed unit is too large".to_owned());
+        return Err(fusion_i18n::t!(
+            "the preprocessed unit is too large",
+            "la unidad preprocesada es demasiado grande"
+        ));
     }
     let source = fusion_build::delta::decompress(&unit.source_zstd, None, unit.source_size)?;
     // A tree also carries, once, the files of earlier trees that the
@@ -1021,8 +1061,12 @@ pub(crate) fn start(relay: Relay) -> Option<(tokio::task::JoinHandle<()>, Socket
     let path = socket_path(&relay.0.data_dir);
     if std::os::unix::net::UnixStream::connect(&path).is_ok() {
         say_err!(
-            "WARNING: another Worker serves builds on {}; this one does not.",
-            path.display()
+            "{}",
+            fusion_i18n::t!(
+                "WARNING: another Worker serves builds on {}; this one does not.",
+                "AVISO: otro Worker atiende las compilaciones en {}; este no.",
+                path.display()
+            )
         );
         return None;
     }
@@ -1032,8 +1076,12 @@ pub(crate) fn start(relay: Relay) -> Option<(tokio::task::JoinHandle<()>, Socket
         Ok(listener) => listener,
         Err(error) => {
             say_err!(
-                "WARNING: builds from this machine cannot use the Master: cannot create {}: {error}",
-                path.display()
+                "{}",
+                fusion_i18n::t!(
+                    "WARNING: builds from this machine cannot use the Master: cannot create {}: {error}",
+                    "AVISO: las compilaciones de este equipo no pueden usar el Master: no se puede crear {}: {error}",
+                    path.display()
+                )
             );
             return None;
         }

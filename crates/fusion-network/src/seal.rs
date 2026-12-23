@@ -12,7 +12,8 @@ const MAGIC: &[u8] = b"FUSIONS2";
 /// A new random key for [`seal`].
 pub fn new_key() -> Result<[u8; 32]> {
     let mut key = [0u8; 32];
-    getrandom::getrandom(&mut key).context("generating a key")?;
+    getrandom::getrandom(&mut key)
+        .with_context(|| fusion_i18n::t!("generating a key", "generando una clave"))?;
     Ok(key)
 }
 
@@ -42,14 +43,16 @@ pub fn parse_key(text: &str) -> Result<[u8; 32]> {
 }
 
 fn aead(key: &[u8; 32]) -> Result<LessSafeKey> {
-    let key = UnboundKey::new(&CHACHA20_POLY1305, key).map_err(|_| anyhow::anyhow!("bad key"))?;
+    let key = UnboundKey::new(&CHACHA20_POLY1305, key)
+        .map_err(|_| anyhow::anyhow!("{}", fusion_i18n::t!("bad key", "clave no válida")))?;
     Ok(LessSafeKey::new(key))
 }
 
 /// Encrypts and authenticates `plain`: magic, random nonce, ciphertext.
 pub fn seal(key: &[u8; 32], plain: &[u8]) -> Result<Vec<u8>> {
     let mut nonce = [0u8; NONCE_LEN];
-    getrandom::getrandom(&mut nonce).context("generating a nonce")?;
+    getrandom::getrandom(&mut nonce)
+        .with_context(|| fusion_i18n::t!("generating a nonce", "generando un nonce"))?;
     let mut data = plain.to_vec();
     aead(key)?
         .seal_in_place_append_tag(
@@ -57,7 +60,7 @@ pub fn seal(key: &[u8; 32], plain: &[u8]) -> Result<Vec<u8>> {
             Aad::from(MAGIC),
             &mut data,
         )
-        .map_err(|_| anyhow::anyhow!("encrypting"))?;
+        .map_err(|_| anyhow::anyhow!("{}", fusion_i18n::t!("encrypting", "cifrando")))?;
     Ok([MAGIC, &nonce, &data].concat())
 }
 
@@ -68,8 +71,8 @@ pub fn open(key: &[u8; 32], sealed: &[u8]) -> Result<Vec<u8>> {
         "not a Fusion copy"
     );
     let (nonce, data) = sealed[MAGIC.len()..].split_at(NONCE_LEN);
-    let nonce =
-        Nonce::try_assume_unique_for_key(nonce).map_err(|_| anyhow::anyhow!("bad nonce"))?;
+    let nonce = Nonce::try_assume_unique_for_key(nonce)
+        .map_err(|_| anyhow::anyhow!("{}", fusion_i18n::t!("bad nonce", "nonce no válido")))?;
     let mut data = data.to_vec();
     let plain = aead(key)?
         .open_in_place(nonce, Aad::from(MAGIC), &mut data)
@@ -91,27 +94,45 @@ fn update_message(sha256: &str) -> Vec<u8> {
 /// Signs the program with SHA-256 `sha256` with the CA key (PEM).
 pub fn sign_update(ca_key_pem: &str, sha256: &str) -> Result<Vec<u8>> {
     let der = rcgen::KeyPair::from_pem(ca_key_pem)
-        .context("reading the CA key")?
+        .with_context(|| fusion_i18n::t!("reading the CA key", "leyendo la clave de la CA"))?
         .serialize_der();
     let rng = ring::rand::SystemRandom::new();
-    let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &der, &rng)
-        .map_err(|_| anyhow::anyhow!("the CA key is not an ECDSA P-256 key"))?;
+    let pair =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &der, &rng).map_err(|_| {
+            anyhow::anyhow!(
+                "{}",
+                fusion_i18n::t!(
+                    "the CA key is not an ECDSA P-256 key",
+                    "la clave de la CA no es una clave ECDSA P-256"
+                )
+            )
+        })?;
     Ok(pair
         .sign(&rng, &update_message(sha256))
-        .map_err(|_| anyhow::anyhow!("signing"))?
+        .map_err(|_| anyhow::anyhow!("{}", fusion_i18n::t!("signing", "firmando")))?
         .as_ref()
         .to_vec())
 }
 
 /// Checks that the CA of `ca_pem` signed the program with `sha256`.
 pub fn verify_update(ca_pem: &str, sha256: &str, signature: &[u8]) -> Result<()> {
-    let (_, pem) =
-        x509_parser::pem::parse_x509_pem(ca_pem.as_bytes()).context("reading the Master's CA")?;
-    let certificate = pem.parse_x509().context("reading the Master's CA")?;
+    let (_, pem) = x509_parser::pem::parse_x509_pem(ca_pem.as_bytes())
+        .with_context(|| fusion_i18n::t!("reading the Master's CA", "leyendo la CA del Master"))?;
+    let certificate = pem
+        .parse_x509()
+        .with_context(|| fusion_i18n::t!("reading the Master's CA", "leyendo la CA del Master"))?;
     let key = certificate.public_key().subject_public_key.data.to_vec();
     UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, key)
         .verify(&update_message(sha256), signature)
-        .map_err(|_| anyhow::anyhow!("the signature is not from this Worker's Master"))
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "{}",
+                fusion_i18n::t!(
+                    "the signature is not from this Worker's Master",
+                    "la firma no es del Master de este Worker"
+                )
+            )
+        })
 }
 
 /// The public half of the key that signs Fusion's releases on GitHub (its

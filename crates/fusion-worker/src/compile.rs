@@ -126,19 +126,31 @@ impl CompileContext {
                 &id[..12]
             )
         );
-        let compressed = (self.fetch)(id.to_owned())
-            .await
-            .context("downloading the compiler package from the Master")?;
+        let compressed = (self.fetch)(id.to_owned()).await.with_context(|| {
+            fusion_i18n::t!(
+                "downloading the compiler package from the Master",
+                "descargando el paquete del compilador desde el Master"
+            )
+        })?;
         let store = self.store.clone();
         let id_owned = id.to_owned();
         let installed =
             tokio::task::spawn_blocking(move || toolchain::install(&compressed, &id_owned, &store))
                 .await
-                .context("installing the compiler package")??;
+                .with_context(|| {
+                    fusion_i18n::t!(
+                        "installing the compiler package",
+                        "instalando el paquete del compilador"
+                    )
+                })??;
         say!(
-            "Installed compiler package {} (GCC {}).",
-            &id[..12],
-            installed.0.version
+            "{}",
+            fusion_i18n::t!(
+                "Installed compiler package {} (GCC {}).",
+                "Paquete del compilador {} instalado (GCC {}).",
+                &id[..12],
+                installed.0.version
+            )
         );
         Ok(installed)
     }
@@ -147,16 +159,25 @@ impl CompileContext {
 /// Checks a unit before anything is created or run.
 pub fn validate(unit: &CompileUnit) -> Result<(), String> {
     if unit.toolchain_id.len() != 64 || !unit.toolchain_id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("invalid compiler package id".to_owned());
+        return Err(fusion_i18n::t!(
+            "invalid compiler package id",
+            "id de paquete del compilador no válido"
+        ));
     }
     if unit.source_size > MAX_SOURCE_BYTES {
-        return Err("the preprocessed unit is too large".to_owned());
+        return Err(fusion_i18n::t!(
+            "the preprocessed unit is too large",
+            "la unidad preprocesada es demasiado grande"
+        ));
     }
     if !unit.source_base.is_empty()
         && (unit.source_base.len() != 64
             || !unit.source_base.bytes().all(|b| b.is_ascii_hexdigit()))
     {
-        return Err("invalid reference unit id".to_owned());
+        return Err(fusion_i18n::t!(
+            "invalid reference unit id",
+            "id de unidad de referencia no válido"
+        ));
     }
     // Options: the same check (and bounds) as the machine that compiles.
     remote::check_remote_args(&unit.args)

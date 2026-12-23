@@ -208,6 +208,10 @@ message JobTypeInfo {
   bool cacheable = 6;
   string program_sha256 = 7;
   string environment = 8;
+  // FCC: how the Master compares two results of this cacheable type, e.g.
+  // "png-pixels-1" (PNG files equal when their decoded pixels are). Empty:
+  // byte for byte. It joins the result key, so it never mixes with bytes.
+  string comparator = 9;
 }
 
 message CompileSupport {

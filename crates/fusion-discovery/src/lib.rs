@@ -111,7 +111,12 @@ impl HardwareProbe {
 /// their zone, which a certificate cannot hold anyway.
 pub fn local_ip_addresses() -> Result<Vec<IpAddr>> {
     let mut addresses: Vec<IpAddr> = if_addrs::get_if_addrs()
-        .context("enumerating network interfaces")?
+        .with_context(|| {
+            fusion_i18n::t!(
+                "enumerating network interfaces",
+                "enumerando las interfaces de red"
+            )
+        })?
         .iter()
         .map(if_addrs::Interface::ip)
         .collect();
@@ -180,8 +185,12 @@ pub fn normalize_architecture(name: &str) -> Result<String> {
         Ok(canonical.to_owned())
     } else {
         bail!(
-            "unknown architecture {name:?}; use one of: {}",
-            KNOWN_ARCHITECTURES.join(", ")
+            "{}",
+            fusion_i18n::t!(
+                "unknown architecture {name:?}; use one of: {}",
+                "arquitectura desconocida {name:?}; usa una de estas: {}",
+                KNOWN_ARCHITECTURES.join(", ")
+            )
         )
     }
 }
@@ -284,10 +293,20 @@ fn parse_cpu_info(contents: &str) -> Result<CpuCapabilities> {
 
     if logical_threads == 0 {
         logical_threads = std::thread::available_parallelism()
-            .context("CPU topology is unavailable")?
+            .with_context(|| {
+                fusion_i18n::t!(
+                    "CPU topology is unavailable",
+                    "no se puede leer la topología de la CPU"
+                )
+            })?
             .get()
             .try_into()
-            .context("logical CPU count exceeds supported range")?;
+            .with_context(|| {
+                fusion_i18n::t!(
+                    "logical CPU count exceeds supported range",
+                    "el número de CPU lógicas pasa del rango admitido"
+                )
+            })?;
     }
     if physical_cores.is_empty() && !socket_core_counts.is_empty() {
         let count = socket_core_counts.values().copied().sum::<u32>();
@@ -298,12 +317,12 @@ fn parse_cpu_info(contents: &str) -> Result<CpuCapabilities> {
     let physical_cores = if physical_cores.is_empty() {
         fallback_core_count
     } else {
-        Some(
-            physical_cores
-                .len()
-                .try_into()
-                .context("physical CPU core count exceeds supported range")?,
-        )
+        Some(physical_cores.len().try_into().with_context(|| {
+            fusion_i18n::t!(
+                "physical CPU core count exceeds supported range",
+                "el número de núcleos físicos pasa del rango admitido"
+            )
+        })?)
     };
 
     Ok(CpuCapabilities {
@@ -320,15 +339,31 @@ fn parse_cpu_times(contents: &str) -> Result<(u64, u64)> {
     let line = contents
         .lines()
         .find(|line| line.starts_with("cpu "))
-        .context("/proc/stat does not contain aggregate CPU counters")?;
+        .with_context(|| {
+            fusion_i18n::t!(
+                "/proc/stat does not contain aggregate CPU counters",
+                "/proc/stat no tiene los contadores totales de CPU"
+            )
+        })?;
     let counters = line
         .split_whitespace()
         .skip(1)
         .map(str::parse::<u64>)
         .collect::<std::result::Result<Vec<_>, _>>()
-        .context("parsing aggregate CPU counters")?;
+        .with_context(|| {
+            fusion_i18n::t!(
+                "parsing aggregate CPU counters",
+                "interpretando los contadores totales de CPU"
+            )
+        })?;
     if counters.len() < 4 {
-        bail!("/proc/stat aggregate CPU counters are incomplete");
+        bail!(
+            "{}",
+            fusion_i18n::t!(
+                "/proc/stat aggregate CPU counters are incomplete",
+                "los contadores totales de CPU de /proc/stat están incompletos"
+            )
+        );
     }
     // Guest counters are already included in user/nice in /proc/stat.
     let total = counters
@@ -353,9 +388,12 @@ fn parse_memory_info(contents: &str) -> Result<MemoryCapabilities> {
             }
         }
     }
-    let total_bytes = *values
-        .get("MemTotal")
-        .context("/proc/meminfo does not contain MemTotal")?;
+    let total_bytes = *values.get("MemTotal").with_context(|| {
+        fusion_i18n::t!(
+            "/proc/meminfo does not contain MemTotal",
+            "/proc/meminfo no tiene MemTotal"
+        )
+    })?;
     let available_bytes = values
         .get("MemAvailable")
         .copied()
@@ -365,11 +403,21 @@ fn parse_memory_info(contents: &str) -> Result<MemoryCapabilities> {
             let cached = values.get("Cached").copied().unwrap_or_default();
             Some(free.saturating_add(buffers).saturating_add(cached))
         })
-        .context("/proc/meminfo does not contain available memory data")?
+        .with_context(|| {
+            fusion_i18n::t!(
+                "/proc/meminfo does not contain available memory data",
+                "/proc/meminfo no tiene datos de memoria disponible"
+            )
+        })?
         .min(total_bytes);
     let free_bytes = *values
         .get("MemFree")
-        .context("/proc/meminfo does not contain MemFree")?
+        .with_context(|| {
+            fusion_i18n::t!(
+                "/proc/meminfo does not contain MemFree",
+                "/proc/meminfo no tiene MemFree"
+            )
+        })?
         .min(&total_bytes);
     Ok(MemoryCapabilities {
         total_bytes,
@@ -475,7 +523,12 @@ fn read_load_average(proc_root: &Path) -> (Option<f64>, Option<f64>, Option<f64>
 fn collect_network_interfaces(sys_root: &Path) -> Result<Vec<NetworkInterface>> {
     let interfaces_path = sys_root.join("class/net");
     let mut interfaces = BTreeMap::<String, NetworkInterface>::new();
-    for interface in if_addrs::get_if_addrs().context("enumerating network interfaces")? {
+    for interface in if_addrs::get_if_addrs().with_context(|| {
+        fusion_i18n::t!(
+            "enumerating network interfaces",
+            "enumerando las interfaces de red"
+        )
+    })? {
         let entry = interfaces
             .entry(interface.name.clone())
             .or_insert_with(|| NetworkInterface {
@@ -554,10 +607,20 @@ fn local_ip_for_master(master: Option<SocketAddr>) -> Option<String> {
 fn unix_time_ms() -> Result<i64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .context("system clock is before the Unix epoch")?
+        .with_context(|| {
+            fusion_i18n::t!(
+                "system clock is before the Unix epoch",
+                "el reloj del sistema está antes de 1970"
+            )
+        })?
         .as_millis()
         .try_into()
-        .context("system clock timestamp exceeds supported range")
+        .with_context(|| {
+            fusion_i18n::t!(
+                "system clock timestamp exceeds supported range",
+                "la hora del sistema pasa del rango admitido"
+            )
+        })
 }
 
 #[cfg(test)]

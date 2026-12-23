@@ -77,7 +77,8 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
 }
 
 fn offsite_key(data_dir: &Path) -> Result<[u8; 32]> {
-    let text = fs::read_to_string(data_dir.join(OFFSITE_KEY)).context("reading the copy key")?;
+    let text = fs::read_to_string(data_dir.join(OFFSITE_KEY))
+        .with_context(|| fusion_i18n::t!("reading the copy key", "leyendo la clave de la copia"))?;
     fusion_network::seal::parse_key(&text)
 }
 
@@ -222,7 +223,11 @@ fn bundle(files: &[(String, Vec<u8>)]) -> Vec<u8> {
 fn unbundle(mut data: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
     let mut files = Vec::new();
     let take = |data: &mut &[u8], n: usize| -> Result<Vec<u8>> {
-        ensure!(data.len() >= n, "the copy is cut short");
+        ensure!(
+            data.len() >= n,
+            "{}",
+            fusion_i18n::t!("the copy is cut short", "la copia está cortada")
+        );
         let (head, rest) = data.split_at(n);
         *data = rest;
         Ok(head.to_vec())
@@ -324,7 +329,12 @@ async fn give(
             command: Some(command),
         }))
         .await
-        .map_err(|_| anyhow::anyhow!("the job channel closed"))
+        .map_err(|_| {
+            anyhow::anyhow!(fusion_i18n::t!(
+                "the job channel closed",
+                "el canal de trabajos se cerró"
+            ))
+        })
 }
 
 /// Runs in the Master: copies elsewhere and updates, checked often.
@@ -629,8 +639,8 @@ fn check_release(data_dir: &Path) -> Result<Said> {
         }
         answer => answer?,
     };
-    let release: serde_json::Value =
-        serde_json::from_slice(&answer).context("reading the release")?;
+    let release: serde_json::Value = serde_json::from_slice(&answer)
+        .with_context(|| fusion_i18n::t!("reading the release", "leyendo la versión publicada"))?;
     let tag = release["tag_name"]
         .as_str()
         .context("the release has no tag")?;
@@ -644,7 +654,11 @@ fn check_release(data_dir: &Path) -> Result<Said> {
     }
     ensure!(
         std::env::consts::ARCH == "x86_64",
-        "the releases are only for x86_64"
+        "{}",
+        fusion_i18n::t!(
+            "the releases are only for x86_64",
+            "las versiones publicadas son solo para x86_64"
+        )
     );
     let program = std::env::current_exe()?;
     if let Some(reason) = cannot_replace(&program) {
@@ -673,7 +687,14 @@ fn check_release(data_dir: &Path) -> Result<Said> {
     let listed = String::from_utf8_lossy(&sums).lines().any(|line| {
         line.split_whitespace().collect::<Vec<_>>() == [digest.as_str(), package.as_str()]
     });
-    ensure!(listed, "{package} does not match the signed SHA256SUMS");
+    ensure!(
+        listed,
+        "{}",
+        fusion_i18n::t!(
+            "{package} does not match the signed SHA256SUMS",
+            "{package} no corresponde al SHA256SUMS firmado"
+        )
+    );
     let unpacked = std::process::Command::new("tar")
         .arg("xzf")
         .arg(&tarball)
@@ -686,7 +707,14 @@ fn check_release(data_dir: &Path) -> Result<Said> {
         .arg("--version")
         .output()
         .is_ok_and(|output| output.status.success());
-    ensure!(runs, "the new program does not run here");
+    ensure!(
+        runs,
+        "{}",
+        fusion_i18n::t!(
+            "the new program does not run here",
+            "el programa nuevo no funciona aquí"
+        )
+    );
     println!(
         "{}",
         t!(
@@ -846,7 +874,12 @@ async fn update_round(data_dir: &Path, hub: &UnitHub, workers: &ConnectedWorkers
     let request_path = data_dir.join(UPDATE_REQUEST);
     let request: Option<UpdateRequest> = read_json(&request_path);
     let _ = fs::remove_file(&request_path);
-    let request = request.context("unreadable update request")?;
+    let request = request.with_context(|| {
+        fusion_i18n::t!(
+            "unreadable update request",
+            "petición de actualización ilegible"
+        )
+    })?;
     let connection = open_database(data_dir)?;
     let targets: Vec<(String, String)> = if request.nodes.is_empty() {
         let mut statement = connection.prepare(

@@ -4,7 +4,7 @@
 
 One store for the results of whole jobs: identify a computation, validate its result, keep it and reuse it when exactly the same computation is asked for again.
 
-**Status:** in design; nothing is implemented. It is part of the [computational architecture](computational-architecture.md), with the [core manager](core-manager.md) and [predictive compute](predictive-compute.md). No part counts as done without a test on the real machines.
+**Status (23-12-2026):** the minimal store is built and tested in the lab on the real machines, as phases 1a–1c of [predictive compute](predictive-compute.md): key K = H(R, E), confirmation by two runs, quarantine and qualification of each type (section 13). The PNG comparator `png-pixels-1` (section 4.4) and each result's provenance in `fusion job show` and the dashboard are built and tested on the ASUS. The rest is missing: portable environment and closed root. It is part of the [computational architecture](computational-architecture.md), with the [core manager](core-manager.md) and [predictive compute](predictive-compute.md). No part counts as done without a test on the real machines.
 
 **How to read this document:**
 
@@ -119,6 +119,7 @@ The same as in predictive compute: key version, type, declared type version, `fi
 - **By default, binary equality:** same SHA-256 for each output file.
 - **[Proposal] Semantic equivalence** (for example gzip against pigz, or a PNG with a date in its metadata): only with a comparator declared by the type's owner. The comparator's version is part of the key.
 - **Risk:** a buggy comparator accepts bad results. That is why it is never the default.
+- **[Done, tested on the ASUS, 23-12-2026]** A first comparator, `png-pixels-1`: two PNG files are the same result when their decoded pixels are exactly equal, even if the compression, filters, interlacing, text or date differ. The Master computes it on its stored files, without changing them; a broken file is compared byte for byte. On the ASUS, two Blender renders that used to end in dispute are confirmed, and the fourth request comes from the cache in 0 s. Known and accepted limit: two different programs (for example, Blender and ImageMagick) writing the same pixels do not give the same digest, because each writes its own ancillary chunks (colour profile, `pHYs`...), which do count as a precaution; within one job type it does not matter, because both runs use the same program. The X280 test is still needed to close the prototype. [Design and results](../superpowers/specs/2026-12-23-comparador-png-design.md), in Spanish; field `comparator` in [job types](job-types.md).
 
 ### 4.5 Key
 
@@ -238,7 +239,7 @@ With these conditions Blender, Python and Ray stay out for now, as predictive co
 | Key | Compiler package, options, language, preprocessed source | K from section 4.5 |
 | Validation | 1/32 sampling on the client | Quorum of 2 before serving |
 | Path | Very fast, inside the build | When a job is submitted |
-| Status | **[Fact]** in use | **[Proposal]** |
+| Status | **[Fact]** in use | **[Fact]** minimal store (section 13) |
 
 **[Proposal]** They stay separate. FCC reuses the code (`Cache`, `write_atomically`, the key pattern) but does not migrate the compilation cache. Merging them would only be considered if FCC shows the same speed on compilation's path.
 
@@ -258,16 +259,20 @@ With these conditions Blender, Python and Ray stay out for now, as predictive co
 
 ## 13. Planned changes in Fusion
 
-**[Proposal]**: none of this exists.
+Status on 23-12-2026. What is **[Fact]** is in the code, with automated tests, and tested in the lab with the Master on the ASUS and Workers on the X280 and the T410 (details in [predictive compute](predictive-compute.md)).
 
-| Piece | Change |
-| --- | --- |
-| `jobs.rs` | Predictive compute's tables (`results`, `executions`, `interests`), K lookup in `submit_job` and a "from the cache" state |
-| `clean_files()` | Keep the files cited by results not evicted |
-| `job-types.json` | `cacheable`, `hardware_sensitive` and, optionally, `comparator` |
-| `JobTypeInfo` | The Worker's E fingerprint when it registers |
-| `sandbox.rs` | Closed-root mode for cacheable types |
-| Dashboard and `fusion job show` | Where the result came from |
+| Piece | Change | Status |
+| --- | --- | --- |
+| `jobs.rs` | Tables `results` and `executions`; the key K is computed when the job goes to a Worker where its type is cacheable, and a confirmed result completes it without sending it | **[Fact]** |
+| `jobs.rs` | Equal requests at the same time wait for a single run (deduplication); the Master sends the request to the Worker that already has the result, also if it is paused | **[Fact]** |
+| `jobs.rs` | Confirmation by two runs; if they differ, dispute and quarantine of the type until a new version; a type is only reused with 3 confirmed results (qualification) | **[Fact]** |
+| `clean_files()` | Keeps the files of results used in the last 7 days; a result unused for that long is deleted | **[Fact]** (no quota of its own in bytes) |
+| `job-types.json` | `cacheable` and `hardware_sensitive` | **[Fact]** |
+| `job-types.json` | `comparator`: today `png-pixels-1` (section 4.4) | **[Done]** on the ASUS; X280 pending |
+| `JobTypeInfo` | Each type's E fingerprint: the program's SHA-256, the program's name, the libraries the loader resolves, fixed arguments and architecture (plus the CPU if `hardware_sensitive`) | **[Fact]** |
+| `sandbox.rs` | Closed root for cacheable types | **[Proposal]** |
+| Portable environment | A fingerprinted package that travels to each Worker (section 4.3) | **[Proposal]** |
+| Dashboard and `fusion job show` | Where the result came from: computed here, confirmed, reused from which job and Worker, or disputed ([design](../superpowers/specs/2026-12-23-procedencia-resultado-design.md), in Spanish) | **[Done]**, tested on the ASUS |
 
 ## 14. Experiments
 

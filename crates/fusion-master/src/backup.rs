@@ -100,15 +100,86 @@ pub fn copy_to(data_dir: &Path, target: &Path) -> Result<()> {
             let backup = rusqlite::backup::Backup::new(&from, &mut to)?;
             backup.run_to_completion(256, Duration::from_millis(5), None)?;
         }
+        // One self-contained file: a WAL copy opened later to check or
+        // restore it would grow -wal and -shm files next to it.
+        to.pragma_update(None, "journal_mode", "DELETE")?;
         check(&to)?;
         drop(to);
+        // On disk before it takes a copy's name, and the name too.
+        fs::File::open(&partial)?.sync_all()?;
         fs::rename(&partial, target)?;
+        if let Some(dir) = target.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            fs::File::open(dir)?.sync_all()?;
+        }
         Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&partial);
+        let _ = fs::remove_file(format!("{}-journal", partial.display()));
     }
     result.with_context(|| format!("copying the database to {}", target.display()))
+}
+
+/// The copy `copy` has as many rows in every table as `connection`'s
+/// database. Only meaningful while nothing writes to it: before a schema
+/// change, when clients refuse an older schema.
+pub fn same_rows(connection: &Connection, copy: &Path) -> Result<()> {
+    let counts = |connection: &Connection| -> Result<Vec<(String, i64)>> {
+        let tables: Vec<String> = connection
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        tables
+            .into_iter()
+            .map(|table| {
+                let rows = connection.query_row(
+                    &format!("SELECT COUNT(*) FROM \"{}\"", table.replace('"', "\"\"")),
+                    [],
+                    |row| row.get(0),
+                )?;
+                Ok((table, rows))
+            })
+            .collect()
+    };
+    let copied = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let (original, copied) = (counts(connection)?, counts(&copied)?);
+    if original != copied {
+        bail!(
+            "{}",
+            fusion_i18n::t!(
+                "the copy {} does not have the same rows as the database",
+                "la copia {} no tiene las mismas filas que la base de datos",
+                copy.display()
+            )
+        );
+    }
+    Ok(())
+}
+
+/// Deletes copies cut short (`*.partial` and their `-journal`). Call it
+/// holding the instance lock, before the Master makes copies: then the
+/// copies only a Master makes (before a schema change, daily) are
+/// leftovers of a killed one whatever their age. Any other (`fusion master
+/// backup` runs beside a Master) goes once not written for 10 minutes: a
+/// copy being made writes all the time.
+pub fn remove_stale_partials(data_dir: &Path) {
+    let Ok(entries) = fs::read_dir(backups_dir(data_dir)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let masters = name.starts_with("before-schema-") || name.starts_with(DAILY_PREFIX);
+        let stale = masters
+            || entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age >= Duration::from_secs(600));
+        if stale && (name.ends_with(".partial") || name.ends_with(".partial-journal")) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// `PRAGMA integrity_check` must say `ok`.
@@ -303,6 +374,7 @@ mod tests {
     }
 
     fn add_node(data_dir: &Path, name: &str) {
+        crate::initialize_database(data_dir).expect("schema");
         let connection = crate::open_database(data_dir).expect("database");
         connection
             .execute(
@@ -464,16 +536,65 @@ mod tests {
             before(dir.path()).is_empty(),
             "a new database needs no copy"
         );
-        // As a database from an older Fusion: copied once, when opened.
-        Connection::open(database_path(dir.path()))
-            .expect("open")
-            .pragma_update(None, "user_version", 0)
-            .expect("version");
-        crate::open_database(dir.path()).expect("open");
-        crate::open_database(dir.path()).expect("open again");
+        // As a database from an older Fusion: a client refuses it and
+        // changes nothing; the Master copies it once and updates it.
+        let set_version = |version: i64| {
+            Connection::open(database_path(dir.path()))
+                .expect("open")
+                .pragma_update(None, "user_version", version)
+                .expect("version");
+        };
+        let version = || -> i64 {
+            Connection::open(database_path(dir.path()))
+                .expect("open")
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .expect("version")
+        };
+        set_version(0);
+        let refused = crate::open_database(dir.path()).expect_err("older schema");
+        assert!(
+            refused.to_string().contains("fusion master start"),
+            "{refused}"
+        );
+        assert_eq!(version(), 0, "a client never migrates");
+        assert!(before(dir.path()).is_empty(), "nor copies");
+        // Copies cut short: one a Master makes, an old and a new manual one.
+        let backups = backups_dir(dir.path());
+        let old = backups.join("manual-old.partial");
+        let fresh = backups.join("manual-now.partial");
+        let masters = backups.join("before-schema-1-now.partial");
+        fs::create_dir_all(&backups).expect("backups");
+        for path in [&old, &fresh, &masters] {
+            fs::write(path, b"cut").expect("partial");
+        }
+        fs::write(backups.join("manual-old.partial-journal"), b"j").expect("journal");
+        let long_ago = SystemTime::now() - Duration::from_secs(3600);
+        for path in [&old, &backups.join("manual-old.partial-journal")] {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .and_then(|file| file.set_modified(long_ago))
+                .expect("age");
+        }
+        crate::initialize_database(dir.path()).expect("migrate");
+        crate::initialize_database(dir.path()).expect("again: nothing to do");
+        crate::open_database(dir.path()).expect("now up to date");
         let copies = before(dir.path());
-        assert_eq!(copies.len(), 1);
+        assert_eq!(copies.len(), 1, "{copies:?}");
         assert_eq!(nodes(&copies[0]), ["a"]);
+        // A Master's own copy cut short goes at once; another one by age.
+        assert!(!masters.exists() && !old.exists() && fresh.exists());
+        assert!(!backups.join("manual-old.partial-journal").exists());
+        // A newer schema: refused before anything changes, by both.
+        set_version(999);
+        let master = crate::initialize_database(dir.path()).expect_err("newer schema");
+        assert!(
+            master.to_string().contains("nothing was changed"),
+            "{master}"
+        );
+        assert!(crate::open_database(dir.path()).is_err());
+        assert_eq!(version(), 999);
+        assert_eq!(before(dir.path()).len(), 1);
     }
 
     #[test]

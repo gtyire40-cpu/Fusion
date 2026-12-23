@@ -90,8 +90,12 @@ fn query(compiler: &Path, option: &str) -> Result<String> {
         .with_context(|| format!("running {} {option}", compiler.display()))?;
     ensure!(
         output.status.success(),
-        "{} {option} failed",
-        compiler.display()
+        "{}",
+        fusion_i18n::t!(
+            "{} {option} failed",
+            "{} {option} falló",
+            compiler.display()
+        )
     );
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
@@ -144,7 +148,12 @@ fn shared_libraries(binary: &Path) -> Result<Vec<PathBuf>> {
         .arg(binary)
         .stdin(Stdio::null())
         .output()
-        .context("running ldd (needed to package the compiler)")?;
+        .with_context(|| {
+            fusion_i18n::t!(
+                "running ldd (needed to package the compiler)",
+                "ejecutando ldd (hace falta para empaquetar el compilador)"
+            )
+        })?;
     let text = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() {
         // Static binaries: nothing to add.
@@ -153,7 +162,11 @@ fn shared_libraries(binary: &Path) -> Result<Vec<PathBuf>> {
         {
             return Ok(Vec::new());
         }
-        bail!("ldd {} failed", binary.display());
+        bail!(fusion_i18n::t!(
+            "ldd {} failed",
+            "ldd {} falló",
+            binary.display()
+        ));
     }
     parse_ldd(&text)
 }
@@ -168,23 +181,30 @@ fn elf_interpreter(binary: &Path) -> Result<Option<PathBuf>> {
 pub fn parse_elf_interpreter(data: &[u8]) -> Result<Option<PathBuf>> {
     ensure!(
         data.len() >= 52 && data.starts_with(b"\x7fELF"),
-        "not an ELF file"
+        "{}",
+        fusion_i18n::t!("not an ELF file", "no es un archivo ELF")
     );
     let wide = match data[4] {
         1 => false,
         2 => true,
-        _ => bail!("unknown ELF class"),
+        _ => bail!(fusion_i18n::t!(
+            "unknown ELF class",
+            "clase ELF desconocida"
+        )),
     };
     let little = match data[5] {
         1 => true,
         2 => false,
-        _ => bail!("unknown ELF byte order"),
+        _ => bail!(fusion_i18n::t!(
+            "unknown ELF byte order",
+            "orden de bytes ELF desconocido"
+        )),
     };
     let int = |at: usize, len: usize| -> Result<u64> {
         let bytes = at
             .checked_add(len)
             .and_then(|end| data.get(at..end))
-            .context("truncated ELF file")?;
+            .with_context(|| fusion_i18n::t!("truncated ELF file", "archivo ELF cortado"))?;
         let mut value = 0u64;
         for i in 0..len {
             let byte = if little { bytes[len - 1 - i] } else { bytes[i] };
@@ -201,7 +221,12 @@ pub fn parse_elf_interpreter(data: &[u8]) -> Result<Option<PathBuf>> {
         let header = index
             .checked_mul(phentsize)
             .and_then(|at| at.checked_add(phoff))
-            .context("bad ELF program header")?;
+            .with_context(|| {
+                fusion_i18n::t!(
+                    "bad ELF program header",
+                    "cabecera de programa ELF incorrecta"
+                )
+            })?;
         let header = usize::try_from(header)?;
         if int(header, 4)? != 3 {
             continue; // not PT_INTERP
@@ -215,12 +240,23 @@ pub fn parse_elf_interpreter(data: &[u8]) -> Result<Option<PathBuf>> {
         let bytes = start
             .checked_add(usize::try_from(size)?)
             .and_then(|end| data.get(start..end))
-            .context("truncated ELF interpreter")?;
+            .with_context(|| {
+                fusion_i18n::t!("truncated ELF interpreter", "intérprete ELF cortado")
+            })?;
         let text = std::str::from_utf8(bytes.split(|b| *b == 0).next().unwrap_or_default())
-            .context("ELF interpreter is not text")?;
+            .with_context(|| {
+                fusion_i18n::t!(
+                    "ELF interpreter is not text",
+                    "el intérprete ELF no es texto"
+                )
+            })?;
         ensure!(
             text.starts_with('/'),
-            "ELF interpreter {text:?} is not absolute"
+            "{}",
+            fusion_i18n::t!(
+                "ELF interpreter {text:?} is not absolute",
+                "el intérprete ELF {text:?} no es absoluto"
+            )
         );
         return Ok(Some(PathBuf::from(text)));
     }
@@ -235,7 +271,10 @@ pub fn parse_ldd(text: &str) -> Result<Vec<PathBuf>> {
             continue;
         }
         if line.contains("not found") {
-            bail!("missing shared library: {line}");
+            bail!(fusion_i18n::t!(
+                "missing shared library: {line}",
+                "falta una biblioteca compartida: {line}"
+            ));
         }
         let path = match line.split_once("=>") {
             Some((_, rest)) => rest.trim(),
@@ -255,8 +294,12 @@ pub fn pack(compiler_path: &Path) -> Result<Package> {
         .with_context(|| format!("finding {}", compiler_path.display()))?;
     ensure!(
         is_gcc(&driver),
-        "{} is not GCC; only GCC can compile on other nodes for now",
-        compiler_path.display()
+        "{}",
+        fusion_i18n::t!(
+            "{} is not GCC; only GCC can compile on other nodes for now",
+            "{} no es GCC; por ahora solo GCC puede compilar en otros nodos",
+            compiler_path.display()
+        )
     );
     let mut programs = vec![driver.clone()];
     for program in ["cc1", "cc1plus"] {
@@ -264,9 +307,21 @@ pub fn pack(compiler_path: &Path) -> Result<Package> {
             programs.push(path);
         }
     }
-    ensure!(programs.len() > 1, "cc1 not found for {}", driver.display());
-    let assembler =
-        gcc_program(&driver, "as")?.context("the assembler (as) used by GCC was not found")?;
+    ensure!(
+        programs.len() > 1,
+        "{}",
+        fusion_i18n::t!(
+            "cc1 not found for {}",
+            "no se encontró cc1 para {}",
+            driver.display()
+        )
+    );
+    let assembler = gcc_program(&driver, "as")?.with_context(|| {
+        fusion_i18n::t!(
+            "the assembler (as) used by GCC was not found",
+            "no se encontró el ensamblador (as) que usa GCC"
+        )
+    })?;
 
     // path in the package → file on this machine (links followed).
     let mut files: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
@@ -325,7 +380,8 @@ pub fn pack(compiler_path: &Path) -> Result<Package> {
         archive.extend_from_slice(&data);
     }
     let id = hex(&Sha256::digest(&archive));
-    let compressed = zstd::encode_all(&archive[..], 3).context("compressing the package")?;
+    let compressed = zstd::encode_all(&archive[..], 3)
+        .with_context(|| fusion_i18n::t!("compressing the package", "comprimiendo el paquete"))?;
     Ok(Package {
         id,
         manifest,
@@ -346,7 +402,11 @@ fn safe_path(path: &str) -> Result<PathBuf> {
             && rest
                 .split('/')
                 .all(|segment| !segment.is_empty() && segment != "." && segment != ".."),
-        "package path {path:?} is not plain"
+        "{}",
+        fusion_i18n::t!(
+            "package path {path:?} is not plain",
+            "la ruta del paquete {path:?} no es simple"
+        )
     );
     Ok(PathBuf::from(path))
 }
@@ -382,30 +442,65 @@ pub fn read_archive<'a>(
 ) -> Result<(Manifest, Vec<(PathBuf, u32, &'a [u8])>)> {
     ensure!(
         hex(&Sha256::digest(archive)) == id,
-        "the compiler package does not match its id {id}"
+        "{}",
+        fusion_i18n::t!(
+            "the compiler package does not match its id {id}",
+            "el paquete del compilador no corresponde a su id {id}"
+        )
     );
     let mut reader = Reader { data: archive };
     ensure!(
         reader.take(MAGIC.len())? == MAGIC,
-        "not a Fusion compiler package"
+        "{}",
+        fusion_i18n::t!(
+            "not a Fusion compiler package",
+            "no es un paquete de compilador de Fusion"
+        )
     );
     let json_len = usize::try_from(reader.u64()?).context("manifest size")?;
-    ensure!(json_len < 1 << 20, "manifest too large");
+    ensure!(
+        json_len < 1 << 20,
+        "{}",
+        fusion_i18n::t!("manifest too large", "manifiesto demasiado grande")
+    );
     let manifest: Manifest = serde_json::from_slice(reader.take(json_len)?)?;
     safe_path(&manifest.driver)?;
     let mut files = Vec::new();
     let mut total = 0_u64;
     while !reader.data.is_empty() {
-        ensure!(files.len() < MAX_FILES, "too many files in the package");
+        ensure!(
+            files.len() < MAX_FILES,
+            "{}",
+            fusion_i18n::t!(
+                "too many files in the package",
+                "demasiados archivos en el paquete"
+            )
+        );
         let path_len = reader.u32()? as usize;
-        ensure!(path_len < 4096, "path too long");
-        let path = std::str::from_utf8(reader.take(path_len)?).context("path is not UTF-8")?;
+        ensure!(
+            path_len < 4096,
+            "{}",
+            fusion_i18n::t!("path too long", "ruta demasiado larga")
+        );
+        let path = std::str::from_utf8(reader.take(path_len)?)
+            .with_context(|| fusion_i18n::t!("path is not UTF-8", "la ruta no es UTF-8"))?;
         let path = safe_path(path)?;
         let mode = reader.u32()? & 0o755;
         let size = reader.u64()?;
-        ensure!(size <= MAX_FILE_BYTES, "file too large in the package");
+        ensure!(
+            size <= MAX_FILE_BYTES,
+            "{}",
+            fusion_i18n::t!(
+                "file too large in the package",
+                "archivo demasiado grande en el paquete"
+            )
+        );
         total += size;
-        ensure!(total <= MAX_TOTAL_BYTES, "package too large");
+        ensure!(
+            total <= MAX_TOTAL_BYTES,
+            "{}",
+            fusion_i18n::t!("package too large", "paquete demasiado grande")
+        );
         let data = reader.take(usize::try_from(size).context("file size")?)?;
         files.push((path, mode, data));
     }
@@ -416,7 +511,11 @@ pub fn read_archive<'a>(
 /// temporary directory and a rename, so a half-written package is never
 /// used. Returns the manifest. Does nothing if it is already there.
 pub fn install(compressed: &[u8], id: &str, dir: &Path) -> Result<(Manifest, PathBuf)> {
-    ensure!(is_package_id(id), "invalid package id");
+    ensure!(
+        is_package_id(id),
+        "{}",
+        fusion_i18n::t!("invalid package id", "id de paquete no válido")
+    );
     let target = dir.join(id);
     if let Some(manifest) = installed(&target)? {
         return Ok((manifest, target));
@@ -425,7 +524,12 @@ pub fn install(compressed: &[u8], id: &str, dir: &Path) -> Result<(Manifest, Pat
     zstd::stream::read::Decoder::new(compressed)?
         .take(MAX_TOTAL_BYTES + (1 << 20))
         .read_to_end(&mut archive)
-        .context("decompressing the compiler package")?;
+        .with_context(|| {
+            fusion_i18n::t!(
+                "decompressing the compiler package",
+                "descomprimiendo el paquete del compilador"
+            )
+        })?;
     let (manifest, files) = read_archive(&archive, id)?;
     fs::create_dir_all(dir)?;
     let temporary = dir.join(format!(".{id}.{}.tmp", std::process::id()));
@@ -490,12 +594,21 @@ pub fn store(package: &Package, dir: &Path) -> Result<PathBuf> {
 /// packages, so that a package from elsewhere is never taken for a local
 /// compiler (`find_by_identity`).
 pub fn store_received(compressed: &[u8], id: &str, dir: &Path) -> Result<Manifest> {
-    ensure!(is_package_id(id), "invalid package id");
+    ensure!(
+        is_package_id(id),
+        "{}",
+        fusion_i18n::t!("invalid package id", "id de paquete no válido")
+    );
     let mut archive = Vec::new();
     zstd::stream::read::Decoder::new(compressed)?
         .take(MAX_TOTAL_BYTES + (1 << 20))
         .read_to_end(&mut archive)
-        .context("decompressing the compiler package")?;
+        .with_context(|| {
+            fusion_i18n::t!(
+                "decompressing the compiler package",
+                "descomprimiendo el paquete del compilador"
+            )
+        })?;
     let (manifest, _) = read_archive(&archive, id)?;
     fs::create_dir_all(dir)?;
     let path = dir.join(format!("{id}.ftc"));

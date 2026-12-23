@@ -61,13 +61,25 @@ pub fn maybe_run_net_shim() {
     }
     let (Some(socket), Some(address), Some(program)) = (args.next(), args.next(), args.next())
     else {
-        eprintln!("fusion: invalid network launcher invocation");
+        eprintln!(
+            "{}",
+            fusion_i18n::t!(
+                "fusion: invalid network launcher invocation",
+                "fusion: llamada no válida al lanzador de red"
+            )
+        );
         std::process::exit(126);
     };
     // "-": a probe (see [`probe`]), with no Worker to hand fusion0 to.
     let socket = (socket != "-").then(|| std::path::PathBuf::from(socket));
     if let Err(error) = set_up(socket.as_deref(), &address.to_string_lossy()) {
-        eprintln!("fusion: could not set up the job's private network: {error:#}");
+        eprintln!(
+            "{}",
+            fusion_i18n::t!(
+                "fusion: could not set up the job's private network: {error:#}",
+                "fusion: no se pudo preparar la red privada del trabajo: {error:#}"
+            )
+        );
         std::process::exit(126);
     }
     let wait_for = std::env::var(WAIT_FOR).unwrap_or_default();
@@ -83,8 +95,12 @@ pub fn maybe_run_net_shim() {
         Ok(status) => status,
         Err(error) => {
             eprintln!(
-                "fusion: could not start {}: {error}",
-                Path::new(&program).display()
+                "{}",
+                fusion_i18n::t!(
+                    "fusion: could not start {}: {error}",
+                    "fusion: no se pudo arrancar {}: {error}",
+                    Path::new(&program).display()
+                )
             );
             std::process::exit(127);
         }
@@ -150,7 +166,11 @@ fn wait_until_ready(list: &str, limit: Duration) -> Result<()> {
                 break;
             }
             if std::time::Instant::now() > deadline {
-                bail!("{target} did not answer in {} s", limit.as_secs());
+                bail!(fusion_i18n::t!(
+                    "{target} did not answer in {} s",
+                    "{target} no respondió en {} s",
+                    limit.as_secs()
+                ));
             }
             std::thread::sleep(Duration::from_millis(250));
         }
@@ -214,7 +234,10 @@ pub fn probe() -> Result<(), String> {
     let why = String::from_utf8_lossy(&output.stderr);
     let why = why.trim().trim_start_matches("fusion: ");
     Err(if why.is_empty() {
-        "the private network test failed".to_owned()
+        fusion_i18n::t!(
+            "the private network test failed",
+            "falló la prueba de la red privada"
+        )
     } else {
         why.to_owned()
     })
@@ -231,7 +254,9 @@ fn set_up(socket_path: Option<&Path>, address: &str) -> Result<()> {
     request[16..18].copy_from_slice(&((libc::IFF_TUN | libc::IFF_NO_PI) as u16).to_ne_bytes());
     // TUNSETIFF: not in every libc this builds with (musl).
     ioctl(tun.as_raw_fd(), 0x4004_54CA, &mut request).context("creating fusion0")?;
-    let control = std::net::UdpSocket::bind("0.0.0.0:0").context("opening a control socket")?;
+    let control = std::net::UdpSocket::bind("0.0.0.0:0").with_context(|| {
+        fusion_i18n::t!("opening a control socket", "abriendo un socket de control")
+    })?;
     let control = control.as_raw_fd();
     let mask = Ipv4Addr::from(u32::MAX << (32 - prefix));
     for (what, value) in [(libc::SIOCSIFADDR, address), (libc::SIOCSIFNETMASK, mask)] {
@@ -253,7 +278,8 @@ fn set_up(socket_path: Option<&Path>, address: &str) -> Result<()> {
     let Some(socket_path) = socket_path else {
         return Ok(());
     };
-    let stream = UnixStream::connect(socket_path).context("reaching the Worker")?;
+    let stream = UnixStream::connect(socket_path)
+        .with_context(|| fusion_i18n::t!("reaching the Worker", "llegando al Worker"))?;
     let fds = [tun.as_raw_fd()];
     socket::sendmsg::<()>(
         stream.as_raw_fd(),
@@ -262,7 +288,9 @@ fn set_up(socket_path: Option<&Path>, address: &str) -> Result<()> {
         socket::MsgFlags::empty(),
         None,
     )
-    .context("handing fusion0 to the Worker")?;
+    .with_context(|| {
+        fusion_i18n::t!("handing fusion0 to the Worker", "pasando fusion0 al Worker")
+    })?;
     Ok(())
 }
 
@@ -380,7 +408,13 @@ impl Net {
             let tun = match tokio::time::timeout(Duration::from_secs(30), receive(listener)).await {
                 Ok(Ok(tun)) => Arc::new(tun),
                 Ok(Err(error)) => {
-                    eprintln!("fusion: a job's private network did not start: {error:#}");
+                    eprintln!(
+                        "{}",
+                        fusion_i18n::t!(
+                            "fusion: a job's private network did not start: {error:#}",
+                            "fusion: la red privada de un trabajo no arrancó: {error:#}"
+                        )
+                    );
                     return;
                 }
                 Err(_) => return,
@@ -440,7 +474,10 @@ impl Drop for Member {
 
 /// The interface the shim hands over on `listener`.
 async fn receive(listener: UnixListener) -> Result<File> {
-    let (stream, _) = listener.accept().await.context("waiting for the job")?;
+    let (stream, _) = listener
+        .accept()
+        .await
+        .with_context(|| fusion_i18n::t!("waiting for the job", "esperando al trabajo"))?;
     let stream = stream.into_std()?;
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;

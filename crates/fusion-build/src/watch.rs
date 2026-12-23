@@ -136,7 +136,10 @@ struct Watcher {
 
 impl Watcher {
     fn start() -> Result<(Self, mpsc::UnboundedReceiver<PathBuf>)> {
-        let inotify = Arc::new(Inotify::init(InitFlags::IN_CLOEXEC).context("starting inotify")?);
+        let inotify = Arc::new(
+            Inotify::init(InitFlags::IN_CLOEXEC)
+                .with_context(|| fusion_i18n::t!("starting inotify", "arrancando inotify"))?,
+        );
         let dirs: Arc<Mutex<HashMap<WatchDescriptor, PathBuf>>> = Arc::default();
         let (sender, receiver) = mpsc::unbounded_channel();
         let reader = Arc::clone(&inotify);
@@ -199,11 +202,17 @@ impl Watcher {
 }
 
 /// Why nothing new starts now, if anything.
-fn pause_reason(cache_root: &Path, on_battery: bool) -> Option<&'static str> {
+fn pause_reason(cache_root: &Path, on_battery: bool) -> Option<String> {
     if ahead::build_running(cache_root) {
-        Some("a build is running")
+        Some(fusion_i18n::t!(
+            "a build is running",
+            "hay una compilación en marcha"
+        ))
     } else if !on_battery && ahead::on_battery() {
-        Some("on battery (--on-battery to keep compiling)")
+        Some(fusion_i18n::t!(
+            "on battery (--on-battery to keep compiling)",
+            "con batería (--on-battery para seguir compilando)"
+        ))
     } else {
         None
     }
@@ -212,24 +221,40 @@ fn pause_reason(cache_root: &Path, on_battery: bool) -> Option<&'static str> {
 /// Runs until Ctrl+C.
 pub async fn run(options: Options) -> Result<()> {
     let cache_root = Cache::default_root()?;
-    let root = std::env::current_dir().context("reading the working directory")?;
+    let root = std::env::current_dir().with_context(|| {
+        fusion_i18n::t!(
+            "reading the working directory",
+            "leyendo la carpeta de trabajo"
+        )
+    })?;
     let history_path = history::path(&cache_root, &root);
     let root = std::fs::canonicalize(&root)?;
     let mut project = Project::load(&history_path, &root);
     if project.units.is_empty() {
-        bail!(
+        bail!(fusion_i18n::t!(
             "no build history for this directory: build here once with `fusion build -- <command>` \
-             (from this same directory) and start `fusion watch` again"
-        );
+             (from this same directory) and start `fusion watch` again",
+            "no hay historial de compilación de esta carpeta: compila aquí una vez con \
+             `fusion build -- <orden>` (desde esta misma carpeta) y vuelve a arrancar `fusion watch`"
+        ));
     }
     let (mut watcher, mut changes) = Watcher::start()?;
     watcher.add(&project.dirs)?;
     println!(
-        "Watching {} directories for the {} units of the last build. Ctrl+C to stop.",
-        project.dirs.len(),
-        project.units.len()
+        "{}",
+        fusion_i18n::t!(
+            "Watching {} directories for the {} units of the last build. Ctrl+C to stop.",
+            "Vigilando {} carpetas para las {} unidades de la última compilación. Ctrl+C para parar.",
+            project.dirs.len(),
+            project.units.len()
+        )
     );
-    let exe = std::env::current_exe().context("finding the Fusion executable")?;
+    let exe = std::env::current_exe().with_context(|| {
+        fusion_i18n::t!(
+            "finding the Fusion executable",
+            "buscando el ejecutable de Fusion"
+        )
+    })?;
     let ahead_options = ahead::Options {
         exe,
         master: options.master,
@@ -259,7 +284,7 @@ pub async fn run(options: Options) -> Result<()> {
     let mut handles: HashMap<usize, tokio::task::AbortHandle> = HashMap::new();
     let mut ready: Vec<Unit> = Vec::new();
     let mut failed = 0_usize;
-    let mut paused: Option<&'static str> = None;
+    let mut paused: Option<String> = None;
     loop {
         // Start what can start.
         let reason = if queue.is_empty() {
@@ -268,7 +293,7 @@ pub async fn run(options: Options) -> Result<()> {
             pause_reason(&cache_root, options.on_battery)
         };
         if reason != paused {
-            match reason {
+            match &reason {
                 Some(reason) => println!(
                     "{}",
                     fusion_i18n::t!("Paused: {reason}.", "En pausa: {reason}.")
@@ -311,7 +336,7 @@ pub async fn run(options: Options) -> Result<()> {
         };
         tokio::select! {
             path = changes.recv() => {
-                let Some(path) = path else { bail!("the file watcher stopped") };
+                let Some(path) = path else { bail!(fusion_i18n::t!("the file watcher stopped", "el vigilante de archivos se paró")) };
                 let path = std::fs::canonicalize(&path).unwrap_or(path);
                 if path == history_path || path.starts_with(&cache_root) {
                     continue;
@@ -380,7 +405,7 @@ pub async fn run(options: Options) -> Result<()> {
             }
             () = recheck => {}
             result = tokio::signal::ctrl_c() => {
-                result.context("waiting for Ctrl+C")?;
+                result.with_context(|| fusion_i18n::t!("waiting for Ctrl+C", "esperando Ctrl+C"))?;
                 println!("{}", fusion_i18n::t!("Stopping.", "Parando."));
                 return Ok(());
             }

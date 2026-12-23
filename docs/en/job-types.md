@@ -47,6 +47,7 @@ The Worker reads the file when it starts: restart it after changing it. First, c
 | `read_only` | With `sandbox`: folders shown inside the sandbox, read-only and at the same path (for example a Python environment in your home). Up to 16; never one that holds the Worker's data. |
 | `cacheable` | `true`: the Master may reuse its result for the same request on a Worker with the same environment, once two runs gave the same output (see [Predictive Compute](predictive-compute.md)). Only for an ELF program with `sandbox` and `files` set to `true`, without adapter or `read_only`. The files in `out/` are reused, not the console output. |
 | `hardware_sensitive` | With `cacheable`: its result depends on the CPU; only Workers with the same CPU model and flags share results. |
+| `comparator` | With `cacheable`: how the Master compares two results. Today only `"png-pixels-1"`: two PNG files count as equal when their decoded pixels are exactly equal, even if the compression, filters, interlacing, text (`tEXt`, `zTXt`, `iTXt`) or date (`tIME`) differ; for example, the date and render time Blender writes into each PNG. The PNG's other chunks (gamma, colour profile, physical size...) do count, so two different programs writing the same pixels do not give the same result (each writes its own chunks). No tolerance: one different value is another result. A file that is not a correct PNG, and any other file, is compared byte for byte. The Master always decides, and the stored files are never changed. Without `comparator`: byte for byte. |
 | `adapter` | A Fusion adapter for one program. Today, `"blender"` (see the README) and `"mpi"` (see [services.md](services.md)). |
 
 ## 4. How arguments arrive
@@ -123,6 +124,10 @@ cd parts
 for f in part_*.mp4; do echo "file '$f'"; done > list.txt
 ffmpeg -f concat -safe 0 -i list.txt -c copy joined.mp4
 ```
+
+**`--per auto`:** if you do not know how many numbers to put in each piece, Fusion chooses: pieces of about 3 s going by how long the last batches of the same type took, but never fewer than 4 pieces per thread of the connected Workers. The first time, without history, it goes one at a time. It always says what it chose and why. With units of 10 ms, on the ASUS and the T410, a batch of 2000 took 2.3 s instead of 35 s ([measurements](../superpowers/specs/2026-12-23-per-auto-design.md), in Spanish). If each number takes seconds, it chooses 1, as without `--per`.
+
+**Memory:** without `--memory`, each job reserves the Worker's whole memory budget, so a Worker does only one piece at a time. For small single-threaded pieces, ask for `--cpus 1 --memory 256M` (or what the program needs): then several fit on each Worker at once.
 
 ## 8. Limits to know
 

@@ -19,7 +19,6 @@ fn walk(cmd: Command) -> Command {
     // defined in, as the English help shows them.
     let mut order = 0;
     let mut cmd = cmd
-        .help_template("{about-with-newline}\nUso: {usage}\n\n{all-args}{after-help}")
         .subcommand_help_heading("Comandos")
         .subcommand_value_name("COMANDO")
         .mut_args(|arg| {
@@ -31,16 +30,57 @@ fn walk(cmd: Command) -> Command {
                 "Opciones"
             };
             order += 1;
+            // clap adds "[default: …]" and "[possible values: …]" in
+            // English: they go in here, in Spanish, and clap's are hidden.
+            let mut extra = String::new();
+            let defaults: Vec<String> = arg
+                .get_default_values()
+                .iter()
+                .map(|value| value.to_string_lossy().into_owned())
+                .collect();
+            // Only where there is a help text to carry them.
+            // As clap: not for a flag (its implicit "false").
+            let hide_default = help.is_some()
+                && arg.get_action().takes_values()
+                && !defaults.is_empty()
+                && !arg.is_hide_default_value_set();
+            if hide_default {
+                extra.push_str(&format!(" [por defecto: {}]", defaults.join(", ")));
+            }
+            let values: Vec<String> = arg
+                .get_possible_values()
+                .iter()
+                .filter(|value| !value.is_hide_set())
+                .map(|value| value.get_name().to_owned())
+                .collect();
+            let hide_values = help.is_some()
+                && arg.get_action().takes_values()
+                && !values.is_empty()
+                && !arg.is_hide_possible_values_set();
+            if hide_values {
+                extra.push_str(&format!(" [valores posibles: {}]", values.join(", ")));
+            }
             let mut arg = arg.help_heading(heading).display_order(order);
             if let Some(help) = help {
-                arg = arg.help(tr(&help));
+                arg = arg.help(tr(&help) + &extra);
             }
             if let Some(long_help) = long_help {
-                arg = arg.long_help(tr(&long_help));
+                arg = arg.long_help(tr(&long_help) + &extra);
+            }
+            if hide_default {
+                arg = arg.hide_default_value(true);
+            }
+            if hide_values {
+                arg = arg.hide_possible_values(true);
             }
             arg
         })
         .mut_subcommands(walk);
+    // clap writes "[OPTIONS]" itself: the usage line goes in already translated.
+    let usage = usage_es(&cmd.render_usage().to_string());
+    cmd = cmd.help_template(format!(
+        "{{about-with-newline}}\nUso: {usage}\n\n{{all-args}}{{after-help}}"
+    ));
     if let Some(about) = about {
         cmd = cmd.about(tr(&about));
     }
@@ -48,6 +88,17 @@ fn walk(cmd: Command) -> Command {
         cmd = cmd.long_about(tr(&long_about));
     }
     cmd
+}
+
+/// clap's usage ("Usage: fusion x [OPTIONS]") without its title, in Spanish.
+fn usage_es(usage: &str) -> String {
+    let usage = usage.trim_end();
+    usage
+        .strip_prefix("Usage: ")
+        .unwrap_or(usage)
+        .replace("[OPTIONS]", "[OPCIONES]")
+        // Further lines are aligned under "Usage: "; "Uso: " is 2 shorter.
+        .replace("\n       ", "\n     ")
 }
 
 fn tr(en: &str) -> String {
@@ -335,7 +386,9 @@ fn es(en: &str) -> Option<&'static str> {
         "Make it a batch: one job per piece of this range (e.g. 1-100), each with {first} and {last} in its arguments replaced by its piece. Follow it with fusion batch show" => {
             "Hacerlo un lote: un trabajo por cada trozo de este rango (por ejemplo 1-100), con {first} y {last} de sus argumentos cambiados por su trozo. Síguelo con fusion batch show"
         }
-        "Numbers per piece of a --range batch" => "Números por trozo de un lote --range",
+        "Numbers per piece of a --range batch, or auto: pieces of about 3 s going by the last batches of the same type (1 the first time)" => {
+            "Números por trozo de un lote --range, o auto: trozos de unos 3 s según los últimos lotes del mismo tipo (1 la primera vez)"
+        }
         "Run it in the private network NAME, with the other jobs submitted with the same NAME while they run: each gets its own address there (10.77.0.x, in FUSION_NET_ADDRESS) and reaches nothing else. Its type must have \"sandbox\": true" => {
             "Ejecutarlo en la red privada NOMBRE, con los demás trabajos enviados con el mismo NOMBRE mientras corren: cada uno tiene allí su propia dirección (10.77.0.x, en FUSION_NET_ADDRESS) y no llega a nada más. Su tipo debe tener \"sandbox\": true"
         }
@@ -596,7 +649,7 @@ impl clap::error::ErrorFormatter for Spanish {
         }
         if let Some(V::StyledStr(usage)) = error.get(K::Usage) {
             out.push_str("\n\n");
-            out.push_str(&usage.to_string().replacen("Usage:", "Uso:", 1));
+            out.push_str(&format!("Uso: {}", usage_es(&usage.to_string())));
         }
         out.push_str("\n\nPara más información, prueba '--help'.\n");
         out.into()
@@ -768,8 +821,32 @@ mod tests {
             "{empty}"
         );
 
-        for text in [unknown, similar, sub, empty] {
-            for english in ["Usage", "tip:", "For more", "found", "unexpected"] {
+        let help = error_for(&["fusion", "worker", "budget", "--help"]);
+        assert!(
+            help.contains("Uso: fusion worker budget [OPCIONES]"),
+            "{help}"
+        );
+
+        let submit = error_for(&["fusion", "job", "submit", "--help"]);
+        assert!(submit.contains("[por defecto: 1]"), "{submit}");
+        // A flag (--speculative) has no default shown, as in English.
+        assert!(!submit.contains("[por defecto: false]"), "{submit}");
+        assert!(
+            submit.contains("[valores posibles: low, normal, high]"),
+            "{submit}"
+        );
+
+        for text in [unknown, similar, sub, empty, help, submit] {
+            for english in [
+                "default:",
+                "possible values",
+                "Usage",
+                "tip:",
+                "For more",
+                "found",
+                "unexpected",
+                "[OPTIONS]",
+            ] {
                 assert!(!text.contains(english), "{english} in {text}");
             }
         }

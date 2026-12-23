@@ -387,8 +387,12 @@ pub fn bind(address: SocketAddr) -> Result<TcpListener> {
             "el panel del Worker solo escucha en este equipo (127.0.0.1 o [::1]), no en {address}"
         ));
     }
-    let listener = std::net::TcpListener::bind(address)
-        .with_context(|| format!("binding the Worker's panel at {address}"))?;
+    let listener = std::net::TcpListener::bind(address).with_context(|| {
+        fusion_i18n::t!(
+            "binding the Worker's panel at {address}",
+            "abriendo el panel del Worker en {address}"
+        )
+    })?;
     listener.set_nonblocking(true)?;
     Ok(TcpListener::from_std(listener)?)
 }

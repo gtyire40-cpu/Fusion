@@ -195,8 +195,10 @@ impl UnitHub {
     ) {
         let compile = compile.unwrap_or_else(|| CompileSupport {
             available: false,
-            unavailable_reason: "this Worker runs a Fusion version without compilation units"
-                .to_owned(),
+            unavailable_reason: fusion_i18n::t!(
+                "this Worker runs a Fusion version without compilation units",
+                "este Worker usa una versión de Fusion sin unidades de compilación"
+            ),
             ..CompileSupport::default()
         });
         self.features.lock().expect("features lock").insert(
@@ -349,9 +351,10 @@ impl UnitHub {
             .collect();
         for job_id in lost {
             if let Some(unit) = pending.remove(&job_id) {
-                let _ = unit
-                    .done
-                    .send(error_result(node_id, "the Worker disconnected".to_owned()));
+                let _ = unit.done.send(error_result(
+                    node_id,
+                    fusion_i18n::t!("the Worker disconnected", "el Worker se desconectó"),
+                ));
             }
         }
         drop(pending);
@@ -532,7 +535,10 @@ fn open_from(
         return Ok(unit);
     }
     if unit.source_size > MAX_RELAYED_SOURCE {
-        return Err("the preprocessed unit is too large".to_owned());
+        return Err(fusion_i18n::t!(
+            "the preprocessed unit is too large",
+            "la unidad preprocesada es demasiado grande"
+        ));
     }
     let source = bases.open(
         &unit.source_zstd,
@@ -612,7 +618,10 @@ impl BuildApi {
             ));
         }
         if stored_package(&self.data_dir, &unit.toolchain_id).is_none() {
-            return Err("unknown compiler package (run fusion toolchain pack first)".to_owned());
+            return Err(fusion_i18n::t!(
+                "unknown compiler package (run fusion toolchain pack first)",
+                "paquete del compilador desconocido (ejecuta antes fusion toolchain pack)"
+            ));
         }
         let (session, _) = self
             .workers
@@ -756,7 +765,10 @@ impl Drop for PendingGuard<'_> {
             let _ = self.sender.try_send(Ok(MasterJobCommand {
                 command: Some(Command::Cancel(JobCancel {
                     job_id: std::mem::take(&mut self.job_id),
-                    reason: "nobody waits for this unit any more".to_owned(),
+                    reason: fusion_i18n::t!(
+                        "nobody waits for this unit any more",
+                        "ya nadie espera esta unidad"
+                    ),
                 })),
             }));
         }
@@ -814,9 +826,10 @@ impl BuildService for BuildServer {
             Some(place_message::Kind::Request(request)) => (request, false),
             Some(place_message::Kind::Ask(request)) => (request, true),
             _ => {
-                return Err(Status::invalid_argument(
+                return Err(Status::invalid_argument(fusion_i18n::t!(
                     "the first message must be the unit",
-                ));
+                    "el primer mensaje tiene que ser la unidad"
+                )));
             }
         };
         let (out, replies) = tokio::sync::mpsc::channel(2);
@@ -876,7 +889,11 @@ pub fn set_build_permission(data_dir: &Path, node: &str, allowed: bool) -> Resul
     let (node_id, node_name, changed) = change_build_permission(data_dir, node, allowed)?;
     if allowed {
         println!(
-            "{node_name} ({node_id}) may launch builds: `fusion build` there uses this Master."
+            "{}",
+            fusion_i18n::t!(
+                "{node_name} ({node_id}) may launch builds: `fusion build` there uses this Master.",
+                "{node_name} ({node_id}) puede lanzar compilaciones: `fusion build` allí usa este Master."
+            )
         );
         println!(
             "Its share runs on that machine; the rest goes to the Workers that accept \
@@ -960,7 +977,12 @@ impl RemoteBuildServer {
                 [&node_id],
                 |row| row.get::<_, String>(0),
             )
-            .map_err(|_| Status::permission_denied("this node is not registered"))?;
+            .map_err(|_| {
+                Status::permission_denied(fusion_i18n::t!(
+                    "this node is not registered",
+                    "este nodo no está registrado"
+                ))
+            })?;
         let allowed = may_build(&connection, &node_id)
             .map_err(|error| Status::internal(format!("checking build permission: {error}")))?;
         if !allowed {
@@ -998,11 +1020,17 @@ impl RemoteBuildService for RemoteBuildServer {
             if id.is_empty() {
                 id = chunk.toolchain_id;
                 if !fusion_build::toolchain::is_package_id(&id) {
-                    return Err(Status::invalid_argument("invalid compiler package id"));
+                    return Err(Status::invalid_argument(fusion_i18n::t!(
+                        "invalid compiler package id",
+                        "id de paquete del compilador no válido"
+                    )));
                 }
             }
             if data.len() + chunk.data.len() > MAX_UPLOAD_BYTES {
-                return Err(Status::resource_exhausted("compiler package too large"));
+                return Err(Status::resource_exhausted(fusion_i18n::t!(
+                    "compiler package too large",
+                    "paquete del compilador demasiado grande"
+                )));
             }
             data.extend_from_slice(&chunk.data);
         }
@@ -1026,11 +1054,15 @@ impl RemoteBuildService for RemoteBuildServer {
             .map_err(|error| Status::internal(error.to_string()))?
             .map_err(|error| Status::invalid_argument(format!("{error:#}")))?;
             println!(
-                "Received compiler package {} from {name} ({} {} for {}).",
-                id.get(..12).unwrap_or(&id),
-                manifest.kind,
-                manifest.version,
-                manifest.arch
+                "{}",
+                fusion_i18n::t!(
+                    "Received compiler package {} from {name} ({} {} for {}).",
+                    "Recibido el paquete del compilador {} de {name} ({} {} para {}).",
+                    id.get(..12).unwrap_or(&id),
+                    manifest.kind,
+                    manifest.version,
+                    manifest.arch
+                )
             );
         }
         Ok(Response::new(ToolchainPresence { stored: true }))
@@ -1079,14 +1111,16 @@ impl RemoteBuildService for RemoteBuildServer {
         };
         let first = first?.ok_or_else(|| Status::invalid_argument("no unit"))?;
         let Some(place_message::Kind::Request(mut request)) = first.kind else {
-            return Err(Status::invalid_argument(
+            return Err(Status::invalid_argument(fusion_i18n::t!(
                 "the first message must be the unit",
-            ));
+                "el primer mensaje tiene que ser la unidad"
+            )));
         };
         if stored_package(&self.data_dir, &request.toolchain_id).is_none() {
-            return Err(Status::failed_precondition(
+            return Err(Status::failed_precondition(fusion_i18n::t!(
                 "the Master does not have this compiler package",
-            ));
+                "el Master no tiene este paquete del compilador"
+            )));
         }
         // Opened (and kept, if asked) before answering: the node takes the
         // answer as the sign that what it asked to keep is here.
@@ -1136,8 +1170,12 @@ pub async fn serve(api: BuildApi, planner: Arc<Planner>) -> Result<()> {
         Ok(listener) => listener,
         Err(error) => {
             eprintln!(
-                "WARNING: compilation requests are disabled: cannot create {}: {error}",
-                path.display()
+                "{}",
+                fusion_i18n::t!(
+                    "WARNING: compilation requests are disabled: cannot create {}: {error}",
+                    "AVISO: las peticiones de compilación están desactivadas: no se puede crear {}: {error}",
+                    path.display()
+                )
             );
             return std::future::pending().await;
         }
@@ -1150,7 +1188,12 @@ pub async fn serve(api: BuildApi, planner: Arc<Planner>) -> Result<()> {
         )
         .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(listener))
         .await
-        .context("compilation request service")
+        .with_context(|| {
+            fusion_i18n::t!(
+                "compilation request service",
+                "servicio de peticiones de compilación"
+            )
+        })
 }
 
 // ------------------------------------------------------------ command line
@@ -1167,13 +1210,17 @@ pub fn pack_command(data_dir: &Path, compiler: &std::ffi::OsStr) -> Result<()> {
     let package = toolchain::pack(&path)?;
     toolchain::store(&package, &toolchain_dir(data_dir))?;
     println!(
-        "Compiler package {}: GCC {} for {}, {} files, {:.1} MB ({:.1} MB compressed).",
-        package.id,
-        package.manifest.version,
-        package.manifest.arch,
-        package.files,
-        package.uncompressed_bytes as f64 / 1e6,
-        package.compressed.len() as f64 / 1e6
+        "{}",
+        fusion_i18n::t!(
+            "Compiler package {}: GCC {} for {}, {} files, {:.1} MB ({:.1} MB compressed).",
+            "Paquete del compilador {}: GCC {} para {}, {} archivos, {:.1} MB ({:.1} MB comprimido).",
+            package.id,
+            package.manifest.version,
+            package.manifest.arch,
+            package.files,
+            package.uncompressed_bytes as f64 / 1e6,
+            package.compressed.len() as f64 / 1e6
+        )
     );
     Ok(())
 }
@@ -1239,7 +1286,12 @@ pub(crate) async fn connect_socket(
             }
         }))
         .await
-        .context("connecting to the Master (is `fusion master start` running?)")?;
+        .with_context(|| {
+            fusion_i18n::t!(
+                "connecting to the Master (is `fusion master start` running?)",
+                "conectando con el Master (¿está en marcha `fusion master start`?)"
+            )
+        })?;
     Ok(
         fusion_proto::v1::build_service_client::BuildServiceClient::new(channel)
             .max_decoding_message_size(protocol::MAX_MESSAGE_BYTES)
@@ -1257,8 +1309,12 @@ fn toolchain_for(data_dir: &Path, compiler_path: &Path) -> Result<(String, Strin
         Some(id) => id,
         None => {
             eprintln!(
-                "Packing {} (once per compiler version)…",
-                compiler_path.display()
+                "{}",
+                fusion_i18n::t!(
+                    "Packing {} (once per compiler version)…",
+                    "Empaquetando {} (una vez por versión del compilador)…",
+                    compiler_path.display()
+                )
             );
             let package = toolchain::pack(compiler_path)?;
             toolchain::store(&package, &store)?;
@@ -1325,17 +1381,25 @@ pub async fn calibrate_command(
                 timeout_secs: 600,
             })
             .await
-            .context("asking the Master")?
+            .with_context(|| fusion_i18n::t!("asking the Master", "preguntando al Master"))?
             .into_inner();
         anyhow::ensure!(
             result.error.is_empty(),
-            "could not compile on {node}: {}",
-            result.error
+            "{}",
+            fusion_i18n::t!(
+                "could not compile on {node}: {}",
+                "no se pudo compilar en {node}: {}",
+                result.error
+            )
         );
         anyhow::ensure!(
             result.exit_code == 0,
-            "the calibration unit failed on {node}: {}",
-            String::from_utf8_lossy(&result.diagnostics)
+            "{}",
+            fusion_i18n::t!(
+                "the calibration unit failed on {node}: {}",
+                "la unidad de calibración falló en {node}: {}",
+                String::from_utf8_lossy(&result.diagnostics)
+            )
         );
         times.push(Duration::from_millis(result.run_millis));
         // The first run may include unpacking; the budget starts after it.
@@ -1363,8 +1427,12 @@ pub async fn calibrate_command(
         );
     } else {
         println!(
-            "{node} is {:.1}× as fast as this machine with the same compiler.",
-            1.0 / ratio
+            "{}",
+            fusion_i18n::t!(
+                "{node} is {:.1}× as fast as this machine with the same compiler.",
+                "{node} es {:.1}× tan rápido como este equipo con el mismo compilador.",
+                1.0 / ratio
+            )
         );
     }
     Ok(())
@@ -1386,9 +1454,12 @@ pub async fn compile_command(
     use fusion_build::{compiler, remote};
     use fusion_proto::v1::CompileUnit;
 
-    let (name, rest) = call
-        .split_first()
-        .context("missing compiler: fusion unit compile --node N -- gcc -c foo.c -o foo.o")?;
+    let (name, rest) = call.split_first().with_context(|| {
+        fusion_i18n::t!(
+            "missing compiler: fusion unit compile --node N -- gcc -c foo.c -o foo.o",
+            "falta el compilador: fusion unit compile --node N -- gcc -c foo.c -o foo.o"
+        )
+    })?;
     let compiler_path = compiler::resolve(name)?;
     let unit = fusion_build::invocation::classify(rest).map_err(|reason| {
         anyhow::anyhow!(
@@ -1440,7 +1511,7 @@ pub async fn compile_command(
         .await?
         .compile_unit(request)
         .await
-        .context("asking the Master")?
+        .with_context(|| fusion_i18n::t!("asking the Master", "preguntando al Master"))?
         .into_inner();
     let _ = std::io::stderr().write_all(&result.diagnostics);
     if !result.error.is_empty() {
@@ -1458,34 +1529,49 @@ pub async fn compile_command(
         let _ = std::fs::remove_file(&unit.output);
         return Ok(result.exit_code);
     }
-    let object = zstd::decode_all(&result.object_zstd[..]).context("reading the object file")?;
+    let object = zstd::decode_all(&result.object_zstd[..])
+        .with_context(|| fusion_i18n::t!("reading the object file", "leyendo el archivo objeto"))?;
     fusion_build::cache::write_atomically(&unit.output, &object, None)?;
     eprintln!(
-        "Compiled on {node}: {} ms in the compiler, {} ms in total.",
-        result.run_millis,
-        started.elapsed().as_millis()
+        "{}",
+        fusion_i18n::t!(
+            "Compiled on {node}: {} ms in the compiler, {} ms in total.",
+            "Compilado en {node}: {} ms en el compilador, {} ms en total.",
+            result.run_millis,
+            started.elapsed().as_millis()
+        )
     );
     if check {
         let work = tempfile::tempdir()?;
         std::fs::write(work.path().join(remote::input_name(cxx)), &source)?;
-        let work_text = work
-            .path()
-            .to_str()
-            .context("temporary path is not UTF-8")?;
+        let work_text = work.path().to_str().with_context(|| {
+            fusion_i18n::t!(
+                "temporary path is not UTF-8",
+                "la ruta temporal no es UTF-8"
+            )
+        })?;
         let local = std::process::Command::new(&compiler_path)
             .args(remote::compile_args(&args, cxx, work_text))
             .output()
             .context("compiling locally")?;
         anyhow::ensure!(
             local.status.success(),
-            "the local compilation failed: {}",
-            String::from_utf8_lossy(&local.stderr)
+            "{}",
+            fusion_i18n::t!(
+                "the local compilation failed: {}",
+                "falló la compilación local: {}",
+                String::from_utf8_lossy(&local.stderr)
+            )
         );
         let local_object = std::fs::read(work.path().join(remote::OUTPUT_NAME))?;
         if local_object == object {
             eprintln!(
-                "Identical to a local compilation of the same unit ({} bytes).",
-                object.len()
+                "{}",
+                fusion_i18n::t!(
+                    "Identical to a local compilation of the same unit ({} bytes).",
+                    "Igual que una compilación local de la misma unidad ({} bytes).",
+                    object.len()
+                )
             );
         } else {
             eprintln!(

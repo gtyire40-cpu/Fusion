@@ -86,13 +86,22 @@ impl Transfer {
             .lock()
             .expect("channel lock")
             .clone()
-            .context("not connected to the Master")?;
+            .with_context(|| {
+                fusion_i18n::t!(
+                    "not connected to the Master",
+                    "no hay conexión con el Master"
+                )
+            })?;
         Ok(NodeServiceClient::new(channel).max_decoding_message_size(protocol::MAX_MESSAGE_BYTES))
     }
 
     /// The cached copy of `entry`, downloading what is missing.
     pub async fn fetch(&self, entry: &ArtifactEntry) -> Result<PathBuf> {
-        ensure!(artifact::is_id(&entry.sha256), "invalid file id");
+        ensure!(
+            artifact::is_id(&entry.sha256),
+            "{}",
+            fusion_i18n::t!("invalid file id", "id de archivo no válido")
+        );
         let target = self.cache.join(&entry.sha256);
         if target.is_file() {
             touch(&target);
@@ -188,7 +197,14 @@ impl Transfer {
         file.flush().await?;
         received?;
         let total = total.context("the Master sent no data")?;
-        ensure!(have <= total, "received more than the file's size");
+        ensure!(
+            have <= total,
+            "{}",
+            fusion_i18n::t!(
+                "received more than the file's size",
+                "se recibió más que el tamaño del archivo"
+            )
+        );
         Ok(have == total)
     }
 
@@ -488,7 +504,10 @@ fn list_results(out: &Path) -> Result<Vec<(String, PathBuf)>> {
     // (outside a sandbox) look like results.
     match std::fs::symlink_metadata(out) {
         Ok(meta) if !meta.file_type().is_dir() => {
-            bail!("out is not a folder (links are not allowed)")
+            bail!(fusion_i18n::t!(
+                "out is not a folder (links are not allowed)",
+                "out no es una carpeta (no se admiten enlaces)"
+            ))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(found),
         Err(error) => return Err(error.into()),
@@ -507,7 +526,12 @@ fn list_results(out: &Path) -> Result<Vec<(String, PathBuf)>> {
             let name = path
                 .strip_prefix(out)?
                 .to_str()
-                .context("a result's name is not valid UTF-8")?
+                .with_context(|| {
+                    fusion_i18n::t!(
+                        "a result's name is not valid UTF-8",
+                        "el nombre de un resultado no es UTF-8 válido"
+                    )
+                })?
                 .to_owned();
             if kind.is_dir() {
                 pending.push(path);
@@ -516,17 +540,28 @@ fn list_results(out: &Path) -> Result<Vec<(String, PathBuf)>> {
                 total += entry.metadata()?.len();
                 ensure!(
                     found.len() < artifact::MAX_FILES,
-                    "too many result files (at most {})",
-                    artifact::MAX_FILES
+                    "{}",
+                    fusion_i18n::t!(
+                        "too many result files (at most {})",
+                        "demasiados archivos de resultado (como mucho {})",
+                        artifact::MAX_FILES
+                    )
                 );
                 ensure!(
                     total <= artifact::MAX_JOB_BYTES,
-                    "the results are too large (at most {} bytes)",
-                    artifact::MAX_JOB_BYTES
+                    "{}",
+                    fusion_i18n::t!(
+                        "the results are too large (at most {} bytes)",
+                        "los resultados son demasiado grandes (como mucho {} bytes)",
+                        artifact::MAX_JOB_BYTES
+                    )
                 );
                 found.push((name, path));
             } else {
-                bail!("result {name} is not a regular file (links are not allowed)");
+                bail!(fusion_i18n::t!(
+                    "result {name} is not a regular file (links are not allowed)",
+                    "el resultado {name} no es un archivo normal (no se admiten enlaces)"
+                ));
             }
         }
     }

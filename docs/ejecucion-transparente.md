@@ -1,6 +1,6 @@
 # Ejecución transparente de programas (investigación del gestor de núcleos)
 
-*English: pendiente.*
+*English: [en/transparent-execution.md](en/transparent-execution.md)*
 
 Ampliar poco a poco qué programas y scripts Linux pueden aprovechar los Workers de Fusion, aunque no se hicieran para computación distribuida, sin modificarlos y sin debilitar el modelo de confianza de Fusion.
 
@@ -545,7 +545,28 @@ Cada fase tiene criterios de entrada, pruebas de viabilidad (PV) y un GO/NO-GO m
   - **Hechos de los controles:** tras instalar `flac`, `webp`, `pandoc` y `sqlite3` en los dos equipos y ffmpeg y LaTeX en el X280 (22-12-2026, mismas versiones en los dos: ffmpeg 6.1.1, TeX Live 2023 con latexmk 4.83, flac 1.4.3, cwebp 1.3.2, pandoc 3.1.3, sqlite 3.45.1), los 27 casos funcionan en los dos equipos. Solo 3, 12, 17 y 19 cambian de bytes entre pasadas, y los cuatro por fechas (sección 7): son los casos que necesitan entorno reproducible. El caso 9 no cambia: `convert` no añadió fechas nuevas al PNG. **ffmpeg con un solo hilo (caso 6) da bytes distintos en el ASUS y el X280 con la misma versión**; la causa no está comprobada (puede ser código distinto según el procesador). Así que, para ffmpeg, un resultado de otro equipo no se puede comprobar por bytes: igual que GIMP y Blender. El 7 (todos los hilos) dio los mismos bytes en dos pasadas en cada equipo; no basta para decir que no depende de los hilos (A1 sigue abierto). El 14 dio lo mismo que el 13: con esta entrada, dejar libres los hilos de BLAS no cambia el resultado. El binario de `make -j` es idéntico en los dos equipos. Los tiempos de casos de menos de 1 s varían más del ±5 %; sirven para corrección, no para rendimiento.
   - **FFmpeg y LaTeX en el X280 (22-12-2026):** la tabla de arriba da las dos pasadas válidas. La primera pasada fue más lenta (FFmpeg T 609,89 s, I 512,51 s, LaTeX T 249,06 s), probablemente con batería, aunque el registro del sistema no lo confirma. Después el equipo se suspendió de 21:20 a 21:44, en mitad de LaTeX I (esa medida se descartó). Al despertar, su reloj adelantó una hora (tiene el reloj del hardware en hora local), y la corrección por red a las 22:19 dio un tiempo negativo en una repetición de FFmpeg T, que se repitió. Desde entonces `run.sh` y `controls.sh` miden con `/proc/uptime`, que no salta con esos ajustes. Todas las pasadas dieron los mismos bytes en el X280. LaTeX da los mismos bytes en los dos equipos; FFmpeg no, igual que el caso 6. **Para medir en el X280, debe estar enchufado y sin suspensión automática.**
   - **Python T alargado (22-12-2026):** `fcmlib.py` hace 18 vueltas de valores propios en lugar de 6 (unas 4 veces más tiempo). En el ASUS, 10 pasadas con los mismos bytes: de la 2.ª a la 10.ª, 39,64–41,27 s (±2 %); la 1.ª, 44,77 s (causa no comprobada; puede bastar con una pasada de calentamiento que no cuente). El X280 da los mismos bytes que el ASUS, pero sus tiempos (131–163 s, subiendo) no valen: lo desenchufaron durante las pasadas. Los casos 13 y 14 usan el mismo script y se repitieron en los dos equipos.
-  - **Falta para el GO:** Python T en el X280, enchufado; medir el T410.
+  - **T410 (22/23-12-2026, cable, solo ese portátil enchufado):** Manjaro con núcleo 7.3.4, i5 M520 de 4 hilos. Versiones distintas de los otros dos: ffmpeg 9.0.2, GIMP 3.2.8, Python 3.14.10 sin numpy, Git 2.56.1, ImageMagick 7.1.2; Blender 4.5.17 en una copia portátil (`~/fusion-fcm/blender`). Faltan latexmk y pdflatex, pandoc, cwebp, numpy y busybox. Batería en `~/fusion-fcm/all.sh` (controles ×2 y después FFmpeg, Blender y Git, T e I, ×2), con la temperatura anotada tras cada medida. Dos pasadas, segundos:
+
+| Carga | T410 (4 hilos) | Diferencia entre pasadas | Mismos bytes entre pasadas | Mismos bytes que el ASUS |
+| --- | --- | --- | --- | --- |
+| FFmpeg T / I | 787,23–835,85 / 710,12–718,82 | **+6,2 %** / +1,2 % | sí | no (versión distinta) |
+| Blender T / I | 848,28–863,08 / 308,06–300,18 | +1,7 % / −2,6 % | sí | no |
+| Git T / I | 51,38–48,58 / 75,76–73,63 | **−5,4 %** / −2,8 % | sí | **sí** (también el X280) |
+
+    - **GIMP no se midió:** GIMP 3 no acepta el Script-Fu de la batería (`gimp-image-get-active-drawable` y `file-png-save2` ya no existen) y no deja salida. Python y LaTeX no se midieron porque faltan numpy y LaTeX.
+    - **Temperatura:** hasta **94 °C** en un núcleo al final de la 2.ª pasada de FFmpeg T (límite alto, 95 °C). Es la causa probable del +6,2 %: el equipo baja la frecuencia al calentarse. Git T, de unos 50 s, fue más lento en la 1.ª pasada (archivos aún no en memoria, sin comprobar).
+    - **Controles:** 21 de 27 funcionan; faltan 10 (cwebp), 11 y 12 (pandoc), 19 (pdflatex) y 26 (busybox), y 13 y 14 fallan sin numpy. Cambian de bytes entre pasadas 3, 9 y 17 (el 9 porque ImageMagick 7 sí añade fechas al PNG). Dan bytes distintos que los otros equipos zstd, xz, ffmpeg, la conversión de PNG y el binario de `make`; iguales, bzip2, JPG, awk, sort, sqlite, la tubería, xargs y el bucle for, la configuración, curl y los cebos (0 en la salida). Caso 1: 60,52–60,76 s.
+    - **Prueba con calentamiento y pausa (23-12-2026, exploratoria, sin cambiar la batería oficial):** `~/fusion-fcm/warm.sh` en el T410 (copia en `target/fcm/warm-t410.sh`): una pasada de calentamiento que no cuenta y una pausa antes de cada pasada (5 min en FFmpeg T, 2 min en Git T), con la temperatura antes y después.
+
+| Carga | Calentamiento (no cuenta) | Pasadas con pausa | Diferencia | Temperatura (antes → después) |
+| --- | --- | --- | --- | --- |
+| FFmpeg T | 724,26 s | 749,17 / 747,71 / 752,74 s | **±0,3 %** | 39–42 °C → 83–85 °C |
+| Git T | 49,09 s | 41,97 / 41,85 / 41,84 s | **±0,2 %** | 42–48 °C → 67–76 °C |
+
+      Mismos bytes en todas. Con la pausa, las pasadas empiezan igual de frías y no llegan a 94 °C: el ±5 % se cumple de sobra. El calentamiento de FFmpeg salió **más rápido** (empezó con el equipo frío, a 37–40 °C) y el de Git más lento (archivos aún no en memoria): por eso no debe contar.
+    - **Decidido el 23-12-2026:** el calentamiento y la pausa son el **protocolo estándar** de las medidas del T410; las medidas en frío de arriba se conservan para comparar los dos casos. Se mantiene **GIMP 3** (no se instala la 2.10), así que GIMP no se mide en el T410 mientras no haya una variante del Script-Fu para GIMP 3.
+    - **Decisiones que tenías para el GO (las dos primeras ya están tomadas):** (1) adoptar en el T410 la pasada de calentamiento y la pausa de arriba (los datos dicen que basta), o aceptar ±7 % allí; (2) instalar en el T410 lo que falta (`sudo pacman -S python-numpy texlive-basic texlive-latex texlive-latexextra texlive-pictures texlive-binextra pandoc-cli libwebp-utils busybox`; sin comprobar si el busybox de Arch es estático); (3) para GIMP 3, una variante del Script-Fu o instalar GIMP 2.10.
+  - **Falta para el GO:** Python T en el X280, enchufado; en el T410, con el calentamiento y la pausa (FFmpeg T y Git T ya cumplen así), medir Python y LaTeX cuando se decida qué instalar.
 
 ### F1. Interceptar con argumentos y entorno reproducible
 

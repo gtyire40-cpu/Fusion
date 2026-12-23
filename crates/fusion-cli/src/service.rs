@@ -38,7 +38,12 @@ pub fn install(role: Role, options: Vec<String>, print: bool) -> Result<()> {
     let options = checked(role, options)?;
     let exe = std::env::current_exe()
         .and_then(std::fs::canonicalize)
-        .context("finding this fusion program")?;
+        .with_context(|| {
+            t!(
+                "finding this fusion program",
+                "buscando este programa fusion"
+            )
+        })?;
     let text = unit_text(role, &exe, &options.args, options.cpu_weight);
     if print {
         print!("{text}");
@@ -161,7 +166,11 @@ fn checked(role: Role, mut args: Vec<String>) -> Result<Checked> {
 pub(crate) fn unit_dir() -> Result<PathBuf> {
     let base = match std::env::var_os("XDG_CONFIG_HOME").filter(|dir| !dir.is_empty()) {
         Some(dir) => PathBuf::from(dir),
-        None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".config"),
+        None => PathBuf::from(
+            std::env::var_os("HOME")
+                .with_context(|| t!("HOME is not set", "HOME no está definida"))?,
+        )
+        .join(".config"),
     };
     Ok(base.join("systemd").join("user"))
 }
@@ -178,7 +187,14 @@ fn systemctl(args: &[&str]) -> Result<()> {
             )
         })?;
     if !status.success() {
-        bail!("systemctl --user {} failed ({status})", args.join(" "));
+        bail!(
+            "{}",
+            t!(
+                "systemctl --user {} failed ({status})",
+                "systemctl --user {} falló ({status})",
+                args.join(" ")
+            )
+        );
     }
     Ok(())
 }

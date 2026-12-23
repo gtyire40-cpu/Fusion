@@ -4,7 +4,7 @@
 
 Un único almacén de resultados de trabajos completos: identificar un cálculo, validar su resultado, guardarlo y reutilizarlo cuando se vuelve a pedir exactamente el mismo cálculo.
 
-**Estado:** en diseño; no hay nada implementado. Forma parte de la [arquitectura computacional](arquitectura-computacional.md), junto con el [gestor de núcleos](gestor-de-nucleos.md) y el [cálculo anticipado](computo-predictivo.md). Ninguna parte se da por terminada sin una prueba en los equipos reales.
+**Estado (23-12-2026):** el almacén mínimo está hecho y probado en el laboratorio con los equipos reales, construido como la fase 1a–1c del [cálculo anticipado](computo-predictivo.md): clave K = H(R, E), confirmación con dos ejecuciones, cuarentena y calificación de cada tipo (sección 13). El comparador de PNG `png-pixels-1` (sección 4.4) y la procedencia de cada resultado en `fusion job show` y en el panel están programados y probados en el ASUS. Falta lo demás: entorno portátil y raíz cerrada. Forma parte de la [arquitectura computacional](arquitectura-computacional.md), junto con el [gestor de núcleos](gestor-de-nucleos.md) y el [cálculo anticipado](computo-predictivo.md). Ninguna parte se da por terminada sin una prueba en los equipos reales.
 
 **Cómo leer este documento:**
 
@@ -119,6 +119,7 @@ La misma que en el cálculo anticipado: versión de la clave, tipo, versión dec
 - **Por defecto, igualdad binaria:** mismo SHA-256 de cada archivo de salida.
 - **[Propuesta] Equivalencia semántica** (por ejemplo, gzip frente a pigz, o PNG con una fecha en sus metadatos): solo con un comparador que declara el dueño del tipo. La versión del comparador entra en la clave.
 - **Riesgo:** un comparador con fallos acepta resultados malos. Por eso nunca es la opción por defecto.
+- **[Hecho, probado en el ASUS, 23-12-2026]** Primer comparador, `png-pixels-1`: dos PNG son el mismo resultado si sus píxeles decodificados son exactamente iguales, aunque cambien la compresión, los filtros, el entrelazado, el texto o la fecha. Lo calcula el Master sobre sus archivos, sin tocarlos; un archivo roto se compara byte a byte. En el ASUS, dos renders de Blender que antes quedaban en disputa quedan confirmados y la cuarta petición sale de la caché en 0 s. Límite conocido y aceptado: dos programas distintos (por ejemplo, Blender e ImageMagick) que escriben los mismos píxeles no dan la misma huella, porque cada uno pone sus propios bloques auxiliares (perfil de color, `pHYs`…), que sí cuentan por precaución; dentro de un mismo tipo de trabajo no importa, porque las dos ejecuciones usan el mismo programa. Falta la prueba con el X280 para cerrar el prototipo. [Diseño y resultados](superpowers/specs/2026-12-23-comparador-png-design.md); campo `comparator` en [tipos de trabajo](tipos-de-trabajo.md).
 
 ### 4.5 Clave
 
@@ -238,7 +239,7 @@ Con estas condiciones, Blender, Python y Ray quedan fuera de momento, como ya de
 | Clave | Paquete del compilador, opciones, lenguaje, fuente preprocesada | K de la sección 4.5 |
 | Validación | Muestreo 1/32 en el cliente | Quórum de 2 antes de servir |
 | Ruta | Muy rápida, dentro del build | Al enviar un trabajo |
-| Estado | **[Hecho]** en uso | **[Propuesta]** |
+| Estado | **[Hecho]** en uso | **[Hecho]** almacén mínimo (sección 13) |
 
 **[Propuesta]** Se mantienen separadas. FCC reutiliza el código (`Cache`, `write_atomically`, el patrón de clave), pero no migra la caché de compilación. Solo se plantearía unirlas si FCC demuestra la misma velocidad en la ruta de la compilación.
 
@@ -258,16 +259,20 @@ Con estas condiciones, Blender, Python y Ray quedan fuera de momento, como ya de
 
 ## 13. Cambios previstos en Fusion
 
-**[Propuesta]**: nada de esto existe.
+Estado el 23-12-2026. Lo **[Hecho]** está en el código, con pruebas automáticas y probado en el laboratorio con el Master en el ASUS y Workers en el X280 y el T410 (detalle en el [cálculo anticipado](computo-predictivo.md#12-pruebas)).
 
-| Pieza | Cambio |
-| --- | --- |
-| `jobs.rs` | Las tablas del cálculo anticipado (`results`, `executions`, `interests`), búsqueda de K en `submit_job` y estado «de la caché» |
-| `clean_files()` | Conservar los archivos citados por resultados no expulsados |
-| `job-types.json` | `cacheable`, `hardware_sensitive` y, opcional, `comparator` |
-| `JobTypeInfo` | Huella E del Worker al registrarse |
-| `sandbox.rs` | Modo de raíz cerrada para tipos cacheables |
-| Panel y `fusion job show` | Procedencia del resultado |
+| Pieza | Cambio | Estado |
+| --- | --- | --- |
+| `jobs.rs` | Tablas `results` y `executions`; la clave K se calcula al enviar el trabajo a un Worker donde su tipo es cacheable, y un resultado confirmado lo termina sin enviarlo | **[Hecho]** |
+| `jobs.rs` | Peticiones iguales a la vez esperan a una sola ejecución (deduplicación); el Master manda la petición al Worker que ya tiene el resultado, también si está en pausa | **[Hecho]** |
+| `jobs.rs` | Confirmación con dos ejecuciones; si difieren, disputa y cuarentena del tipo hasta una versión nueva; un tipo solo se reutiliza con 3 resultados confirmados (calificación) | **[Hecho]** |
+| `clean_files()` | Conserva los archivos de los resultados usados en los últimos 7 días; un resultado sin usar en ese tiempo se borra | **[Hecho]** (sin cuota propia en bytes) |
+| `job-types.json` | `cacheable` y `hardware_sensitive` | **[Hecho]** |
+| `job-types.json` | `comparator`: hoy `png-pixels-1` (sección 4.4) | **[Hecho]** en el ASUS; falta el X280 |
+| `JobTypeInfo` | Huella E de cada tipo: SHA-256 del programa, nombre del programa, librerías que resuelve el cargador, argumentos fijos y arquitectura (más la CPU si es `hardware_sensitive`) | **[Hecho]** |
+| `sandbox.rs` | Raíz cerrada para los tipos cacheables | **[Propuesta]** |
+| Entorno portátil | Un paquete con huella que viaja a cada Worker (sección 4.3) | **[Propuesta]** |
+| Panel y `fusion job show` | Procedencia del resultado: calculado aquí, confirmado, reutilizado de qué trabajo y Worker, o en disputa ([diseño](superpowers/specs/2026-12-23-procedencia-resultado-design.md)) | **[Hecho]**, probado en el ASUS |
 
 ## 14. Experimentos
 

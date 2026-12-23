@@ -33,9 +33,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::{
-    REVOKED_MESSAGE, is_revoked, now_unix_ms, open_database, peer_node_id, reject_revoked,
-};
+use crate::{is_revoked, now_unix_ms, open_database, peer_node_id, reject_revoked};
 
 /// Free places a Worker's command channel needs to be sent more: one
 /// round collects up to 16 jobs, plus cancels and freezes.
@@ -70,6 +68,10 @@ pub(crate) const ACTIVE_STATES: &str = "('dispatched', 'running')";
 /// (Phase 5a).
 const UNCHOSEN: &str = "";
 /// `placement` of such a job while it waits for that choice.
+// Kept in English: SQL and the dashboard compare it; `fusion job show`
+// translates it. The other reasons are stored in the Master's language.
+// shortcut: a dashboard set to another language than the Master's shows
+// them as stored; translate them on display if that is ever wanted.
 pub(crate) const CHOOSING: &str = "waiting for the Master to choose a Worker";
 /// Predictive Compute 1b: the priority of a speculative job, below `low`:
 /// it only takes free room on a Worker where its type is cacheable, never
@@ -79,6 +81,13 @@ pub const SPECULATIVE: i64 = -2;
 /// cacheable type and version needs before any of them is reused. A
 /// program that is not deterministic falls in dispute first.
 pub const QUALIFIED: i64 = 3;
+/// Hint brake: a type's hints stop running while fewer than this percent
+/// of its last [`HINT_WINDOW`] scored hints were used in time (E5: at
+/// most 40 % of the speculative energy wasted)...
+const HINT_HIT_PERCENT: i64 = 60;
+const HINT_WINDOW: i64 = 40;
+/// ...once at least this many are scored.
+const HINT_SCORED_MIN: i64 = 20;
 /// Alfa 1c: a group member queued again waits held for its whole group,
 /// with its `after` waits back (SQL for an UPDATE of jobs).
 pub(crate) const GROUP_HOLD: &str =
@@ -97,6 +106,30 @@ const TERMINAL_STATES: [&str; 7] = [
     "rejected",
     "interrupted",
 ];
+
+/// A job state as people read it; the database, scripts and the Master's
+/// own comparisons keep the English name.
+pub(crate) fn state_name(state: &str) -> String {
+    match state {
+        "queued" => t!("queued", "en cola"),
+        "dispatched" => t!("dispatched", "enviado"),
+        "running" => t!("running", "en marcha"),
+        "completed" => t!("completed", "completado"),
+        "failed" => t!("failed", "fallido"),
+        "rejected" => t!("rejected", "rechazado"),
+        "timed_out" => t!("timed_out", "sin tiempo"),
+        "cancelled" => t!("cancelled", "cancelado"),
+        "interrupted" => t!("interrupted", "interrumpido"),
+        "oom_killed" => t!("oom_killed", "sin memoria"),
+        other => other.to_owned(),
+    }
+}
+
+/// "3 completed" / "completado: 3": a count of jobs in one state.
+pub(crate) fn state_count(state: &str, count: impl std::fmt::Display) -> String {
+    let name = state_name(state);
+    t!("{count} {name}", "{name}: {count}")
+}
 
 pub fn ensure_schema(connection: &Connection) -> Result<()> {
     connection.execute_batch(
@@ -237,9 +270,16 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
         // that key expects (its result counts only if the Worker ran that).
         ("result_key", "TEXT"),
         ("result_program", "TEXT"),
+        // FCC: the comparator its key was made with ("": byte for byte).
+        ("result_comparator", "TEXT"),
         // Predictive Compute 1b: a speculative job is cancelled after this
         // moment unless a real request took it over (NULL: not speculative).
         ("useful_until_ms", "INTEGER"),
+        // Hint brake: a hint's own --useful-for end, kept when a request
+        // takes it over (useful_until_ms is then cleared); 0 in the
+        // Master's confirmation copies (neither hint nor request), NULL in
+        // a request.
+        ("hint_until_ms", "INTEGER"),
         // Predictive Compute 1b: the job running the same request that this
         // one waits for; when it completes, this one takes its result.
         ("waits_for", "TEXT"),
@@ -264,6 +304,11 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
     )?;
     connection.execute(
         "CREATE INDEX IF NOT EXISTS jobs_by_copy ON jobs (copy_of) WHERE copy_of IS NOT NULL",
+        [],
+    )?;
+    // The hint brake looks for requests of a type by when they came.
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS jobs_by_type_created ON jobs (job_type, created_ms)",
         [],
     )?;
     // A new batch reads its type's last pieces (see `type_factors`).
@@ -291,6 +336,26 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
     )?;
     connection.execute(
         "CREATE INDEX IF NOT EXISTS jobs_held_groups ON jobs (state) WHERE group_hold = 1",
+        [],
+    )?;
+    // The dispatcher's pass (twice a second, and on every new or ended
+    // job) reads the running, dispatched and queued jobs: without these it
+    // read the whole table (8-10 ms each with 33 000 jobs, 12 % of a core).
+    // Partial, so a query for completed jobs keeps its own index.
+    connection.execute(
+        &format!(
+            "CREATE INDEX IF NOT EXISTS jobs_active ON jobs (state, dispatch_session)
+             WHERE state IN {ACTIVE_STATES}"
+        ),
+        [],
+    )?;
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS jobs_running ON jobs (dispatch_session)
+         WHERE state = 'running'",
+        [],
+    )?;
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS jobs_queued ON jobs (waits_for) WHERE state = 'queued'",
         [],
     )?;
     // R6: the attempt each output chunk belongs to (NULL: from before).
@@ -466,10 +531,11 @@ pub(crate) fn queue_piece(
     let mut retry_on: Vec<&str> = Vec::new();
     for cause in &options.retry_on {
         let Some(known) = RETRY_CAUSES.iter().find(|known| **known == cause.as_str()) else {
-            bail!(
+            bail!(fusion_i18n::t!(
                 "--retry-on: unknown cause {cause:?} (use {})",
+                "--retry-on: causa desconocida {cause:?} (usa {})",
                 RETRY_CAUSES.join(", ")
-            );
+            ));
         };
         if !retry_on.contains(known) {
             retry_on.push(known);
@@ -490,7 +556,10 @@ pub(crate) fn queue_piece(
     let priority = match options.useful_for_secs {
         None => options.priority,
         Some(secs) if !(1..=7 * 86_400).contains(&secs) => {
-            bail!("--useful-for: from 1 second to 7 days")
+            bail!(fusion_i18n::t!(
+                "--useful-for: from 1 second to 7 days",
+                "--useful-for: de 1 segundo a 7 días"
+            ))
         }
         Some(_) if options.node.is_some() || options.network.is_some() => bail!(
             "{}",
@@ -537,35 +606,45 @@ pub(crate) fn queue_piece(
                            req_min_cpus, req_min_memory_bytes, req_architectures,
                            timeout_default, placement, priority, retry_on, inputs_json,
                            batch_id, batch_first, batch_last, req_type_version,
-                           run_id, net_address, useful_until_ms)
+                           run_id, net_address, useful_until_ms, hint_until_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                 ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+                 ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?25)",
         params![
             job_id,
             node_id,
             options.job_type,
             serde_json::to_string(&options.args)?,
-            i64::try_from(options.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS))
-                .context("--timeout is too large")?,
+            i64::try_from(options.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS)).with_context(
+                || fusion_i18n::t!("--timeout is too large", "--timeout es demasiado grande")
+            )?,
             i64::from(options.retries) + 1,
             now_unix_ms()?,
             options
                 .memory_max_bytes
                 .map(i64::try_from)
                 .transpose()
-                .context("--memory is too large")?,
+                .with_context(|| fusion_i18n::t!(
+                    "--memory is too large",
+                    "--memory es demasiado grande"
+                ))?,
             options.cpu_millicores,
             options
                 .pids_max
                 .map(i64::try_from)
                 .transpose()
-                .context("--pids is too large")?,
+                .with_context(|| fusion_i18n::t!(
+                    "--pids is too large",
+                    "--pids es demasiado grande"
+                ))?,
             options.min_cpus,
             options
                 .min_memory_bytes
                 .map(i64::try_from)
                 .transpose()
-                .context("--min-memory is too large")?,
+                .with_context(|| fusion_i18n::t!(
+                    "--min-memory is too large",
+                    "--min-memory es demasiado grande"
+                ))?,
             (!architectures.is_empty()).then(|| architectures.join(",")),
             options.timeout_secs.is_none(),
             options.node.is_none().then_some(CHOOSING),
@@ -721,8 +800,9 @@ pub(crate) fn clean_files(data_dir: &Path) -> Result<usize> {
     for row in rows {
         let (inputs, outputs) = row?;
         for json in [inputs, outputs].into_iter().flatten() {
-            let entries: Vec<artifact::Entry> =
-                serde_json::from_str(&json).context("stored job files")?;
+            let entries: Vec<artifact::Entry> = serde_json::from_str(&json).with_context(|| {
+                fusion_i18n::t!("stored job files", "archivos guardados del trabajo")
+            })?;
             needed.extend(entries.into_iter().map(|entry| entry.sha256));
         }
     }
@@ -766,7 +846,11 @@ pub(crate) fn store_inputs(
         let metadata =
             fs::metadata(source).with_context(|| format!("--file {}", source.display()))?;
         if !metadata.is_file() {
-            bail!("--file {}: not a regular file", source.display());
+            bail!(fusion_i18n::t!(
+                "--file {}: not a regular file",
+                "--file {}: no es un archivo normal",
+                source.display()
+            ));
         }
         planned.push(artifact::Entry {
             path: path.clone(),
@@ -825,7 +909,9 @@ pub(crate) fn manifest(
         |row| row.get(0),
     )?;
     Ok(match json {
-        Some(json) => serde_json::from_str(&json).context("stored job files")?,
+        Some(json) => serde_json::from_str(&json).with_context(|| {
+            fusion_i18n::t!("stored job files", "archivos guardados del trabajo")
+        })?,
         None => Vec::new(),
     })
 }
@@ -840,6 +926,7 @@ pub fn fetch_outputs(data_dir: &Path, job: &str, dir: Option<PathBuf>) -> Result
         |row| row.get(0),
     )?;
     if state != "completed" {
+        let state = state_name(&state);
         bail!(
             "{}",
             t!(
@@ -948,6 +1035,12 @@ pub fn list_jobs(data_dir: &Path, limit: u32) -> Result<()> {
     );
     for row in rows {
         let (job_id, node, job_type, state, exit_code, attempts) = row?;
+        let state = state_name(&state);
+        let node = if node == "(choosing)" {
+            t!("(choosing)", "(eligiendo)")
+        } else {
+            node
+        };
         println!(
             "{job_id:<36}  {:<16}  {:<12}  {state:<11}  {:>4}  {attempts}",
             truncate(&node, 16),
@@ -983,7 +1076,7 @@ pub fn job_stats(data_dir: &Path, minutes: u32) -> Result<()> {
     let total: i64 = ended.iter().map(|(_, count)| count).sum();
     let how = ended
         .iter()
-        .map(|(state, count)| format!("{count} {state}"))
+        .map(|(state, count)| state_count(state, *count))
         .collect::<Vec<_>>()
         .join(", ");
     let how = if how.is_empty() {
@@ -1163,6 +1256,14 @@ pub fn show_job(data_dir: &Path, job: &str) -> Result<()> {
         println!("{}", t!("Node: {name} ({id})", "Nodo: {name} ({id})"));
     }
     if let Some(placement) = &row.16 {
+        let placement = if placement == CHOOSING {
+            t!(
+                "waiting for the Master to choose a Worker",
+                "esperando a que el Master elija un Worker"
+            )
+        } else {
+            placement.clone()
+        };
         println!("{}", t!("Placement: {placement}", "Elección: {placement}"));
     }
     let batch: Option<(String, i64, i64)> = connection.query_row(
@@ -1249,6 +1350,7 @@ pub fn show_job(data_dir: &Path, job: &str) -> Result<()> {
         [&job_id],
         |frozen| frozen.get(0),
     )?;
+    let name = state_name(&row.5);
     let state = &row.5;
     let frozen = if frozen && row.5 == "running" {
         t!(
@@ -1267,7 +1369,7 @@ pub fn show_job(data_dir: &Path, job: &str) -> Result<()> {
         "{}",
         t!(
             "State: {state}{frozen}{cancel}",
-            "Estado: {state}{frozen}{cancel}"
+            "Estado: {name} ({state}){frozen}{cancel}"
         )
     );
     let priority = match row.17 {
@@ -1276,6 +1378,9 @@ pub fn show_job(data_dir: &Path, job: &str) -> Result<()> {
         0 => t!("normal", "normal"),
         _ => t!("high", "alta"),
     };
+    if let Some(origin) = result_origin(&connection, &job_id)? {
+        println!("{}", t!("Result: {origin}", "Resultado: {origin}"));
+    }
     println!("{}", t!("Priority: {priority}", "Prioridad: {priority}"));
     let (attempts, max_attempts, retry_on) = (row.6, row.7, &row.18);
     println!(
@@ -1615,6 +1720,7 @@ pub(crate) fn cancel(data_dir: &Path, job: &str) -> Result<(String, bool)> {
         [&job_id],
         |row| row.get(0),
     )?;
+    let state = state_name(&state);
     bail!(t!(
         "job {job_id} already finished ({state})",
         "el trabajo {job_id} ya terminó ({state})"
@@ -1674,6 +1780,7 @@ pub(crate) fn retry(data_dir: &Path, job: &str) -> Result<String> {
             [&job_id],
             |row| row.get(0),
         )?;
+        let state = state_name(&state);
         bail!(t!(
             "job {job_id} is {state}; only a job that ended without completing can be retried",
             "el trabajo {job_id} está {state}; solo se puede reintentar uno que terminó sin completarse"
@@ -1705,7 +1812,10 @@ pub(crate) fn retry(data_dir: &Path, job: &str) -> Result<String> {
     append_system_log(
         &connection,
         &job_id,
-        "queued again by the user (fusion job retry)",
+        &t!(
+            "queued again by the user (fusion job retry)",
+            "puesto otra vez en cola por el usuario (fusion job retry)"
+        ),
     )?;
     Ok(job_id)
 }
@@ -1774,6 +1884,7 @@ pub async fn job_logs(data_dir: &Path, job: &str, follow: bool, all_attempts: bo
                     .filter(|message| !message.is_empty())
                     .map(|message| format!(": {message}"))
                     .unwrap_or_default();
+                let state = state_name(&state);
                 eprintln!(
                     "{}",
                     t!(
@@ -1957,7 +2068,12 @@ impl JobService for JobApi {
             )
             .optional()
             .map_err(|error| Status::internal(format!("checking registered worker: {error}")))?
-            .ok_or_else(|| Status::permission_denied("worker is not registered"))?;
+            .ok_or_else(|| {
+                Status::permission_denied(fusion_i18n::t!(
+                    "worker is not registered",
+                    "el Worker no está registrado"
+                ))
+            })?;
 
         let session = uuid::Uuid::new_v4().to_string();
         // A Worker that negotiated protocol 4 keeps its jobs through a short
@@ -2031,12 +2147,17 @@ impl JobService for JobApi {
                             Err(error) if storage_failed(&error) => {
                                 // R6: as with an event below: it tries again.
                                 eprintln!(
-                                    "Could not take back the jobs of {node_name} ({error:#}); \
-                                     closing its job channel: it tries again when it reconnects."
+                                    "{}",
+                                    t!(
+                                        "Could not take back the jobs of {node_name} ({error:#}); \
+                                         closing its job channel: it tries again when it reconnects.",
+                                        "No se pudieron recuperar los trabajos de {node_name} ({error:#}); \
+                                         se cierra su canal de trabajos: lo intenta otra vez al reconectarse."
+                                    )
                                 );
                                 let _ = own_commands
                                     .send(Err(Status::unavailable(
-                                        "the Master could not take back the jobs; reconnect",
+                                        fusion_i18n::t!("the Master could not take back the jobs; reconnect", "el Master no pudo recuperar los trabajos; vuelve a conectar"),
                                     )))
                                     .await;
                                 break;
@@ -2062,6 +2183,18 @@ impl JobService for JobApi {
                         }
                         let ended =
                             matches!(event.event, Some(Event::Complete(_) | Event::Failed(_)));
+                        // FCC: PNG results decoded here, not inside the
+                        // write transaction that every other writer waits for.
+                        if let Some(Event::Complete(complete)) = &event.event {
+                            let outputs = png_outputs(&connection, complete);
+                            if !outputs.is_empty() {
+                                let data_dir = data_dir.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    prepare_png_digests(&data_dir, &outputs)
+                                })
+                                .await;
+                            }
+                        }
                         let recorded = record_event(&connection, &node_id, &session, event);
                         if ended {
                             JOB_ENDED.notify_one();
@@ -2073,12 +2206,17 @@ impl JobService for JobApi {
                             // losing the event.
                             if resumable && storage_failed(&error) {
                                 eprintln!(
-                                    "Could not store a job event from {node_name} ({error:#}); \
-                                     closing its job channel: it sends it again when it reconnects."
+                                    "{}",
+                                    t!(
+                                        "Could not store a job event from {node_name} ({error:#}); \
+                                         closing its job channel: it sends it again when it reconnects.",
+                                        "No se pudo guardar un evento de trabajo de {node_name} ({error:#}); \
+                                         se cierra su canal de trabajos: lo manda otra vez al reconectarse."
+                                    )
                                 );
                                 let _ = own_commands
                                     .send(Err(Status::unavailable(
-                                        "the Master could not store a job event; reconnect",
+                                        fusion_i18n::t!("the Master could not store a job event; reconnect", "el Master no pudo guardar un evento de trabajo; vuelve a conectar"),
                                     )))
                                     .await;
                                 break;
@@ -2290,7 +2428,7 @@ pub async fn run_dispatcher(
                 // Revoked while connected: tell the Worker why (it stops
                 // instead of reconnecting) and close its channel. The
                 // session end handler then cancels its running jobs.
-                let _ = sender.try_send(Err(Status::permission_denied(REVOKED_MESSAGE)));
+                let _ = sender.try_send(Err(Status::permission_denied(crate::revoked_message())));
                 workers.remove_session(&node_id, &session);
                 println!(
                     "{}",
@@ -2442,7 +2580,10 @@ fn waiting_job(row: &rusqlite::Row) -> rusqlite::Result<WaitingJob> {
             .map(|node| {
                 (
                     node,
-                    "it already runs this piece (this is its copy)".to_owned(),
+                    fusion_i18n::t!(
+                        "it already runs this piece (this is its copy)",
+                        "ya ejecuta este trozo (esta es su copia)"
+                    ),
                 )
             })
             .into_iter()
@@ -2495,6 +2636,8 @@ fn assign_waiting(
         .collect::<rusqlite::Result<_>>()?;
     // Per batch: each Worker's seconds per piece, and the pieces not given yet.
     let mut paces: HashMap<String, BatchPace> = HashMap::new();
+    // Per type: whether its hints are braked (see hint_brake).
+    let mut brakes: HashMap<String, Option<(i64, i64)>> = HashMap::new();
     // Whether a Worker completed a job with a file (so has it in its cache).
     let mut has: HashMap<(String, String), bool> = HashMap::new();
     for (job_id, mut wanted, placement, priority, batch_id, copy) in waiting {
@@ -2529,16 +2672,14 @@ fn assign_waiting(
             for (node, secs) in fetching {
                 wanted.avoid.push((
                     node.clone(),
-                    format!(
-                        "its files take about {secs:.0} s to arrive there; it waits until a piece of this batch completes, to tell whether that pays"
+                    fusion_i18n::t!("its files take about {secs:.0} s to arrive there; it waits until a piece of this batch completes, to tell whether that pays", "sus archivos tardan unos {secs:.0} s en llegar allí; espera a que termine un trozo de este lote para saber si compensa"
                     ),
                 ));
             }
             for (node, mine, others) in crate::assign::too_slow(seconds, *left) {
                 wanted.avoid.push((
                     node,
-                    format!(
-                        "a piece of this batch takes it about {:.1} times as long as the faster Workers need to end the {left} piece(s) left", mine / others
+                    fusion_i18n::t!("a piece of this batch takes it about {:.1} times as long as the faster Workers need to end the {left} piece(s) left", "un trozo de este lote le lleva unas {:.1} veces lo que necesitan los Workers más rápidos para acabar los {left} trozo(s) que quedan", mine / others
                     ),
                 ));
             }
@@ -2550,14 +2691,37 @@ fn assign_waiting(
                 params![
                     job_id,
                     node_id,
-                    format!(
-                        "chosen by the Master: {name}, which has or is computing the same result"
+                    fusion_i18n::t!("chosen by the Master: {name}, which has or is computing the same result", "elegido por el Master: {name}, que tiene o está calculando el mismo resultado"
                     )
                 ],
             )?;
             continue;
         }
         let speculative = priority == SPECULATIVE;
+        if speculative {
+            let braked = match brakes.get(&wanted.job_type) {
+                Some(braked) => *braked,
+                None => {
+                    let braked = hint_brake(connection, &wanted.job_type, now_unix_ms()?)?;
+                    brakes.insert(wanted.job_type.clone(), braked);
+                    braked
+                }
+            };
+            if let Some((hits, scored)) = braked {
+                let job_type = &wanted.job_type;
+                let message = t!(
+                    "speculative: not run: hints of type {job_type} were used {hits} of the last {scored} times in time, under {HINT_HIT_PERCENT} %; this one still counts, so hints run again once requests match them",
+                    "especulativo: no se ejecuta: las pistas del tipo {job_type} se usaron a tiempo {hits} de las últimas {scored} veces, menos del {HINT_HIT_PERCENT} %; esta también cuenta, así que vuelven a ejecutarse cuando las peticiones coincidan con ellas"
+                );
+                connection.execute(
+                    "UPDATE jobs SET state = 'cancelled', cancel_requested = 1, finished_ms = ?2,
+                            message = ?3 WHERE job_id = ?1 AND state = 'queued'",
+                    params![job_id, now_unix_ms()?, message],
+                )?;
+                append_system_log(connection, &job_id, &message)?;
+                continue;
+            }
+        }
         let cacheable: Vec<crate::assign::Candidate> = if speculative {
             candidates
                 .iter()
@@ -2567,7 +2731,7 @@ fn assign_waiting(
                             support
                                 .types
                                 .iter()
-                                .any(|info| info.name == wanted.job_type && info.cacheable)
+                                .any(|info| info.name == wanted.job_type && reusable(info))
                         })
                 })
                 .cloned()
@@ -2578,9 +2742,12 @@ fn assign_waiting(
         let choice = match choose(&wanted, if speculative { &cacheable } else { &candidates }) {
             // A copy is only a spare run, and a speculative job uses only
             // free room: they never freeze or stop others.
-            Choice::Wait(_) if speculative && cacheable.is_empty() => Choice::Wait(
-                "speculative: waiting for a Worker where its type is cacheable and no other speculative job runs".to_owned(),
-            ),
+            Choice::Wait(_) if speculative && cacheable.is_empty() => {
+                Choice::Wait(fusion_i18n::t!(
+                    "speculative: waiting for a Worker where its type is cacheable and no other speculative job runs",
+                    "especulativo: esperando un Worker donde su tipo sea cacheable y no haya otro especulativo en marcha"
+                ))
+            }
             Choice::Wait(why) if copy || speculative => Choice::Wait(why),
             Choice::Wait(why) => match preempt(&wanted, priority, &candidates) {
                 Some(room) if room.stop => {
@@ -2589,8 +2756,9 @@ fn assign_waiting(
                         .iter()
                         .find(|c| c.node_id == room.node_id)
                         .map_or("", |c| c.name.as_str());
-                    Choice::Wait(format!(
-                        "waiting for a Worker: {name} is stopping lower-priority job(s) to make room (they are queued again)"
+                    Choice::Wait(fusion_i18n::t!(
+                        "waiting for a Worker: {name} is stopping lower-priority job(s) to make room (they are queued again)",
+                        "esperando un Worker: {name} está parando trabajo(s) menos prioritarios para hacer sitio (vuelven a la cola)"
                     ))
                 }
                 Some(crate::assign::Preemption {
@@ -2604,12 +2772,14 @@ fn assign_waiting(
                     Choice::Chosen(
                         node_id.clone(),
                         if victims.is_empty() {
-                            format!(
-                                "chosen by the Master: {name}, in the room of lower-priority jobs it froze before"
+                            fusion_i18n::t!(
+                                "chosen by the Master: {name}, in the room of lower-priority jobs it froze before",
+                                "elegido por el Master: {name}, en el sitio de los trabajos menos prioritarios que congeló antes"
                             )
                         } else {
-                            format!(
+                            fusion_i18n::t!(
                                 "chosen by the Master: {name}, after freezing {} lower-priority job(s) there ({})",
+                                "elegido por el Master: {name}, tras congelar allí {} trabajo(s) menos prioritarios ({})",
                                 victims.len(),
                                 victims
                                     .iter()
@@ -2741,8 +2911,9 @@ fn place_groups(
                     chosen.push((job_id, node_id, why));
                 }
                 Choice::Wait(why) => {
-                    short = Some(format!(
+                    short = Some(t!(
                         "the group waits until all its {} members fit at once; {name}: {why}",
+                        "el grupo espera hasta que quepan a la vez sus {} miembros; {name}: {why}",
                         members.len()
                     ));
                     break;
@@ -2755,7 +2926,8 @@ fn place_groups(
                 placed.execute(
                     "UPDATE jobs SET node_id = ?2, group_hold = 0,
                             placement = CASE WHEN placement IS NULL THEN NULL ELSE ?3 END,
-                            message = CASE WHEN message LIKE 'the group waits%' THEN NULL
+                            message = CASE WHEN message LIKE 'the group waits%'
+                                                OR message LIKE 'el grupo espera%' THEN NULL
                                            ELSE message END
                      WHERE job_id = ?1 AND state = 'queued' AND group_hold = 1",
                     params![job_id, node_id, why],
@@ -2769,7 +2941,11 @@ fn place_groups(
             connection.execute(
                 "UPDATE jobs SET state = 'failed', finished_ms = ?2, message = ?3
                  WHERE run_id = ?1 AND state = 'queued'",
-                params![run, now, format!("no room in time: {why}")],
+                params![
+                    run,
+                    now,
+                    t!("no room in time: {why}", "sin sitio a tiempo: {why}")
+                ],
             )?;
             continue;
         }
@@ -2779,7 +2955,8 @@ fn place_groups(
             "UPDATE jobs SET
                  placement = CASE WHEN placement IS NULL THEN NULL ELSE ?2 END,
                  message = CASE WHEN placement IS NULL
-                                 AND (message IS NULL OR message LIKE 'the group waits%')
+                                 AND (message IS NULL OR message LIKE 'the group waits%'
+                                      OR message LIKE 'el grupo espera%')
                                 THEN ?2 ELSE message END
              WHERE run_id = ?1 AND state = 'queued' AND group_hold = 1
                AND COALESCE(placement, message, '') != ?2",
@@ -3053,8 +3230,9 @@ fn copy_slow_pieces(connection: &Connection) -> Result<()> {
         append_system_log(
             connection,
             &job_id,
-            &format!(
+            &t!(
                 "running for {:.0} s, more than twice the {:.1} s of this batch's other pieces: copy {} queued for another Worker; the first of the two to complete counts",
+                "lleva {:.0} s, más del doble de los {:.1} s de las otras piezas del lote: copia {} en cola para otro Worker; cuenta la primera de las dos que termine",
                 running_ms as f64 / 1000.0,
                 mean_ms / 1000.0,
                 copy_id.get(..8).unwrap_or(&copy_id)
@@ -3080,7 +3258,10 @@ fn cancel_twins(connection: &Connection, job_id: &str) -> Result<()> {
         .query_map([job_id], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for twin in twins {
-        let message = format!("not needed: {short} completed this piece first");
+        let message = t!(
+            "not needed: {short} completed this piece first",
+            "no hace falta: {short} terminó antes esta pieza"
+        );
         connection.execute(
             "UPDATE jobs SET state = 'cancelled', cancel_requested = 1, finished_ms = ?2,
                     message = ?3
@@ -3199,7 +3380,7 @@ fn load_candidates(
             used_millicores,
             used_memory_bytes,
             pending_memory_bytes,
-            held: crate::hold_reason(drained, paused).map(str::to_owned),
+            held: crate::hold_reason(drained, paused),
             download_bytes_per_sec: download,
         });
     }
@@ -3233,9 +3414,15 @@ fn freeze_for(
             connection,
             victim,
             &if cancelled {
-                format!("speculative: cancelled to make room for job {job_id}")
+                t!(
+                    "speculative: cancelled to make room for job {job_id}",
+                    "especulativo: cancelado para dejar sitio al trabajo {job_id}"
+                )
             } else {
-                format!("frozen to make room for higher-priority job {job_id}")
+                t!(
+                    "frozen to make room for higher-priority job {job_id}",
+                    "congelado para dejar sitio al trabajo {job_id}, de más prioridad"
+                )
             },
         )?;
         for worker in candidates.iter_mut() {
@@ -3270,8 +3457,9 @@ fn stop_for(
             append_system_log(
                 connection,
                 victim,
-                &format!(
-                    "stopped to make room for higher-priority job {job_id}; it will be queued again"
+                &t!(
+                    "stopped to make room for higher-priority job {job_id}; it will be queued again",
+                    "parado para dejar sitio al trabajo {job_id}, de más prioridad; volverá a la cola"
                 ),
             )?;
         }
@@ -3306,7 +3494,14 @@ fn thaw_frozen(
                 "UPDATE jobs SET freeze_wanted = 0 WHERE job_id = ?1",
                 [&job_id],
             )?;
-            append_system_log(connection, &job_id, "thawed: there is room for it again")?;
+            append_system_log(
+                connection,
+                &job_id,
+                &t!(
+                    "thawed: there is room for it again",
+                    "descongelado: vuelve a haber sitio para él"
+                ),
+            )?;
         }
     }
     Ok(())
@@ -3327,7 +3522,7 @@ fn held_nodes(connection: &Connection) -> Result<HashMap<String, String>> {
         })?
         .filter_map(|row| match row {
             Ok((node_id, drained, paused)) => {
-                crate::hold_reason(drained, paused).map(|why| Ok((node_id, why.to_owned())))
+                crate::hold_reason(drained, paused).map(|why| Ok((node_id, why)))
             }
             Err(error) => Some(Err(error)),
         })
@@ -3349,9 +3544,12 @@ fn result_holder(
     let able: Vec<_> = candidates
         .iter()
         .filter_map(|candidate| {
-            let info = candidate.jobs.as_ref()?.types.iter().find(|info| {
-                info.name == wanted.job_type && info.cacheable && info.environment.len() == 64
-            })?;
+            let info = candidate
+                .jobs
+                .as_ref()?
+                .types
+                .iter()
+                .find(|info| info.name == wanted.job_type && reusable(info))?;
             // Held (paused) is checked below: its stored results are
             // still served (requeue_if_paused).
             let free = crate::assign::Candidate {
@@ -3371,10 +3569,12 @@ fn result_holder(
         [job_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let args: Vec<String> = serde_json::from_str(&args).context("stored job arguments")?;
+    let args: Vec<String> = serde_json::from_str(&args).with_context(|| {
+        fusion_i18n::t!("stored job arguments", "argumentos guardados del trabajo")
+    })?;
     let inputs: Vec<ArtifactEntry> = match inputs {
         Some(json) => serde_json::from_str::<Vec<artifact::Entry>>(&json)
-            .context("stored job files")?
+            .with_context(|| fusion_i18n::t!("stored job files", "archivos guardados del trabajo"))?
             .into_iter()
             .map(to_proto)
             .collect(),
@@ -3444,6 +3644,49 @@ fn expire_speculative(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Its results may be reused: cacheable on that Worker, with its
+/// environment, and compared in a way this Master knows (a newer Worker
+/// may declare a comparator it does not).
+fn reusable(info: &fusion_proto::v1::JobTypeInfo) -> bool {
+    info.cacheable
+        && info.environment.len() == 64
+        && (info.comparator.is_empty() || info.comparator == crate::png_pixels::NAME)
+}
+
+/// Predictive Compute, hint brake: `(hits, scored)` when the type's hints
+/// should not run. A hint is used (a hit) when a request with its recipe
+/// (type, arguments, input files, CPU limit, asked version) came within
+/// its --useful-for; later is the cache's luck, not a prediction. Scored:
+/// hit, or past its time. Hints the brake stopped are scored too, so it
+/// lets go by itself once requests match them again: no CPU spent on probes.
+fn hint_brake(connection: &Connection, job_type: &str, now: i64) -> Result<Option<(i64, i64)>> {
+    let (hits, scored): (i64, i64) = connection.query_row(
+        "SELECT COALESCE(SUM(hit), 0), COUNT(*) FROM (
+             SELECT hit FROM (
+                 SELECT hint.created_ms, hint.hint_until_ms,
+                        EXISTS (SELECT 1 FROM jobs AS request
+                                WHERE request.job_type = hint.job_type
+                                  AND request.created_ms BETWEEN hint.created_ms
+                                                             AND hint.hint_until_ms
+                                  AND request.hint_until_ms IS NULL
+                                  AND request.args_json = hint.args_json
+                                  AND request.inputs_json IS hint.inputs_json
+                                  AND request.cpu_millicores IS hint.cpu_millicores
+                                  AND request.req_type_version IS hint.req_type_version) AS hit
+                 FROM jobs AS hint
+                 WHERE hint.job_type = ?1 AND hint.hint_until_ms > 0
+                 ORDER BY hint.created_ms DESC LIMIT 200)
+             WHERE hit OR hint_until_ms < ?2
+             ORDER BY created_ms DESC LIMIT ?3)",
+        params![job_type, now, HINT_WINDOW],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(
+        (scored >= HINT_SCORED_MIN && hits * 100 < scored * HINT_HIT_PERCENT)
+            .then_some((hits, scored)),
+    )
+}
+
 /// Predictive Compute 1a: K = H(R, E) of a job sent to a Worker whose
 /// type is cacheable there. R is the request (type, declared version,
 /// arguments in order, input manifest by path, CPU limit) and E the
@@ -3483,6 +3726,10 @@ fn result_key(
         &cpu.map(|cpu| cpu.to_string()).unwrap_or_default(),
     );
     field("environment", &info.environment);
+    // Only when declared: keys of types without one stay as they were.
+    if !info.comparator.is_empty() {
+        field("comparator", &info.comparator);
+    }
     hex::encode(hash.finalize())
 }
 
@@ -3506,9 +3753,10 @@ fn use_results(
         let Some(Command::Submit(submit)) = &command.command else {
             continue;
         };
-        let Some(info) = types.iter().find(|info| {
-            info.name == submit.job_type && info.cacheable && info.environment.len() == 64
-        }) else {
+        let Some(info) = types
+            .iter()
+            .find(|info| info.name == submit.job_type && reusable(info))
+        else {
             continue;
         };
         if !submit.run_id.is_empty() || submit.compile.is_some() {
@@ -3571,8 +3819,9 @@ fn use_results(
                 served.push(submit.job_id.clone());
                 continue;
             }
-            let waiting = format!(
-                "waiting for job {running}, the same request: its result is reused or confirmed"
+            let waiting = t!(
+                "waiting for job {running}, the same request: its result is reused or confirmed",
+                "esperando al trabajo {running}, la misma petición: su resultado se reutiliza o se confirma"
             );
             if connection.execute(
                 &format!(
@@ -3637,8 +3886,9 @@ fn use_results(
                 append_system_log(
                     connection,
                     &submit.job_id,
-                    &format!(
+                    &t!(
                         "result reused: the same request already ran twice with the same output (key {})",
+                        "resultado reutilizado: la misma petición ya se ejecutó dos veces con la misma salida (clave {})",
                         &key[..16]
                     ),
                 )?;
@@ -3648,8 +3898,9 @@ fn use_results(
             }
         }
         connection.execute(
-            "UPDATE jobs SET result_key = ?2, result_program = ?3 WHERE job_id = ?1",
-            params![submit.job_id, key, info.program_sha256],
+            "UPDATE jobs SET result_key = ?2, result_program = ?3, result_comparator = ?4
+             WHERE job_id = ?1",
+            params![submit.job_id, key, info.program_sha256, info.comparator],
         )?;
     }
     commands.retain(|command| {
@@ -3670,27 +3921,37 @@ fn record_result(
     exit_code: i32,
     now: i64,
 ) -> Result<()> {
-    let found: Option<(String, String, String, bool)> = connection
+    let found: Option<(String, String, String, bool, String)> = connection
         .query_row(
             &format!(
                 "SELECT result_key, job_type, COALESCE(job_type_version, ''),
-                        COALESCE(priority, 0) = {SPECULATIVE} AND useful_until_ms > ?2
+                        COALESCE(priority, 0) = {SPECULATIVE} AND useful_until_ms > ?2,
+                        COALESCE(result_comparator, '')
                  FROM jobs
                  WHERE job_id = ?1 AND result_key IS NOT NULL AND program_sha256 = result_program"
             ),
             params![job_id, now],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((key, job_type, version, speculative)) = found else {
+    let Some((key, job_type, version, speculative, comparator)) = found else {
         return Ok(());
     };
     let mut sorted: Vec<&artifact::Entry> = outputs.iter().collect();
     sorted.sort_by(|a, b| a.path.cmp(&b.path));
+    let compared = compared_outputs(connection, &sorted, &comparator);
     let output = {
         use sha2::Digest;
         let mut hash = sha2::Sha256::new();
-        hash.update(serde_json::to_vec(&sorted)?);
+        hash.update(serde_json::to_vec(&compared)?);
         hash.update(exit_code.to_le_bytes());
         hex::encode(hash.finalize())
     };
@@ -3723,6 +3984,23 @@ fn record_result(
         connection.query_row("SELECT state FROM results WHERE key = ?1", [&key], |row| {
             row.get(0)
         })?;
+    if state == "confirmed" && !comparator.is_empty() {
+        let first: String = connection.query_row(
+            "SELECT outputs_json FROM results WHERE key = ?1",
+            [&key],
+            |row| row.get(0),
+        )?;
+        if first != serde_json::to_string(&sorted)? {
+            append_system_log(
+                connection,
+                job_id,
+                &t!(
+                    "result confirmed by {comparator}: the same pixels, other bytes (metadata or compression ignored)",
+                    "resultado confirmado por {comparator}: los mismos píxeles, otros bytes (metadatos o compresión ignorados)"
+                ),
+            )?;
+        }
+    }
     if state == "unconfirmed" && speculative {
         // 1b: nobody asked for it yet; a second speculative run confirms it,
         // so that the request, when it comes, gets it at once. On the same
@@ -3734,18 +4012,22 @@ fn record_result(
                                    max_attempts, created_ms, memory_max_bytes, cpu_millicores,
                                    pids_max, req_min_cpus, req_min_memory_bytes,
                                    req_architectures, timeout_default, placement, priority,
-                                   retry_on, inputs_json, req_type_version, useful_until_ms)
+                                   retry_on, inputs_json, req_type_version, useful_until_ms,
+                                   hint_until_ms)
                  SELECT ?2, node_id, job_type, args_json, timeout_secs, 'queued', 1, ?3,
                         memory_max_bytes, cpu_millicores, pids_max, req_min_cpus,
                         req_min_memory_bytes, req_architectures, timeout_default, NULL,
-                        priority, retry_on, inputs_json, req_type_version, useful_until_ms
+                        priority, retry_on, inputs_json, req_type_version, useful_until_ms, 0
                  FROM jobs WHERE job_id = ?1",
             params![job_id, copy, now],
         )?;
         append_system_log(
             connection,
             job_id,
-            &format!("speculative: confirmation run queued as job {copy}"),
+            &t!(
+                "speculative: confirmation run queued as job {copy}",
+                "especulativo: ejecución de confirmación en cola como trabajo {copy}"
+            ),
         )?;
     }
     if state == "disputed" {
@@ -3754,13 +4036,246 @@ fn record_result(
         } else {
             format!("{job_type} {version}")
         };
-        let message = format!(
-            "two runs of the same request gave different results: results of job type {named} are no longer reused (quarantine until a new version)"
+        let message = t!(
+            "two runs of the same request gave different results: results of job type {named} are no longer reused (quarantine until a new version)",
+            "dos ejecuciones de la misma petición dieron resultados distintos: los resultados del tipo {named} ya no se reutilizan (cuarentena hasta una versión nueva)"
         );
         append_system_log(connection, job_id, &message)?;
         eprintln!("WARNING: {message}");
     }
     Ok(())
+}
+
+/// FCC: where a completed job's result comes from, for `fusion job show`
+/// and the dashboard. `None` for a job without a result key (its type is
+/// not cacheable) or not completed. Only reads.
+pub(crate) fn result_origin(connection: &Connection, job_id: &str) -> Result<Option<String>> {
+    type Row = (
+        Option<String>,
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+    );
+    let found: Option<(Row, String, Option<String>)> = connection
+        .query_row(
+            "SELECT result_key, state, waits_for, started_ms, finished_ms,
+                    COALESCE(result_comparator, ''), outputs_json
+             FROM jobs WHERE job_id = ?1",
+            [job_id],
+            |row| {
+                Ok((
+                    (
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ),
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some(((Some(key), state, waits_for, started, finished), comparator, outputs)) = found
+    else {
+        return Ok(None);
+    };
+    if state != "completed" {
+        return Ok(None);
+    }
+    let short = key.get(..16).unwrap_or(&key);
+    let (stored, kept): (Option<String>, Option<String>) = connection
+        .query_row(
+            "SELECT state, outputs_json FROM results WHERE key = ?1",
+            [&key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .map_or((None, None), |(state, kept)| (Some(state), Some(kept)));
+    let ran_here: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM executions WHERE job_id = ?1)",
+        [job_id],
+        |row| row.get(0),
+    )?;
+    let origin = if ran_here {
+        match stored.as_deref() {
+            Some("confirmed") => {
+                let runs: i64 = connection.query_row(
+                    "SELECT COUNT(*) FROM executions WHERE key = ?1
+                       AND output_sha256 = (SELECT output_sha256 FROM results WHERE key = ?1)",
+                    [&key],
+                    |row| row.get(0),
+                )?;
+                let how = if comparator.is_empty() {
+                    String::new()
+                } else {
+                    t!(
+                        " (compared with {comparator})",
+                        " (comparado con {comparator})"
+                    )
+                };
+                t!(
+                    "computed here; confirmed: {runs} runs of the same request gave the same output{how} (key {short})",
+                    "calculado aquí; confirmado: {runs} ejecuciones de la misma petición dieron la misma salida{how} (clave {short})"
+                )
+            }
+            Some("unconfirmed") => t!(
+                "computed here and kept; confirmed when another run of the same request gives the same output (key {short})",
+                "calculado aquí y guardado; se confirma cuando otra ejecución de la misma petición dé la misma salida (clave {short})"
+            ),
+            Some(_) => t!(
+                "computed here; runs of the same request gave different outputs: not reused (key {short})",
+                "calculado aquí; ejecuciones de la misma petición dieron salidas distintas: no se reutiliza (clave {short})"
+            ),
+            None => t!(
+                "computed here; its stored result was removed later (key {short})",
+                "calculado aquí; su resultado guardado se borró después (clave {short})"
+            ),
+        }
+    } else if started.is_some() && started == finished {
+        // waits_for is never cleared: it counts only if that job gave
+        // this one its result (same key, same files).
+        let waited = match &waits_for {
+            Some(source) => connection.query_row(
+                "SELECT EXISTS (SELECT 1 FROM jobs WHERE job_id = ?1 AND state = 'completed'
+                                AND result_key = ?2 AND outputs_json IS ?3)",
+                params![source, key, outputs],
+                |row| row.get::<_, bool>(0),
+            )?,
+            None => false,
+        };
+        if let Some(source) = waits_for.filter(|_| waited) {
+            t!(
+                "result of job {source}, the same request, which it waited for (key {short})",
+                "resultado del trabajo {source}, la misma petición, al que esperó (clave {short})"
+            )
+        } else {
+            // The run that made the stored result: the oldest with its output.
+            let source: Option<(String, String)> = connection
+                .query_row(
+                    "SELECT executions.job_id, COALESCE(nodes.node_name, executions.node_id)
+                     FROM executions LEFT JOIN nodes ON nodes.node_id = executions.node_id
+                     WHERE executions.key = ?1 AND executions.output_sha256 =
+                           (SELECT output_sha256 FROM results WHERE key = ?1)
+                     ORDER BY executions.finished_ms, executions.rowid LIMIT 1",
+                    [&key],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?
+                .filter(|_| kept == outputs);
+            match source {
+                Some((source, node)) => t!(
+                    "reused from the cache: computed by job {source} on {node}; nothing ran for this job (key {short})",
+                    "reutilizado de la caché: lo calculó el trabajo {source} en {node}; para este trabajo no se ejecutó nada (clave {short})"
+                ),
+                None => t!(
+                    "reused from the cache; that stored result was removed later (key {short})",
+                    "reutilizado de la caché; ese resultado guardado se borró después (clave {short})"
+                ),
+            }
+        }
+    } else {
+        t!(
+            "computed here; not kept for reuse (the Worker did not run the program its key expects) (key {short})",
+            "calculado aquí; no se guardó para reutilizar (el Worker no ejecutó el programa que espera su clave) (clave {short})"
+        )
+    };
+    Ok(Some(origin))
+}
+
+/// FCC: png-pixels-1 digests of stored files, by SHA-256. A stored file
+/// never changes, so an entry never goes stale.
+static PNG_DIGESTS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Option<String>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn png_digest(store: &artifact::Store, sha256: &str) -> Option<String> {
+    if let Some(known) = PNG_DIGESTS.lock().ok()?.get(sha256) {
+        return known.clone();
+    }
+    let digest = store
+        .path(sha256)
+        .and_then(|path| std::fs::File::open(path).ok())
+        .and_then(|file| zstd::stream::read::Decoder::new(file).ok())
+        .and_then(crate::png_pixels::digest);
+    if let Ok(mut known) = PNG_DIGESTS.lock() {
+        // shortcut: forgets everything at 4096 files; an LRU if Masters keep many more PNG results in use.
+        if known.len() >= 4096 {
+            known.clear();
+        }
+        known.insert(sha256.to_owned(), digest.clone());
+    }
+    digest
+}
+
+/// FCC: decodes a completed job's PNG results before its event is
+/// recorded, so the write transaction (which every other writer waits
+/// for) does not wait for the decoding: an 8K frame takes about 270 ms.
+/// Run it off the async threads; `record_result` then finds the digests.
+pub(crate) fn prepare_png_digests(data_dir: &Path, outputs: &[String]) {
+    let store = artifact_store(data_dir);
+    for sha256 in outputs {
+        png_digest(&store, sha256);
+    }
+}
+
+/// The SHA-256 of the results of `complete` that `png-pixels-1` will
+/// compare, if its job uses that comparator (read outside a transaction).
+pub(crate) fn png_outputs(
+    connection: &Connection,
+    complete: &fusion_proto::v1::JobComplete,
+) -> Vec<String> {
+    let comparator: Option<String> = connection
+        .query_row(
+            "SELECT result_comparator FROM jobs WHERE job_id = ?1",
+            [&complete.job_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .flatten();
+    if comparator.as_deref() != Some(crate::png_pixels::NAME) {
+        return Vec::new();
+    }
+    complete
+        .outputs
+        .iter()
+        .map(|entry| entry.sha256.clone())
+        .collect()
+}
+
+/// FCC: the outputs as `comparator` compares them. With png-pixels-1 a
+/// stored file that is a PNG it reads whole counts by its decoded pixels
+/// (`png-pixels-1:<digest>`, size 0); any other file, by its bytes. The
+/// stored files are only read; most were decoded before the transaction
+/// (see `prepare_png_digests`).
+fn compared_outputs(
+    connection: &Connection,
+    sorted: &[&artifact::Entry],
+    comparator: &str,
+) -> Vec<artifact::Entry> {
+    let store = (comparator == crate::png_pixels::NAME)
+        .then(|| connection.path().and_then(|path| Path::new(path).parent()))
+        .flatten()
+        .map(artifact_store);
+    sorted
+        .iter()
+        .map(|entry| {
+            let pixels = store
+                .as_ref()
+                .and_then(|store| png_digest(store, &entry.sha256));
+            match pixels {
+                Some(digest) => artifact::Entry {
+                    sha256: format!("{}:{digest}", crate::png_pixels::NAME),
+                    size: 0,
+                    ..(*entry).clone()
+                },
+                None => (*entry).clone(),
+            }
+        })
+        .collect()
 }
 
 /// Predictive Compute 1b: the jobs that waited for `job_id`, the same
@@ -3783,7 +4298,10 @@ fn take_over(connection: &Connection, job_id: &str, now: i64) -> Result<()> {
         append_system_log(
             connection,
             &waiter,
-            &format!("result of job {job_id}, the same request, which it waited for"),
+            &t!(
+                "result of job {job_id}, the same request, which it waited for",
+                "resultado del trabajo {job_id}, la misma petición, al que esperó"
+            ),
         )?;
         cancel_twins(connection, &waiter)?;
     }
@@ -4047,15 +4565,24 @@ fn collect_commands_for(
                 job_id,
                 reason: if preempted && member {
                     // Moved off a held Worker, or stopped with its group.
-                    "stopped to be queued again".to_owned()
+                    fusion_i18n::t!("stopped to be queued again", "parado para volver a la cola")
                 } else if preempted {
-                    "stopped for a higher-priority job".to_owned()
+                    fusion_i18n::t!(
+                        "stopped for a higher-priority job",
+                        "parado para dejar sitio a un trabajo más prioritario"
+                    )
                 } else if twin_done {
-                    "not needed: another run of this piece completed first".to_owned()
+                    fusion_i18n::t!(
+                        "not needed: another run of this piece completed first",
+                        "no hace falta: otra ejecución de este trozo terminó antes"
+                    )
                 } else if speculative {
-                    "speculative: no longer useful, or its room is needed".to_owned()
+                    fusion_i18n::t!(
+                        "speculative: no longer useful, or its room is needed",
+                        "especulativo: ya no sirve, o hace falta su sitio"
+                    )
                 } else {
-                    "cancelled by the user".to_owned()
+                    fusion_i18n::t!("cancelled by the user", "cancelado por el usuario")
                 },
             })),
         });
@@ -4198,8 +4725,9 @@ fn record_event_in(
                 append_system_log(
                     connection,
                     &job_id,
-                    &format!(
+                    &t!(
                         "not started: {reason}; waits again {} s (this does not use one of its attempts)",
+                        "no empezó: {reason}; espera otra vez {} s (no gasta ninguno de sus intentos)",
                         wait_ms / 1000
                     ),
                 )?;
@@ -4211,7 +4739,7 @@ fn record_event_in(
                 connection,
                 &job_id,
                 "rejected",
-                &format!("rejected: {reason}"),
+                &t!("rejected: {reason}", "rechazado: {reason}"),
             )? {
                 finish("rejected", None, &reason)?;
             }
@@ -4275,7 +4803,11 @@ fn record_event_in(
                     std::cmp::Ordering::Greater => append_system_log(
                         connection,
                         &job_id,
-                        &format!("{} bytes of {stream} were lost", offset - have),
+                        &t!(
+                            "{} bytes of {stream} were lost",
+                            "se perdieron {} bytes de {stream}",
+                            offset - have
+                        ),
                     )?,
                     std::cmp::Ordering::Equal => {}
                 }
@@ -4285,7 +4817,10 @@ fn record_event_in(
                 append_system_log(
                     connection,
                     &job_id,
-                    &format!("output truncated at {MAX_LOG_BYTES_PER_JOB} bytes"),
+                    &t!(
+                        "output truncated at {MAX_LOG_BYTES_PER_JOB} bytes",
+                        "salida cortada en {MAX_LOG_BYTES_PER_JOB} bytes"
+                    ),
                 )?;
                 connection.execute(
                     "UPDATE jobs SET log_bytes = ?2 WHERE job_id = ?1",
@@ -4330,10 +4865,16 @@ fn record_event_in(
                                 .and_then(|store| store.path(&entry.sha256))
                                 .is_none()
                         })
-                        .map(|entry| format!("result {} did not arrive", entry.path))
+                        .map(|entry| {
+                            t!(
+                                "result {} did not arrive",
+                                "el resultado {} no llegó",
+                                entry.path
+                            )
+                        })
                 });
             if let Some(problem) = missing {
-                let message = format!("failed: {problem}");
+                let message = t!("failed: {problem}", "falló: {problem}");
                 if !requeue(connection, &job_id, "error", &message)? {
                     finish("failed", None, &problem)?;
                 }
@@ -4596,7 +5137,10 @@ fn resume_jobs(
         append_system_log(
             connection,
             &job_id,
-            "the Worker never received it before the connection closed; waits again (this does not use one of its attempts)",
+            &t!(
+                "the Worker never received it before the connection closed; waits again (this does not use one of its attempts)",
+                "el Worker no lo recibió antes de cerrarse la conexión; espera otra vez (no gasta ninguno de sus intentos)"
+            ),
         )?;
     }
     interrupt_jobs(
@@ -4708,7 +5252,10 @@ fn requeue(connection: &Connection, job_id: &str, cause: &str, reason: &str) -> 
         append_system_log(
             connection,
             job_id,
-            &format!("{reason}; queued again (this stop does not use one of its attempts)"),
+            &t!(
+                "{reason}; queued again (this stop does not use one of its attempts)",
+                "{reason}; otra vez en cola (esta parada no gasta ninguno de sus intentos)"
+            ),
         )?;
         return Ok(true);
     }
@@ -4744,8 +5291,9 @@ fn requeue(connection: &Connection, job_id: &str, cause: &str, reason: &str) -> 
         append_system_log(
             connection,
             job_id,
-            &format!(
+            &t!(
                 "{reason}; its whole group starts again in {} s ({} restart(s) of the group left)",
+                "{reason}; todo su grupo vuelve a empezar en {} s (le quedan {} reinicios al grupo)",
                 wait_ms / 1000,
                 group_restarts - 1
             ),
@@ -4757,9 +5305,9 @@ fn requeue(connection: &Connection, job_id: &str, cause: &str, reason: &str) -> 
     } else if attempts >= max_attempts {
         format!("not retried: no attempts left ({attempts} of {max_attempts})")
     } else if not_idempotent {
-        format!(
-            "not retried by itself: its job type is not idempotent on that Worker; \
-             to run it again: fusion job retry {job_id}"
+        t!(
+            "not retried by itself: its job type is not idempotent on that Worker; to run it again: fusion job retry {job_id}",
+            "no se reintenta solo: su tipo de trabajo no es idempotente en ese Worker; para ejecutarlo otra vez: fusion job retry {job_id}"
         )
     } else {
         let wait_ms = if cause == "disconnect" {
@@ -4783,15 +5331,16 @@ fn requeue(connection: &Connection, job_id: &str, cause: &str, reason: &str) -> 
             ],
         )?;
         let after = if wait_ms > 0 {
-            format!(" in {} s", wait_ms / 1000)
+            t!(" in {} s", " en {} s", wait_ms / 1000)
         } else {
             String::new()
         };
         append_system_log(
             connection,
             job_id,
-            &format!(
+            &t!(
                 "{reason}; retrying{after} (attempt {} of {max_attempts})",
+                "{reason}; se reintenta{after} (intento {} de {max_attempts})",
                 attempts + 1
             ),
         )?;
@@ -4823,6 +5372,7 @@ mod tests {
 
     fn setup() -> Result<(tempfile::TempDir, Connection)> {
         let directory = tempfile::tempdir()?;
+        crate::initialize_database(directory.path())?;
         let connection = open_database(directory.path())?;
         connection.execute(
             "INSERT INTO nodes (node_id, node_name, protocol_version, last_seen_ms)
@@ -4830,6 +5380,32 @@ mod tests {
             [],
         )?;
         Ok((directory, connection))
+    }
+
+    #[test]
+    fn the_dispatcher_pass_reads_only_active_jobs() -> Result<()> {
+        let (_directory, connection) = setup()?;
+        for query in [
+            "SELECT EXISTS (SELECT 1 FROM jobs WHERE freeze_wanted = 1 AND state = 'running')"
+                .to_owned(),
+            "SELECT job_id FROM jobs WHERE dispatch_session = 's' AND state = 'running'".to_owned(),
+            format!(
+                "SELECT job_id FROM jobs WHERE dispatch_session = 's' AND state IN {ACTIVE_STATES}"
+            ),
+            "SELECT job_id FROM jobs WHERE waits_for = 'j' AND state = 'queued'".to_owned(),
+        ] {
+            let plan = connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {query}"))?
+                .query_map([], |row| row.get::<_, String>(3))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .join("; ");
+            assert!(
+                !plan.contains("SCAN jobs") || plan.contains("USING"),
+                "{query}: {plan}"
+            );
+            assert!(plan.contains("INDEX"), "{query}: {plan}");
+        }
+        Ok(())
     }
 
     fn options(retries: u32) -> SubmitOptions {
@@ -5634,6 +6210,17 @@ mod tests {
         env: char,
         output: &str,
     ) -> Result<(String, bool)> {
+        run_compared(dir, connection, env, "", output.as_bytes())
+    }
+
+    /// As [`run_cached`], with `comparator` declared for `echo`.
+    fn run_compared(
+        dir: &Path,
+        connection: &Connection,
+        env: char,
+        comparator: &str,
+        output: &[u8],
+    ) -> Result<(String, bool)> {
         let job_id = submit(dir, 0)?;
         let mut commands = collect_commands(connection, "node-a", "s1")?;
         let types = [fusion_proto::v1::JobTypeInfo {
@@ -5641,6 +6228,7 @@ mod tests {
             cacheable: true,
             program_sha256: "p".repeat(64),
             environment: env.to_string().repeat(64),
+            comparator: comparator.to_owned(),
             ..Default::default()
         }];
         use_results(connection, &mut commands, &types)?;
@@ -5660,21 +6248,33 @@ mod tests {
         let file = dir.join("out.txt");
         fs::write(&file, output)?;
         let (sha256, size) = artifact_store(dir).add_file(&file)?;
-        record_event(
-            connection,
-            "node-a",
-            "s1",
-            event(Event::Complete(JobComplete {
-                job_id: job_id.clone(),
-                outputs: vec![ArtifactEntry {
-                    path: "out.txt".to_owned(),
-                    sha256,
-                    size,
-                    executable: false,
-                }],
-                ..JobComplete::default()
-            })),
-        )?;
+        let complete = JobComplete {
+            job_id: job_id.clone(),
+            outputs: vec![ArtifactEntry {
+                path: "out.txt".to_owned(),
+                sha256: sha256.clone(),
+                size,
+                executable: false,
+            }],
+            ..JobComplete::default()
+        };
+        // As the job channel does: PNG digests before the transaction.
+        let prepared = png_outputs(connection, &complete);
+        let png = comparator == crate::png_pixels::NAME;
+        assert_eq!(
+            prepared,
+            if png {
+                vec![sha256.clone()]
+            } else {
+                Vec::new()
+            }
+        );
+        prepare_png_digests(dir, &prepared);
+        if png {
+            let known = PNG_DIGESTS.lock().unwrap().contains_key(&sha256);
+            assert!(known, "the digest is ready before the transaction");
+        }
+        record_event(connection, "node-a", "s1", event(Event::Complete(complete)))?;
         assert_eq!(state(connection, &job_id), "completed");
         Ok((job_id, false))
     }
@@ -5747,6 +6347,130 @@ mod tests {
         let runs: i64 =
             connection.query_row("SELECT COUNT(*) FROM executions", [], |row| row.get(0))?;
         assert_eq!(runs, 6);
+        Ok(())
+    }
+
+    #[test]
+    fn a_cached_job_says_where_its_result_comes_from() -> Result<()> {
+        // Language-neutral checks: the texts follow the Master's language.
+        let (dir, connection) = setup()?;
+        let dir = dir.path();
+        let origin = |job: &str| result_origin(&connection, job).unwrap();
+        let (first, _) = run_cached(dir, &connection, 'a', "x")?;
+        let key: String = connection.query_row(
+            "SELECT result_key FROM jobs WHERE job_id = ?1",
+            [&first],
+            |row| row.get(0),
+        )?;
+        let kept = origin(&first).unwrap();
+        assert!(kept.contains(&key[..16]), "{kept}");
+        let (second, _) = run_cached(dir, &connection, 'a', "x")?;
+        let confirmed = origin(&second).unwrap();
+        assert!(confirmed.contains(": 2 "), "{confirmed}");
+        qualify(&connection, QUALIFIED - 1)?;
+        let (reused, served) = run_cached(dir, &connection, 'a', "x")?;
+        assert!(served);
+        let reused = origin(&reused).unwrap();
+        assert!(
+            reused.contains(&first) && reused.contains(&key[..16]),
+            "{reused}"
+        );
+        // The first run's text follows the result: now confirmed too.
+        assert_eq!(origin(&first).unwrap(), confirmed);
+        // Another key (environment b) with two outputs: dispute.
+        let (other, _) = run_cached(dir, &connection, 'b', "x")?;
+        let (third, _) = run_cached(dir, &connection, 'b', "y")?;
+        let disputed = origin(&third).unwrap();
+        assert!(
+            ![&kept, &confirmed, &reused].contains(&&disputed),
+            "{disputed}"
+        );
+        assert_eq!(origin(&other).unwrap(), disputed);
+        // A reused job whose stored result is gone says so.
+        connection.execute("DELETE FROM results WHERE key = ?1", [&key])?;
+        let reused_job: String = connection.query_row(
+            "SELECT job_id FROM jobs WHERE started_ms = finished_ms AND result_key = ?1",
+            [&key],
+            |row| row.get(0),
+        )?;
+        assert!(!origin(&reused_job).unwrap().contains(&first));
+        // Without a key (a comparator this Master does not know), nothing.
+        let (unknown, _) = run_compared(dir, &connection, 'b', "png-pixels-9", b"x")?;
+        assert_eq!(origin(&unknown), None);
+        assert_eq!(origin("no-such-job"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn png_pixels_confirms_the_same_pixels_in_other_bytes_and_nothing_else() -> Result<()> {
+        use crate::png_pixels::tests::Png;
+        let (dir, connection) = setup()?;
+        let dir = dir.path();
+        let result = || -> Result<(String, String)> {
+            Ok(connection.query_row(
+                "SELECT state, outputs_json FROM results WHERE key NOT LIKE 'other-%'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        };
+        let mut first = Png::rgba(17, 9, 1);
+        first.after = vec![(b"tEXt", b"Software\0Blender".to_vec())];
+        let mut second = Png::rgba(17, 9, 1);
+        (second.level, second.filter, second.interlaced) = (9, 5, true);
+        second.before = vec![(b"tIME", vec![7, 234, 12, 23, 1, 2, 3])];
+        let (first, second) = (first.encode(), second.encode());
+        assert_ne!(first, second);
+        let (job, _) = run_compared(dir, &connection, 'a', "png-pixels-1", &first)?;
+        let key: String = connection.query_row(
+            "SELECT result_key FROM jobs WHERE job_id = ?1",
+            [&job],
+            |row| row.get(0),
+        )?;
+        let (again, _) = run_compared(dir, &connection, 'a', "png-pixels-1", &second)?;
+        let (state, kept) = result()?;
+        assert_eq!(state, "confirmed");
+        // The stored result is the first run's real file, not a digest.
+        assert_eq!(
+            kept,
+            connection.query_row(
+                "SELECT outputs_json FROM jobs WHERE job_id = ?1",
+                [&job],
+                |row| row.get::<_, String>(0)
+            )?
+        );
+        let log: String = connection.query_row(
+            "SELECT group_concat(CAST(data AS TEXT), '') FROM job_logs
+             WHERE job_id = ?1 AND stream = 'system'",
+            [&again],
+            |row| row.get(0),
+        )?;
+        assert!(log.contains("png-pixels-1"), "{log}");
+        // Its key is not the byte comparison's, and a comparator this Master
+        // does not know is never cached.
+        let (plain, _) = run_compared(dir, &connection, 'b', "", &first)?;
+        let (unknown, _) = run_compared(dir, &connection, 'b', "png-pixels-9", &first)?;
+        let plain_key: Option<String> = connection.query_row(
+            "SELECT result_key FROM jobs WHERE job_id = ?1",
+            [&plain],
+            |row| row.get(0),
+        )?;
+        let unknown_key: Option<String> = connection.query_row(
+            "SELECT result_key FROM jobs WHERE job_id = ?1",
+            [&unknown],
+            |row| row.get(0),
+        )?;
+        assert!(plain_key.is_some_and(|plain| plain != key));
+        assert_eq!(unknown_key, None);
+        // One pixel apart: dispute, as with bytes.
+        let mut other = Png::rgba(17, 9, 1);
+        other.rows[4][9] ^= 1;
+        run_compared(dir, &connection, 'a', "png-pixels-1", &other.encode())?;
+        assert_eq!(
+            connection.query_row("SELECT state FROM results WHERE key = ?1", [&key], |row| {
+                row.get::<_, String>(0)
+            })?,
+            "disputed"
+        );
         Ok(())
     }
 
@@ -5953,6 +6677,90 @@ mod tests {
         use_results(&connection, &mut commands, &types)?;
         assert!(commands.is_empty());
         assert_eq!(state(&connection, &asked), "completed");
+        Ok(())
+    }
+
+    #[test]
+    fn hints_rarely_used_in_time_stop_running_until_requests_match_them_again() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let dir = dir.path();
+        let hint = |n: i64| SubmitOptions {
+            node: None,
+            useful_for_secs: Some(60),
+            args: vec![format!("item{n}")],
+            ..options(0)
+        };
+        let request = |n: i64| SubmitOptions {
+            args: vec![format!("item{n}")],
+            ..options(0)
+        };
+        // A past hint n, alive from n s to n s + 0.5 s, and a request for
+        // its item `after` ms from its start (`copy`: the Master's own run).
+        let past_hint = |n: i64| -> Result<()> {
+            let job = submit_job(dir, hint(n))?;
+            connection.execute(
+                "UPDATE jobs SET state = 'cancelled', created_ms = ?2, hint_until_ms = ?3
+                 WHERE job_id = ?1",
+                params![job, n * 1000, n * 1000 + 500],
+            )?;
+            Ok(())
+        };
+        let asked = |n: i64, after: i64, copy: bool| -> Result<()> {
+            let job = submit_job(dir, request(n))?;
+            connection.execute(
+                "UPDATE jobs SET state = 'completed', created_ms = ?2,
+                        hint_until_ms = CASE WHEN ?3 THEN 0 END WHERE job_id = ?1",
+                params![job, n * 1000 + after, copy],
+            )?;
+            Ok(())
+        };
+        let brake = || hint_brake(&connection, "echo", now_unix_ms().unwrap()).unwrap();
+        for n in 0..20 {
+            if n == 19 {
+                assert_eq!(brake(), None, "19 scored: too few to brake");
+            }
+            past_hint(n)?;
+            match n {
+                // In time: a hit.
+                0..=10 => asked(n, 100, false)?,
+                // Too late, or the Master's confirmation copy: no hit.
+                11..=13 => asked(n, 900, false)?,
+                14 => asked(n, 100, true)?,
+                _ => {}
+            }
+        }
+        assert_eq!(brake(), Some((11, 20)));
+        // A new hint is not run: cancelled, with the reason.
+        let connected = ["node-a".to_owned()];
+        let stopped = submit_job(dir, hint(99))?;
+        assign_waiting(&connection, &connected, |_| Some(budget()))?;
+        assert_eq!(state(&connection, &stopped), "cancelled");
+        let why: String = connection.query_row(
+            "SELECT message FROM jobs WHERE job_id = ?1",
+            [&stopped],
+            |row| row.get(0),
+        )?;
+        assert!(why.contains("11") && why.contains("20"), "{why}");
+        // The stopped hint still counts: a request for it in time scores
+        // a hit, and with four more hits the brake lets go.
+        asked(99, 0, false)?;
+        connection.execute(
+            "UPDATE jobs SET created_ms = ?2 WHERE job_id = ?1",
+            params![stopped, 99 * 1000],
+        )?;
+        connection.execute(
+            "UPDATE jobs SET hint_until_ms = ?2 WHERE job_id = ?1",
+            params![stopped, 99 * 1000 + 500],
+        )?;
+        assert_eq!(brake(), Some((12, 21)));
+        for n in 20..24 {
+            past_hint(n)?;
+            asked(n, 100, false)?;
+        }
+        assert_eq!(brake(), None, "16 of 25");
+        let runs = submit_job(dir, hint(100))?;
+        assign_waiting(&connection, &connected, |_| Some(budget()))?;
+        assert_eq!(state(&connection, &runs), "queued", "not cancelled");
         Ok(())
     }
 
@@ -6261,8 +7069,11 @@ mod tests {
         let (dir, connection) = setup()?;
         let old_job = submit(dir.path(), 0)?;
         connection.execute("ALTER TABLE jobs DROP COLUMN pids_max", [])?;
+        // A database of before that column (schema 1).
+        connection.pragma_update(None, "user_version", 1)?;
         drop(connection);
 
+        crate::initialize_database(dir.path())?;
         let connection = open_database(dir.path())?;
         let stored: Option<i64> = connection.query_row(
             "SELECT pids_max FROM jobs WHERE job_id = ?1",
@@ -6370,8 +7181,11 @@ mod tests {
         for column in ["req_min_cpus", "req_min_memory_bytes", "req_architectures"] {
             connection.execute(&format!("ALTER TABLE jobs DROP COLUMN {column}"), [])?;
         }
+        // A database of before those columns (schema 1).
+        connection.pragma_update(None, "user_version", 1)?;
         drop(connection);
 
+        crate::initialize_database(dir.path())?;
         let connection = open_database(dir.path())?;
         let submits = dispatched(&collect_commands(&connection, "node-a", "s1")?);
         assert_eq!(submits[0].job_id, old_job);
@@ -6635,7 +7449,7 @@ mod tests {
                 ..options(0)
             },
             (1, 4),
-            1,
+            Some(1),
         )?;
         let both = ["node-a".to_owned(), "node-b".to_owned()];
         let all = |_: &str| Some(budget());
@@ -6731,7 +7545,7 @@ mod tests {
                     ..options(0)
                 },
                 range,
-                1,
+                Some(1),
             )
         };
         // A high-priority batch: node-b's piece is slow, node-a then takes

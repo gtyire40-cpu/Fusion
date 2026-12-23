@@ -70,11 +70,21 @@ pub fn spawn(unit: &Unit, options: &Options) -> Result<Running> {
     let work = tempfile::Builder::new()
         .prefix("fusion-ahead-")
         .tempdir()
-        .context("creating a temporary directory")?;
+        .with_context(|| {
+            fusion_i18n::t!(
+                "creating a temporary directory",
+                "creando una carpeta temporal"
+            )
+        })?;
     let args = history::ahead_args(&unit.args, &work.path().join("ahead.o"));
     // Its own log, apart from any build's summary.
     let log = work.path().join(UNIT_LOG);
-    fs::write(&log, b"").context("creating the unit's log")?;
+    fs::write(&log, b"").with_context(|| {
+        fusion_i18n::t!(
+            "creating the unit's log",
+            "creando el registro de la unidad"
+        )
+    })?;
     let nice = options
         .idle
         .then(|| crate::compiler::resolve(std::ffi::OsStr::new("nice")).ok());

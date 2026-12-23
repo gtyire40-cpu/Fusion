@@ -84,16 +84,33 @@ fn agent(mpirun: Option<&Path>) -> Result<()> {
         .ok()
         .and_then(|text| crate::net::parse_address(&text))
         .map(|(ip, _)| ip)
-        .context("the MPI agent runs only in a private network")?;
+        .with_context(|| {
+            fusion_i18n::t!(
+                "the MPI agent runs only in a private network",
+                "el agente MPI solo funciona en una red privada"
+            )
+        })?;
     let listener = TcpListener::bind((address, AGENT_PORT))
         .with_context(|| format!("listening on {address}:{AGENT_PORT}"))?;
-    println!("fusion: MPI agent listening on {address}:{AGENT_PORT}");
+    println!(
+        "{}",
+        fusion_i18n::t!(
+            "fusion: MPI agent listening on {address}:{AGENT_PORT}",
+            "fusion: agente MPI escuchando en {address}:{AGENT_PORT}"
+        )
+    );
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let local = local.clone();
         std::thread::spawn(move || {
             if let Err(error) = serve(stream, &local) {
-                eprintln!("fusion: MPI agent: {error:#}");
+                eprintln!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "fusion: MPI agent: {error:#}",
+                        "fusion: agente MPI: {error:#}"
+                    )
+                );
             }
         });
     }
@@ -110,8 +127,15 @@ fn serve(stream: TcpStream, local: &[(String, String)]) -> Result<()> {
         // Fusion's readiness check connects and sends nothing.
         return Ok(());
     }
-    let command = String::from_utf8(line).context("the command is not UTF-8")?;
-    eprintln!("fusion: MPI agent runs: {command}");
+    let command = String::from_utf8(line)
+        .with_context(|| fusion_i18n::t!("the command is not UTF-8", "la orden no es UTF-8"))?;
+    eprintln!(
+        "{}",
+        fusion_i18n::t!(
+            "fusion: MPI agent runs: {command}",
+            "fusion: el agente MPI ejecuta: {command}"
+        )
+    );
     let mut child = Command::new("/bin/sh")
         .args(["-c", &command])
         .envs(QUICK_START.iter().copied())
@@ -120,7 +144,7 @@ fn serve(stream: TcpStream, local: &[(String, String)]) -> Result<()> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("starting the command")?;
+        .with_context(|| fusion_i18n::t!("starting the command", "arrancando la orden"))?;
     let out = Arc::new(Mutex::new(stream));
     let pumps = [
         (
@@ -176,14 +200,20 @@ fn frame(to: &mut impl Write, tag: u8, data: &[u8]) -> std::io::Result<()> {
 fn run_mpirun(args: &[String]) -> Result<i32> {
     use std::os::unix::process::CommandExt;
     let Some((mpirun, args)) = args.split_first() else {
-        bail!("usage: {RUN_ARG} MPIRUN ARGS...");
+        bail!(fusion_i18n::t!(
+            "usage: {RUN_ARG} MPIRUN ARGS...",
+            "uso: {RUN_ARG} MPIRUN ARGS..."
+        ));
     };
     let error = Command::new(mpirun)
         .args(args)
         .envs(QUICK_START.iter().copied())
         .envs(local_env(Path::new(mpirun)))
         .exec();
-    bail!("could not start {mpirun}: {error}")
+    bail!(fusion_i18n::t!(
+        "could not start {mpirun}: {error}",
+        "no se pudo arrancar {mpirun}: {error}"
+    ))
 }
 
 /// The `mpi` adapter: what a member runs (this binary inside its sandbox,
@@ -205,7 +235,10 @@ pub fn adapter_args(mpirun: &Path, asked: &[String]) -> Result<(Vec<String>, Opt
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
             };
             if names.len() > 254 || !names.iter().all(plain) {
-                bail!("the mpi adapter's hosts must be member names separated by commas");
+                bail!(fusion_i18n::t!(
+                    "the mpi adapter's hosts must be member names separated by commas",
+                    "los equipos del adaptador mpi tienen que ser nombres de miembros separados por comas"
+                ));
             }
             fusion_build::artifact::check_path(program)?;
             let mut args: Vec<String> = [
@@ -245,7 +278,10 @@ pub fn adapter_args(mpirun: &Path, asked: &[String]) -> Result<(Vec<String>, Opt
             args.extend(rest.iter().cloned());
             Ok((args, Some(program.clone())))
         }
-        _ => bail!("the mpi adapter takes `{AGENT_ROLE}` or `{MAIN_ROLE} HOSTS PROGRAM ARGS...`"),
+        _ => bail!(fusion_i18n::t!(
+            "the mpi adapter takes `{AGENT_ROLE}` or `{MAIN_ROLE} HOSTS PROGRAM ARGS...`",
+            "el adaptador mpi admite `{AGENT_ROLE}` o `{MAIN_ROLE} HOSTS PROGRAM ARGS...`"
+        )),
     }
 }
 
@@ -299,10 +335,11 @@ pub fn version(mpirun: &Path) -> Result<String> {
         .to_owned();
     let version = format!("Open MPI {number} ({package})");
     if version.len() > 128 || version.chars().any(char::is_control) {
-        bail!(
+        bail!(fusion_i18n::t!(
             "{}: an Open MPI version Fusion cannot announce",
+            "{}: una versión de Open MPI que Fusion no puede anunciar",
             mpirun.display()
-        );
+        ));
     }
     Ok(version)
 }
@@ -311,7 +348,10 @@ pub fn version(mpirun: &Path) -> Result<String> {
 /// code.
 fn launch(args: &[String]) -> Result<i32> {
     let Some((host, command)) = args.split_first() else {
-        bail!("usage: {LAUNCH_ARG} HOST COMMAND...");
+        bail!(fusion_i18n::t!(
+            "usage: {LAUNCH_ARG} HOST COMMAND...",
+            "uso: {LAUNCH_ARG} HOST COMMAND..."
+        ));
     };
     // ssh's own options, which mpirun may add (e.g. -x), are not ours.
     let command: Vec<&str> = command
@@ -329,7 +369,10 @@ fn launch(args: &[String]) -> Result<i32> {
         match TcpStream::connect_timeout(&(address, AGENT_PORT).into(), Duration::from_secs(2)) {
             Ok(stream) => break stream,
             Err(error) if Instant::now() > deadline => {
-                bail!("the MPI agent of {host} does not answer: {error}")
+                bail!(fusion_i18n::t!(
+                    "the MPI agent of {host} does not answer: {error}",
+                    "el agente MPI de {host} no responde: {error}"
+                ))
             }
             Err(_) => std::thread::sleep(Duration::from_millis(250)),
         }
@@ -351,7 +394,10 @@ fn launch(args: &[String]) -> Result<i32> {
             EXIT if length == 4 => {
                 return Ok(i32::from_be_bytes([data[0], data[1], data[2], data[3]]));
             }
-            _ => bail!("the MPI agent of {host} sent something unknown"),
+            _ => bail!(fusion_i18n::t!(
+                "the MPI agent of {host} sent something unknown",
+                "el agente MPI de {host} mandó algo desconocido"
+            )),
         }
     }
 }

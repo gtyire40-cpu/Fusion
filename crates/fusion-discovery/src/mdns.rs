@@ -260,7 +260,12 @@ pub fn announce(options: &AnnounceOptions<'_>) -> Result<Announcement> {
     if !options.interfaces.is_empty() {
         // A mistyped name would silently announce nowhere.
         let existing: Vec<String> = if_addrs::get_if_addrs()
-            .context("listing network interfaces")?
+            .with_context(|| {
+                fusion_i18n::t!(
+                    "listing network interfaces",
+                    "listando las interfaces de red"
+                )
+            })?
             .into_iter()
             .map(|interface| interface.name)
             .collect();
@@ -278,7 +283,9 @@ pub fn announce(options: &AnnounceOptions<'_>) -> Result<Announcement> {
             );
         }
     }
-    let daemon = ServiceDaemon::new().context("starting the mDNS service")?;
+    let daemon = ServiceDaemon::new().with_context(|| {
+        fusion_i18n::t!("starting the mDNS service", "arrancando el servicio mDNS")
+    })?;
     match register(&daemon, options, &instance, &ca_prefix) {
         Ok(fullname) => Ok(Announcement {
             daemon: Some(daemon),
@@ -303,11 +310,19 @@ fn register(
         // Loopback addresses mean nothing to other machines.
         daemon
             .disable_interface(vec![IfKind::LoopbackV4, IfKind::LoopbackV6])
-            .context("excluding loopback from mDNS")?;
+            .with_context(|| {
+                fusion_i18n::t!(
+                    "excluding loopback from mDNS",
+                    "dejando fuera de mDNS la interfaz local"
+                )
+            })?;
     } else {
-        daemon
-            .disable_interface(IfKind::All)
-            .context("limiting mDNS to the chosen interfaces")?;
+        daemon.disable_interface(IfKind::All).with_context(|| {
+            fusion_i18n::t!(
+                "limiting mDNS to the chosen interfaces",
+                "limitando mDNS a las interfaces elegidas"
+            )
+        })?;
         for interface in options.interfaces {
             daemon
                 .enable_interface(IfKind::Name(interface.clone()))
@@ -318,9 +333,9 @@ fn register(
     if ipv4_only {
         // Nothing listens on IPv6: announcing those addresses would only
         // send Workers to closed ports.
-        daemon
-            .disable_interface(IfKind::IPv6)
-            .context("excluding IPv6 from mDNS")?;
+        daemon.disable_interface(IfKind::IPv6).with_context(|| {
+            fusion_i18n::t!("excluding IPv6 from mDNS", "dejando IPv6 fuera de mDNS")
+        })?;
     }
     let pairing_port = options.pairing_port.map(|port| port.to_string());
     let approval_port = options.approval_port.map(|port| port.to_string());
@@ -343,7 +358,12 @@ fn register(
         options.node_port,
         &properties[..],
     )
-    .context("building the mDNS announcement")?;
+    .with_context(|| {
+        fusion_i18n::t!(
+            "building the mDNS announcement",
+            "preparando el anuncio mDNS"
+        )
+    })?;
     // Without a fixed address, follow the host's addresses as they change.
     let info = if fixed_address.is_none() {
         info.enable_addr_auto()
@@ -351,9 +371,12 @@ fn register(
         info
     };
     let fullname = info.get_fullname().to_owned();
-    daemon
-        .register(info)
-        .context("publishing the mDNS announcement")?;
+    daemon.register(info).with_context(|| {
+        fusion_i18n::t!(
+            "publishing the mDNS announcement",
+            "publicando el anuncio mDNS"
+        )
+    })?;
     Ok(fullname)
 }
 
@@ -377,12 +400,19 @@ fn host_label() -> String {
 /// Listens for Masters for up to `timeout`. With `wanted_ca`, returns as
 /// soon as a Master with that CA fingerprint answers.
 pub fn browse(timeout: Duration, wanted_ca: Option<&str>) -> Result<Vec<DiscoveredMaster>> {
-    let daemon = ServiceDaemon::new().context("starting the mDNS service")?;
+    let daemon = ServiceDaemon::new().with_context(|| {
+        fusion_i18n::t!("starting the mDNS service", "arrancando el servicio mDNS")
+    })?;
     let receiver = match daemon.browse(SERVICE_TYPE) {
         Ok(receiver) => receiver,
         Err(error) => {
             let _ = daemon.shutdown();
-            return Err(error).context("searching for Fusion Masters with mDNS");
+            return Err(error).with_context(|| {
+                fusion_i18n::t!(
+                    "searching for Fusion Masters with mDNS",
+                    "buscando Masters de Fusion con mDNS"
+                )
+            });
         }
     };
     let interface_types = interface_types();

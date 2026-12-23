@@ -187,7 +187,10 @@ pub fn decompress(data: &[u8], base: Option<&[u8]>, size: u64) -> Result<Vec<u8>
         .read_to_end(&mut source)
         .map_err(|error| format!("decompressing the unit: {error}"))?;
     if source.len() as u64 != size {
-        return Err("the unit does not have the announced size".to_owned());
+        return Err(fusion_i18n::t!(
+            "the unit does not have the announced size",
+            "la unidad no tiene el tamaño anunciado"
+        ));
     }
     Ok(source)
 }

@@ -225,10 +225,15 @@ pub fn run_with(mut args: Vec<OsString>, placer: Option<&dyn Placer>) -> i32 {
 
 fn describe(reason: &Passthrough) -> String {
     match reason {
-        Passthrough::NotCompiling => "not a compilation to an object file".to_owned(),
+        Passthrough::NotCompiling => fusion_i18n::t!(
+            "not a compilation to an object file",
+            "no es una compilación a un archivo objeto"
+        ),
         Passthrough::Unsupported(option) => format!("option {option}"),
         Passthrough::Sources(detail) => detail.clone(),
-        Passthrough::NotUtf8 => "arguments are not UTF-8".to_owned(),
+        Passthrough::NotUtf8 => {
+            fusion_i18n::t!("arguments are not UTF-8", "los argumentos no son UTF-8")
+        }
     }
 }
 
@@ -255,7 +260,12 @@ fn compile(name: &OsStr, compiler: &Path, unit: &Compilation) -> Result<i32> {
     let identity = compiler::identity(&cache, compiler)?;
     let color = stderr_is_terminal() && !unit.sets_color();
     let source = &unit.args[unit.source_index];
-    let cwd = std::env::current_dir().context("reading the working directory")?;
+    let cwd = std::env::current_dir().with_context(|| {
+        fusion_i18n::t!(
+            "reading the working directory",
+            "leyendo la carpeta de trabajo"
+        )
+    })?;
     let direct_key = direct::key("local", &identity, name, unit, color, &cwd, MESSAGE_ENV);
     if let Some(entry) = direct_hit(&cache, direct_key.as_deref(), name, unit)? {
         timing.preprocessed();
@@ -291,10 +301,15 @@ fn compile(name: &OsStr, compiler: &Path, unit: &Compilation) -> Result<i32> {
         .args(unit.preprocess_args())
         .stdin(Stdio::null())
         .output()
-        .context("running the preprocessor")?;
+        .with_context(|| {
+            fusion_i18n::t!("running the preprocessor", "ejecutando el preprocesador")
+        })?;
     if !preprocessed.status.success() {
         // The compiler, run normally, reports the error as the build expects.
-        bail!("the preprocessor failed for {source}");
+        bail!(fusion_i18n::t!(
+            "the preprocessor failed for {source}",
+            "el preprocesador falló con {source}"
+        ));
     }
     let key = key(name, &identity, unit, color, &preprocessed.stdout)?;
     let preprocessed = preprocessed.stdout;
@@ -337,7 +352,10 @@ fn compile(name: &OsStr, compiler: &Path, unit: &Compilation) -> Result<i32> {
         .output();
     let output = match output {
         Ok(output) => output,
-        Err(error) => bail!("running the compiler: {error}"),
+        Err(error) => bail!(fusion_i18n::t!(
+            "running the compiler: {error}",
+            "ejecutando el compilador: {error}"
+        )),
     };
     let millis = started.elapsed().as_millis();
     let _ = std::io::stderr().write_all(&output.stderr);
@@ -397,7 +415,12 @@ fn compile_depend(
         return Ok(None);
     };
     if depfile == own_depfile {
-        Cache::create_private_dir(&scratch).context("creating the cache's tmp directory")?;
+        Cache::create_private_dir(&scratch).with_context(|| {
+            fusion_i18n::t!(
+                "creating the cache's tmp directory",
+                "creando la carpeta tmp de la caché"
+            )
+        })?;
     }
     let source = &unit.args[unit.source_index];
     // Held while it compiles: a unit compiled ahead is waited for, not
@@ -428,7 +451,10 @@ fn compile_depend(
         .output();
     let output = match output {
         Ok(output) => output,
-        Err(error) => bail!("running the compiler: {error}"),
+        Err(error) => bail!(fusion_i18n::t!(
+            "running the compiler: {error}",
+            "ejecutando el compilador: {error}"
+        )),
     };
     let millis = started.elapsed().as_millis();
     // Part 5e.3: the turn goes back before the bookkeeping below (some
@@ -643,7 +669,12 @@ fn compile_distributed(
     }
     let color = stderr_is_terminal() && !unit.sets_color();
     let source = unit.args[unit.source_index].clone();
-    let cwd = std::env::current_dir().context("reading the working directory")?;
+    let cwd = std::env::current_dir().with_context(|| {
+        fusion_i18n::t!(
+            "reading the working directory",
+            "leyendo la carpeta de trabajo"
+        )
+    })?;
     let direct_key = direct::key(
         "distributed",
         &identity,
@@ -794,9 +825,14 @@ fn compile_distributed(
         .args(remote::preprocess_args(unit))
         .stdin(Stdio::null())
         .output()
-        .context("running the preprocessor")?;
+        .with_context(|| {
+            fusion_i18n::t!("running the preprocessor", "ejecutando el preprocesador")
+        })?;
     if !preprocessed.status.success() {
-        bail!("the preprocessor failed for {source}");
+        bail!(fusion_i18n::t!(
+            "the preprocessor failed for {source}",
+            "el preprocesador falló con {source}"
+        ));
     }
     let code = preprocessed.stdout;
     let key = distributed_key(name, &identity, unit, color, &Sha256::digest(&code))?;
@@ -924,17 +960,27 @@ fn compile_distributed(
             }
             (Some(turn), reason)
         }
-        Ok(Placement::Send(_)) => (None, "asked for the code twice".to_owned()),
+        Ok(Placement::Send(_)) => (
+            None,
+            fusion_i18n::t!("asked for the code twice", "pidió el código dos veces"),
+        ),
         Err(error) => (None, format!("{error:#}")),
     };
     debug(|| format!("{source}: compiling here ({reason})"));
 
     // Here, from the same preprocessed form.
-    let work = tempfile::tempdir().context("creating a temporary directory")?;
-    let work_text = work
-        .path()
-        .to_str()
-        .context("temporary path is not UTF-8")?;
+    let work = tempfile::tempdir().with_context(|| {
+        fusion_i18n::t!(
+            "creating a temporary directory",
+            "creando una carpeta temporal"
+        )
+    })?;
+    let work_text = work.path().to_str().with_context(|| {
+        fusion_i18n::t!(
+            "temporary path is not UTF-8",
+            "la ruta temporal no es UTF-8"
+        )
+    })?;
     fs::write(work.path().join(remote::input_name(cxx)), &code)?;
     let mut command = Command::new(compiler);
     command
@@ -955,7 +1001,10 @@ fn compile_distributed(
             if let Some(turn) = turn {
                 turn.done(millis, false);
             }
-            bail!("running the compiler: {error}");
+            bail!(fusion_i18n::t!(
+                "running the compiler: {error}",
+                "ejecutando el compilador: {error}"
+            ));
         }
     };
     if let Some(turn) = turn {
@@ -967,8 +1016,9 @@ fn compile_distributed(
         log(&format!("error\t{source}"));
         return Ok(output.status.code().unwrap_or(1));
     }
-    let object =
-        fs::read(work.path().join(remote::OUTPUT_NAME)).context("reading the compiled object")?;
+    let object = fs::read(work.path().join(remote::OUTPUT_NAME)).with_context(|| {
+        fusion_i18n::t!("reading the compiled object", "leyendo el objeto compilado")
+    })?;
     cache::write_atomically(&unit.output, &object, None)
         .with_context(|| format!("writing {}", unit.output.display()))?;
     let entry = Entry {
@@ -1029,10 +1079,12 @@ fn verify(
 ) -> Vec<u8> {
     let here = (|| -> Result<Vec<u8>> {
         let work = tempfile::tempdir()?;
-        let text = work
-            .path()
-            .to_str()
-            .context("temporary path is not UTF-8")?;
+        let text = work.path().to_str().with_context(|| {
+            fusion_i18n::t!(
+                "temporary path is not UTF-8",
+                "la ruta temporal no es UTF-8"
+            )
+        })?;
         fs::write(work.path().join(remote::input_name(cxx)), code)?;
         let status = Command::new(compiler)
             .args(remote::compile_args(args, cxx, text))
@@ -1041,7 +1093,10 @@ fn verify(
             .stderr(Stdio::null())
             .status()?;
         if !status.success() {
-            bail!("it does not compile here");
+            bail!(fusion_i18n::t!(
+                "it does not compile here",
+                "no compila aquí"
+            ));
         }
         Ok(fs::read(work.path().join(remote::OUTPUT_NAME))?)
     })();
@@ -1052,7 +1107,11 @@ fn verify(
         }
         Ok(here) => {
             eprintln!(
-                "fusion: {source}: the object from {from} differs from the one compiled here; using this one."
+                "{}",
+                fusion_i18n::t!(
+                    "fusion: {source}: the object from {from} differs from the one compiled here; using this one.",
+                    "fusion: {source}: el objeto de {from} es distinto del compilado aquí; se usa este."
+                )
             );
             log(&format!("mismatch\t{from}\t{source}"));
             if let Some(report) = report {
@@ -1127,10 +1186,16 @@ fn send_tree(
         return not_sent(why);
     }
     let Some(dirs) = direct::search_dirs(cache.root(), compiler, identity, unit, cwd) else {
-        return not_sent("the compiler's include directories are unknown".to_owned());
+        return not_sent(fusion_i18n::t!(
+            "the compiler's include directories are unknown",
+            "no se conocen las carpetas de cabeceras del compilador"
+        ));
     };
     let Some(settled) = direct::settled_before(started_at) else {
-        return not_sent("the clock is before 1970".to_owned());
+        return not_sent(fusion_i18n::t!(
+            "the clock is before 1970",
+            "el reloj está antes de 1970"
+        ));
     };
     let gathered = match crate::tree::gather(&files, &dirs, &command_includes(unit), cwd, settled) {
         Ok(gathered) => gathered,
@@ -1154,10 +1219,18 @@ fn send_tree(
     let (node, exit_code, object, diagnostics, run_millis, reply, report) = match placed {
         Ok(Placement::Here { turn, reason, .. }) => return Ok(TreeOutcome::Here(turn, reason)),
         Err(error) => return not_sent(format!("{error:#}")),
-        Ok(Placement::Send(_)) => return not_sent("asked for the code of a tree".to_owned()),
+        Ok(Placement::Send(_)) => {
+            return not_sent(fusion_i18n::t!(
+                "asked for the code of a tree",
+                "pidió el código de un árbol"
+            ));
+        }
         // Answered without a tree's result: never trusted.
         Ok(Placement::Compiled { tree: None, .. }) => {
-            return not_sent("answered without what its preprocessing found".to_owned());
+            return not_sent(fusion_i18n::t!(
+                "answered without what its preprocessing found",
+                "respondió sin lo que encontró su preprocesado"
+            ));
         }
         Ok(Placement::Compiled {
             node,
@@ -1227,8 +1300,12 @@ fn send_tree(
     };
     if outputs && unit.dependencies.is_some() {
         if let Some(path) = direct::depfile_path(unit) {
-            cache::write_atomically(&cwd.join(path), &reply.depfile, None)
-                .context("writing the dependency file")?;
+            cache::write_atomically(&cwd.join(path), &reply.depfile, None).with_context(|| {
+                fusion_i18n::t!(
+                    "writing the dependency file",
+                    "escribiendo el archivo de dependencias"
+                )
+            })?;
         }
     }
     if outputs {
@@ -1346,9 +1423,12 @@ fn direct_hit(
     let Some(entry) = cache.get(&manifest.result).ok().flatten() else {
         return Ok(None);
     };
-    manifest
-        .write_depfile()
-        .context("writing the dependency file")?;
+    manifest.write_depfile().with_context(|| {
+        fusion_i18n::t!(
+            "writing the dependency file",
+            "escribiendo el archivo de dependencias"
+        )
+    })?;
     if let Ok(cwd) = std::env::current_dir() {
         record_deps(name, unit, cwd, manifest.deps(), None);
     }
@@ -1465,7 +1545,12 @@ fn unit_key(identity: &str, unit: &Compilation) -> Result<String> {
         hash.update(bytes);
     };
     field(identity.as_bytes());
-    let cwd = std::env::current_dir().context("reading the working directory")?;
+    let cwd = std::env::current_dir().with_context(|| {
+        fusion_i18n::t!(
+            "reading the working directory",
+            "leyendo la carpeta de trabajo"
+        )
+    })?;
     field(cwd.as_os_str().as_encoded_bytes());
     field(unit.args[unit.source_index].as_bytes());
     for arg in unit.key_args() {
@@ -1535,7 +1620,12 @@ fn key_with(
     }
     field(if color { b"color" } else { b"plain" });
     if unit.has_debug_info() {
-        let cwd = std::env::current_dir().context("reading the working directory")?;
+        let cwd = std::env::current_dir().with_context(|| {
+            fusion_i18n::t!(
+                "reading the working directory",
+                "leyendo la carpeta de trabajo"
+            )
+        })?;
         field(cwd.as_os_str().as_encoded_bytes());
     } else {
         field(b"");

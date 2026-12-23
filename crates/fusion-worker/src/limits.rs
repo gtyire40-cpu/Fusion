@@ -87,7 +87,11 @@ fn parse_cpu_list(list: &str) -> Result<Vec<usize>> {
         let (first, last) = (number(first)?, number(last)?);
         anyhow::ensure!(
             first <= last && last < nix::sched::CpuSet::count(),
-            "--cpu-affinity {list:?}: {part:?} is not a valid range"
+            "{}",
+            fusion_i18n::t!(
+                "--cpu-affinity {list:?}: {part:?} is not a valid range",
+                "--cpu-affinity {list:?}: {part:?} no es un rango válido"
+            )
         );
         cpus.extend(first..=last);
     }
@@ -108,7 +112,12 @@ fn pin(options: &LimitOptions) -> Result<()> {
     for cpu in parse_cpu_list(list)? {
         set.set(cpu)?;
     }
-    for task in fs::read_dir("/proc/self/task").context("listing this process's threads")? {
+    for task in fs::read_dir("/proc/self/task").with_context(|| {
+        fusion_i18n::t!(
+            "listing this process's threads",
+            "listando los hilos de este proceso"
+        )
+    })? {
         let Some(thread) = task?.file_name().to_str().and_then(|tid| tid.parse().ok()) else {
             continue;
         };
@@ -193,9 +202,12 @@ pub fn prepare(options: &LimitOptions, data_dir: &Path) -> Result<ExecutionPolic
             });
         }
     };
-    manager
-        .apply_budget(&budget)
-        .context("applying the Worker budget to the jobs cgroup")?;
+    manager.apply_budget(&budget).with_context(|| {
+        fusion_i18n::t!(
+            "applying the Worker budget to the jobs cgroup",
+            "aplicando el presupuesto del Worker al cgroup de los trabajos"
+        )
+    })?;
     cleanup_previous_run(data_dir, manager.jobs_dir());
     let controllers = manager.controllers();
     let dir = manager.jobs_dir().display();
@@ -249,7 +261,14 @@ pub fn set_budget(mut base: Budget, file: &str) -> Result<Budget> {
             }
             "pids" => {
                 base.pids_max = value.trim().parse().context("budget pids")?;
-                anyhow::ensure!(base.pids_max > 0, "budget pids must be greater than zero");
+                anyhow::ensure!(
+                    base.pids_max > 0,
+                    "{}",
+                    fusion_i18n::t!(
+                        "budget pids must be greater than zero",
+                        "los procesos del presupuesto tienen que ser más de cero"
+                    )
+                );
             }
             other => anyhow::bail!(
                 "{}",
@@ -283,7 +302,11 @@ pub fn budget(options: &LimitOptions) -> Result<Budget> {
         }
         anyhow::ensure!(
             !cpus.is_empty(),
-            "--cpu-affinity {list:?}: none of those CPUs is online on this machine"
+            "{}",
+            fusion_i18n::t!(
+                "--cpu-affinity {list:?}: none of those CPUs is online on this machine",
+                "--cpu-affinity {list:?}: ninguna de esas CPU está activa en este equipo"
+            )
         );
         let count = u32::try_from(cpus.len()).unwrap_or(u32::MAX);
         budget.cpu_millicores = count.saturating_mul(1000);
@@ -291,7 +314,14 @@ pub fn budget(options: &LimitOptions) -> Result<Budget> {
         budget.cpu_millicores = fusion_resources::machine_size()?.1.saturating_mul(1000);
     }
     if let Some(pids) = options.max_job_pids {
-        anyhow::ensure!(pids > 0, "--max-job-pids must be greater than zero");
+        anyhow::ensure!(
+            pids > 0,
+            "{}",
+            fusion_i18n::t!(
+                "--max-job-pids must be greater than zero",
+                "--max-job-pids tiene que ser mayor que cero"
+            )
+        );
         budget.pids_max = pids;
     }
     Ok(budget)

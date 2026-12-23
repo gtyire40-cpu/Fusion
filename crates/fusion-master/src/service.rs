@@ -116,7 +116,12 @@ fn plain(name: &str, longest: usize) -> bool {
 
 /// Reads and checks a template.
 pub fn parse(text: &str) -> Result<Template> {
-    let mut template: Template = serde_json::from_str(text).context("invalid service template")?;
+    let mut template: Template = serde_json::from_str(text).with_context(|| {
+        fusion_i18n::t!(
+            "invalid service template",
+            "plantilla de servicio no válida"
+        )
+    })?;
     if template.roles.contains_key("main") {
         bail!("no role may be called main: it is the name of the template's main program");
     }
@@ -128,32 +133,51 @@ pub fn parse(text: &str) -> Result<Template> {
         template.roles.insert("main".to_owned(), main);
     }
     if !plain(&template.name, 40) {
-        bail!("template name: use 1 to 40 letters, digits, - or _");
+        bail!(fusion_i18n::t!(
+            "template name: use 1 to 40 letters, digits, - or _",
+            "nombre de plantilla: usa de 1 a 40 letras, cifras, - o _"
+        ));
     }
     if template.roles.is_empty() {
         bail!("the template has no roles");
     }
     if !template.group && (template.restart > 0 || template.group_wait_secs.is_some()) {
-        bail!("restart and group_wait_secs on the template are for a group (\"group\": true)");
+        bail!(fusion_i18n::t!(
+            "restart and group_wait_secs on the template are for a group (\"group\": true)",
+            "restart y group_wait_secs en la plantilla son para un grupo (\"group\": true)"
+        ));
     }
     if template.restart > 10 {
-        bail!("restart must be 10 or less");
+        bail!(fusion_i18n::t!(
+            "restart must be 10 or less",
+            "restart tiene que ser 10 o menos"
+        ));
     }
     let mut members = 0;
     for (name, role) in &template.roles {
         if !plain(name, 20) {
-            bail!("role {name:?}: use 1 to 20 letters, digits, - or _");
+            bail!(fusion_i18n::t!(
+                "role {name:?}: use 1 to 20 letters, digits, - or _",
+                "rol {name:?}: usa de 1 a 20 letras, cifras, - o _"
+            ));
         }
         if !(1..=64).contains(&role.count) {
-            bail!("role {name}: count must be 1 to 64");
+            bail!(fusion_i18n::t!(
+                "role {name}: count must be 1 to 64",
+                "rol {name}: count tiene que ir de 1 a 64"
+            ));
         }
         if role.restart > 10 {
-            bail!("role {name}: restart must be 10 or less");
+            bail!(fusion_i18n::t!(
+                "role {name}: restart must be 10 or less",
+                "rol {name}: restart tiene que ser 10 o menos"
+            ));
         }
         if template.group && role.restart > 0 {
-            bail!(
-                "role {name}: in a group the whole group starts again: put restart on the template"
-            );
+            bail!(fusion_i18n::t!(
+                "role {name}: in a group the whole group starts again: put restart on the template",
+                "rol {name}: en un grupo vuelve a empezar el grupo entero: pon restart en la plantilla"
+            ));
         }
         members += role.count;
         // Each role reaches one without `after` in fewer steps than there
@@ -162,16 +186,25 @@ pub fn parse(text: &str) -> Result<Template> {
         for _ in 0..template.roles.len() {
             let Some(other) = before else { break };
             let Some(spec) = template.roles.get(other) else {
-                bail!("role {name}: after {other:?}, which is not a role of the template");
+                bail!(fusion_i18n::t!(
+                    "role {name}: after {other:?}, which is not a role of the template",
+                    "rol {name}: after {other:?}, que no es un rol de la plantilla"
+                ));
             };
             before = spec.after.as_ref();
         }
         if before.is_some() {
-            bail!("role {name}: its `after` roles go round in a loop");
+            bail!(fusion_i18n::t!(
+                "role {name}: its `after` roles go round in a loop",
+                "rol {name}: sus roles `after` forman un círculo"
+            ));
         }
     }
     if members > 254 {
-        bail!("a service has at most 254 members ({members})");
+        bail!(fusion_i18n::t!(
+            "a service has at most 254 members ({members})",
+            "un servicio tiene como mucho 254 miembros ({members})"
+        ));
     }
     if template.group {
         // Without any one of them the others cannot go on.
@@ -194,7 +227,10 @@ pub fn start(
     let template = parse(text)?;
     let extra = !args.is_empty() || !files.is_empty();
     if extra && !template.roles.contains_key("main") {
-        bail!("arguments and --file are for the template's main, and it has none");
+        bail!(fusion_i18n::t!(
+            "arguments and --file are for the template's main, and it has none",
+            "los argumentos y --file son para el main de la plantilla, y no tiene"
+        ));
     }
     let id = format!(
         "{}-{}",
@@ -396,7 +432,7 @@ fn member_news(data_dir: &Path, id: &str) -> Result<Vec<(String, String, String)
         );
         let line = if state == "queued" {
             let why = if why.is_empty() {
-                "no Worker yet".to_owned()
+                t!("no Worker yet", "aún no hay ningún Worker")
             } else {
                 why
             };
@@ -405,6 +441,7 @@ fn member_news(data_dir: &Path, id: &str) -> Result<Vec<(String, String, String)
                 "{name} sigue esperando: {why}"
             )
         } else {
+            let state = crate::jobs::state_name(&state);
             t!(
                 "{name} ended {state}: {message} (its output: fusion job logs {job})",
                 "{name} terminó {state}: {message} (su salida: fusion job logs {job})"
@@ -620,7 +657,10 @@ fn hold_groups(connection: &Connection) -> Result<()> {
         jobs::append_system_log(
             connection,
             &job_id,
-            "another member of its group stopped: stopped to start again with the group",
+            &fusion_i18n::t!(
+                "another member of its group stopped: stopped to start again with the group",
+                "otro miembro de su grupo se paró: parado para empezar otra vez con el grupo"
+            ),
         )?;
     }
     Ok(())
@@ -647,7 +687,10 @@ pub(crate) fn move_off_held(
             jobs::append_system_log(
                 connection,
                 &job_id,
-                &format!("its Worker is {why}: stopped to run on another Worker"),
+                &fusion_i18n::t!(
+                    "its Worker is {why}: stopped to run on another Worker",
+                    "su Worker está {why}: parado para ejecutarse en otro Worker"
+                ),
             )?;
         }
     }
@@ -657,7 +700,10 @@ pub(crate) fn move_off_held(
 /// The service a name or the start of one stands for.
 fn resolve(connection: &Connection, service: &str) -> Result<String> {
     if service.len() < 3 || !plain(service, 64) {
-        bail!("{service:?} is not a service ID (or the start of one, at least 3 characters)");
+        bail!(fusion_i18n::t!(
+            "{service:?} is not a service ID (or the start of one, at least 3 characters)",
+            "{service:?} no es un ID de servicio (ni el principio de uno, de al menos 3 caracteres)"
+        ));
     }
     let found = connection
         .prepare(
@@ -669,7 +715,10 @@ fn resolve(connection: &Connection, service: &str) -> Result<String> {
     match found.as_slice() {
         [one] => Ok(one.clone()),
         [] => bail!("no service {service}"),
-        _ => bail!("{service} is the start of more than one service: give more of it"),
+        _ => bail!(fusion_i18n::t!(
+            "{service} is the start of more than one service: give more of it",
+            "{service} es el principio de más de un servicio: da más caracteres"
+        )),
     }
 }
 
@@ -773,6 +822,7 @@ pub fn show(data_dir: &Path, service: &str) -> Result<()> {
         } else {
             node
         };
+        let state = crate::jobs::state_name(&state);
         println!("  {name:<12} {address:<15} {node:<16} {state:<10} {job_id}");
     }
     let lost = connection
@@ -785,6 +835,7 @@ pub fn show(data_dir: &Path, service: &str) -> Result<()> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (name, state) in lost {
+        let state = crate::jobs::state_name(&state);
         println!(
             "{}",
             t!(

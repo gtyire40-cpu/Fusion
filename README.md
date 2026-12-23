@@ -175,7 +175,7 @@ Las opciones van antes del tipo de trabajo:
 | `--speculative --useful-for 10m` | Calcularlo por adelantado, por si se pide luego. Solo con tipos `cacheable` ([cálculo anticipado](docs/computo-predictivo.md)) |
 | `--retries <n>` y `--retry-on disconnect,error,exit,timeout,oom,rejected` | Qué fallos se reintentan, con espera creciente |
 | `--file RUTA[=NOMBRE]` | Archivos de entrada, en solo lectura en `in/`. Lo que el trabajo deja en `out/` se recoge con `fusion job fetch <id>` |
-| `--range 1-100 --per 5 <tipo> {first} {last}` | Lote: parte el trabajo en trozos que reparte entre los Workers libres (`fusion batch show\|fetch\|cancel`) |
+| `--range 1-100 --per 5 <tipo> {first} {last}` | Lote: parte el trabajo en trozos que reparte entre los Workers libres (`fusion batch show\|fetch\|cancel`). `--per auto` elige el tamaño de los trozos según los lotes anteriores del mismo tipo |
 
 Si se corta la conexión, el Worker conserva sus trabajos en marcha hasta 120 s, y los resultados de los ya terminados hasta que vuelve, aunque tarde más. Un tipo de trabajo con `"idempotent": false` nunca se reintenta solo.
 

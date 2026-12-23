@@ -36,7 +36,8 @@ pub fn default_data_dir() -> Result<PathBuf> {
     let base = if let Some(path) = std::env::var_os("XDG_DATA_HOME") {
         PathBuf::from(path)
     } else {
-        let home = std::env::var_os("HOME").context("HOME is not set")?;
+        let home = std::env::var_os("HOME")
+            .with_context(|| fusion_i18n::t!("HOME is not set", "HOME no está definida"))?;
         PathBuf::from(home).join(".local/share")
     };
     Ok(base.join("fusion"))
@@ -53,9 +54,12 @@ pub fn master_identity(
 ) -> Result<MasterIdentity> {
     // Validate before touching the data directory.
     let mut names = vec![SanType::DnsName(
-        MASTER_SERVER_NAME
-            .try_into()
-            .context("invalid built-in Master name")?,
+        MASTER_SERVER_NAME.try_into().with_context(|| {
+            fusion_i18n::t!(
+                "invalid built-in Master name",
+                "nombre interno del Master no válido"
+            )
+        })?,
     )];
     if let Some(host) = advertise_host {
         names.push(advertised_host_san(host)?);
@@ -83,12 +87,27 @@ pub fn master_identity(
         (true, true) => {
             let ca_pem = fs::read_to_string(&ca_path)?;
             let key_pem = fs::read_to_string(&ca_key_path)?;
-            let key = KeyPair::from_pem(&key_pem).context("loading the CA private key")?;
+            let key = KeyPair::from_pem(&key_pem).with_context(|| {
+                fusion_i18n::t!(
+                    "loading the CA private key",
+                    "cargando la clave privada de la CA"
+                )
+            })?;
             validate_ca_key(&ca_pem, &key)?;
             let cert = CertificateParams::from_ca_cert_pem(&ca_pem)
-                .context("loading the Fusion certificate authority")?
+                .with_context(|| {
+                    fusion_i18n::t!(
+                        "loading the Fusion certificate authority",
+                        "cargando la autoridad de certificación de Fusion"
+                    )
+                })?
                 .self_signed(&key)
-                .context("reconstructing the Fusion certificate authority")?;
+                .with_context(|| {
+                    fusion_i18n::t!(
+                        "reconstructing the Fusion certificate authority",
+                        "reconstruyendo la autoridad de certificación de Fusion"
+                    )
+                })?;
             (cert, key)
         }
         (false, false) => {
@@ -96,21 +115,38 @@ pub fn master_identity(
             set_validity(&mut params, 365 * 10);
             params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
             params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-            let key = KeyPair::generate().context("generating the CA private key")?;
-            let cert = params
-                .self_signed(&key)
-                .context("creating the local certificate authority")?;
+            let key = KeyPair::generate().with_context(|| {
+                fusion_i18n::t!(
+                    "generating the CA private key",
+                    "generando la clave privada de la CA"
+                )
+            })?;
+            let cert = params.self_signed(&key).with_context(|| {
+                fusion_i18n::t!(
+                    "creating the local certificate authority",
+                    "creando la autoridad de certificación local"
+                )
+            })?;
             write_private_file(&ca_key_path, key.serialize_pem().as_bytes())?;
             fs::write(&ca_path, cert.pem())?;
             (cert, key)
         }
         _ => bail!(
-            "incomplete certificate authority files in {}; restore both ca.pem and ca-key.pem",
-            data_dir.display()
+            "{}",
+            fusion_i18n::t!(
+                "incomplete certificate authority files in {}; restore both ca.pem and ca-key.pem",
+                "faltan archivos de la autoridad de certificación en {}; recupera ca.pem y ca-key.pem",
+                data_dir.display()
+            )
         ),
     };
 
-    let server_key = KeyPair::generate().context("generating the Master TLS key")?;
+    let server_key = KeyPair::generate().with_context(|| {
+        fusion_i18n::t!(
+            "generating the Master TLS key",
+            "generando la clave TLS del Master"
+        )
+    })?;
     let mut server_params = CertificateParams::default();
     server_params.subject_alt_names = names;
     set_validity(&mut server_params, 365);
@@ -118,7 +154,12 @@ pub fn master_identity(
     server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     let server_cert = server_params
         .signed_by(&server_key, &ca, &ca_key)
-        .context("signing the Master TLS certificate")?;
+        .with_context(|| {
+            fusion_i18n::t!(
+                "signing the Master TLS certificate",
+                "firmando el certificado TLS del Master"
+            )
+        })?;
 
     Ok(MasterIdentity {
         ca_pem: fs::read_to_string(ca_path)?,
@@ -144,20 +185,29 @@ pub fn advertised_host_san(advertise_host: &str) -> Result<SanType> {
     }
     if unbracketed.contains('%') {
         bail!(
-            "--advertise-host {advertise_host:?}: an IPv6 zone (%interface) cannot go in a \
-             certificate; use the address without it"
+            "{}",
+            fusion_i18n::t!(
+                "--advertise-host {advertise_host:?}: an IPv6 zone (%interface) cannot go in a certificate; use the address without it",
+                "--advertise-host {advertise_host:?}: una zona IPv6 (%interfaz) no puede ir en un certificado; usa la dirección sin ella"
+            )
         );
     }
     if !is_valid_hostname(host) {
         bail!(
-            "--advertise-host {advertise_host:?} is neither an IP address nor a valid hostname; \
-             pass the IP address Workers use to reach this Master (for example 192.168.1.13)"
+            "{}",
+            fusion_i18n::t!(
+                "--advertise-host {advertise_host:?} is neither an IP address nor a valid hostname; pass the IP address Workers use to reach this Master (for example 192.168.1.13)",
+                "--advertise-host {advertise_host:?} no es una dirección IP ni un nombre de equipo válido; da la dirección IP con la que los Workers llegan a este Master (por ejemplo 192.168.1.13)"
+            )
         );
     }
     Ok(SanType::DnsName(
-        host.to_ascii_lowercase()
-            .try_into()
-            .context("invalid hostname for the TLS certificate")?,
+        host.to_ascii_lowercase().try_into().with_context(|| {
+            fusion_i18n::t!(
+                "invalid hostname for the TLS certificate",
+                "nombre de equipo no válido para el certificado TLS"
+            )
+        })?,
     ))
 }
 
@@ -180,7 +230,12 @@ fn is_valid_hostname(host: &str) -> bool {
 }
 
 pub fn create_worker_csr(node_id: &str, node_name: &str) -> Result<(String, String)> {
-    let key = KeyPair::generate().context("generating the Worker private key")?;
+    let key = KeyPair::generate().with_context(|| {
+        fusion_i18n::t!(
+            "generating the Worker private key",
+            "generando la clave privada del Worker"
+        )
+    })?;
     let mut subject = DistinguishedName::new();
     subject.push(DnType::CommonName, node_id);
     subject.push(DnType::OrganizationName, node_name);
@@ -189,26 +244,57 @@ pub fn create_worker_csr(node_id: &str, node_name: &str) -> Result<(String, Stri
     params.distinguished_name = subject;
     let csr = params
         .serialize_request(&key)
-        .context("creating the Worker certificate request")?
+        .with_context(|| {
+            fusion_i18n::t!(
+                "creating the Worker certificate request",
+                "creando la solicitud de certificado del Worker"
+            )
+        })?
         .pem()
-        .context("encoding the Worker certificate request")?;
+        .with_context(|| {
+            fusion_i18n::t!(
+                "encoding the Worker certificate request",
+                "codificando la solicitud de certificado del Worker"
+            )
+        })?;
     Ok((csr, key.serialize_pem()))
 }
 
 pub fn sign_worker_csr(data_dir: &Path, node_id: &str, csr_pem: &str) -> Result<String> {
-    let ca_pem =
-        fs::read_to_string(data_dir.join("ca.pem")).context("reading the Fusion CA certificate")?;
-    let ca_key_pem = fs::read_to_string(data_dir.join("ca-key.pem"))
-        .context("reading the Fusion CA private key")?;
-    let ca_params = CertificateParams::from_ca_cert_pem(&ca_pem)
-        .context("parsing the Fusion CA certificate")?;
-    let ca_key = KeyPair::from_pem(&ca_key_pem).context("parsing the Fusion CA private key")?;
+    let ca_pem = fs::read_to_string(data_dir.join("ca.pem")).with_context(|| {
+        fusion_i18n::t!(
+            "reading the Fusion CA certificate",
+            "leyendo el certificado de la CA de Fusion"
+        )
+    })?;
+    let ca_key_pem = fs::read_to_string(data_dir.join("ca-key.pem")).with_context(|| {
+        fusion_i18n::t!(
+            "reading the Fusion CA private key",
+            "leyendo la clave privada de la CA de Fusion"
+        )
+    })?;
+    let ca_params = CertificateParams::from_ca_cert_pem(&ca_pem).with_context(|| {
+        fusion_i18n::t!(
+            "parsing the Fusion CA certificate",
+            "interpretando el certificado de la CA de Fusion"
+        )
+    })?;
+    let ca_key = KeyPair::from_pem(&ca_key_pem).with_context(|| {
+        fusion_i18n::t!(
+            "parsing the Fusion CA private key",
+            "interpretando la clave privada de la CA de Fusion"
+        )
+    })?;
     validate_ca_key(&ca_pem, &ca_key)?;
     let ca = ca_params
         .self_signed(&ca_key)
-        .context("loading the Fusion CA")?;
-    let mut request = CertificateSigningRequestParams::from_pem(csr_pem)
-        .context("parsing the Worker certificate request")?;
+        .with_context(|| fusion_i18n::t!("loading the Fusion CA", "cargando la CA de Fusion"))?;
+    let mut request = CertificateSigningRequestParams::from_pem(csr_pem).with_context(|| {
+        fusion_i18n::t!(
+            "parsing the Worker certificate request",
+            "interpretando la solicitud de certificado del Worker"
+        )
+    })?;
     validate_worker_csr(csr_pem)?;
 
     let mut subject = DistinguishedName::new();
@@ -221,29 +307,78 @@ pub fn sign_worker_csr(data_dir: &Path, node_id: &str, csr_pem: &str) -> Result<
 
     Ok(request
         .signed_by(&ca, &ca_key)
-        .context("signing the Worker certificate")?
+        .with_context(|| {
+            fusion_i18n::t!(
+                "signing the Worker certificate",
+                "firmando el certificado del Worker"
+            )
+        })?
         .pem())
 }
 
 pub fn validate_worker_csr(csr_pem: &str) -> Result<()> {
-    let (_, pem) = x509_parser::pem::parse_x509_pem(csr_pem.as_bytes())
-        .map_err(|error| anyhow::anyhow!("parsing Worker CSR PEM: {error}"))?;
+    let (_, pem) = x509_parser::pem::parse_x509_pem(csr_pem.as_bytes()).map_err(|error| {
+        anyhow::anyhow!(
+            "{}",
+            fusion_i18n::t!(
+                "parsing Worker CSR PEM: {error}",
+                "interpretando el PEM de la solicitud del Worker: {error}"
+            )
+        )
+    })?;
     if pem.label != "CERTIFICATE REQUEST" {
-        bail!("Worker CSR must use the CERTIFICATE REQUEST PEM label");
+        bail!(
+            "{}",
+            fusion_i18n::t!(
+                "Worker CSR must use the CERTIFICATE REQUEST PEM label",
+                "la solicitud del Worker debe usar la etiqueta PEM CERTIFICATE REQUEST"
+            )
+        );
     }
-    let (_, csr) = X509CertificationRequest::from_der(&pem.contents)
-        .map_err(|error| anyhow::anyhow!("parsing Worker CSR: {error}"))?;
-    csr.verify_signature()
-        .context("verifying Worker CSR proof of private-key possession")
+    let (_, csr) = X509CertificationRequest::from_der(&pem.contents).map_err(|error| {
+        anyhow::anyhow!(
+            "{}",
+            fusion_i18n::t!(
+                "parsing Worker CSR: {error}",
+                "interpretando la solicitud del Worker: {error}"
+            )
+        )
+    })?;
+    csr.verify_signature().with_context(|| {
+        fusion_i18n::t!(
+            "verifying Worker CSR proof of private-key possession",
+            "comprobando que el Worker tiene la clave privada de su solicitud"
+        )
+    })
 }
 
 fn validate_ca_key(ca_pem: &str, ca_key: &KeyPair) -> Result<()> {
-    let (_, pem) = x509_parser::pem::parse_x509_pem(ca_pem.as_bytes())
-        .map_err(|error| anyhow::anyhow!("parsing Fusion CA PEM: {error}"))?;
-    let (_, certificate) = x509_parser::parse_x509_certificate(&pem.contents)
-        .map_err(|error| anyhow::anyhow!("parsing Fusion CA certificate: {error}"))?;
+    let (_, pem) = x509_parser::pem::parse_x509_pem(ca_pem.as_bytes()).map_err(|error| {
+        anyhow::anyhow!(
+            "{}",
+            fusion_i18n::t!(
+                "parsing Fusion CA PEM: {error}",
+                "interpretando el PEM de la CA de Fusion: {error}"
+            )
+        )
+    })?;
+    let (_, certificate) = x509_parser::parse_x509_certificate(&pem.contents).map_err(|error| {
+        anyhow::anyhow!(
+            "{}",
+            fusion_i18n::t!(
+                "parsing Fusion CA certificate: {error}",
+                "interpretando el certificado de la CA de Fusion: {error}"
+            )
+        )
+    })?;
     if !certificate.is_ca() || certificate.public_key().raw != ca_key.public_key_der() {
-        bail!("Fusion CA certificate and private key do not match");
+        bail!(
+            "{}",
+            fusion_i18n::t!(
+                "Fusion CA certificate and private key do not match",
+                "el certificado y la clave privada de la CA de Fusion no coinciden"
+            )
+        );
     }
     Ok(())
 }
@@ -255,8 +390,15 @@ fn set_validity(params: &mut CertificateParams, days: i64) {
 }
 
 pub fn ca_fingerprint(ca_pem: &str) -> Result<String> {
-    let (_, parsed) = x509_parser::pem::parse_x509_pem(ca_pem.as_bytes())
-        .map_err(|error| anyhow::anyhow!("parsing the Fusion CA PEM: {error}"))?;
+    let (_, parsed) = x509_parser::pem::parse_x509_pem(ca_pem.as_bytes()).map_err(|error| {
+        anyhow::anyhow!(
+            "{}",
+            fusion_i18n::t!(
+                "parsing the Fusion CA PEM: {error}",
+                "interpretando el PEM de la CA de Fusion: {error}"
+            )
+        )
+    })?;
     Ok(hex::encode_upper(Sha256::digest(parsed.contents)))
 }
 
@@ -268,7 +410,13 @@ pub fn verify_fingerprint(ca_pem: &str, expected: &str) -> Result<()> {
         .collect::<String>()
         .to_ascii_uppercase();
     if actual != expected {
-        bail!("Master CA fingerprint mismatch (received {actual})");
+        bail!(
+            "{}",
+            fusion_i18n::t!(
+                "Master CA fingerprint mismatch (received {actual})",
+                "la huella de la CA del Master no coincide (recibida {actual})"
+            )
+        );
     }
     Ok(())
 }
@@ -307,10 +455,26 @@ mod tests {
         let node_id = "1a9e3fd7-39cf-4fc6-93c0-862326fa1a6c";
         let (csr, _) = create_worker_csr(node_id, "test-worker")?;
         let certificate_pem = sign_worker_csr(directory.path(), node_id, &csr)?;
-        let (_, pem) = x509_parser::pem::parse_x509_pem(certificate_pem.as_bytes())
-            .map_err(|error| anyhow::anyhow!("parsing signed certificate: {error}"))?;
-        let (_, certificate) = x509_parser::parse_x509_certificate(&pem.contents)
-            .map_err(|error| anyhow::anyhow!("parsing signed certificate DER: {error}"))?;
+        let (_, pem) =
+            x509_parser::pem::parse_x509_pem(certificate_pem.as_bytes()).map_err(|error| {
+                anyhow::anyhow!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "parsing signed certificate: {error}",
+                        "interpretando el certificado firmado: {error}"
+                    )
+                )
+            })?;
+        let (_, certificate) =
+            x509_parser::parse_x509_certificate(&pem.contents).map_err(|error| {
+                anyhow::anyhow!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "parsing signed certificate DER: {error}",
+                        "interpretando el DER del certificado firmado: {error}"
+                    )
+                )
+            })?;
 
         assert!(!certificate.is_ca());
         assert!(

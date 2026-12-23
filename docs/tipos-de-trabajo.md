@@ -47,6 +47,7 @@ El Worker lee el archivo al arrancar: tras cambiarlo, hay que reiniciarlo. Antes
 | `read_only` | Con `sandbox`: carpetas que se ven dentro de la caja, en solo lectura y en la misma ruta (por ejemplo un entorno de Python en tu carpeta personal). Hasta 16; nunca una que contenga los datos del Worker. |
 | `cacheable` | `true`: el Master puede reutilizar su resultado para la misma petición en un Worker con el mismo entorno, una vez que dos ejecuciones dieron la misma salida (ver [Cálculo anticipado](computo-predictivo.md)). Solo para un programa ELF con `sandbox` y `files` a `true`, sin adaptador ni `read_only`. Se reutilizan los archivos de `out/`, no la salida de la consola. |
 | `hardware_sensitive` | Con `cacheable`: su resultado depende de la CPU; solo comparten resultado Workers con el mismo modelo y flags de CPU. |
+| `comparator` | Con `cacheable`: cómo compara el Master dos resultados. Hoy solo `"png-pixels-1"`: dos PNG cuentan como iguales si sus píxeles decodificados son exactamente iguales, aunque cambien la compresión, los filtros, el entrelazado, el texto (`tEXt`, `zTXt`, `iTXt`) o la fecha (`tIME`); por ejemplo, la fecha y el tiempo de render que Blender escribe en cada PNG. Los demás bloques del PNG (gamma, perfil de color, tamaño físico…) sí cuentan, así que dos programas distintos que escriben los mismos píxeles no dan el mismo resultado (cada uno pone sus propios bloques). Sin tolerancia: un solo valor distinto ya es otro resultado. Un archivo que no es un PNG correcto, y cualquier otro archivo, se compara byte a byte. Lo decide siempre el Master, y los archivos guardados no se tocan. Sin `comparator`: byte a byte. |
 | `adapter` | Un adaptador de Fusion para un programa concreto. Hoy, `"blender"` (ver el README) y `"mpi"` (ver [servicios.md](servicios.md)). |
 
 ## 4. Cómo llegan los argumentos
@@ -123,6 +124,10 @@ cd partes
 for f in parte_*.mp4; do echo "file '$f'"; done > lista.txt
 ffmpeg -f concat -safe 0 -i lista.txt -c copy junto.mp4
 ```
+
+**`--per auto`:** si no sabes cuántos números poner en cada trozo, Fusion lo elige: trozos de unos 3 s según lo que tardaron los últimos lotes del mismo tipo, pero nunca menos de 4 trozos por hilo de los Workers conectados. La primera vez, sin historial, va de 1 en 1. Siempre dice qué eligió y por qué. Con unidades de 10 ms, en el ASUS y el T410, un lote de 2000 tardó 2,3 s en lugar de 35 s ([medidas](superpowers/specs/2026-12-23-per-auto-design.md)). Si cada número tarda segundos, elige 1, como sin `--per`.
+
+**Memoria:** sin `--memory`, cada trabajo reserva toda la memoria del presupuesto del Worker, así que un Worker solo hace un trozo a la vez. Para trozos pequeños de un solo hilo, pide `--cpus 1 --memory 256M` (o lo que necesite el programa): así caben varios a la vez en cada Worker.
 
 ## 8. Límites que hay que saber
 

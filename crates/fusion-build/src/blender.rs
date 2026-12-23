@@ -58,7 +58,12 @@ pub fn run(program: &Path, args: &[&str], limit: Duration) -> Result<String> {
         if Instant::now() > deadline {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("{} took more than {} s", program.display(), limit.as_secs());
+            bail!(fusion_i18n::t!(
+                "{} took more than {} s",
+                "{} tardó más de {} s",
+                program.display(),
+                limit.as_secs()
+            ));
         }
         std::thread::sleep(Duration::from_millis(50));
     };
@@ -72,11 +77,12 @@ pub fn run(program: &Path, args: &[&str], limit: Duration) -> Result<String> {
             .take(10)
             .collect();
         let tail: Vec<&str> = tail.into_iter().rev().collect();
-        bail!(
+        bail!(fusion_i18n::t!(
             "{} failed ({status}):\n{}",
+            "{} falló ({status}):\n{}",
             program.display(),
             tail.join("\n")
-        );
+        ));
     }
     Ok(stdout)
 }
@@ -92,24 +98,36 @@ pub fn version(program: &Path) -> Result<String> {
 /// in/, and the first and last frames.
 pub fn check_args(args: &[String]) -> Result<(&str, u64, u64)> {
     let [scene, first, last] = args else {
-        bail!("a render piece takes three arguments: the scene, the first and the last frame");
+        bail!(fusion_i18n::t!(
+            "a render piece takes three arguments: the scene, the first and the last frame",
+            "un trozo de render lleva tres argumentos: la escena, el primer fotograma y el último"
+        ));
     };
     crate::artifact::check_path(scene)?;
     if !scene.ends_with(".blend") {
-        bail!("{scene:?} is not a .blend file");
+        bail!(fusion_i18n::t!(
+            "{scene:?} is not a .blend file",
+            "{scene:?} no es un archivo .blend"
+        ));
     }
     let frame = |text: &str| -> Result<u64> {
         let value: u64 = text
             .parse()
             .with_context(|| format!("frame {text:?} is not a number"))?;
         if value > MAX_FRAME {
-            bail!("frame {value} is larger than Blender's last ({MAX_FRAME})");
+            bail!(fusion_i18n::t!(
+                "frame {value} is larger than Blender's last ({MAX_FRAME})",
+                "el fotograma {value} es mayor que el último de Blender ({MAX_FRAME})"
+            ));
         }
         Ok(value)
     };
     let (first, last) = (frame(first)?, frame(last)?);
     if first > last {
-        bail!("frames {first}-{last}: the first is after the last");
+        bail!(fusion_i18n::t!(
+            "frames {first}-{last}: the first is after the last",
+            "fotogramas {first}-{last}: el primero va después del último"
+        ));
     }
     Ok((scene, first, last))
 }
@@ -215,7 +233,12 @@ pub struct Scene {
 /// Opens `scene` with the Blender at `program` (never running its
 /// scripts) and checks it can be rendered elsewhere.
 pub fn check_scene(program: &Path, scene: &Path) -> Result<Scene> {
-    let scene = scene.to_str().context("the scene's path is not UTF-8")?;
+    let scene = scene.to_str().with_context(|| {
+        fusion_i18n::t!(
+            "the scene's path is not UTF-8",
+            "la ruta de la escena no es UTF-8"
+        )
+    })?;
     let stdout = run(
         program,
         &[
@@ -250,7 +273,12 @@ fn parse_check(stdout: &str) -> Result<Scene> {
         }
     }
     Ok(Scene {
-        version: version.context("Blender did not check the scene (is it a .blend file?)")?,
+        version: version.with_context(|| {
+            fusion_i18n::t!(
+                "Blender did not check the scene (is it a .blend file?)",
+                "Blender no revisó la escena (¿es un archivo .blend?)"
+            )
+        })?,
         frames: frames.unwrap_or((1, 1)),
         problems,
     })

@@ -47,7 +47,10 @@ pub fn render(data_dir: &Path, options: RenderOptions) -> Result<()> {
         .to_owned();
     // The batch would read it as {first} or {last}.
     if name.contains('{') {
-        bail!("{name:?}: rename the scene without '{{'");
+        bail!(fusion_i18n::t!(
+            "{name:?}: rename the scene without '{{'",
+            "{name:?}: cambia el nombre de la escena para que no lleve '{{'"
+        ));
     }
     println!(
         "{}",
@@ -75,7 +78,11 @@ pub fn render(data_dir: &Path, options: RenderOptions) -> Result<()> {
     }
     let (first, last) = options.frames.unwrap_or(checked.frames);
     if last > blender::MAX_FRAME {
-        bail!("--frames: Blender's last frame is {}", blender::MAX_FRAME);
+        bail!(fusion_i18n::t!(
+            "--frames: Blender's last frame is {}",
+            "--frames: el último fotograma de Blender es {}",
+            blender::MAX_FRAME
+        ));
     }
     let version = options.blender_version.unwrap_or(checked.version);
     println!(
@@ -138,7 +145,7 @@ pub fn render(data_dir: &Path, options: RenderOptions) -> Result<()> {
             per_for(last - first + 1, helpers.len() as u64)
         }
     };
-    let batch_id = batch::submit_batch(data_dir, submit, (first, last), per)?;
+    let batch_id = batch::submit_batch(data_dir, submit, (first, last), Some(per))?;
     if !options.wait {
         return Ok(());
     }
@@ -287,7 +294,8 @@ fn waiting_reason(data_dir: &Path, batch_id: &str) -> Result<Option<String>> {
     Ok(connection.query_row(
         "SELECT CASE WHEN COUNT(*) FILTER (WHERE state IN ('dispatched', 'running')) = 0
                      THEN MIN(placement) FILTER (WHERE state = 'queued'
-                                                 AND placement LIKE 'waiting%' AND placement <> ?2)
+                                                 AND (placement LIKE 'waiting%' OR placement LIKE 'esperando%')
+                                                 AND placement <> ?2)
                 END
          FROM jobs WHERE batch_id = ?1",
         [batch_id, crate::jobs::CHOOSING],

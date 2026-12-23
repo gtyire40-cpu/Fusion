@@ -74,7 +74,10 @@ pub fn parse_ttl(value: &str) -> Result<Duration, String> {
     };
     let ttl = Duration::from_secs(seconds);
     if ttl < Duration::from_secs(30) || ttl > MAX_TTL {
-        return Err("the code must be valid for between 30 seconds and 1 hour".to_owned());
+        return Err(fusion_i18n::t!(
+            "the code must be valid for between 30 seconds and 1 hour",
+            "el código tiene que valer entre 30 segundos y 1 hora"
+        ));
     }
     Ok(ttl)
 }
@@ -231,7 +234,7 @@ pub async fn pair_command(data_dir: &Path, ttl: Duration, require_approval: bool
         tokio::select! {
             _ = interval.tick() => {}
             result = tokio::signal::ctrl_c() => {
-                result.context("waiting for Ctrl+C")?;
+                result.with_context(|| fusion_i18n::t!("waiting for Ctrl+C", "esperando Ctrl+C"))?;
                 connection.execute(
                     "UPDATE pairing_codes SET state = 'cancelled' WHERE id = ?1 AND state = 'active'",
                     [id],
@@ -333,9 +336,15 @@ fn take_attempt(connection: &mut Connection, now_ms: i64) -> Result<ActiveCode, 
             transaction.commit().map_err(internal)?;
         }
         return Err(Status::failed_precondition(if now_ms > expires_ms {
-            "the pairing code has expired; run `fusion master pair` again"
+            fusion_i18n::t!(
+                "the pairing code has expired; run `fusion master pair` again",
+                "el código de emparejamiento ha caducado; ejecuta otra vez `fusion master pair`"
+            )
         } else {
-            "the pairing code has no attempts left; run `fusion master pair` again"
+            fusion_i18n::t!(
+                "the pairing code has no attempts left; run `fusion master pair` again",
+                "al código de emparejamiento no le quedan intentos; ejecuta otra vez `fusion master pair`"
+            )
         }));
     }
     transaction
@@ -404,7 +413,10 @@ impl CodePairingService for CodePairingApi {
     ) -> Result<Response<CodePairingChallenge>, Status> {
         let worker_message = request.into_inner().spake_message;
         if worker_message.is_empty() || worker_message.len() > 256 {
-            return Err(Status::invalid_argument("invalid pairing message"));
+            return Err(Status::invalid_argument(fusion_i18n::t!(
+                "invalid pairing message",
+                "mensaje de emparejamiento no válido"
+            )));
         }
         if !self.limiter.try_acquire_at(Instant::now()) {
             return Err(Status::resource_exhausted(
@@ -449,15 +461,28 @@ impl CodePairingService for CodePairingApi {
             .expect("pairing sessions lock")
             .remove(&finish.session_id)
             .filter(|session| session.started.elapsed() <= SESSION_TIMEOUT)
-            .ok_or_else(|| Status::failed_precondition("unknown or expired pairing session"))?;
+            .ok_or_else(|| {
+                Status::failed_precondition(fusion_i18n::t!(
+                    "unknown or expired pairing session",
+                    "sesión de emparejamiento desconocida o caducada"
+                ))
+            })?;
         let node_id = uuid::Uuid::parse_str(&finish.node_id)
-            .map_err(|_| Status::invalid_argument("node_id must be a UUID"))?
+            .map_err(|_| {
+                Status::invalid_argument(fusion_i18n::t!(
+                    "node_id must be a UUID",
+                    "node_id tiene que ser un UUID"
+                ))
+            })?
             .to_string();
         if finish.node_name.trim().is_empty()
             || finish.node_name.len() > 128
             || finish.certificate_signing_request_pem.len() > 16_384
         {
-            return Err(Status::invalid_argument("invalid pairing request fields"));
+            return Err(Status::invalid_argument(fusion_i18n::t!(
+                "invalid pairing request fields",
+                "campos de la petición de emparejamiento no válidos"
+            )));
         }
         if !session.key.verify_request(
             &finish.node_id,
@@ -465,12 +490,17 @@ impl CodePairingService for CodePairingApi {
             &finish.certificate_signing_request_pem,
             &finish.request_mac,
         ) {
-            return Err(Status::permission_denied(
+            return Err(Status::permission_denied(fusion_i18n::t!(
                 "the pairing exchange failed authentication",
-            ));
+                "el intercambio del emparejamiento no pasó la autenticación"
+            )));
         }
-        validate_worker_csr(&finish.certificate_signing_request_pem)
-            .map_err(|_| Status::invalid_argument("invalid Worker certificate signing request"))?;
+        validate_worker_csr(&finish.certificate_signing_request_pem).map_err(|_| {
+            Status::invalid_argument(fusion_i18n::t!(
+                "invalid Worker certificate signing request",
+                "petición de firma de certificado del Worker no válida"
+            ))
+        })?;
 
         let mut connection = self.database()?;
         let internal = |error: rusqlite::Error| Status::internal(format!("pairing: {error}"));
@@ -485,9 +515,10 @@ impl CodePairingService for CodePairingApi {
             )
             .map_err(internal)?;
         if !still_active {
-            return Err(Status::failed_precondition(
+            return Err(Status::failed_precondition(fusion_i18n::t!(
                 "the pairing code was already used, replaced or cancelled",
-            ));
+                "el código de emparejamiento ya se usó, se sustituyó o se canceló"
+            )));
         }
         let certificate_pem = if session.require_approval {
             String::new()
@@ -516,7 +547,10 @@ impl CodePairingService for CodePairingApi {
                 rusqlite::Error::SqliteFailure(code, _)
                     if code.code == rusqlite::ErrorCode::ConstraintViolation =>
                 {
-                    Status::already_exists("a Worker with this ID already exists")
+                    Status::already_exists(fusion_i18n::t!(
+                        "a Worker with this ID already exists",
+                        "ya existe un Worker con este ID"
+                    ))
                 }
                 other => internal(other),
             })?;
@@ -574,6 +608,7 @@ mod tests {
     fn fixture() -> Result<Fixture> {
         let directory = tempfile::tempdir()?;
         let identity = fusion_network::master_identity(directory.path(), None, &[])?;
+        crate::initialize_database(directory.path())?;
         let connection = open_database(directory.path())?;
         let api = CodePairingApi::without_rate_limit(
             directory.path().to_path_buf(),
@@ -798,6 +833,7 @@ mod tests {
     #[test]
     fn codes_expire_and_are_replaced() -> Result<()> {
         let directory = tempfile::tempdir()?;
+        crate::initialize_database(directory.path())?;
         let mut connection = open_database(directory.path())?;
         let now = now_unix_ms()?;
         let (first, _) = create_code(&connection, Duration::from_secs(60), false, now)?;

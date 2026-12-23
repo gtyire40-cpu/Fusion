@@ -270,7 +270,11 @@ impl Planner {
             let real = std::fs::canonicalize(&compiler)?;
             anyhow::ensure!(
                 fusion_build::compiler::identity_uncached(&real)? == identity,
-                "the compiler changed while the build started"
+                "{}",
+                fusion_i18n::t!(
+                    "the compiler changed while the build started",
+                    "el compilador cambió mientras empezaba la compilación"
+                )
             );
             let id = match toolchain::find_by_identity(&store, &identity)? {
                 Some(id) => id,
@@ -292,7 +296,12 @@ impl Planner {
                 .into_iter()
                 .find(|(stored, _)| *stored == id)
                 .map(|(_, manifest)| manifest)
-                .context("the compiler package disappeared")?;
+                .with_context(|| {
+                    fusion_i18n::t!(
+                        "the compiler package disappeared",
+                        "el paquete del compilador desapareció"
+                    )
+                })?;
             let cache = Cache::open(data_dir.join("calibration"));
             let seconds = calibration::local(&cache, &real, &identity)?;
             Ok((
@@ -327,8 +336,12 @@ impl Planner {
         key: String,
     ) -> Result<(Setup, f64, usize), String> {
         let id = &request.toolchain_id;
-        let manifest = remote_manifest(&self.api.data_dir, id)
-            .ok_or_else(|| "the Master does not have this compiler package".to_owned())?;
+        let manifest = remote_manifest(&self.api.data_dir, id).ok_or_else(|| {
+            fusion_i18n::t!(
+                "the Master does not have this compiler package",
+                "el Master no tiene este paquete del compilador"
+            )
+        })?;
         let seconds = request.local_seconds;
         if !(seconds.is_finite() && seconds > 0.0 && seconds <= MAX_CALIBRATION_SECONDS) {
             return Err(format!("invalid calibration time {seconds}"));
@@ -711,9 +724,15 @@ impl Planner {
                 .iter()
                 .any(|((_, package), until)| package == toolchain && Instant::now() < *until);
             let what = if benched {
-                "the Workers that could are left out for a minute after failing units"
+                fusion_i18n::t!(
+                    "the Workers that could are left out for a minute after failing units",
+                    "los Workers que podían quedan fuera un minuto tras fallar unidades"
+                )
             } else {
-                "start `fusion worker join --compile-units` on other machines"
+                fusion_i18n::t!(
+                    "start `fusion worker join --compile-units` on other machines",
+                    "arranca `fusion worker join --compile-units` en otros equipos"
+                )
             };
             match client {
                 Client::Here => println!(
@@ -932,7 +951,7 @@ impl Planner {
         name: &str,
     ) {
         let from = match result.node_id.as_str() {
-            _ if result.from_cache => "the shared cache".to_owned(),
+            _ if result.from_cache => fusion_i18n::t!("the shared cache", "la caché compartida"),
             "" => "this machine".to_owned(),
             node => node.to_owned(),
         };
@@ -1248,8 +1267,12 @@ impl Planner {
                                 eprintln!("{}", fusion_i18n::t!("{}: {name} failed: {error}", "{}: falló {name}: {error}", request_name(&request)));
                                 if on != LOCAL && self.strike(&on, &setup) {
                                     eprintln!(
-                                        "{name} failed {STRIKES} units in a row: left out for {} s.",
-                                        BENCH_TIME.as_secs()
+                                        "{}",
+                                        fusion_i18n::t!(
+                                            "{name} failed {STRIKES} units in a row: left out for {} s.",
+                                            "{name} falló {STRIKES} unidades seguidas: fuera durante {} s.",
+                                            BENCH_TIME.as_secs()
+                                        )
                                     );
                                     // Its waiting units look for another node.
                                     self.sync_nodes(&setup);
@@ -1279,9 +1302,17 @@ impl Planner {
                         };
                         if let Some((ticket, on)) = copy {
                             println!(
-                                "{}: copy on {} (the first result wins)",
-                                request_name(&request),
-                                if on == LOCAL { "this machine".to_owned() } else { self.name_of(&on) }
+                                "{}",
+                                fusion_i18n::t!(
+                                    "{}: copy on {} (the first result wins)",
+                                    "{}: copia en {} (gana el primer resultado)",
+                                    request_name(&request),
+                                    if on == LOCAL {
+                                        fusion_i18n::t!("this machine", "este equipo")
+                                    } else {
+                                        self.name_of(&on)
+                                    }
+                                )
                             );
                             placed.insert(ticket, self.now());
                             guard.tickets.push(ticket);
@@ -1412,7 +1443,12 @@ async fn compile_here(compiler: &Path, unit: &CompileUnit) -> Result<UnitResult,
         .and_then(|decoder| decoder.take(unit.source_size).read_to_end(&mut source))
         .map_err(|error| format!("reading the unit: {error}"))?;
     let work = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let work_text = work.path().to_str().ok_or("temporary path is not UTF-8")?;
+    let work_text = work.path().to_str().ok_or_else(|| {
+        fusion_i18n::t!(
+            "temporary path is not UTF-8",
+            "la ruta temporal no es UTF-8"
+        )
+    })?;
     std::fs::write(
         work.path().join(fusion_build::remote::input_name(unit.cxx)),
         &source,
@@ -1570,7 +1606,12 @@ impl SocketPlacer {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .context("starting the async runtime")?;
+            .with_context(|| {
+                fusion_i18n::t!(
+                    "starting the async runtime",
+                    "arrancando el entorno asíncrono"
+                )
+            })?;
         Ok(Self {
             socket,
             runtime: Arc::new(runtime),
@@ -1616,19 +1657,29 @@ impl fusion_build::cc::Placer for SocketPlacer {
             let mut client =
                 tokio::time::timeout(CONNECT_TIMEOUT, crate::build::connect_socket(&socket))
                     .await
-                    .context("the Master did not answer")??;
+                    .with_context(|| {
+                        fusion_i18n::t!("the Master did not answer", "el Master no respondió")
+                    })??;
             let (sender, receiver) = mpsc::channel(2);
-            sender.send(message).await.context("sending the unit")?;
+            sender
+                .send(message)
+                .await
+                .with_context(|| fusion_i18n::t!("sending the unit", "mandando la unidad"))?;
             let mut replies = client
                 .place(tokio_stream::wrappers::ReceiverStream::new(receiver))
                 .await
-                .context("asking the Master")?
+                .with_context(|| fusion_i18n::t!("asking the Master", "preguntando al Master"))?
                 .into_inner();
             let reply = replies
                 .message()
                 .await
-                .context("waiting for the Master")?
-                .context("the Master closed the request")?;
+                .with_context(|| fusion_i18n::t!("waiting for the Master", "esperando al Master"))?
+                .with_context(|| {
+                    fusion_i18n::t!(
+                        "the Master closed the request",
+                        "el Master cerró la petición"
+                    )
+                })?;
             placement_of(
                 reply,
                 Turn {
@@ -1679,7 +1730,9 @@ fn placement_of(reply: PlaceReply, connection: Turn) -> Result<fusion_build::cc:
                 .as_ref()
                 .is_some_and(|tree| !tree.unusable.is_empty());
             let object = if result.exit_code == 0 && !unusable {
-                zstd::decode_all(&result.object_zstd[..]).context("reading the object file")?
+                zstd::decode_all(&result.object_zstd[..]).with_context(|| {
+                    fusion_i18n::t!("reading the object file", "leyendo el archivo objeto")
+                })?
             } else {
                 Vec::new()
             };
@@ -1705,7 +1758,10 @@ fn placement_of(reply: PlaceReply, connection: Turn) -> Result<fusion_build::cc:
             turn: Box::new(connection),
         }),
         Some(place_reply::Kind::Send(_)) => Ok(Placement::Send(Box::new(connection))),
-        None => anyhow::bail!("empty answer from the Master"),
+        None => anyhow::bail!(fusion_i18n::t!(
+            "empty answer from the Master",
+            "respuesta vacía del Master"
+        )),
     }
 }
 
@@ -1726,12 +1782,20 @@ impl fusion_build::cc::PendingUnit for Turn {
             let message = PlaceMessage {
                 kind: Some(place_message::Kind::Unit(unit)),
             };
-            sender.send(message).await.context("sending the unit")?;
+            sender
+                .send(message)
+                .await
+                .with_context(|| fusion_i18n::t!("sending the unit", "mandando la unidad"))?;
             let reply = replies
                 .message()
                 .await
-                .context("waiting for the Master")?
-                .context("the Master closed the request")?;
+                .with_context(|| fusion_i18n::t!("waiting for the Master", "esperando al Master"))?
+                .with_context(|| {
+                    fusion_i18n::t!(
+                        "the Master closed the request",
+                        "el Master cerró la petición"
+                    )
+                })?;
             placement_of(
                 reply,
                 Turn {

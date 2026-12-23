@@ -40,7 +40,12 @@ pub fn generate_code() -> Result<String> {
     const LIMIT: u32 = u32::MAX - (u32::MAX % RANGE);
     loop {
         let mut bytes = [0_u8; 4];
-        getrandom::getrandom(&mut bytes).context("reading the system random generator")?;
+        getrandom::getrandom(&mut bytes).with_context(|| {
+            fusion_i18n::t!(
+                "reading the system random generator",
+                "leyendo el generador aleatorio del sistema"
+            )
+        })?;
         let value = u32::from_le_bytes(bytes);
         if value < LIMIT {
             return Ok(format!("{:06}", value % RANGE));
@@ -99,10 +104,15 @@ impl WorkerHandshake {
     /// Completes the key exchange with the Master's message. The key is only
     /// shared if both used the same code; check [`SessionKey::verify_ca`].
     pub fn finish(self, master_message: &[u8]) -> Result<SessionKey> {
-        let key = self
-            .spake
-            .finish(master_message)
-            .map_err(|error| anyhow::anyhow!("invalid pairing message from the Master: {error}"))?;
+        let key = self.spake.finish(master_message).map_err(|error| {
+            anyhow::anyhow!(
+                "{}",
+                fusion_i18n::t!(
+                    "invalid pairing message from the Master: {error}",
+                    "mensaje de emparejamiento del Master no válido: {error}"
+                )
+            )
+        })?;
         Ok(SessionKey::new(key, &self.message, master_message))
     }
 }
@@ -114,9 +124,15 @@ pub fn master_respond(code: &str, worker_message: &[u8]) -> Result<(SessionKey, 
         &Identity::new(WORKER_IDENTITY),
         &Identity::new(MASTER_IDENTITY),
     );
-    let key = spake
-        .finish(worker_message)
-        .map_err(|error| anyhow::anyhow!("invalid pairing message from the Worker: {error}"))?;
+    let key = spake.finish(worker_message).map_err(|error| {
+        anyhow::anyhow!(
+            "{}",
+            fusion_i18n::t!(
+                "invalid pairing message from the Worker: {error}",
+                "mensaje de emparejamiento del Worker no válido: {error}"
+            )
+        )
+    })?;
     let session = SessionKey::new(key, worker_message, &message);
     Ok((session, message))
 }
@@ -167,8 +183,11 @@ impl SessionKey {
     pub fn verify_ca(&self, ca_pem: &str, tag: &[u8]) -> Result<()> {
         if !self.verify(b"ca", &[ca_pem.as_bytes()], tag) {
             bail!(
-                "the pairing code is wrong, or this is not the Master that showed it \
-                 (each wrong try uses up one of the code's attempts)"
+                "{}",
+                fusion_i18n::t!(
+                    "the pairing code is wrong, or this is not the Master that showed it (each wrong try uses up one of the code's attempts)",
+                    "el código de emparejamiento está mal, o este no es el Master que lo mostró (cada intento fallido gasta uno de los intentos del código)"
+                )
             );
         }
         Ok(())
@@ -211,7 +230,13 @@ impl SessionKey {
             &[&[u8::from(approved)], certificate_pem.as_bytes()],
             tag,
         ) {
-            bail!("the Master's pairing answer failed authentication");
+            bail!(
+                "{}",
+                fusion_i18n::t!(
+                    "the Master's pairing answer failed authentication",
+                    "la respuesta de emparejamiento del Master no pasó la autenticación"
+                )
+            );
         }
         Ok(())
     }

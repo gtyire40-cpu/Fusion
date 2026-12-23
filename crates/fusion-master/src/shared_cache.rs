@@ -53,7 +53,7 @@ impl SharedCache {
         // A tree: its result carries what the client needs to file it
         // (TreeResult), which this cache does not keep.
         if unit.tree.is_some() {
-            return Err("a file tree".to_owned());
+            return Err(fusion_i18n::t!("a file tree", "un árbol de archivos"));
         }
         let source = fusion_build::delta::decompress(&unit.source_zstd, None, unit.source_size)?;
         let mut hash = Sha256::new();

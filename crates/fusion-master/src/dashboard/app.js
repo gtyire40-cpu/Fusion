@@ -26,7 +26,7 @@ const T = {
     all: "all", history_note: "The last {n} finished jobs. The CLI has all of them: fusion job list.", no_history: "No job matches.",
     f_job_type: "Type", f_args: "Arguments", f_priority: "Priority", f_attempts: "Attempts", f_retry: "Retry on", f_timeout: "Time limit",
     f_created: "Submitted", f_started: "Started", f_finished: "Ended", f_duration: "Duration", f_exit: "Exit code", f_message: "Message",
-    f_placement: "Why here / why waiting", f_asked: "Asked (CPU / memory)", f_limits: "Applied limits (CPU / memory)",
+    f_origin: "Where the result comes from", f_placement: "Why here / why waiting", f_asked: "Asked (CPU / memory)", f_limits: "Applied limits (CPU / memory)",
     f_used_cpu: "CPU used", f_peak: "Memory peak", f_requires: "Requires", f_machine: "Machine", not_idempotent: ", never retried by itself",
     cpu_avg: "{s} s ({avg} CPUs on average)", req_none: "nothing", req_cpus: "{n} CPUs", req_mem: "{m} available", job_missing: "The Master has no job with this ID.",
     log_note: "The last {shown} of {total}. All of it: fusion job logs {id}", log_all: "All of it ({total}).", log_empty: "No output yet.",
@@ -242,7 +242,7 @@ const T = {
     all: "todos", history_note: "Los últimos {n} trabajos terminados. La CLI los tiene todos: fusion job list.", no_history: "Ningún trabajo coincide.",
     f_job_type: "Tipo", f_args: "Argumentos", f_priority: "Prioridad", f_attempts: "Intentos", f_retry: "Reintentar si", f_timeout: "Tiempo máximo",
     f_created: "Enviado", f_started: "Empezó", f_finished: "Terminó", f_duration: "Duración", f_exit: "Código de salida", f_message: "Mensaje",
-    f_placement: "Por qué aquí / por qué espera", f_asked: "Pedido (CPU / memoria)", f_limits: "Límites aplicados (CPU / memoria)",
+    f_origin: "De dónde sale el resultado", f_placement: "Por qué aquí / por qué espera", f_asked: "Pedido (CPU / memoria)", f_limits: "Límites aplicados (CPU / memoria)",
     f_used_cpu: "CPU usada", f_peak: "Pico de memoria", f_requires: "Requisitos", f_machine: "Equipo", not_idempotent: ", nunca se reintenta solo",
     cpu_avg: "{s} s ({avg} CPUs de media)", req_none: "ninguno", req_cpus: "{n} CPUs", req_mem: "{m} disponibles", job_missing: "El Master no tiene ningún trabajo con este ID.",
     log_note: "Los últimos {shown} de {total}. Entera: fusion job logs {id}", log_all: "Entera ({total}).", log_empty: "Todavía sin salida.",
@@ -2214,13 +2214,15 @@ function drawJob(job) {
   if (job.placement || job.state === "queued") fact(sum, "f_placement", job.state === "queued" && jobsData ? whyWaiting(job, jobsData) : job.placement);
   fact(sum, "f_priority", prioName(job.priority));
   fact(sum, "f_attempts", `${job.attempts}/${job.max_attempts}`);
-  fact(sum, "f_retry", job.retry_on + (job.not_idempotent ? t("not_idempotent") : ""));
+  const causes = job.retry_on.split(",").map((cause) => (T.en[`rc_${cause}`] ? t(`rc_${cause}`) : cause));
+  fact(sum, "f_retry", causes.join(", ") + (job.not_idempotent ? t("not_idempotent") : ""));
   fact(sum, "f_timeout", span(job.timeout_secs * 1000));
   fact(sum, "f_created", when(job.created_ms));
   if (job.started_ms) fact(sum, "f_started", when(job.started_ms));
   if (job.finished_ms) fact(sum, "f_finished", when(job.finished_ms));
   if (job.started_ms && job.finished_ms) fact(sum, "f_duration", dur(job.finished_ms - job.started_ms));
   if (job.exit_code != null) fact(sum, "f_exit", String(job.exit_code), job.exit_code === 0 ? "yes" : "bad");
+  if (job.origin) fact(sum, "f_origin", job.origin);
   if (job.message) fact(sum, "f_message", job.message);
   fact(sum, "f_job_id", job.id);
 

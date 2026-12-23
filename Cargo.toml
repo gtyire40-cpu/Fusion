@@ -68,6 +68,8 @@ protoc-bin-vendored = "3"
 uuid = { version = "1.12", features = ["v4"] }
 # Phase 4b: compressing compiler packages and compilation units.
 zstd = "0.13"
+# Computational cache: inflating PNG data to compare decoded pixels (pure Rust, no unsafe).
+miniz_oxide = "0.8"
 x509-parser = { version = "0.16", features = ["verify"] }
 
 [workspace.lints.rust]

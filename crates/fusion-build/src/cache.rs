@@ -49,7 +49,8 @@ impl Cache {
         if let Some(dir) = std::env::var_os("XDG_CACHE_HOME").filter(|dir| !dir.is_empty()) {
             return Ok(PathBuf::from(dir).join("fusion/cc"));
         }
-        let home = std::env::var_os("HOME").context("HOME is not set")?;
+        let home = std::env::var_os("HOME")
+            .with_context(|| fusion_i18n::t!("HOME is not set", "HOME no está definido"))?;
         Ok(PathBuf::from(home).join(".cache/fusion/cc"))
     }
 
@@ -167,8 +168,12 @@ impl Cache {
             .truncate(false)
             .mode(0o600)
             .open(dir.join(key))?;
-        nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusive)
-            .map_err(|(_, errno)| anyhow::anyhow!("locking a unit being compiled: {errno}"))
+        nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusive).map_err(|(_, errno)| {
+            anyhow::anyhow!(fusion_i18n::t!(
+                "locking a unit being compiled: {errno}",
+                "bloqueando una unidad que se está compilando: {errno}"
+            ))
+        })
     }
 
     /// Deletes the lock files of units not compiled for an hour (and not
@@ -233,17 +238,31 @@ impl Cache {
 }
 
 fn decode(data: &[u8]) -> Result<Entry> {
-    let rest = data
-        .strip_prefix(MAGIC)
-        .context("not a Fusion cache entry")?;
+    let rest = data.strip_prefix(MAGIC).with_context(|| {
+        fusion_i18n::t!(
+            "not a Fusion cache entry",
+            "no es una entrada de la caché de Fusion"
+        )
+    })?;
     if rest.len() < 8 {
-        bail!("truncated cache entry");
+        bail!(fusion_i18n::t!(
+            "truncated cache entry",
+            "entrada de la caché cortada"
+        ));
     }
     let (length, rest) = rest.split_at(8);
     let length = u64::from_le_bytes(length.try_into().expect("8 bytes"));
-    let length = usize::try_from(length).context("cache entry too large")?;
+    let length = usize::try_from(length).with_context(|| {
+        fusion_i18n::t!(
+            "cache entry too large",
+            "entrada de la caché demasiado grande"
+        )
+    })?;
     if rest.len() < length {
-        bail!("truncated cache entry");
+        bail!(fusion_i18n::t!(
+            "truncated cache entry",
+            "entrada de la caché cortada"
+        ));
     }
     let (stderr, object) = rest.split_at(length);
     Ok(Entry {
@@ -263,7 +282,12 @@ pub fn write_atomically(path: &Path, data: &[u8], mode: Option<u32>) -> Result<(
         .unwrap_or(Path::new("."));
     let name = path
         .file_name()
-        .context("the path has no file name")?
+        .with_context(|| {
+            fusion_i18n::t!(
+                "the path has no file name",
+                "la ruta no tiene nombre de archivo"
+            )
+        })?
         .to_string_lossy();
     let temporary = dir.join(format!(
         ".{name}.fusion-{}-{}.tmp",

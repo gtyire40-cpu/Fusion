@@ -68,7 +68,7 @@ pub async fn keep_copy(files: &Transfer, data_dir: &Path, entry: &ArtifactEntry)
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| name.ends_with(".s2"))
-        .context("not a copy's name")?
+        .with_context(|| fusion_i18n::t!("not a copy's name", "no es el nombre de una copia"))?
         .to_owned();
     let cached = files.fetch(entry).await?;
     let dir = data_dir.join(COPIES_DIR);
@@ -101,7 +101,11 @@ pub async fn apply_update(
     fusion_network::seal::verify_update(ca_pem, &entry.sha256, signature)?;
     let (blocked, current) = program_state();
     ensure!(blocked.is_empty(), "{blocked}");
-    ensure!(current != entry.sha256, "it already runs that program");
+    ensure!(
+        current != entry.sha256,
+        "{}",
+        fusion_i18n::t!("it already runs that program", "ya ejecuta ese programa")
+    );
     let downloaded = files.fetch(entry).await?;
     let program = program()?;
     let new = program.with_extension("new");
@@ -138,7 +142,9 @@ pub async fn apply_update(
     let error = std::process::Command::new(&program)
         .args(without_code(std::env::args_os().skip(1)))
         .exec();
-    Err(error).context("starting the new program")
+    Err(error).with_context(|| {
+        fusion_i18n::t!("starting the new program", "arrancando el programa nuevo")
+    })
 }
 
 /// The same arguments without the pairing code: once paired, `join --code`

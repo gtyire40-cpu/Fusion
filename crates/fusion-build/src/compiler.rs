@@ -112,10 +112,11 @@ fn resolve_in(name: &OsStr, path: &OsStr, masquerade: Option<&Path>) -> Result<P
             return Ok(candidate);
         }
     }
-    bail!(
+    bail!(fusion_i18n::t!(
         "compiler {:?} not found in PATH (outside Fusion's own directory)",
+        "no se encontró el compilador {:?} en el PATH (fuera de la carpeta de Fusion)",
         name
-    )
+    ))
 }
 
 /// SHA-256 of the compiler: its executable and, for GCC, the real

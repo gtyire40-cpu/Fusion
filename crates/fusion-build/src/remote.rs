@@ -84,16 +84,30 @@ const PREPROCESSOR_FLAGS: &[&str] = &[
 ];
 
 /// Why a unit is compiled locally instead of on another node.
-pub fn local_only_reason(unit: &Compilation) -> Option<&'static str> {
+pub fn local_only_reason(unit: &Compilation) -> Option<String> {
+    use fusion_i18n::t;
     unit.args.iter().find_map(|arg| match arg.as_str() {
-        "-g3" | "-ggdb3" => Some("macro debug information (-g3)"),
-        "-fdebug-macro" => Some("macro debug information"),
-        "-fdirectives-only" | "-fpreprocessed" => Some("already preprocessed"),
-        "-traditional" | "-traditional-cpp" => Some("traditional preprocessing"),
+        "-g3" | "-ggdb3" => Some(t!(
+            "macro debug information (-g3)",
+            "información de depuración de macros (-g3)"
+        )),
+        "-fdebug-macro" => Some(t!(
+            "macro debug information",
+            "información de depuración de macros"
+        )),
+        "-fdirectives-only" | "-fpreprocessed" => {
+            Some(t!("already preprocessed", "ya preprocesado"))
+        }
+        "-traditional" | "-traditional-cpp" => {
+            Some(t!("traditional preprocessing", "preprocesado tradicional"))
+        }
         // The compiler picks the CPU it runs on: another node would build
         // for its own (AVX-512 objects crash on a CPU without it).
         // -mtune=native only reorders instructions: safe anywhere.
-        "-march=native" | "-mcpu=native" => Some("code for this machine's CPU (-march=native)"),
+        "-march=native" | "-mcpu=native" => Some(t!(
+            "code for this machine's CPU (-march=native)",
+            "código para la CPU de este equipo (-march=native)"
+        )),
         _ => None,
     })
 }
@@ -233,7 +247,10 @@ pub fn probe_sandbox() -> Result<PathBuf, String> {
         .map(PathBuf::from)
         .find(|path| path.is_file())
     else {
-        return Err("bubblewrap (bwrap) is not installed".to_owned());
+        return Err(fusion_i18n::t!(
+            "bubblewrap (bwrap) is not installed",
+            "bubblewrap (bwrap) no está instalado"
+        ));
     };
     // The same namespaces and mounts as a real unit (sandbox_command), so
     // that a Worker never offers a sandbox that then fails on every unit.
@@ -335,7 +352,10 @@ pub fn tree_preprocess_args(unit: &Compilation) -> Vec<String> {
 /// [`check_remote_args`] and nothing that writes elsewhere or loads code.
 pub fn check_preprocess_args(args: &[String]) -> Result<(), String> {
     if args.len() > MAX_ARGS || args.iter().any(|arg| arg.len() > MAX_ARG_BYTES) {
-        return Err("the preprocessor command is too long".to_owned());
+        return Err(fusion_i18n::t!(
+            "the preprocessor command is too long",
+            "la orden del preprocesador es demasiado larga"
+        ));
     }
     let refused = args.iter().find(|arg| {
         arg.starts_with('@')
@@ -347,9 +367,10 @@ pub fn check_preprocess_args(args: &[String]) -> Result<(), String> {
     });
     match refused {
         Some(arg) => Err(format!("option {arg} is not allowed in a tree unit")),
-        None if !args.iter().any(|arg| arg == "-E") => {
-            Err("a tree unit's command must preprocess (-E)".to_owned())
-        }
+        None if !args.iter().any(|arg| arg == "-E") => Err(fusion_i18n::t!(
+            "a tree unit's command must preprocess (-E)",
+            "la orden de una unidad de árbol tiene que preprocesar (-E)"
+        )),
         None => Ok(()),
     }
 }

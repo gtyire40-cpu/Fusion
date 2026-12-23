@@ -6,6 +6,7 @@ pub mod code_pairing;
 pub mod dashboard;
 pub mod jobs;
 pub mod placement;
+mod png_pixels;
 mod relay;
 pub mod render;
 pub mod service;
@@ -248,7 +249,10 @@ pub enum MasterCommand {
 pub async fn run(command: MasterCommand) -> Result<()> {
     match command {
         MasterCommand::Install { .. } | MasterCommand::Uninstall => {
-            bail!("`fusion master install` and `uninstall` are run by the fusion command")
+            bail!(fusion_i18n::t!(
+                "`fusion master install` and `uninstall` are run by the fusion command",
+                "`fusion master install` y `uninstall` los ejecuta la orden fusion"
+            ))
         }
         MasterCommand::Start {
             advertise_host,
@@ -452,11 +456,19 @@ pub fn show_node(data_dir: &Path, node_id: &str, json: bool) -> Result<()> {
         )
         .optional()?
         .with_context(|| format!("unknown node {node_id}"))?;
-    let capabilities_json = node
-        .2
-        .context("this node has not sent hardware capabilities yet")?;
+    let capabilities_json = node.2.with_context(|| {
+        fusion_i18n::t!(
+            "this node has not sent hardware capabilities yet",
+            "este nodo aún no ha mandado sus capacidades de hardware"
+        )
+    })?;
     let capabilities: HardwareSnapshot =
-        serde_json::from_str(&capabilities_json).context("stored node capabilities are invalid")?;
+        serde_json::from_str(&capabilities_json).with_context(|| {
+            fusion_i18n::t!(
+                "stored node capabilities are invalid",
+                "las capacidades guardadas del nodo no son válidas"
+            )
+        })?;
     let detail = NodeDetail {
         node_id,
         node_name: node.0,
@@ -810,16 +822,32 @@ impl std::fmt::Display for Forgotten {
             log_entries,
         } = self;
         if !node_record && !pairing_request && *jobs == 0 {
-            return write!(f, "{node_name} ({node_id}) was already forgotten.");
+            return write!(
+                f,
+                "{}",
+                fusion_i18n::t!(
+                    "{node_name} ({node_id}) was already forgotten.",
+                    "{node_name} ({node_id}) ya estaba olvidado."
+                )
+            );
         }
         writeln!(
             f,
-            "Forgot {node_name} ({node_id}): removed its node record, its pairing request and \
-             {jobs} job(s) with {log_entries} log entries."
+            "{}",
+            fusion_i18n::t!(
+                "Forgot {node_name} ({node_id}): removed its node record, its pairing request and \
+                 {jobs} job(s) with {log_entries} log entries.",
+                "{node_name} ({node_id}) olvidado: borrados su registro de nodo, su petición de \
+                 emparejamiento y {jobs} trabajo(s) con {log_entries} líneas de registro."
+            )
         )?;
         write!(
             f,
-            "Its identity stays blocked: the Master keeps refusing it if it tries to connect."
+            "{}",
+            fusion_i18n::t!(
+                "Its identity stays blocked: the Master keeps refusing it if it tries to connect.",
+                "Su identidad sigue bloqueada: el Master la seguirá rechazando si intenta conectarse."
+            )
         )
     }
 }
@@ -903,13 +931,17 @@ pub(crate) fn is_revoked(connection: &Connection, node_id: &str) -> rusqlite::Re
 pub(crate) fn reject_revoked(connection: &Connection, node_id: &str) -> Result<(), Status> {
     match is_revoked(connection, node_id) {
         Ok(false) => Ok(()),
-        Ok(true) => Err(Status::permission_denied(REVOKED_MESSAGE)),
+        Ok(true) => Err(Status::permission_denied(revoked_message())),
         Err(error) => Err(Status::internal(format!("checking revocation: {error}"))),
     }
 }
 
-pub(crate) const REVOKED_MESSAGE: &str =
-    "this Worker has been revoked on the Master; pair it again as a new Worker to rejoin";
+pub(crate) fn revoked_message() -> String {
+    fusion_i18n::t!(
+        "this Worker has been revoked on the Master; pair it again as a new Worker to rejoin",
+        "este Worker está revocado en el Master; emparéjalo otra vez como Worker nuevo para volver"
+    )
+}
 
 /// Allows one event per interval, for every caller together.
 pub(crate) struct RateLimiter {
@@ -1256,15 +1288,15 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
     );
 
     let result = tokio::select! {
-        result = &mut pair_server => result.context("pairing service stopped"),
-        result = &mut node_server => result.context("node service stopped"),
-        result = &mut code_server => result.context("code pairing service stopped"),
-        result = &mut ca_server => result.context("CA download service stopped"),
-        result = &mut dispatcher => result.context("job dispatcher stopped"),
-        result = &mut build_server => result.context("compilation request service stopped"),
+        result = &mut pair_server => result.with_context(|| fusion_i18n::t!("pairing service stopped", "el servicio de emparejamiento se paró")),
+        result = &mut node_server => result.with_context(|| fusion_i18n::t!("node service stopped", "el servicio de nodos se paró")),
+        result = &mut code_server => result.with_context(|| fusion_i18n::t!("code pairing service stopped", "el servicio de emparejamiento con código se paró")),
+        result = &mut ca_server => result.with_context(|| fusion_i18n::t!("CA download service stopped", "el servicio de descarga de la CA se paró")),
+        result = &mut dispatcher => result.with_context(|| fusion_i18n::t!("job dispatcher stopped", "el repartidor de trabajos se paró")),
+        result = &mut build_server => result.with_context(|| fusion_i18n::t!("compilation request service stopped", "el servicio de peticiones de compilación se paró")),
         result = &mut dashboard_server => result.context("dashboard stopped"),
         result = tokio::signal::ctrl_c() => {
-            result.context("waiting for shutdown signal")?;
+            result.with_context(|| fusion_i18n::t!("waiting for shutdown signal", "esperando la señal de apagado"))?;
             println!("{}", t!("Stopping Fusion Master.", "Parando el Master de Fusion."));
             Ok(())
         }
@@ -1288,7 +1320,11 @@ fn bind_listener(address: SocketAddr) -> Result<TcpListener> {
             Err(error) => {
                 let fallback = SocketAddr::from(([0, 0, 0, 0], address.port()));
                 eprintln!(
-                    "WARNING: cannot listen on IPv6 ({error}); using {fallback} (IPv4 only)."
+                    "{}",
+                    fusion_i18n::t!(
+                        "WARNING: cannot listen on IPv6 ({error}); using {fallback} (IPv4 only).",
+                        "AVISO: no se puede escuchar en IPv6 ({error}); se usa {fallback} (solo IPv4)."
+                    )
                 );
                 return std_listener(fallback);
             }
@@ -1351,7 +1387,12 @@ async fn handle_ca_request(mut stream: TcpStream, ca_pem: &str) -> Result<()> {
     let mut request = [0_u8; 1024];
     let read = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut request))
         .await
-        .context("timed out waiting for CA request")??;
+        .with_context(|| {
+            fusion_i18n::t!(
+                "timed out waiting for CA request",
+                "se acabó el tiempo esperando la petición de la CA"
+            )
+        })??;
     let is_ca_request = request[..read].starts_with(b"GET /ca.pem HTTP/1.");
     let (status, body) = if is_ca_request {
         ("200 OK", ca_pem)
@@ -1384,12 +1425,23 @@ impl PairingService for PairingApi {
             || request.node_name.len() > 128
             || request.certificate_signing_request_pem.len() > 16_384
         {
-            return Err(Status::invalid_argument("invalid pairing request fields"));
+            return Err(Status::invalid_argument(fusion_i18n::t!(
+                "invalid pairing request fields",
+                "campos de la petición de emparejamiento no válidos"
+            )));
         }
-        validate_worker_csr(&request.certificate_signing_request_pem)
-            .map_err(|_| Status::invalid_argument("invalid Worker certificate signing request"))?;
-        uuid::Uuid::parse_str(&request.request_id)
-            .map_err(|_| Status::invalid_argument("request_id must be a UUID"))?;
+        validate_worker_csr(&request.certificate_signing_request_pem).map_err(|_| {
+            Status::invalid_argument(fusion_i18n::t!(
+                "invalid Worker certificate signing request",
+                "petición de firma de certificado del Worker no válida"
+            ))
+        })?;
+        uuid::Uuid::parse_str(&request.request_id).map_err(|_| {
+            Status::invalid_argument(fusion_i18n::t!(
+                "request_id must be a UUID",
+                "request_id tiene que ser un UUID"
+            ))
+        })?;
         if !self.limiter.try_acquire_at(Instant::now()) {
             return Err(Status::resource_exhausted(
                 "too many pairing requests; try again in a few seconds",
@@ -1418,7 +1470,7 @@ impl PairingService for PairingApi {
             )
             .map_err(|error| match error {
                 rusqlite::Error::SqliteFailure(code, _) if code.code == rusqlite::ErrorCode::ConstraintViolation => {
-                    Status::already_exists("pairing request already exists")
+                    Status::already_exists(fusion_i18n::t!("pairing request already exists", "la petición de emparejamiento ya existe"))
                 }
                 other => Status::internal(format!("storing pairing request: {other}")),
             })?;
@@ -1443,12 +1495,22 @@ impl PairingService for PairingApi {
             )
             .optional()
             .map_err(|error| Status::internal(format!("reading pairing request: {error}")))?
-            .ok_or_else(|| Status::not_found("pairing request not found"))?;
+            .ok_or_else(|| {
+                Status::not_found(fusion_i18n::t!(
+                    "pairing request not found",
+                    "no se encontró la petición de emparejamiento"
+                ))
+            })?;
         let state = match result.0 {
             1 => PairingState::Pending,
             2 => PairingState::Approved,
             3 => PairingState::Rejected,
-            _ => return Err(Status::internal("unknown pairing request state")),
+            _ => {
+                return Err(Status::internal(fusion_i18n::t!(
+                    "unknown pairing request state",
+                    "estado desconocido de la petición de emparejamiento"
+                )));
+            }
         };
         Ok(Response::new(PairingStatusResponse {
             state: state as i32,
@@ -1488,17 +1550,32 @@ impl NodeService for NodeApi {
                 )
                 .optional()
                 .map_err(|error| Status::internal(format!("checking registered worker: {error}")))?
-                .ok_or_else(|| Status::permission_denied("worker is not registered"))?;
+                .ok_or_else(|| {
+                    Status::permission_denied(fusion_i18n::t!(
+                        "worker is not registered",
+                        "el Worker no está registrado"
+                    ))
+                })?;
         }
         let id = request.into_inner().toolchain_id;
         if !fusion_build::toolchain::is_package_id(&id) {
-            return Err(Status::invalid_argument("invalid compiler package id"));
+            return Err(Status::invalid_argument(fusion_i18n::t!(
+                "invalid compiler package id",
+                "id de paquete del compilador no válido"
+            )));
         }
-        let path = build::stored_package(&self.data_dir, &id)
-            .ok_or_else(|| Status::not_found("unknown compiler package"))?;
-        let data = tokio::fs::read(&path)
-            .await
-            .map_err(|_| Status::not_found("unknown compiler package"))?;
+        let path = build::stored_package(&self.data_dir, &id).ok_or_else(|| {
+            Status::not_found(fusion_i18n::t!(
+                "unknown compiler package",
+                "paquete del compilador desconocido"
+            ))
+        })?;
+        let data = tokio::fs::read(&path).await.map_err(|_| {
+            Status::not_found(fusion_i18n::t!(
+                "unknown compiler package",
+                "paquete del compilador desconocido"
+            ))
+        })?;
         let (sender, receiver) = tokio::sync::mpsc::channel(4);
         tokio::spawn(async move {
             for chunk in data.chunks(1 << 20) {
@@ -1534,7 +1611,12 @@ impl NodeService for NodeApi {
                 })
                 .optional()
                 .map_err(|error| Status::internal(format!("checking registered worker: {error}")))?
-                .ok_or_else(|| Status::permission_denied("worker is not registered"))?;
+                .ok_or_else(|| {
+                    Status::permission_denied(fusion_i18n::t!(
+                        "worker is not registered",
+                        "el Worker no está registrado"
+                    ))
+                })?;
         }
         let (link, frames) = self.relay.open(&node_id);
         let relay = Arc::clone(&self.relay);
@@ -1562,7 +1644,10 @@ impl NodeService for NodeApi {
         let node_id = peer_node_id(&request)?;
         let fusion_proto::v1::ArtifactRequest { sha256, offset } = request.into_inner();
         if !fusion_build::artifact::is_id(&sha256) {
-            return Err(Status::invalid_argument("invalid artifact id"));
+            return Err(Status::invalid_argument(fusion_i18n::t!(
+                "invalid artifact id",
+                "id de archivo no válido"
+            )));
         }
         {
             let connection = open_database(&self.data_dir)
@@ -1588,17 +1673,28 @@ impl NodeService for NodeApi {
         }
         let path = jobs::artifact_store(&self.data_dir)
             .path(&sha256)
-            .ok_or_else(|| Status::not_found("the file is not in the Master's store"))?;
-        let mut file = tokio::fs::File::open(&path)
-            .await
-            .map_err(|_| Status::not_found("the file is not in the Master's store"))?;
+            .ok_or_else(|| {
+                Status::not_found(fusion_i18n::t!(
+                    "the file is not in the Master's store",
+                    "el archivo no está en el almacén del Master"
+                ))
+            })?;
+        let mut file = tokio::fs::File::open(&path).await.map_err(|_| {
+            Status::not_found(fusion_i18n::t!(
+                "the file is not in the Master's store",
+                "el archivo no está en el almacén del Master"
+            ))
+        })?;
         let compressed_size = file
             .metadata()
             .await
             .map_err(|error| Status::internal(error.to_string()))?
             .len();
         if offset > compressed_size {
-            return Err(Status::out_of_range("offset past the end of the file"));
+            return Err(Status::out_of_range(fusion_i18n::t!(
+                "offset past the end of the file",
+                "posición más allá del final del archivo"
+            )));
         }
         file.seek(std::io::SeekFrom::Start(offset))
             .await
@@ -1637,7 +1733,13 @@ impl NodeService for NodeApi {
             // ones measure the round trip, not the link).
             if let Some(speed) = download_speed(sent, started.elapsed().as_secs_f64()) {
                 if let Err(error) = record_download_speed(&data_dir, &node_id, speed) {
-                    eprintln!("Could not record the download speed of {node_id}: {error:#}");
+                    eprintln!(
+                        "{}",
+                        fusion_i18n::t!(
+                            "Could not record the download speed of {node_id}: {error:#}",
+                            "No se pudo guardar la velocidad de descarga de {node_id}: {error:#}"
+                        )
+                    );
                 }
             }
         });
@@ -1659,7 +1761,10 @@ impl NodeService for NodeApi {
             .ok_or_else(|| Status::invalid_argument("no file"))?;
         let sha256 = first.sha256.clone();
         if !fusion_build::artifact::is_id(&sha256) {
-            return Err(Status::invalid_argument("invalid artifact id"));
+            return Err(Status::invalid_argument(fusion_i18n::t!(
+                "invalid artifact id",
+                "id de archivo no válido"
+            )));
         }
         {
             let connection = open_database(&self.data_dir)
@@ -1677,9 +1782,10 @@ impl NodeService for NodeApi {
                 )
                 .map_err(|error| Status::internal(format!("checking the job: {error}")))?;
             if !active {
-                return Err(Status::permission_denied(
+                return Err(Status::permission_denied(fusion_i18n::t!(
                     "that job is not running on this Worker",
-                ));
+                    "ese trabajo no está en marcha en este Worker"
+                )));
             }
         }
         let store = jobs::artifact_store(&self.data_dir);
@@ -1703,7 +1809,10 @@ impl NodeService for NodeApi {
                 received += data.len() as u64;
                 // Compressed data never grows much past the original.
                 if received > fusion_build::artifact::MAX_FILE_BYTES + (64 << 20) {
-                    return Err(Status::resource_exhausted("result file too large"));
+                    return Err(Status::resource_exhausted(fusion_i18n::t!(
+                        "result file too large",
+                        "archivo de resultado demasiado grande"
+                    )));
                 }
                 file.write_all(&data)
                     .await
@@ -1749,9 +1858,10 @@ impl NodeService for NodeApi {
         let cert_node_id = peer_node_id(&request)?;
         let register = request.into_inner();
         if register.node_id != cert_node_id {
-            return Err(Status::permission_denied(
+            return Err(Status::permission_denied(fusion_i18n::t!(
                 "node_id does not match the client certificate",
-            ));
+                "node_id no corresponde al certificado del cliente"
+            )));
         }
         // Not the text Masters from before the version negotiation used
         // ("invalid node name or unsupported protocol version"): Workers read
@@ -1773,11 +1883,17 @@ impl NodeService for NodeApi {
             )
             .optional()
             .map_err(|error| Status::internal(format!("checking worker pairing: {error}")))?
-            .ok_or_else(|| Status::permission_denied("worker has not been approved"))?;
+            .ok_or_else(|| {
+                Status::permission_denied(fusion_i18n::t!(
+                    "worker has not been approved",
+                    "el Worker no ha sido aprobado"
+                ))
+            })?;
         if paired_name != register.node_name {
-            return Err(Status::permission_denied(
+            return Err(Status::permission_denied(fusion_i18n::t!(
                 "node name does not match the approved pairing request",
-            ));
+                "el nombre del nodo no corresponde a la petición de emparejamiento aprobada"
+            )));
         }
 
         let Some(worker_protocols) = protocol::worker_range(
@@ -1799,8 +1915,13 @@ impl NodeService for NodeApi {
                 master_software: Some(protocol::SOFTWARE_VERSION.to_owned()),
             };
             eprintln!(
-                "Refused {} ({}): {mismatch}",
-                register.node_name, register.node_id
+                "{}",
+                fusion_i18n::t!(
+                    "Refused {} ({}): {mismatch}",
+                    "Rechazado {} ({}): {mismatch}",
+                    register.node_name,
+                    register.node_id
+                )
             );
             return Err(Status::failed_precondition(mismatch.to_string()));
         };
@@ -1831,9 +1952,10 @@ impl NodeService for NodeApi {
         let cert_node_id = peer_node_id(&request)?;
         let heartbeat = request.into_inner();
         if heartbeat.node_id != cert_node_id {
-            return Err(Status::permission_denied(
+            return Err(Status::permission_denied(fusion_i18n::t!(
                 "node_id does not match the client certificate",
-            ));
+                "node_id no corresponde al certificado del cliente"
+            )));
         }
         let connection = open_database(&self.data_dir)
             .map_err(|error| Status::internal(format!("opening node database: {error}")))?;
@@ -1846,7 +1968,12 @@ impl NodeService for NodeApi {
             )
             .optional()
             .map_err(|error| Status::internal(format!("checking registered worker: {error}")))?
-            .ok_or_else(|| Status::permission_denied("worker is not registered"))?;
+            .ok_or_else(|| {
+                Status::permission_denied(fusion_i18n::t!(
+                    "worker is not registered",
+                    "el Worker no está registrado"
+                ))
+            })?;
         let last_seen = now_unix_ms()
             .map_err(|error| Status::internal(format!("reading system clock: {error}")))?;
         connection
@@ -1891,14 +2018,17 @@ impl NodeService for NodeApi {
         request: Request<fusion_proto::v1::ResourceUpdate>,
     ) -> Result<Response<NodeStatus>, Status> {
         let cert_node_id = peer_node_id(&request)?;
-        let capabilities = request
-            .into_inner()
-            .capabilities
-            .ok_or_else(|| Status::invalid_argument("resource update is missing capabilities"))?;
+        let capabilities = request.into_inner().capabilities.ok_or_else(|| {
+            Status::invalid_argument(fusion_i18n::t!(
+                "resource update is missing capabilities",
+                "a la actualización de recursos le faltan las capacidades"
+            ))
+        })?;
         if capabilities.node_id != cert_node_id {
-            return Err(Status::permission_denied(
+            return Err(Status::permission_denied(fusion_i18n::t!(
                 "node_id does not match the client certificate",
-            ));
+                "node_id no corresponde al certificado del cliente"
+            )));
         }
         validate_capabilities(&capabilities)?;
         let connection = open_database(&self.data_dir)
@@ -1912,7 +2042,12 @@ impl NodeService for NodeApi {
             )
             .optional()
             .map_err(|error| Status::internal(format!("checking registered worker: {error}")))?
-            .ok_or_else(|| Status::permission_denied("worker is not registered"))?;
+            .ok_or_else(|| {
+                Status::permission_denied(fusion_i18n::t!(
+                    "worker is not registered",
+                    "el Worker no está registrado"
+                ))
+            })?;
 
         let received_at = now_unix_ms()
             .map_err(|error| Status::internal(format!("reading system clock: {error}")))?;
@@ -1934,10 +2069,16 @@ impl NodeService for NodeApi {
 
 fn validate_capabilities(capabilities: &fusion_proto::v1::NodeCapabilities) -> Result<(), Status> {
     let Some(cpu) = capabilities.cpu.as_ref() else {
-        return Err(Status::invalid_argument("CPU capabilities are required"));
+        return Err(Status::invalid_argument(fusion_i18n::t!(
+            "CPU capabilities are required",
+            "hacen falta las capacidades de CPU"
+        )));
     };
     let Some(memory) = capabilities.memory.as_ref() else {
-        return Err(Status::invalid_argument("memory capabilities are required"));
+        return Err(Status::invalid_argument(fusion_i18n::t!(
+            "memory capabilities are required",
+            "hacen falta las capacidades de memoria"
+        )));
     };
     if capabilities.observed_unix_ms <= 0
         || cpu.vendor.len() > 256
@@ -1961,22 +2102,25 @@ fn validate_capabilities(capabilities: &fusion_proto::v1::NodeCapabilities) -> R
             .as_ref()
             .is_some_and(|address| address.len() > 128)
     {
-        return Err(Status::invalid_argument(
+        return Err(Status::invalid_argument(fusion_i18n::t!(
             "invalid hardware capability fields",
-        ));
+            "campos de capacidades de hardware no válidos"
+        )));
     }
     if let Some(value) = cpu.utilization_percent {
         if !value.is_finite() || !(0.0..=100.0).contains(&value) {
-            return Err(Status::invalid_argument(
+            return Err(Status::invalid_argument(fusion_i18n::t!(
                 "CPU utilization must be between 0 and 100",
-            ));
+                "el uso de CPU tiene que estar entre 0 y 100"
+            )));
         }
     }
     if let Some(value) = cpu.temperature_celsius {
         if !value.is_finite() || !(-20.0..=150.0).contains(&value) {
-            return Err(Status::invalid_argument(
+            return Err(Status::invalid_argument(fusion_i18n::t!(
                 "CPU temperature is outside supported range",
-            ));
+                "la temperatura de la CPU está fuera del rango admitido"
+            )));
         }
     }
     for load in [cpu.load_average_1, cpu.load_average_5, cpu.load_average_15]
@@ -1984,16 +2128,18 @@ fn validate_capabilities(capabilities: &fusion_proto::v1::NodeCapabilities) -> R
         .flatten()
     {
         if !load.is_finite() || load < 0.0 {
-            return Err(Status::invalid_argument(
+            return Err(Status::invalid_argument(fusion_i18n::t!(
                 "CPU load averages must be non-negative",
-            ));
+                "las cargas medias de CPU no pueden ser negativas"
+            )));
         }
     }
     if let Some(value) = capabilities.master_latency_ms {
         if !value.is_finite() || value < 0.0 {
-            return Err(Status::invalid_argument(
+            return Err(Status::invalid_argument(fusion_i18n::t!(
                 "master latency must be non-negative",
-            ));
+                "la latencia al Master no puede ser negativa"
+            )));
         }
     }
     for interface in &capabilities.network_interfaces {
@@ -2005,12 +2151,16 @@ fn validate_capabilities(capabilities: &fusion_proto::v1::NodeCapabilities) -> R
                 .iter()
                 .any(|address| address.len() > 128)
         {
-            return Err(Status::invalid_argument("invalid network interface fields"));
+            return Err(Status::invalid_argument(fusion_i18n::t!(
+                "invalid network interface fields",
+                "campos de interfaz de red no válidos"
+            )));
         }
         if fusion_proto::v1::ConnectionType::try_from(interface.connection_type).is_err() {
-            return Err(Status::invalid_argument(
+            return Err(Status::invalid_argument(fusion_i18n::t!(
                 "unknown network interface connection type",
-            ));
+                "tipo de conexión de interfaz de red desconocido"
+            )));
         }
     }
     Ok(())
@@ -2019,10 +2169,18 @@ fn validate_capabilities(capabilities: &fusion_proto::v1::NodeCapabilities) -> R
 fn snapshot_from_proto(
     capabilities: fusion_proto::v1::NodeCapabilities,
 ) -> anyhow::Result<HardwareSnapshot> {
-    let cpu = capabilities.cpu.context("CPU capabilities are required")?;
-    let memory = capabilities
-        .memory
-        .context("memory capabilities are required")?;
+    let cpu = capabilities.cpu.with_context(|| {
+        fusion_i18n::t!(
+            "CPU capabilities are required",
+            "hacen falta las capacidades de CPU"
+        )
+    })?;
+    let memory = capabilities.memory.with_context(|| {
+        fusion_i18n::t!(
+            "memory capabilities are required",
+            "hacen falta las capacidades de memoria"
+        )
+    })?;
     Ok(HardwareSnapshot {
         observed_unix_ms: capabilities.observed_unix_ms,
         cpu: CpuCapabilities {
@@ -2070,14 +2228,24 @@ fn snapshot_from_proto(
 }
 
 pub(crate) fn peer_node_id<T>(request: &Request<T>) -> Result<String, Status> {
-    let certificates = request
-        .peer_certs()
-        .ok_or_else(|| Status::unauthenticated("client certificate is required"))?;
-    let certificate = certificates
-        .first()
-        .ok_or_else(|| Status::unauthenticated("client certificate is missing"))?;
-    let (_, certificate) = parse_x509_certificate(certificate.as_ref())
-        .map_err(|_| Status::unauthenticated("invalid client certificate"))?;
+    let certificates = request.peer_certs().ok_or_else(|| {
+        Status::unauthenticated(fusion_i18n::t!(
+            "client certificate is required",
+            "hace falta el certificado del cliente"
+        ))
+    })?;
+    let certificate = certificates.first().ok_or_else(|| {
+        Status::unauthenticated(fusion_i18n::t!(
+            "client certificate is missing",
+            "falta el certificado del cliente"
+        ))
+    })?;
+    let (_, certificate) = parse_x509_certificate(certificate.as_ref()).map_err(|_| {
+        Status::unauthenticated(fusion_i18n::t!(
+            "invalid client certificate",
+            "certificado del cliente no válido"
+        ))
+    })?;
     certificate
         .subject()
         .iter_common_name()
@@ -2110,36 +2278,58 @@ fn node_status(node_id: String, node_name: String, last_seen: i64) -> NodeStatus
 /// 5: the tables `results` and `executions` and the job columns
 /// `result_key` and `result_program` (Predictive Compute 1a).
 /// 6: the job column `useful_until_ms` (Predictive Compute 1b).
-const SCHEMA_VERSION: i64 = 6;
+/// 7: the job column `result_comparator` (FCC).
+const SCHEMA_VERSION: i64 = 7;
 
-/// Copies a database with data before its schema changes.
-fn backup_before_migration(connection: &Connection, data_dir: &Path) -> Result<()> {
-    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version >= SCHEMA_VERSION {
-        return Ok(());
-    }
+fn schema_version(connection: &Connection) -> Result<i64> {
+    Ok(connection.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+}
+
+/// Copies a database with data before its schema changes: checked
+/// (integrity and the rows of every table), synced, and only then named as
+/// a copy. Refused without room for the copy and the migration's journal.
+fn backup_before_migration(connection: &Connection, data_dir: &Path, version: i64) -> Result<()> {
     let has_data: bool = connection.query_row(
         "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nodes')",
         [],
         |row| row.get(0),
     )?;
-    if has_data {
-        let copy = backup::make(data_dir, &format!("before-schema-{SCHEMA_VERSION}-"))
-            .context("copying the database before changing its schema")?;
-        eprintln!(
-            "The database schema changes (version {version} to {SCHEMA_VERSION}); a copy was \
-             made first: {}",
+    if !has_data {
+        return Ok(());
+    }
+    let size: u64 = ["fusion.sqlite3", "fusion.sqlite3-wal"]
+        .iter()
+        .filter_map(|name| std::fs::metadata(data_dir.join(name)).ok())
+        .map(|metadata| metadata.len())
+        .sum();
+    fusion_build::artifact::ensure_room(
+        &backup::backups_dir(data_dir),
+        size.saturating_mul(2).saturating_add(64 << 20),
+    )
+    .with_context(|| {
+        t!(
+            "no room to copy the database before changing its schema: nothing was changed",
+            "no hay sitio para copiar la base de datos antes de cambiar su esquema: no se ha cambiado nada"
+        )
+    })?;
+    let copy = backup::make(data_dir, &format!("before-schema-{SCHEMA_VERSION}-"))
+        .and_then(|copy| backup::same_rows(connection, &copy).map(|()| copy))
+        .with_context(|| {
+            t!(
+                "copying the database before changing its schema",
+                "copiando la base de datos antes de cambiar su esquema"
+            )
+        })?;
+    eprintln!(
+        "{}",
+        t!(
+            "The database schema changes (version {version} to {SCHEMA_VERSION}); a copy \
+             was made first: {}",
+            "El esquema de la base de datos cambia (versión {version} a {SCHEMA_VERSION}); \
+             antes se hizo una copia: {}",
             copy.display()
-        );
-    }
-    Ok(())
-}
-
-fn mark_schema(connection: &Connection) -> Result<()> {
-    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version < SCHEMA_VERSION {
-        connection.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-    }
+        )
+    );
     Ok(())
 }
 
@@ -2191,10 +2381,11 @@ fn hold_instance_lock(data_dir: &Path) -> Result<nix::fcntl::Flock<fs::File>> {
     let file = open_instance_lock(data_dir)
         .with_context(|| format!("opening {}", data_dir.join(INSTANCE_LOCK).display()))?;
     nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock).map_err(|_| {
-        anyhow::anyhow!(
+        anyhow::anyhow!(fusion_i18n::t!(
             "another Fusion Master is running with {}: stop it first",
+            "ya hay otro Master de Fusion en marcha con {}: páralo primero",
             data_dir.display()
-        )
+        ))
     })
 }
 
@@ -2209,48 +2400,44 @@ pub(crate) fn master_running(data_dir: &Path) -> bool {
     nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock).is_err()
 }
 
+/// Brings the database to [`SCHEMA_VERSION`]; only `master start` calls it,
+/// holding the instance lock (one Master per data directory). A database
+/// of a newer schema is refused before anything changes. Otherwise: copy
+/// first (checked and synced), then every step and the new version in one
+/// exclusive transaction, so a cut leaves the database as it was.
 fn initialize_database(data_dir: &Path) -> Result<()> {
     std::fs::create_dir_all(data_dir)?;
-    let connection = Connection::open(data_dir.join("fusion.sqlite3"))?;
-    backup_before_migration(&connection, data_dir)?;
-    connection.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         CREATE TABLE IF NOT EXISTS pairing_requests (
-             node_id TEXT PRIMARY KEY NOT NULL,
-             node_name TEXT NOT NULL,
-             csr_pem TEXT NOT NULL,
-             state INTEGER NOT NULL CHECK (state IN (1, 2, 3)),
-             certificate_pem TEXT NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS nodes (
-             node_id TEXT PRIMARY KEY NOT NULL,
-             node_name TEXT NOT NULL,
-             protocol_version TEXT NOT NULL,
-             last_seen_ms INTEGER NOT NULL,
-             capabilities_json TEXT,
-             capabilities_updated_ms INTEGER
-         );
-         CREATE TABLE IF NOT EXISTS revoked_nodes (
-             node_id TEXT PRIMARY KEY NOT NULL,
-             node_name TEXT NOT NULL,
-             revoked_ms INTEGER NOT NULL
-         );",
-    )?;
-    ensure_node_capability_columns(&connection)?;
-    jobs::ensure_schema(&connection)?;
-    build::ensure_schema(&connection)?;
-    code_pairing::ensure_schema(&connection)?;
-    dashboard::admin::ensure_schema(&connection)?;
-    mark_schema(&connection)?;
-    Ok(())
-}
-
-fn open_database(data_dir: &Path) -> Result<Connection> {
-    let connection = Connection::open(data_dir.join("fusion.sqlite3"))
-        .with_context(|| format!("opening database in {}", data_dir.display()))?;
+    let mut connection = Connection::open(data_dir.join("fusion.sqlite3"))?;
     connection.busy_timeout(Duration::from_secs(5))?;
-    backup_before_migration(&connection, data_dir)?;
-    connection.execute_batch(
+    let version = schema_version(&connection)?;
+    if version > SCHEMA_VERSION {
+        bail!(t!(
+            "the database in {} has schema {version}, newer than this Master ({SCHEMA_VERSION}): nothing was changed. Use the newer Fusion, or restore a copy from before (fusion master restore, see {})",
+            "la base de datos de {} tiene el esquema {version}, más nuevo que el de este Master ({SCHEMA_VERSION}): no se ha cambiado nada. Usa el Fusion más nuevo o restaura una copia de antes (fusion master restore, mira {})",
+            data_dir.display(),
+            backup::backups_dir(data_dir).display()
+        ));
+    }
+    // Before this Master makes any copy (this one, the daily one).
+    backup::remove_stale_partials(data_dir);
+    if version < SCHEMA_VERSION {
+        backup_before_migration(&connection, data_dir, version)?;
+    }
+    // After the copy, outside the transaction: SQLite does not change the
+    // journal mode inside one.
+    connection.pragma_update(None, "journal_mode", "WAL")?;
+    if version == SCHEMA_VERSION {
+        return Ok(());
+    }
+    let migration =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive)?;
+    if schema_version(&migration)? != version {
+        bail!(t!(
+            "the database changed while it was being updated: start the Master again",
+            "la base de datos cambió mientras se ponía al día: arranca otra vez el Master"
+        ));
+    }
+    migration.execute_batch(
         "CREATE TABLE IF NOT EXISTS pairing_requests (
              node_id TEXT PRIMARY KEY NOT NULL,
              node_name TEXT NOT NULL,
@@ -2272,12 +2459,52 @@ fn open_database(data_dir: &Path) -> Result<Connection> {
              revoked_ms INTEGER NOT NULL
          );",
     )?;
-    ensure_node_capability_columns(&connection)?;
-    jobs::ensure_schema(&connection)?;
-    build::ensure_schema(&connection)?;
-    code_pairing::ensure_schema(&connection)?;
-    dashboard::admin::ensure_schema(&connection)?;
-    mark_schema(&connection)?;
+    ensure_node_capability_columns(&migration)?;
+    jobs::ensure_schema(&migration)?;
+    build::ensure_schema(&migration)?;
+    code_pairing::ensure_schema(&migration)?;
+    dashboard::admin::ensure_schema(&migration)?;
+    migration.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    migration.commit()?;
+    Ok(())
+}
+
+/// Opens the database of a Master's data directory for clients and for the
+/// running Master. Never creates it nor changes its schema: only
+/// `master start` does (`initialize_database`), so a client can never
+/// migrate a database under a running Master of another version.
+fn open_database(data_dir: &Path) -> Result<Connection> {
+    let path = data_dir.join("fusion.sqlite3");
+    if !path.is_file() {
+        bail!(t!(
+            "there is no Fusion database in {}: start the Master there first (fusion master start)",
+            "no hay ninguna base de datos de Fusion en {}: arranca primero el Master allí (fusion master start)",
+            data_dir.display()
+        ));
+    }
+    let connection = Connection::open_with_flags(
+        &path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+            | rusqlite::OpenFlags::SQLITE_OPEN_URI
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("opening database in {}", data_dir.display()))?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+    let version = schema_version(&connection)?;
+    if version < SCHEMA_VERSION {
+        bail!(t!(
+            "the database in {} has schema {version} and this program uses {SCHEMA_VERSION}: start this version's Master (fusion master start) to update it",
+            "la base de datos de {} tiene el esquema {version} y este programa usa el {SCHEMA_VERSION}: arranca el Master de esta versión (fusion master start) para ponerla al día",
+            data_dir.display()
+        ));
+    }
+    if version > SCHEMA_VERSION {
+        bail!(t!(
+            "the database in {} has schema {version}, newer than this program ({SCHEMA_VERSION}): update this program",
+            "la base de datos de {} tiene el esquema {version}, más nuevo que el de este programa ({SCHEMA_VERSION}): actualiza este programa",
+            data_dir.display()
+        ));
+    }
     Ok(connection)
 }
 
@@ -2346,10 +2573,16 @@ pub(crate) fn drain_node(
 }
 
 /// Phase 5c: why a node takes no new jobs or units, if it does not.
-pub(crate) fn hold_reason(drained: bool, paused: bool) -> Option<&'static str> {
+pub(crate) fn hold_reason(drained: bool, paused: bool) -> Option<String> {
     match (drained, paused) {
-        (true, _) => Some("drained (fusion nodes undrain to use it again)"),
-        (false, true) => Some("paused by its owner"),
+        (true, _) => Some(fusion_i18n::t!(
+            "drained (fusion nodes undrain to use it again)",
+            "drenado (fusion nodes undrain para volver a usarlo)"
+        )),
+        (false, true) => Some(fusion_i18n::t!(
+            "paused by its owner",
+            "pausado por su dueño"
+        )),
         (false, false) => None,
     }
 }
@@ -2388,11 +2621,18 @@ pub fn set_drained(data_dir: &Path, node: &str, drained: bool) -> Result<()> {
 pub(crate) fn now_unix_ms() -> Result<i64> {
     let duration = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .context("system clock is before the Unix epoch")?;
-    duration
-        .as_millis()
-        .try_into()
-        .context("system clock timestamp exceeds supported range")
+        .with_context(|| {
+            fusion_i18n::t!(
+                "system clock is before the Unix epoch",
+                "el reloj del sistema está antes de la época Unix"
+            )
+        })?;
+    duration.as_millis().try_into().with_context(|| {
+        fusion_i18n::t!(
+            "system clock timestamp exceeds supported range",
+            "la hora del sistema se sale del rango admitido"
+        )
+    })
 }
 
 #[cfg(test)]
@@ -2426,6 +2666,43 @@ mod tests {
     }
 
     #[test]
+    fn a_migration_that_fails_halfway_changes_nothing() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        initialize_database(directory.path())?;
+        let has_column = |connection: &Connection| -> Result<bool> {
+            Ok(connection
+                .prepare("PRAGMA table_info(jobs)")?
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .iter()
+                .any(|column| column == "result_comparator"))
+        };
+        // A database of before `result_comparator` whose last step fails:
+        // a view holds the name of an index the migration creates late.
+        let connection = Connection::open(directory.path().join("fusion.sqlite3"))?;
+        connection.execute_batch(
+            "INSERT INTO nodes (node_id, node_name, protocol_version, last_seen_ms)
+                 VALUES ('a', 'a', '8', 0);
+             ALTER TABLE jobs DROP COLUMN result_comparator;
+             DROP INDEX jobs_queued;
+             CREATE VIEW jobs_queued AS SELECT 1;
+             PRAGMA user_version = 6;",
+        )?;
+        drop(connection);
+        initialize_database(directory.path()).expect_err("the last step fails");
+        let connection = Connection::open(directory.path().join("fusion.sqlite3"))?;
+        let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        assert_eq!(version, 6, "the version did not move");
+        assert!(!has_column(&connection)?, "nor did the earlier steps stay");
+        // Once the cause is gone, the next start finishes it.
+        connection.execute_batch("DROP VIEW jobs_queued;")?;
+        drop(connection);
+        initialize_database(directory.path())?;
+        assert!(has_column(&open_database(directory.path())?)?);
+        Ok(())
+    }
+
+    #[test]
     fn existing_phase_one_database_gains_capability_columns() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let database_path = directory.path().join("fusion.sqlite3");
@@ -2441,6 +2718,7 @@ mod tests {
         )?;
         drop(connection);
 
+        initialize_database(directory.path())?;
         let connection = open_database(directory.path())?;
         let (name, capabilities): (String, Option<String>) = connection.query_row(
             "SELECT node_name, capabilities_json FROM nodes WHERE node_id = 'worker-1'",
@@ -2471,6 +2749,7 @@ mod tests {
     #[test]
     fn revoking_refuses_the_node_and_cancels_its_jobs() -> Result<()> {
         let directory = tempfile::tempdir()?;
+        initialize_database(directory.path())?;
         let connection = open_database(directory.path())?;
         connection.execute(
             "INSERT INTO nodes (node_id, node_name, protocol_version, last_seen_ms)
@@ -2536,6 +2815,7 @@ mod tests {
     #[test]
     fn revoked_nodes_cannot_be_approved_again() -> Result<()> {
         let directory = tempfile::tempdir()?;
+        initialize_database(directory.path())?;
         fusion_network::master_identity(directory.path(), None, &[])?;
         let connection = open_database(directory.path())?;
         let node_id = "1a9e3fd7-39cf-4fc6-93c0-862326fa1a6c";
@@ -2564,6 +2844,7 @@ mod tests {
     #[tokio::test]
     async fn legacy_pairing_is_rate_limited_and_capped() -> Result<()> {
         let directory = tempfile::tempdir()?;
+        initialize_database(directory.path())?;
         let api = PairingApi {
             data_dir: directory.path().to_path_buf(),
             limiter: Arc::new(RateLimiter::new(Duration::from_secs(60))),
@@ -2604,6 +2885,7 @@ mod tests {
 
     fn forget_fixture() -> Result<(tempfile::TempDir, Connection)> {
         let directory = tempfile::tempdir()?;
+        initialize_database(directory.path())?;
         let connection = open_database(directory.path())?;
         for (node_id, name) in [
             ("node-a", "worker-a"),

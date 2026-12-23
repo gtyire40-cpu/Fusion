@@ -650,6 +650,7 @@ impl Dashboard {
             "req_min_memory_bytes": memory,
             "req_architectures": architectures,
             "logs": logs,
+            "origin": crate::jobs::result_origin(&connection, id)?,
         });
         if let (Value::Object(job), Value::Object(extra)) = (&mut job, extra) {
             job.extend(extra);
@@ -864,7 +865,13 @@ impl Dashboard {
                 }
                 history.push_back(sample);
             }
-            Err(error) => eprintln!("Dashboard: could not sample the cluster: {error:#}"),
+            Err(error) => eprintln!(
+                "{}",
+                fusion_i18n::t!(
+                    "Dashboard: could not sample the cluster: {error:#}",
+                    "Panel: no se pudo leer el estado del clúster: {error:#}"
+                )
+            ),
         }
         if round % CACHE_USAGE_EVERY == 0 {
             let counted = self.cache.stats().zip(crate::now_unix_ms().ok());
@@ -1471,7 +1478,13 @@ pub async fn serve(listener: TcpListener, dashboard: Arc<Dashboard>) -> Result<(
             Ok(accepted) => accepted,
             Err(error) => {
                 // Out of file descriptors and the like: try again shortly.
-                eprintln!("Dashboard: could not accept a connection: {error}");
+                eprintln!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "Dashboard: could not accept a connection: {error}",
+                        "Panel: no se pudo aceptar una conexión: {error}"
+                    )
+                );
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 continue;
             }
@@ -1988,6 +2001,7 @@ mod tests {
     #[test]
     fn a_machine_chart_has_gaps_where_it_sent_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");
+        crate::initialize_database(dir.path()).expect("database");
         let page = Dashboard::new(
             dir.path().to_owned(),
             Arc::new(UnitHub::default()),

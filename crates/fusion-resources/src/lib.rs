@@ -81,37 +81,49 @@ impl Budget {
     pub fn effective(&self, requested: Limits) -> Result<Limits> {
         if let Some(memory) = requested.memory_max_bytes {
             if memory == 0 {
-                bail!("memory limit must be greater than zero");
+                bail!(fusion_i18n::t!(
+                    "memory limit must be greater than zero",
+                    "el límite de memoria tiene que ser mayor que cero"
+                ));
             }
             if memory > self.memory_max_bytes {
-                bail!(
+                bail!(fusion_i18n::t!(
                     "job asks for {} of memory; this Worker allows at most {}",
+                    "el trabajo pide {} de memoria; este Worker permite como mucho {}",
                     format_bytes(memory),
                     format_bytes(self.memory_max_bytes)
-                );
+                ));
             }
         }
         if let Some(cpu) = requested.cpu_millicores {
             if cpu == 0 {
-                bail!("CPU limit must be greater than zero");
+                bail!(fusion_i18n::t!(
+                    "CPU limit must be greater than zero",
+                    "el límite de CPU tiene que ser mayor que cero"
+                ));
             }
             if cpu > self.cpu_millicores {
-                bail!(
+                bail!(fusion_i18n::t!(
                     "job asks for {} CPUs; this Worker allows at most {}",
+                    "el trabajo pide {} CPU; este Worker permite como mucho {}",
                     format_cpus(cpu),
                     format_cpus(self.cpu_millicores)
-                );
+                ));
             }
         }
         if let Some(pids) = requested.pids_max {
             if pids == 0 {
-                bail!("process limit must be greater than zero");
+                bail!(fusion_i18n::t!(
+                    "process limit must be greater than zero",
+                    "el límite de procesos tiene que ser mayor que cero"
+                ));
             }
             if pids > self.pids_max {
-                bail!(
+                bail!(fusion_i18n::t!(
                     "job asks for {pids} processes; this Worker allows at most {}",
+                    "el trabajo pide {pids} procesos; este Worker permite como mucho {}",
                     self.pids_max
-                );
+                ));
             }
         }
         Ok(Limits {
@@ -165,10 +177,11 @@ impl CgroupManager {
     /// `proc_self_cgroup` the contents of `/proc/self/cgroup`.
     pub fn prepare(cgroup_root: &Path, proc_self_cgroup: &str, self_pid: u32) -> Result<Self> {
         if !cgroup_root.join("cgroup.controllers").is_file() {
-            bail!(
+            bail!(fusion_i18n::t!(
                 "cgroups v2 is not mounted in unified mode at {}",
+                "cgroups v2 no está montado en modo unificado en {}",
                 cgroup_root.display()
-            );
+            ));
         }
         let relative = proc_self_cgroup
             .lines()
@@ -206,19 +219,24 @@ impl CgroupManager {
         // machine's RAM or fork without bound. cpu is optional; jobs that
         // explicitly ask for a CPU limit are refused when it is missing.
         if !available.memory || !available.pids {
-            bail!(
+            bail!(fusion_i18n::t!(
                 "the memory and pids controllers must be delegated to {} (available: {:?})",
+                "los controladores memory y pids tienen que estar delegados en {} (disponibles: {:?})",
                 own.display(),
                 fs::read_to_string(own.join("cgroup.controllers"))
                     .unwrap_or_default()
                     .trim()
-            );
+            ));
         }
 
         let supervisor = own.join("supervisor");
         create_dir(&supervisor)?;
-        write(&supervisor.join("cgroup.procs"), &self_pid.to_string())
-            .context("moving the Worker into its supervisor cgroup (is the cgroup delegated?)")?;
+        write(&supervisor.join("cgroup.procs"), &self_pid.to_string()).with_context(|| {
+            fusion_i18n::t!(
+                "moving the Worker into its supervisor cgroup (is the cgroup delegated?)",
+                "metiendo el Worker en su cgroup supervisor (¿está delegado el cgroup?)"
+            )
+        })?;
 
         let enabled = enable_controllers(&own, available)?;
         let jobs_dir = own.join("jobs");
@@ -295,7 +313,10 @@ impl CgroupManager {
     /// frozen when the whole Worker resumes from a pause.
     pub fn set_job_frozen(&self, job_id: &str, frozen: bool) -> Result<()> {
         if job_id.is_empty() || job_id.contains('/') || job_id.starts_with('.') {
-            bail!("invalid job cgroup name");
+            bail!(fusion_i18n::t!(
+                "invalid job cgroup name",
+                "nombre de cgroup de trabajo no válido"
+            ));
         }
         write(
             &self.jobs_dir.join(job_id).join("cgroup.freeze"),
@@ -305,7 +326,10 @@ impl CgroupManager {
 
     pub fn create_job(&self, job_id: &str, limits: &Limits) -> Result<JobCgroup> {
         if job_id.is_empty() || job_id.contains('/') || job_id.starts_with('.') {
-            bail!("invalid job cgroup name");
+            bail!(fusion_i18n::t!(
+                "invalid job cgroup name",
+                "nombre de cgroup de trabajo no válido"
+            ));
         }
         let path = self.jobs_dir.join(job_id);
         create_dir(&path)?;
@@ -518,7 +542,11 @@ fn enable_controllers(path: &Path, wanted: Controllers) -> Result<Controllers> {
                 use std::io::Write as _;
                 let _ = writeln!(
                     std::io::stderr(),
-                    "WARNING: cpu controller not enabled: {error:#}"
+                    "{}",
+                    fusion_i18n::t!(
+                        "WARNING: cpu controller not enabled: {error:#}",
+                        "AVISO: el controlador cpu no está activo: {error:#}"
+                    )
                 );
             }
         }
@@ -563,7 +591,12 @@ fn write(path: &Path, value: &str) -> Result<()> {
 /// This machine's memory in bytes and its logical CPUs.
 pub fn machine_size() -> Result<(u64, u32)> {
     let meminfo = fs::read_to_string("/proc/meminfo").context("reading /proc/meminfo")?;
-    let total = parse_meminfo_total(&meminfo).context("MemTotal missing in /proc/meminfo")?;
+    let total = parse_meminfo_total(&meminfo).with_context(|| {
+        fusion_i18n::t!(
+            "MemTotal missing in /proc/meminfo",
+            "falta MemTotal en /proc/meminfo"
+        )
+    })?;
     let cpus = std::thread::available_parallelism()
         .map(|count| count.get() as u32)
         .unwrap_or(1);

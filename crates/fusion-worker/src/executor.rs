@@ -324,24 +324,37 @@ impl Executor {
             return String::new();
         }
         self.by_owner = paused;
-        let frozen = self.hold("the Worker was paused by its owner").await;
+        let frozen = self
+            .hold(&fusion_i18n::t!(
+                "the Worker was paused by its owner",
+                "su dueño ha pausado el Worker"
+            ))
+            .await;
         let jobs = self.running_jobs();
         if !paused && self.busy {
-            return format!(
-                "Resumed: its {jobs} job(s) stay frozen while the owner's programs use the CPU."
+            return fusion_i18n::t!(
+                "Resumed: its {jobs} job(s) stay frozen while the owner's programs use the CPU.",
+                "Reanudado: sus {jobs} trabajo(s) siguen congelados mientras los programas del dueño usan la CPU."
             );
         }
         match (paused, frozen) {
-            (true, Ok(())) => format!(
+            (true, Ok(())) => fusion_i18n::t!(
                 "Paused by its owner: {jobs} job(s) frozen; the Master sends nothing new. \
-                 `fusion worker resume` to go on."
+                 `fusion worker resume` to go on.",
+                "Pausado por su dueño: {jobs} trabajo(s) congelados; el Master no manda nada nuevo. \
+                 `fusion worker resume` para seguir."
             ),
-            (true, Err(why)) => format!(
+            (true, Err(why)) => fusion_i18n::t!(
                 "Paused by its owner: the Master sends nothing new, but the {jobs} running \
-                 job(s) cannot be frozen ({why}) and go on."
+                 job(s) cannot be frozen ({why}) and go on.",
+                "Pausado por su dueño: el Master no manda nada nuevo, pero los {jobs} trabajo(s) \
+                 en marcha no se pueden congelar ({why}) y siguen."
             ),
-            (false, Ok(())) => format!("Resumed: {jobs} job(s) go on."),
-            (false, Err(_)) => "Resumed.".to_owned(),
+            (false, Ok(())) => fusion_i18n::t!(
+                "Resumed: {jobs} job(s) go on.",
+                "Reanudado: {jobs} trabajo(s) siguen."
+            ),
+            (false, Err(_)) => fusion_i18n::t!("Resumed.", "Reanudado."),
         }
     }
 
@@ -350,7 +363,12 @@ impl Executor {
     pub async fn set_busy(&mut self, busy: bool) {
         if self.busy != busy {
             self.busy = busy;
-            let _ = self.hold("its owner's programs use the CPU").await;
+            let _ = self
+                .hold(&fusion_i18n::t!(
+                    "its owner's programs use the CPU",
+                    "los programas de su dueño usan la CPU"
+                ))
+                .await;
         }
     }
 
@@ -372,7 +390,10 @@ impl Executor {
             Some(cgroups) => cgroups
                 .set_frozen(held)
                 .map_err(|error| format!("{error:#}")),
-            None => Err("this Worker runs jobs without cgroups".to_owned()),
+            None => Err(fusion_i18n::t!(
+                "this Worker runs jobs without cgroups",
+                "este Worker ejecuta los trabajos sin cgroups"
+            )),
         }
     }
 
@@ -596,27 +617,40 @@ impl Executor {
 
     fn prepare(&self, submit: &JobSubmit, room: Option<u64>) -> Result<PreparedJob, String> {
         if uuid::Uuid::parse_str(&submit.job_id).is_err() {
-            return Err("job_id must be a UUID".to_owned());
+            return Err(fusion_i18n::t!(
+                "job_id must be a UUID",
+                "job_id tiene que ser un UUID"
+            ));
         }
         if self.running.contains_key(&submit.job_id) {
-            return Err("job is already running on this Worker".to_owned());
+            return Err(fusion_i18n::t!(
+                "job is already running on this Worker",
+                "el trabajo ya está en marcha en este Worker"
+            ));
         }
         // Units are only useful now: a paused Worker sends them back to be
         // placed elsewhere (a job waits, frozen, until it resumes).
         if submit.compile.is_some() && *self.paused.borrow() {
-            return Err("the Worker is paused by its owner".to_owned());
+            return Err(fusion_i18n::t!(
+                "the Worker is paused by its owner",
+                "su dueño ha pausado el Worker"
+            ));
         }
         if self.running.len() >= MAX_CONCURRENT_JOBS {
-            return Err(format!(
-                "Worker is already running {MAX_CONCURRENT_JOBS} jobs"
+            return Err(fusion_i18n::t!(
+                "Worker is already running {MAX_CONCURRENT_JOBS} jobs",
+                "el Worker ya tiene {MAX_CONCURRENT_JOBS} trabajos en marcha"
             ));
         }
         let compile = match &submit.compile {
             Some(unit) => {
                 let context = self.compile.as_ref().ok_or_else(|| {
-                    "this Worker does not accept compilation units (start it with \
-                     fusion worker join --compile-units)"
-                        .to_owned()
+                    fusion_i18n::t!(
+                        "this Worker does not accept compilation units (start it with \
+                         fusion worker join --compile-units)",
+                        "este Worker no acepta unidades de compilación (arráncalo con \
+                         fusion worker join --compile-units)"
+                    )
                 })?;
                 compile::validate(unit)?;
                 Some((Arc::clone(context), unit.clone()))
@@ -649,19 +683,26 @@ impl Executor {
         // they are safe to place.
         let files = if resolved.files {
             let transfer = self.files.as_ref().ok_or_else(|| {
-                "this Worker cannot receive files from this Master (it needs protocol 7)".to_owned()
+                fusion_i18n::t!(
+                    "this Worker cannot receive files from this Master (it needs protocol 7)",
+                    "este Worker no puede recibir archivos de este Master (necesita el protocolo 7)"
+                )
             })?;
             artifacts::check_inputs(&submit.inputs)?;
             // An input it cannot run without (the Blender adapter's scene).
             if let Some(required) = &resolved.required_input {
                 if !submit.inputs.iter().any(|entry| &entry.path == required) {
-                    return Err(format!("{required:?} is not among the job's files"));
+                    return Err(fusion_i18n::t!(
+                        "{required:?} is not among the job's files",
+                        "{required:?} no está entre los archivos del trabajo"
+                    ));
                 }
             }
             Some((Arc::clone(transfer), submit.inputs.clone()))
         } else if !submit.inputs.is_empty() {
-            return Err(format!(
+            return Err(fusion_i18n::t!(
                 "job type {:?} does not take files (\"files\": true in its job-types.json)",
+                "el tipo de trabajo {:?} no recibe archivos (\"files\": true en su job-types.json)",
                 submit.job_type
             ));
         } else {
@@ -671,18 +712,26 @@ impl Executor {
             None
         } else {
             let net = self.net.as_ref().ok_or_else(|| {
-                "this Worker cannot run private networks (fusion doctor says why), \
-                 or its Master connection does not carry them"
-                    .to_owned()
+                fusion_i18n::t!(
+                    "this Worker cannot run private networks (fusion doctor says why), \
+                     or its Master connection does not carry them",
+                    "este Worker no puede usar redes privadas (fusion doctor dice por qué), \
+                     o su conexión con el Master no las lleva"
+                )
             })?;
             if resolved.sandbox.is_none() {
-                return Err(format!(
+                return Err(fusion_i18n::t!(
                     "job type {:?} cannot join a private network: it needs \"sandbox\": true in its job-types.json",
+                    "el tipo de trabajo {:?} no puede entrar en una red privada: necesita \"sandbox\": true en su job-types.json",
                     submit.job_type
                 ));
             }
             if crate::net::parse_address(&submit.net_address).is_none() {
-                return Err(format!("invalid network address {:?}", submit.net_address));
+                return Err(fusion_i18n::t!(
+                    "invalid network address {:?}",
+                    "dirección de red no válida {:?}",
+                    submit.net_address
+                ));
             }
             Some(Network {
                 net: Arc::clone(net),
@@ -695,8 +744,9 @@ impl Executor {
         };
         // The mpi adapter runs Fusion's own binary, there only in a network.
         if resolved.program == Path::new(crate::net::SHIM) && network.is_none() {
-            return Err(format!(
+            return Err(fusion_i18n::t!(
                 "job type {:?} runs only as a member of a group (fusion mpi run)",
+                "el tipo de trabajo {:?} solo se ejecuta como miembro de un grupo (fusion mpi run)",
                 submit.job_type
             ));
         }
@@ -754,9 +804,11 @@ impl Executor {
             }
             None if self.policy.allow_unlimited => None,
             None => {
-                return Err(format!(
+                return Err(fusion_i18n::t!(
                     "this Worker cannot enforce resource limits ({}); \
                      it was started without --allow-unlimited",
+                    "este Worker no puede aplicar límites de recursos ({}); \
+                     se arrancó sin --allow-unlimited",
                     self.policy
                         .cgroups_unavailable_reason
                         .as_deref()
@@ -809,14 +861,17 @@ impl Executor {
         // than that); a unit is placed elsewhere instead (see prepare).
         let full = submit.compile.is_none() && self.running.len() >= MAX_CONCURRENT_JOBS;
         let wait = if full {
-            Some(format!(
-                "the Worker is already running {MAX_CONCURRENT_JOBS} jobs"
+            Some(fusion_i18n::t!(
+                "the Worker is already running {MAX_CONCURRENT_JOBS} jobs",
+                "el Worker ya tiene {MAX_CONCURRENT_JOBS} trabajos en marcha"
             ))
         } else {
             room.filter(|room| need > *room).map(|room| {
-                format!(
+                fusion_i18n::t!(
                     "only {} of memory is free on this machine now for jobs (its owner's programs \
                      and the jobs already running keep the rest)",
+                    "en este equipo solo quedan libres {} de memoria para trabajos (el resto lo usan \
+                     los programas de su dueño y los trabajos en marcha)",
                     format_bytes(room)
                 )
             })
@@ -895,16 +950,24 @@ impl Executor {
         .await;
         match &prepared.compile {
             Some((_, unit)) => say!(
-                "Compiling unit {job_id} (compiler package {}) [{}]",
-                unit.toolchain_id.get(..12).unwrap_or_default(),
-                describe_limits(&prepared.limits, prepared.controllers),
+                "{}",
+                fusion_i18n::t!(
+                    "Compiling unit {job_id} (compiler package {}) [{}]",
+                    "Compilando la unidad {job_id} (paquete del compilador {}) [{}]",
+                    unit.toolchain_id.get(..12).unwrap_or_default(),
+                    describe_limits(&prepared.limits, prepared.controllers),
+                )
             ),
             None => say!(
-                "Running job {job_id} ({}): {} {:?} [{}]",
-                submit.job_type,
-                prepared.program.display(),
-                prepared.args,
-                describe_limits(&prepared.limits, prepared.controllers),
+                "{}",
+                fusion_i18n::t!(
+                    "Running job {job_id} ({}): {} {:?} [{}]",
+                    "Ejecutando el trabajo {job_id} ({}): {} {:?} [{}]",
+                    submit.job_type,
+                    prepared.program.display(),
+                    prepared.args,
+                    describe_limits(&prepared.limits, prepared.controllers),
+                )
             ),
         }
         let (held, receiver) = watch::channel(*self.paused.borrow());
@@ -1056,7 +1119,7 @@ impl Executor {
                     )
                 );
                 let reason = if cancel.reason.is_empty() {
-                    "cancelled by the Master".to_owned()
+                    fusion_i18n::t!("cancelled by the Master", "cancelado por el Master")
                 } else {
                     cancel.reason
                 };
@@ -1143,25 +1206,31 @@ fn check_requirements(requirements: &JobRequirements, host: &HostFacts) -> Resul
             .iter()
             .any(|architecture| *architecture == host.architecture)
     {
-        return Err(format!(
+        return Err(fusion_i18n::t!(
             "requirement not met: architecture must be {}; this Worker is {}",
-            requirements.architectures.join(" or "),
+            "requisito no cumplido: la arquitectura tiene que ser {}; este Worker es {}",
+            requirements
+                .architectures
+                .join(&fusion_i18n::t!(" or ", " o ")),
             host.architecture
         ));
     }
     if let Some(cpus) = requirements.min_logical_cpus {
         if host.logical_threads < cpus {
-            return Err(format!(
+            return Err(fusion_i18n::t!(
                 "requirement not met: at least {cpus} logical CPUs; this Worker has {}",
+                "requisito no cumplido: al menos {cpus} CPU lógicas; este Worker tiene {}",
                 host.logical_threads
             ));
         }
     }
     if let Some(memory) = requirements.min_available_memory_bytes {
         if host.available_memory_bytes < memory {
-            return Err(format!(
+            return Err(fusion_i18n::t!(
                 "requirement not met: at least {} of available memory; this Worker has {} \
                  available now",
+                "requisito no cumplido: al menos {} de memoria disponible; este Worker tiene {} \
+                 disponibles ahora",
                 format_bytes(memory),
                 format_bytes(host.available_memory_bytes)
             ));
@@ -1180,20 +1249,21 @@ fn enforced_limits(limits: &Limits, controllers: Controllers) -> Limits {
 
 fn describe_limits(limits: &Limits, controllers: Controllers) -> String {
     if controllers == Controllers::default() {
-        return "no limits: cgroups unavailable".to_owned();
+        return fusion_i18n::t!(
+            "no limits: cgroups unavailable",
+            "sin límites: no hay cgroups"
+        );
     }
     let limits = enforced_limits(limits, controllers);
-    format!(
+    let free = || fusion_i18n::t!("not limited", "sin límite");
+    fusion_i18n::t!(
         "memory {}, CPU {}, processes {}",
-        limits
-            .memory_max_bytes
-            .map_or_else(|| "not limited".to_owned(), format_bytes),
+        "memoria {}, CPU {}, procesos {}",
+        limits.memory_max_bytes.map_or_else(free, format_bytes),
         limits
             .cpu_millicores
-            .map_or_else(|| "not limited".to_owned(), fusion_resources::format_cpus),
-        limits
-            .pids_max
-            .map_or_else(|| "not limited".to_owned(), |pids| pids.to_string()),
+            .map_or_else(free, fusion_resources::format_cpus),
+        limits.pids_max.map_or_else(free, |pids| pids.to_string()),
     )
 }
 
@@ -1340,14 +1410,15 @@ async fn run_job(
             reason = &mut cancel => return failed(
                 job_id,
                 JobFailureKind::Cancelled,
-                reason.unwrap_or_else(|_| "Worker is shutting down".to_owned()),
+                reason.unwrap_or_else(|_| fusion_i18n::t!("Worker is shutting down", "el Worker se está apagando")),
                 None,
             ),
             () = tokio::time::sleep(FILES_TIMEOUT) => return failed(
                 job_id,
                 JobFailureKind::Timeout,
-                format!(
+                fusion_i18n::t!(
                     "downloading the job's files took more than {} min",
+                    "descargar los archivos del trabajo tardó más de {} min",
                     FILES_TIMEOUT.as_secs() / 60
                 ),
                 None,
@@ -1379,14 +1450,15 @@ async fn run_job(
             reason = &mut cancel => return failed(
                 job_id,
                 JobFailureKind::Cancelled,
-                reason.unwrap_or_else(|_| "Worker is shutting down".to_owned()),
+                reason.unwrap_or_else(|_| fusion_i18n::t!("Worker is shutting down", "el Worker se está apagando")),
                 None,
             ),
             () = tokio::time::sleep(STAGE_TIMEOUT) => return failed(
                 job_id,
                 JobFailureKind::Timeout,
-                format!(
+                fusion_i18n::t!(
                     "preparing the unit (downloading its compiler) took more than {} s",
+                    "preparar la unidad (descargar su compilador) tardó más de {} s",
                     STAGE_TIMEOUT.as_secs()
                 ),
                 None,
@@ -1579,7 +1651,7 @@ async fn run_job(
         status = child.wait() => Ending::Exited(status),
         () = active_sleep(timeout, paused) => Ending::TimedOut,
         reason = &mut cancel => Ending::Cancelled(
-            reason.unwrap_or_else(|_| "Worker is shutting down".to_owned())
+            reason.unwrap_or_else(|_| fusion_i18n::t!("Worker is shutting down", "el Worker se está apagando"))
         ),
     };
     let ending = match ending {
@@ -1646,11 +1718,12 @@ async fn run_job(
         Ending::Exited(_) if oom_killed => failed(
             job_id,
             JobFailureKind::MemoryLimit,
-            format!(
+            fusion_i18n::t!(
                 "stopped by the kernel: exceeded its memory limit of {}",
+                "parado por el núcleo: pasó su límite de memoria de {}",
                 limits
                     .memory_max_bytes
-                    .map_or_else(|| "unknown".to_owned(), format_bytes)
+                    .map_or_else(|| fusion_i18n::t!("unknown", "desconocido"), format_bytes)
             ),
             None,
         ),
@@ -1715,7 +1788,10 @@ async fn run_job(
             (None, None) => failed(
                 job_id,
                 JobFailureKind::Error,
-                "ended without an exit status".to_owned(),
+                fusion_i18n::t!(
+                    "ended without an exit status",
+                    "terminó sin código de salida"
+                ),
                 None,
             ),
         },

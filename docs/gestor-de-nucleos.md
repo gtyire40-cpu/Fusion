@@ -4,7 +4,7 @@
 
 Aprovechar mejor los núcleos disponibles, en un equipo y entre Workers, también con aplicaciones Linux que usan uno o pocos hilos, sin modificar su código fuente cuando sea posible.
 
-**Estado:** en diseño e investigación. Está hecho y probado el prototipo A1 (hilos desde los límites del trabajo); el resto no está implementado. Forma parte de la [arquitectura computacional](arquitectura-computacional.md), con la [caché computacional](cache-computacional.md) y el [cálculo anticipado](computo-predictivo.md). Ninguna parte se da por terminada sin una prueba en los equipos reales.
+**Estado:** en diseño e investigación. Están hechos y probados el prototipo A1 (hilos desde los límites del trabajo) y `--per auto` en los lotes (granularidad adaptativa, sección 6); el resto no está implementado. Forma parte de la [arquitectura computacional](arquitectura-computacional.md), con la [caché computacional](cache-computacional.md) y el [cálculo anticipado](computo-predictivo.md). Ninguna parte se da por terminada sin una prueba en los equipos reales.
 
 | Marca | Significa |
 | --- | --- |
@@ -163,7 +163,8 @@ con W = trabajo total en el equipo local, N = núcleos libres, s = cuántas vece
 
 - El Master decide con el historial de cada tipo, como ya hace con el ritmo de los lotes, y con histéresis para no saltar de un sitio a otro.
 - **[Hecho] X9, en los tres equipos (19-12-2026):** en núcleos locales sale a cuenta desde unidades de 10 ms (arrancar un proceso cuesta 0,7–1,4 ms). Un trabajo de Fusion añade 36–137 ms de principio a fin, y 64 MiB de datos otros 130–340 ms, así que en Workers sale a cuenta desde unidades de alrededor de 1 s.
-- **[Hipótesis]** Los umbrales exactos de cada tipo y la histéresis: falta el modelo de coste.
+- **[Hecho, 23-12-2026] `--per auto`:** el tamaño de cada trozo de un lote sale del historial del tipo: trozos de unos 3 s, sin bajar de 4 trozos por hilo de los Workers conectados; sin historial, 1. En el ASUS y el T410, 2000 números de 10 ms pasan de 33–38 s a 2,3–2,5 s; con números de 3 s elige 1 y tarda lo mismo ([diseño y medidas](superpowers/specs/2026-12-23-per-auto-design.md)).
+- **[Hipótesis]** Los umbrales exactos de cada tipo y la histéresis: falta el modelo de coste (transferencias y velocidad de cada Worker).
 
 ## 7. Corrección
 
@@ -191,7 +192,7 @@ con W = trabajo total en el equipo local, N = núcleos libres, s = cuántas vece
 
 ## 10. Cambios previstos en Fusion
 
-Las dos primeras filas están **[Hecho]** (A1); el resto es **[Propuesta]** y no existe.
+Las filas marcadas **[Hecho]** existen (A1 y `--per auto`); el resto es **[Propuesta]** y no existe.
 
 | Pieza | Cambio |
 | --- | --- |
@@ -199,6 +200,7 @@ Las dos primeras filas están **[Hecho]** (A1); el resto es **[Propuesta]** y no
 | `executor.rs` y `sandbox.rs` | **[Hecho]** Hilos calculados desde los límites efectivos (cuota de `cpu.max` y afinidad, nunca `nproc`) y pasados al programa |
 | `fusion-resources` | Sub-cgroups dentro del cgroup de un trabajo |
 | `fusion-build` | Interceptor de órdenes generalizado |
+| `batch.rs` | **[Hecho]** `--per auto`: tamaño de trozo desde el historial del tipo |
 | `assign.rs` y lotes | Modelo de coste por tipo para elegir dónde ejecutar |
 
 ## Referencias

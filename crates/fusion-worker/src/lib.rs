@@ -107,15 +107,23 @@ pub fn maybe_run_job_exec_shim() {
     };
     if let Err(error) = fs::write(&procs_file, "0") {
         say_err!(
-            "fusion: could not place the job in its cgroup ({}): {error}",
-            Path::new(&procs_file).display()
+            "{}",
+            fusion_i18n::t!(
+                "fusion: could not place the job in its cgroup ({}): {error}",
+                "fusion: no se pudo meter el trabajo en su cgroup ({}): {error}",
+                Path::new(&procs_file).display()
+            )
         );
         std::process::exit(126);
     }
     let error = std::process::Command::new(&program).args(args).exec();
     say_err!(
-        "fusion: could not start {}: {error}",
-        Path::new(&program).display()
+        "{}",
+        fusion_i18n::t!(
+            "fusion: could not start {}: {error}",
+            "fusion: no se pudo arrancar {}: {error}",
+            Path::new(&program).display()
+        )
     );
     std::process::exit(127);
 }
@@ -432,7 +440,10 @@ fn registration_error(status: tonic::Status, announced: &RangeInclusive<u32>) ->
     };
     match incompatible {
         Some(message) => anyhow::Error::new(IncompatibleVersions(message)),
-        None => anyhow::Error::new(status).context("registering Worker with the Master"),
+        None => anyhow::Error::new(status).context(fusion_i18n::t!(
+            "registering Worker with the Master",
+            "registrando el Worker en el Master"
+        )),
     }
 }
 
@@ -457,7 +468,10 @@ const REMEMBERED_MASTER_ADDRESSES: usize = 5;
 pub async fn run(command: WorkerCommand) -> Result<()> {
     match command {
         WorkerCommand::Install { .. } | WorkerCommand::Uninstall => {
-            bail!("`fusion worker install` and `uninstall` are run by the fusion command")
+            bail!(fusion_i18n::t!(
+                "`fusion worker install` and `uninstall` are run by the fusion command",
+                "`fusion worker install` y `uninstall` los ejecuta la orden fusion"
+            ))
         }
         WorkerCommand::Rollback => upkeep::rollback(),
         WorkerCommand::Join {
@@ -656,7 +670,7 @@ async fn browse_masters(
 ) -> Result<Vec<DiscoveredMaster>> {
     tokio::task::spawn_blocking(move || mdns::browse(listen, wanted_ca.as_deref()))
         .await
-        .context("searching for Masters")?
+        .with_context(|| fusion_i18n::t!("searching for Masters", "buscando Masters"))?
 }
 
 /// Picks the Master to pair with among those found.
@@ -730,12 +744,20 @@ async fn legacy_identity(
     recover_node_id: Option<String>,
     fingerprint: &str,
 ) -> Result<Resolved> {
-    let master_ip = options.master_ip.as_ref().context(
-        "--fingerprint needs the Master IP address: fusion worker join <IP> --fingerprint ...",
-    )?;
+    let master_ip = options.master_ip.as_ref().with_context(|| {
+        fusion_i18n::t!(
+            "--fingerprint needs the Master IP address: fusion worker join <IP> --fingerprint ...",
+            "--fingerprint necesita la IP del Master: fusion worker join <IP> --fingerprint ..."
+        )
+    })?;
     let ca_pem = download_ca(master_ip.socket_addr(options.ca_port))
         .await
-        .context("ensure `fusion master start` is running and reachable")?;
+        .with_context(|| {
+            fusion_i18n::t!(
+                "ensure `fusion master start` is running and reachable",
+                "comprueba que `fusion master start` está en marcha y se puede alcanzar"
+            )
+        })?;
     verify_fingerprint(&ca_pem, fingerprint)?;
     let current_ca_fingerprint = fusion_network::ca_fingerprint(&ca_pem)?;
 
@@ -778,18 +800,29 @@ async fn legacy_identity(
             .as_ref()
             .is_some_and(|name| name != &identity.node_name)
         {
-            bail!(
+            bail!(fusion_i18n::t!(
                 "saved Worker identity is named {:?}; use that name or the original data directory",
+                "la identidad guardada del Worker se llama {:?}; usa ese nombre o la carpeta de datos original",
                 identity.node_name
-            );
+            ));
         }
         let worker_dir = options
             .data_dir
             .join(format!("worker-{}", identity.node_id));
-        let certificate_pem = fs::read_to_string(worker_dir.join("worker-cert.pem"))
-            .context("reading saved Worker certificate")?;
-        let private_key_pem = fs::read_to_string(worker_dir.join("worker-key.pem"))
-            .context("reading saved Worker private key")?;
+        let certificate_pem =
+            fs::read_to_string(worker_dir.join("worker-cert.pem")).with_context(|| {
+                fusion_i18n::t!(
+                    "reading saved Worker certificate",
+                    "leyendo el certificado guardado del Worker"
+                )
+            })?;
+        let private_key_pem =
+            fs::read_to_string(worker_dir.join("worker-key.pem")).with_context(|| {
+                fusion_i18n::t!(
+                    "reading saved Worker private key",
+                    "leyendo la clave privada guardada del Worker"
+                )
+            })?;
         let id = &identity.node_id;
         say!(
             "{}",
@@ -811,7 +844,12 @@ async fn legacy_identity(
         let pairing_channel =
             tls_channel(master_ip.socket_addr(options.pairing_port), &ca_pem, None)
                 .await
-                .context("connecting to the Master pairing service")?;
+                .with_context(|| {
+                    fusion_i18n::t!(
+                        "connecting to the Master pairing service",
+                        "conectando con el servicio de emparejamiento del Master"
+                    )
+                })?;
         let mut pairing_client = PairingServiceClient::new(pairing_channel);
         // The Master accepts about one pairing request per second; if another
         // machine got there first, wait and try again a few times.
@@ -834,7 +872,14 @@ async fn legacy_identity(
                     attempt += 1;
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
-                Err(status) => return Err(status).context("requesting Worker approval"),
+                Err(status) => {
+                    return Err(status).with_context(|| {
+                        fusion_i18n::t!(
+                            "requesting Worker approval",
+                            "pidiendo la aprobación del Worker"
+                        )
+                    });
+                }
             }
         }
 
@@ -897,34 +942,54 @@ async fn saved_or_code_identity(options: &JoinOptions) -> Result<Resolved> {
             );
         }
         if options.code.is_some() {
-            bail!(
+            bail!(fusion_i18n::t!(
                 "this Worker is already paired as {} ({}); --code is only for new Workers",
+                "este Worker ya está emparejado como {} ({}); --code es solo para Workers nuevos",
                 identity.node_name,
                 identity.node_id
-            );
+            ));
         }
         if options
             .node_name
             .as_ref()
             .is_some_and(|name| name != &identity.node_name)
         {
-            bail!(
+            bail!(fusion_i18n::t!(
                 "saved Worker identity is named {:?}; use that name or the original data directory",
+                "la identidad guardada del Worker se llama {:?}; usa ese nombre o la carpeta de datos original",
                 identity.node_name
-            );
+            ));
         }
         let worker_dir = options
             .data_dir
             .join(format!("worker-{}", identity.node_id));
-        let ca_pem = fs::read_to_string(worker_dir.join("ca.pem"))
-            .context("reading the Master CA saved when this Worker paired")?;
+        let ca_pem = fs::read_to_string(worker_dir.join("ca.pem")).with_context(|| {
+            fusion_i18n::t!(
+                "reading the Master CA saved when this Worker paired",
+                "leyendo la CA del Master guardada al emparejar este Worker"
+            )
+        })?;
         // The identity file and the CA must belong together.
-        verify_fingerprint(&ca_pem, &identity.ca_fingerprint)
-            .context("the saved Master CA does not match the saved Worker identity")?;
-        let certificate_pem = fs::read_to_string(worker_dir.join("worker-cert.pem"))
-            .context("reading saved Worker certificate")?;
-        let private_key_pem = fs::read_to_string(worker_dir.join("worker-key.pem"))
-            .context("reading saved Worker private key")?;
+        verify_fingerprint(&ca_pem, &identity.ca_fingerprint).with_context(|| {
+            fusion_i18n::t!(
+                "the saved Master CA does not match the saved Worker identity",
+                "la CA guardada del Master no corresponde a la identidad guardada del Worker"
+            )
+        })?;
+        let certificate_pem =
+            fs::read_to_string(worker_dir.join("worker-cert.pem")).with_context(|| {
+                fusion_i18n::t!(
+                    "reading saved Worker certificate",
+                    "leyendo el certificado guardado del Worker"
+                )
+            })?;
+        let private_key_pem =
+            fs::read_to_string(worker_dir.join("worker-key.pem")).with_context(|| {
+                fusion_i18n::t!(
+                    "reading saved Worker private key",
+                    "leyendo la clave privada guardada del Worker"
+                )
+            })?;
         let id = &identity.node_id;
         say!(
             "{}",
@@ -1028,7 +1093,12 @@ async fn code_pairing_identity(options: &JoinOptions) -> Result<Resolved> {
             spake_message: handshake.message().to_vec(),
         })
         .await
-        .context("starting code pairing")?
+        .with_context(|| {
+            fusion_i18n::t!(
+                "starting code pairing",
+                "empezando el emparejamiento con código"
+            )
+        })?
         .into_inner();
     let key = handshake.finish(&challenge.spake_message)?;
     key.verify_ca(&challenge.ca_pem, &challenge.ca_mac)?;
@@ -1052,7 +1122,12 @@ async fn code_pairing_identity(options: &JoinOptions) -> Result<Resolved> {
             certificate_signing_request_pem: csr_pem,
         })
         .await
-        .context("finishing code pairing")?
+        .with_context(|| {
+            fusion_i18n::t!(
+                "finishing code pairing",
+                "terminando el emparejamiento con código"
+            )
+        })?
         .into_inner();
     let approved = result.state == PairingState::Approved as i32;
     key.verify_result(approved, &result.certificate_pem, &result.result_mac)?;
@@ -1084,7 +1159,12 @@ async fn code_pairing_identity(options: &JoinOptions) -> Result<Resolved> {
         );
         let channel = tls_channel(pairing_address.socket_addr(ports.approval), &ca_pem, None)
             .await
-            .context("connecting to the Master pairing service")?;
+            .with_context(|| {
+                fusion_i18n::t!(
+                    "connecting to the Master pairing service",
+                    "conectando con el servicio de emparejamiento del Master"
+                )
+            })?;
         let mut pairing_client = PairingServiceClient::new(channel);
         wait_for_approval(&mut pairing_client, &node_id, options.approval_timeout_secs).await?
     } else {
@@ -1132,9 +1212,12 @@ async fn prompt_for_code() -> Result<String> {
         );
         let _ = out.flush();
         let mut line = String::new();
-        std::io::stdin()
-            .read_line(&mut line)
-            .context("reading the pairing code")?;
+        std::io::stdin().read_line(&mut line).with_context(|| {
+            fusion_i18n::t!(
+                "reading the pairing code",
+                "leyendo el código de emparejamiento"
+            )
+        })?;
         if line.trim().is_empty() {
             bail!(
                 "no pairing code given. Run `fusion master pair` on the Master and type the \
@@ -1144,7 +1227,12 @@ async fn prompt_for_code() -> Result<String> {
         Ok(line.trim().to_owned())
     })
     .await
-    .context("reading the pairing code")?
+    .with_context(|| {
+        fusion_i18n::t!(
+            "reading the pairing code",
+            "leyendo el código de emparejamiento"
+        )
+    })?
 }
 
 /// Polls the pairing service until the operator approves or rejects.
@@ -1170,7 +1258,12 @@ async fn wait_for_approval(
                 request_id: node_id.to_owned(),
             })
             .await
-            .context("checking pairing approval")?
+            .with_context(|| {
+                fusion_i18n::t!(
+                    "checking pairing approval",
+                    "comprobando la aprobación del emparejamiento"
+                )
+            })?
             .into_inner();
         match response.state {
             value if value == PairingState::Pending as i32 => {}
@@ -1531,10 +1624,11 @@ fn hold_instance_lock(data_dir: &Path) -> Result<nix::fcntl::Flock<fs::File>> {
         .open(&path)
         .with_context(|| format!("opening {}", path.display()))?;
     nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock).map_err(|_| {
-        anyhow::anyhow!(
+        anyhow::anyhow!(fusion_i18n::t!(
             "another Fusion Worker is running with {}: stop it first (or use another --data-dir)",
+            "ya hay otro Worker de Fusion en marcha con {}: páralo primero (o usa otro --data-dir)",
             data_dir.display()
-        )
+        ))
     })
 }
 
@@ -1558,7 +1652,12 @@ async fn join(options: JoinOptions) -> Result<()> {
         .map(|node_id| {
             Uuid::parse_str(node_id)
                 .map(|node_id| node_id.to_string())
-                .context("--recover-node-id must be a UUID")
+                .with_context(|| {
+                    fusion_i18n::t!(
+                        "--recover-node-id must be a UUID",
+                        "--recover-node-id tiene que ser un UUID"
+                    )
+                })
         })
         .transpose()?;
     // One Worker per data directory: a second one would share the identity
@@ -1611,8 +1710,12 @@ async fn join(options: JoinOptions) -> Result<()> {
             saved_or_code_identity(&options).await?
         }
     };
-    let registry =
-        Arc::new(JobRegistry::load(&options.data_dir).context("loading the allowed job types")?);
+    let registry = Arc::new(JobRegistry::load(&options.data_dir).with_context(|| {
+        fusion_i18n::t!(
+            "loading the allowed job types",
+            "cargando los tipos de trabajo permitidos"
+        )
+    })?);
     let names = registry.names().collect::<Vec<_>>().join(", ");
     say!(
         "{}",
@@ -1827,7 +1930,12 @@ async fn join(options: JoinOptions) -> Result<()> {
         // or a Master that now refuses it for good.
         let error = match session.run(&mut connected_once).await {
             Ok(()) => {
-                session.stop_jobs("Worker is shutting down").await;
+                session
+                    .stop_jobs(&fusion_i18n::t!(
+                        "Worker is shutting down",
+                        "el Worker se está apagando"
+                    ))
+                    .await;
                 return Ok(());
             }
             Err(error) => error,
@@ -1835,7 +1943,10 @@ async fn join(options: JoinOptions) -> Result<()> {
         *session.link.lock().expect("link lock") = None;
         if (!connected_once && !previously_paired) || is_permanent_error(&error) {
             session
-                .stop_jobs("the Master no longer accepts this Worker")
+                .stop_jobs(&fusion_i18n::t!(
+                    "the Master no longer accepts this Worker",
+                    "el Master ya no acepta este Worker"
+                ))
                 .await;
             return Err(error);
         }
@@ -1874,9 +1985,9 @@ async fn join(options: JoinOptions) -> Result<()> {
         }
         tokio::select! {
             result = tokio::signal::ctrl_c() => {
-                result.context("waiting for shutdown signal")?;
+                result.with_context(|| fusion_i18n::t!("waiting for shutdown signal", "esperando la señal de apagado"))?;
                 say!("{}", t!("Stopping Worker.", "Parando el Worker."));
-                session.stop_jobs("Worker is shutting down").await;
+                session.stop_jobs(&fusion_i18n::t!("Worker is shutting down", "el Worker se está apagando")).await;
                 return Ok(());
             }
             () = tokio::time::sleep(RECONNECT_DELAY) => {}
@@ -1961,7 +2072,7 @@ impl Session {
         let (master, master_addr, node_channel) = tokio::select! {
             connected = self.connect() => connected?,
             result = tokio::signal::ctrl_c() => {
-                result.context("waiting for shutdown signal")?;
+                result.with_context(|| fusion_i18n::t!("waiting for shutdown signal", "esperando la señal de apagado"))?;
                 say!("{}", t!("Stopping Worker.", "Parando el Worker."));
                 return Ok(());
             }
@@ -2014,13 +2125,23 @@ impl Session {
         let initial_snapshot = self
             .probe
             .collect(Some(master_addr), None)
-            .context("collecting initial hardware capabilities")?;
+            .with_context(|| {
+                fusion_i18n::t!(
+                    "collecting initial hardware capabilities",
+                    "leyendo las capacidades iniciales del hardware"
+                )
+            })?;
         node_client
             .update_resources(ResourceUpdate {
                 capabilities: Some(snapshot_to_proto(&self.node_id, initial_snapshot)),
             })
             .await
-            .context("sending initial hardware capabilities")?;
+            .with_context(|| {
+                fusion_i18n::t!(
+                    "sending initial hardware capabilities",
+                    "enviando las capacidades iniciales del hardware"
+                )
+            })?;
         // Printed once the Master has stored the capabilities, so the line
         // means "ready". Keep its text: scripts and tests wait for it.
         say!(
@@ -2120,7 +2241,10 @@ impl Session {
         match &result {
             Err(error) if resumable && !is_permanent_error(error) => {
                 executor
-                    .stop_units("the connection to the Master was lost")
+                    .stop_units(&fusion_i18n::t!(
+                        "the connection to the Master was lost",
+                        "se perdió la conexión con el Master"
+                    ))
                     .await;
                 let kept = executor.running_jobs();
                 drop(executor);
@@ -2138,8 +2262,13 @@ impl Session {
             }
             _ => {
                 let reason = match &result {
-                    Ok(()) => "Worker is shutting down",
-                    Err(_) => "Worker lost the connection to the Master",
+                    Ok(()) => {
+                        fusion_i18n::t!("Worker is shutting down", "el Worker se está apagando")
+                    }
+                    Err(_) => fusion_i18n::t!(
+                        "Worker lost the connection to the Master",
+                        "el Worker perdió la conexión con el Master"
+                    ),
                 };
                 if executor.running_jobs() > 0 {
                     {
@@ -2153,7 +2282,7 @@ impl Session {
                         );
                     }
                 }
-                executor.shutdown(reason).await;
+                executor.shutdown(&reason).await;
             }
         }
         result
@@ -2200,7 +2329,10 @@ impl Session {
                     );
                 }
                 executor
-                    .shutdown("the Master cannot take back jobs of an earlier connection")
+                    .shutdown(&fusion_i18n::t!(
+                        "the Master cannot take back jobs of an earlier connection",
+                        "el Master no puede recuperar trabajos de una conexión anterior"
+                    ))
                     .await;
                 executor.forget_finished();
                 None
@@ -2242,7 +2374,9 @@ impl Session {
             .max_encoding_message_size(protocol::MAX_MESSAGE_BYTES)
             .job_channel(ReceiverStream::new(session_rx))
             .await
-            .context("opening the job channel")?
+            .with_context(|| {
+                fusion_i18n::t!("opening the job channel", "abriendo el canal de trabajos")
+            })?
             .into_inner();
         say!(
             "{}",
@@ -2295,7 +2429,10 @@ impl Session {
                 );
             }
             executor
-                .abandon("the Worker lost the Master for too long")
+                .abandon(&fusion_i18n::t!(
+                    "the Worker lost the Master for too long",
+                    "el Worker estuvo sin el Master demasiado tiempo"
+                ))
                 .await;
             drop(executor);
             // Their final events are not sent: the Master interrupts them.
@@ -2355,7 +2492,10 @@ impl Session {
                         .filter(|master| master.matches_ca(&fingerprint))
                         .collect();
                     if ours.is_empty() {
-                        failures.push("mDNS: this Worker's Master is not announced".to_owned());
+                        failures.push(fusion_i18n::t!(
+                            "mDNS: this Worker's Master is not announced",
+                            "mDNS: el Master de este Worker no se anuncia"
+                        ));
                     }
                     for master in ours {
                         for address in master.addresses.into_iter().take(MAX_ANNOUNCED_ADDRESSES) {
@@ -2414,12 +2554,12 @@ impl Session {
                 Ok(()) = paused.changed() => heartbeat.reset_immediately(),
                 Ok(()) = budget.changed() => heartbeat.reset_immediately(),
                 result = tokio::signal::ctrl_c() => {
-                    result.context("waiting for shutdown signal")?;
+                    result.with_context(|| fusion_i18n::t!("waiting for shutdown signal", "esperando la señal de apagado"))?;
                     say!("{}", t!("Stopping Worker.", "Parando el Worker."));
                     return Ok(());
                 }
                 command = commands.message() => {
-                    match command.context("receiving commands from the Master")? {
+                    match command.with_context(|| fusion_i18n::t!("receiving commands from the Master", "recibiendo órdenes del Master"))? {
                         Some(MasterJobCommand { command: Some(Command::Budget(budget)) }) => {
                             match master_budget(&self.data_dir, self.jobs.master_budget, &budget) {
                                 Ok(told) => say!("{told}"),
@@ -2516,8 +2656,8 @@ impl Session {
                         }),
                     )
                     .await
-                    .context("heartbeat to the Master timed out")
-                    .and_then(|answer| answer.context("sending heartbeat to the Master"));
+                    .with_context(|| fusion_i18n::t!("heartbeat to the Master timed out", "el latido al Master no tuvo respuesta a tiempo"))
+                    .and_then(|answer| answer.with_context(|| fusion_i18n::t!("sending heartbeat to the Master", "enviando el latido al Master")));
                     match answer {
                         Ok(_) => {
                             missed_heartbeats = 0;
@@ -2611,9 +2751,18 @@ fn load_worker_identity(data_dir: &Path) -> Result<Option<WorkerIdentity>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
     };
-    let identity: WorkerIdentity =
-        serde_json::from_str(&contents).context("parsing saved Worker identity")?;
-    Uuid::parse_str(&identity.node_id).context("saved Worker identity has an invalid node ID")?;
+    let identity: WorkerIdentity = serde_json::from_str(&contents).with_context(|| {
+        fusion_i18n::t!(
+            "parsing saved Worker identity",
+            "leyendo la identidad guardada del Worker"
+        )
+    })?;
+    Uuid::parse_str(&identity.node_id).with_context(|| {
+        fusion_i18n::t!(
+            "saved Worker identity has an invalid node ID",
+            "la identidad guardada del Worker tiene un ID de nodo no válido"
+        )
+    })?;
     Ok(Some(identity))
 }
 
@@ -2649,7 +2798,14 @@ fn recover_legacy_worker_identity(
         let ca_pem = match fs::read_to_string(worker_dir.join("ca.pem")) {
             Ok(ca_pem) => ca_pem,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error).context("reading legacy Worker CA certificate"),
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    fusion_i18n::t!(
+                        "reading legacy Worker CA certificate",
+                        "leyendo el certificado antiguo de la CA del Worker"
+                    )
+                });
+            }
         };
         if fusion_network::ca_fingerprint(&ca_pem)? != current_ca_fingerprint {
             continue;
@@ -2696,18 +2852,18 @@ fn select_recovery_candidate(
             .find(|node_id| node_id == requested_node_id)
             .map(Some)
             .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Worker identity {requested_node_id} was not found among saved identities for this Master"
-                )
+                anyhow::anyhow!(fusion_i18n::t!("Worker identity {requested_node_id} was not found among saved identities for this Master", "la identidad de Worker {requested_node_id} no está entre las identidades guardadas para este Master"
+                ))
             });
     }
     match candidates.len() {
         0 => Ok(None),
         1 => Ok(candidates.pop()),
-        _ => bail!(
+        _ => bail!(fusion_i18n::t!(
             "multiple saved Worker identities found: {}. Choose one with --recover-node-id <UUID>",
+            "hay varias identidades de Worker guardadas: {}. Elige una con --recover-node-id <UUID>",
             candidates.join(", ")
-        ),
+        )),
     }
 }
 
@@ -2716,9 +2872,18 @@ fn select_recovery_candidate(
 fn save_worker_identity(data_dir: &Path, identity: &WorkerIdentity) -> Result<()> {
     let path = data_dir.join(WORKER_IDENTITY_FILE);
     let temporary = data_dir.join(format!("{WORKER_IDENTITY_FILE}.tmp"));
-    fs::write(&temporary, serde_json::to_vec_pretty(identity)?)
-        .context("saving Worker identity")?;
-    fs::rename(&temporary, &path).context("saving Worker identity")
+    fs::write(&temporary, serde_json::to_vec_pretty(identity)?).with_context(|| {
+        fusion_i18n::t!(
+            "saving Worker identity",
+            "guardando la identidad del Worker"
+        )
+    })?;
+    fs::rename(&temporary, &path).with_context(|| {
+        fusion_i18n::t!(
+            "saving Worker identity",
+            "guardando la identidad del Worker"
+        )
+    })
 }
 
 /// Known addresses and node ports to try, in order, without repeats:
@@ -2930,7 +3095,12 @@ async fn download_ca(address: SocketAddr) -> Result<String> {
         stream.take(16_385).read_to_end(&mut response),
     )
     .await
-    .context("timed out downloading Master CA certificate")??;
+    .with_context(|| {
+        fusion_i18n::t!(
+            "timed out downloading Master CA certificate",
+            "se acabó el tiempo descargando el certificado de la CA del Master"
+        )
+    })??;
     if response.len() > 16_384 {
         bail!(
             "{}",
@@ -2940,15 +3110,24 @@ async fn download_ca(address: SocketAddr) -> Result<String> {
             )
         );
     }
-    let response = String::from_utf8(response).context("CA endpoint returned non-UTF-8 data")?;
-    let (headers, body) = response
-        .split_once("\r\n\r\n")
-        .context("invalid response from Master CA endpoint")?;
+    let response = String::from_utf8(response).with_context(|| {
+        fusion_i18n::t!(
+            "CA endpoint returned non-UTF-8 data",
+            "la dirección de la CA devolvió datos que no son UTF-8"
+        )
+    })?;
+    let (headers, body) = response.split_once("\r\n\r\n").with_context(|| {
+        fusion_i18n::t!(
+            "invalid response from Master CA endpoint",
+            "respuesta no válida de la dirección de la CA del Master"
+        )
+    })?;
     if !headers.starts_with("HTTP/1.1 200 ") {
-        bail!(
+        bail!(fusion_i18n::t!(
             "Master CA endpoint returned {}",
+            "la dirección de la CA del Master devolvió {}",
             headers.lines().next().unwrap_or("an error")
-        );
+        ));
     }
     if body.len() > 16_384 || !body.contains("-----BEGIN CERTIFICATE-----") {
         bail!(

@@ -104,9 +104,10 @@ impl Tree {
 
     /// The tree in `data`, every path checked ([`valid_path`]).
     pub fn decode(data: &[u8]) -> Result<Self, String> {
-        let mut rest = data
-            .strip_prefix(MAGIC)
-            .ok_or("not a file tree".to_owned())?;
+        let mut rest = data.strip_prefix(MAGIC).ok_or(fusion_i18n::t!(
+            "not a file tree",
+            "no es un árbol de archivos"
+        ))?;
         let text = |rest: &mut &[u8]| -> Result<String, String> {
             let bytes = take(rest)?;
             let text = String::from_utf8(bytes.to_vec()).map_err(|_| "a path is not UTF-8")?;
@@ -119,7 +120,10 @@ impl Tree {
             .collect::<Result<Vec<_>, _>>()?;
         let files_count = count(&mut rest)?;
         if files_count > MAX_FILES {
-            return Err("too many files in the tree".to_owned());
+            return Err(fusion_i18n::t!(
+                "too many files in the tree",
+                "demasiados archivos en el árbol"
+            ));
         }
         let mut files = Vec::with_capacity(files_count);
         for _ in 0..files_count {
@@ -127,7 +131,10 @@ impl Tree {
             files.push((path, take(&mut rest)?.to_vec()));
         }
         if !rest.is_empty() && !rest.starts_with(REFERENCE) {
-            return Err("bytes after the tree".to_owned());
+            return Err(fusion_i18n::t!(
+                "bytes after the tree",
+                "bytes de más después del árbol"
+            ));
         }
         Ok(Self { cwd, dirs, files })
     }

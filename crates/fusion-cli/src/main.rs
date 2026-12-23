@@ -269,9 +269,9 @@ enum JobCommand {
         /// Make it a batch: one job per piece of this range (e.g. 1-100), each with {first} and {last} in its arguments replaced by its piece. Follow it with fusion batch show.
         #[arg(long, value_name = "FIRST-LAST")]
         range: Option<String>,
-        /// Numbers per piece of a --range batch.
-        #[arg(long, default_value_t = 1, requires = "range")]
-        per: u64,
+        /// Numbers per piece of a --range batch, or auto: pieces of about 3 s going by the last batches of the same type (1 the first time).
+        #[arg(long, default_value = "1", requires = "range", value_name = "N|auto")]
+        per: String,
         /// Run it in the private network NAME, with the other jobs submitted with the same NAME while they run: each gets its own address there (10.77.0.x, in FUSION_NET_ADDRESS) and reaches nothing else. Its type must have "sandbox": true.
         #[arg(long, value_name = "NAME", conflicts_with = "range")]
         network: Option<String>,
@@ -506,7 +506,7 @@ enum NodesCommand {
     },
 }
 
-fn main() -> Result<()> {
+fn main() {
     // Compiler calls come first and skip the async runtime and the argument
     // parser: a build makes hundreds of them.
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
@@ -521,7 +521,19 @@ fn main() -> Result<()> {
     fusion_worker::net::maybe_run_net_shim();
     fusion_worker::mpi::maybe_run_mpi();
     fusion_worker::benchmark::maybe_run_benchmark();
-    run()
+    if let Err(error) = run() {
+        // What `main() -> Result` prints, with anyhow's heading translated.
+        let text = format!("Error: {error:?}");
+        if fusion_i18n::is_es() {
+            eprintln!(
+                "{}",
+                text.replacen("\n\nCaused by:\n", "\n\nCausado por:\n", 1)
+            );
+        } else {
+            eprintln!("{text}");
+        }
+        std::process::exit(1);
+    }
 }
 
 /// A compiler call: through the Master of this machine when `fusion build`
@@ -570,11 +582,17 @@ async fn build_jobs(master: Option<&std::path::Path>, announce: bool) -> (usize,
                 slots
             };
             if announce {
+                let workers = reply.workers;
                 eprintln!(
-                    "fusion build: {slots} units can compile at once ({here} on this machine, the \
-                 rest on {} Worker(s)): make -j{jobs} uses them all \
-                 ($FUSION_JOBS in the build).",
-                    reply.workers
+                    "{}",
+                    fusion_i18n::t!(
+                        "fusion build: {slots} units can compile at once ({here} on this machine, the \
+                         rest on {workers} Worker(s)): make -j{jobs} uses them all \
+                         ($FUSION_JOBS in the build).",
+                        "fusion build: pueden compilarse {slots} unidades a la vez ({here} en este equipo y \
+                         el resto en {workers} Worker(s)): make -j{jobs} las usa todas \
+                         ($FUSION_JOBS en la compilación)."
+                    )
                 );
             }
             (jobs, reply.trees)
@@ -598,14 +616,23 @@ fn master_socket(
         |socket: &std::path::Path| std::os::unix::net::UnixStream::connect(socket).is_ok();
     if answers(&master) {
         eprintln!(
-            "{who}: the Master on this machine distributes the build (--local to compile only here)."
+            "{}",
+            fusion_i18n::t!(
+                "{who}: the Master on this machine distributes the build (--local to compile only here).",
+                "{who}: el Master de este equipo reparte la compilación (--local para compilar solo aquí)."
+            )
         );
         return Ok(Some(master));
     }
     if answers(&worker) {
         eprintln!(
-            "{who}: the Worker on this machine sends the build to its Master, which \
-             distributes it if this node may launch builds (--local to compile only here)."
+            "{}",
+            fusion_i18n::t!(
+                "{who}: the Worker on this machine sends the build to its Master, which \
+                 distributes it if this node may launch builds (--local to compile only here).",
+                "{who}: el Worker de este equipo manda la compilación a su Master, que la \
+                 reparte si este nodo puede lanzar compilaciones (--local para compilar solo aquí)."
+            )
         );
         return Ok(Some(worker));
     }
@@ -613,18 +640,25 @@ fn master_socket(
     for (socket, kind) in [(&master, "Master"), (&worker, "Worker")] {
         if socket.exists() {
             eprintln!(
-                "{who}: no {kind} answers on {}; compiling only here.",
-                socket.display()
+                "{}",
+                fusion_i18n::t!(
+                    "{who}: no {kind} answers on {}; compiling only here.",
+                    "{who}: ningún {kind} contesta en {}; se compila solo aquí.",
+                    socket.display()
+                )
             );
             return Ok(None);
         }
     }
     if explicit {
         anyhow::bail!(
-            "no Master running with that data directory ({} does not exist), and no Worker \
-             either ({})",
-            master.display(),
-            worker.display()
+            "{}",
+            fusion_i18n::t!(
+                "no Master running with that data directory ({} does not exist), and no Worker either ({})",
+                "no hay ningún Master en marcha con esa carpeta de datos ({} no existe), ni tampoco un Worker ({})",
+                master.display(),
+                worker.display()
+            )
         )
     }
     Ok(None)
@@ -821,7 +855,12 @@ async fn run() -> Result<()> {
             let name = script
                 .file_name()
                 .and_then(|name| name.to_str())
-                .context("the script needs a file name")?
+                .with_context(|| {
+                    fusion_i18n::t!(
+                        "the script needs a file name",
+                        "el script necesita un nombre de archivo"
+                    )
+                })?
                 .to_owned();
             let mut inputs = vec![(script, name.clone())];
             inputs.extend(files.iter().map(|file| file_argument(file)));
@@ -844,13 +883,21 @@ async fn run() -> Result<()> {
             let name = program
                 .file_name()
                 .and_then(|name| name.to_str())
-                .context("the program needs a file name")?
+                .with_context(|| {
+                    fusion_i18n::t!(
+                        "the program needs a file name",
+                        "el programa necesita un nombre de archivo"
+                    )
+                })?
                 .to_owned();
             let version = match mpi_version {
                 Some(version) => version,
-                None => fusion_worker::mpi::version(std::path::Path::new("mpirun")).context(
-                    "every Worker needs the same Open MPI: give it with --mpi-version, or install Open MPI here",
-                )?,
+                None => fusion_worker::mpi::version(std::path::Path::new("mpirun")).with_context(|| {
+                    fusion_i18n::t!(
+                        "every Worker needs the same Open MPI: give it with --mpi-version, or install Open MPI here",
+                        "todos los Workers necesitan el mismo Open MPI: dilo con --mpi-version, o instala Open MPI aquí"
+                    )
+                })?,
             };
             println!(
                 "{}",
@@ -962,9 +1009,15 @@ fn parse_secs(text: &str) -> Result<u64> {
         Some(number) => (number, &text[number.len()..]),
         None => (text, "s"),
     };
-    let number: u64 = number
-        .parse()
-        .map_err(|_| anyhow::anyhow!("{text:?}: use seconds, or a number with s, m or h"))?;
+    let number: u64 = number.parse().map_err(|_| {
+        anyhow::anyhow!(
+            "{}",
+            fusion_i18n::t!(
+                "{text:?}: use seconds, or a number with s, m or h",
+                "{text:?}: usa segundos, o un número con s, m o h"
+            )
+        )
+    })?;
     Ok(number
         * match unit {
             "m" => 60,
@@ -1040,7 +1093,15 @@ async fn run_job_command(command: JobCommand) -> Result<()> {
                     &data_dir,
                     options,
                     fusion_master::batch::parse_range(&range)?,
-                    per,
+                    match per.as_str() {
+                        "auto" => None,
+                        number => Some(number.parse().map_err(|_| {
+                            anyhow::anyhow!(fusion_i18n::t!(
+                                "--per {number:?}: use a number or auto",
+                                "--per {number:?}: usa un número o auto"
+                            ))
+                        })?),
+                    },
                 )
                 .map(drop),
                 None => jobs::submit_job(&data_dir, options).map(drop),

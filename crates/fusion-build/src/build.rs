@@ -327,11 +327,21 @@ pub async fn run(
             )
         );
     };
-    let exe = std::env::current_exe().context("finding the Fusion executable")?;
+    let exe = std::env::current_exe().with_context(|| {
+        fusion_i18n::t!(
+            "finding the Fusion executable",
+            "buscando el ejecutable de Fusion"
+        )
+    })?;
     let masquerade = tempfile::Builder::new()
         .prefix("fusion-build-")
         .tempdir()
-        .context("creating a temporary directory")?;
+        .with_context(|| {
+            fusion_i18n::t!(
+                "creating a temporary directory",
+                "creando una carpeta temporal"
+            )
+        })?;
     let dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|path| std::env::split_paths(&path).collect())
         .unwrap_or_default();
@@ -355,9 +365,14 @@ pub async fn run(
             .with_context(|| format!("creating the {name} link"))?;
     }
     let log = masquerade.path().join("compilations.log");
-    fs::write(&log, b"").context("creating the build log")?;
+    fs::write(&log, b"").with_context(|| {
+        fusion_i18n::t!(
+            "creating the build log",
+            "creando el registro de la compilación"
+        )
+    })?;
     let path = std::env::join_paths(std::iter::once(masquerade.path().to_path_buf()).chain(dirs))
-        .context("building PATH")?;
+        .with_context(|| fusion_i18n::t!("building PATH", "preparando el PATH"))?;
 
     // What the last builds here compiled: the expensive units the build
     // will ask for again start now (distributed builds only: the other
@@ -386,7 +401,10 @@ pub async fn run(
         for unit in &expensive {
             match ahead::spawn(unit, &options) {
                 Ok(running) => started_ahead.push(running),
-                Err(error) => eprintln!("fusion build: {error:#}"),
+                Err(error) => eprintln!(
+                    "{}",
+                    fusion_i18n::t!("fusion build: {error:#}", "fusion build: {error:#}")
+                ),
             }
         }
         if !started_ahead.is_empty() {
@@ -395,9 +413,13 @@ pub async fn run(
                 .map(|running| running.unit.clone())
                 .collect();
             eprintln!(
-                "fusion build: {} expensive unit(s) out of date since the last build start now: {}.",
-                units.len(),
-                ahead::describe(&units)
+                "{}",
+                fusion_i18n::t!(
+                    "fusion build: {} expensive unit(s) out of date since the last build start now: {}.",
+                    "fusion build: {} unidad(es) costosas desfasadas desde la última compilación empiezan ahora: {}.",
+                    units.len(),
+                    ahead::describe(&units)
+                )
             );
         }
     }
@@ -425,7 +447,7 @@ pub async fn run(
     // instead of leaving it running without its compiler links.
     let status = loop {
         tokio::select! {
-            status = child.wait() => break status.context("waiting for the build")?,
+            status = child.wait() => break status.with_context(|| fusion_i18n::t!("waiting for the build", "esperando a la compilación"))?,
             _ = tokio::signal::ctrl_c() => {}
         }
     };

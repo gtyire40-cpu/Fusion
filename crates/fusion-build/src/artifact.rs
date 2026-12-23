@@ -43,17 +43,43 @@ pub fn is_id(id: &str) -> bool {
 
 /// A path inside a job's folder: relative, with no `.`, `..` or empty parts.
 pub fn check_path(path: &str) -> Result<()> {
-    ensure!(!path.is_empty(), "empty file path");
-    ensure!(path.len() <= MAX_PATH_BYTES, "file path too long: {path:?}");
-    ensure!(!path.starts_with('/'), "absolute file path: {path:?}");
+    ensure!(
+        !path.is_empty(),
+        "{}",
+        fusion_i18n::t!("empty file path", "ruta de archivo vacía")
+    );
+    ensure!(
+        path.len() <= MAX_PATH_BYTES,
+        "{}",
+        fusion_i18n::t!(
+            "file path too long: {path:?}",
+            "ruta de archivo demasiado larga: {path:?}"
+        )
+    );
+    ensure!(
+        !path.starts_with('/'),
+        "{}",
+        fusion_i18n::t!(
+            "absolute file path: {path:?}",
+            "ruta de archivo absoluta: {path:?}"
+        )
+    );
     for part in path.split('/') {
         ensure!(
             !part.is_empty() && part != "." && part != "..",
-            "file path must not have empty, `.` or `..` parts: {path:?}"
+            "{}",
+            fusion_i18n::t!(
+                "file path must not have empty, `.` or `..` parts: {path:?}",
+                "la ruta de archivo no puede tener partes vacías, `.` o `..`: {path:?}"
+            )
         );
         ensure!(
             !part.chars().any(char::is_control),
-            "control character in file path: {path:?}"
+            "{}",
+            fusion_i18n::t!(
+                "control character in file path: {path:?}",
+                "carácter de control en la ruta de archivo: {path:?}"
+            )
         );
     }
     Ok(())
@@ -64,30 +90,54 @@ pub fn check_path(path: &str) -> Result<()> {
 pub fn check_manifest(entries: &[Entry]) -> Result<()> {
     ensure!(
         entries.len() <= MAX_FILES,
-        "too many files ({}, at most {MAX_FILES})",
-        entries.len()
+        "{}",
+        fusion_i18n::t!(
+            "too many files ({}, at most {MAX_FILES})",
+            "demasiados archivos ({}, como mucho {MAX_FILES})",
+            entries.len()
+        )
     );
     let mut paths = BTreeSet::new();
     let mut total = 0u64;
     for entry in entries {
         check_path(&entry.path)?;
-        ensure!(is_id(&entry.sha256), "invalid SHA-256 for {:?}", entry.path);
+        ensure!(
+            is_id(&entry.sha256),
+            "{}",
+            fusion_i18n::t!(
+                "invalid SHA-256 for {:?}",
+                "SHA-256 no válido para {:?}",
+                entry.path
+            )
+        );
         ensure!(
             entry.size <= MAX_FILE_BYTES,
-            "{:?} is too large ({} bytes, at most {MAX_FILE_BYTES})",
-            entry.path,
-            entry.size
+            "{}",
+            fusion_i18n::t!(
+                "{:?} is too large ({} bytes, at most {MAX_FILE_BYTES})",
+                "{:?} es demasiado grande ({} bytes, como mucho {MAX_FILE_BYTES})",
+                entry.path,
+                entry.size
+            )
         );
         total = total.saturating_add(entry.size);
         ensure!(
             paths.insert(entry.path.as_str()),
-            "file listed twice: {:?}",
-            entry.path
+            "{}",
+            fusion_i18n::t!(
+                "file listed twice: {:?}",
+                "archivo repetido en la lista: {:?}",
+                entry.path
+            )
         );
     }
     ensure!(
         total <= MAX_JOB_BYTES,
-        "the job's files are too large ({total} bytes, at most {MAX_JOB_BYTES})"
+        "{}",
+        fusion_i18n::t!(
+            "the job's files are too large ({total} bytes, at most {MAX_JOB_BYTES})",
+            "los archivos del trabajo son demasiado grandes ({total} bytes, como mucho {MAX_JOB_BYTES})"
+        )
     );
     for path in &paths {
         // "a" and "a/b": a file cannot also be a folder.
@@ -97,7 +147,11 @@ pub fn check_manifest(entries: &[Entry]) -> Result<()> {
         {
             ensure!(
                 !next.starts_with(&format!("{path}/")),
-                "{path:?} is both a file and a folder"
+                "{}",
+                fusion_i18n::t!(
+                    "{path:?} is both a file and a folder",
+                    "{path:?} es a la vez un archivo y una carpeta"
+                )
             );
         }
     }
@@ -200,25 +254,41 @@ fn decompress_checked(compressed: &Path, id: &str, max: u64, out: &mut dyn Write
     };
     let mut buffer = vec![0u8; 256 << 10];
     loop {
-        let read = limited
-            .read(&mut buffer)
-            .context("decompressing the file")?;
+        let read = limited.read(&mut buffer).with_context(|| {
+            fusion_i18n::t!("decompressing the file", "descomprimiendo el archivo")
+        })?;
         if read == 0 {
             break;
         }
         sink.write_all(&buffer[..read])?;
         out.write_all(&buffer[..read])?;
     }
-    ensure!(sink.size <= max, "the file is larger than {max} bytes");
+    ensure!(
+        sink.size <= max,
+        "{}",
+        fusion_i18n::t!(
+            "the file is larger than {max} bytes",
+            "el archivo pasa de {max} bytes"
+        )
+    );
     let got = hex(&sink.hasher.finalize());
-    ensure!(got == id, "the file does not match its SHA-256 (got {got})");
+    ensure!(
+        got == id,
+        "{}",
+        fusion_i18n::t!(
+            "the file does not match its SHA-256 (got {got})",
+            "el archivo no corresponde a su SHA-256 (salió {got})"
+        )
+    );
     Ok(sink.size)
 }
 
 /// Unpacks a downloaded `<id>.zst` into `dest`, checking it is `id`. The
 /// file appears whole or not at all.
 pub fn unpack(compressed: &Path, id: &str, max: u64, dest: &Path) -> Result<u64> {
-    let dir = dest.parent().context("destination has no folder")?;
+    let dir = dest.parent().with_context(|| {
+        fusion_i18n::t!("destination has no folder", "el destino no tiene carpeta")
+    })?;
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
     let size = decompress_checked(compressed, id, max, temp.as_file_mut())?;
     temp.as_file().sync_all()?;
@@ -268,8 +338,12 @@ impl Store {
             size += read as u64;
             ensure!(
                 size <= MAX_FILE_BYTES,
-                "{} is too large (at most {MAX_FILE_BYTES} bytes)",
-                source.display()
+                "{}",
+                fusion_i18n::t!(
+                    "{} is too large (at most {MAX_FILE_BYTES} bytes)",
+                    "{} es demasiado grande (como mucho {MAX_FILE_BYTES} bytes)",
+                    source.display()
+                )
             );
             hasher.update(&buffer[..read]);
             encoder.write_all(&buffer[..read])?;
@@ -287,7 +361,11 @@ impl Store {
     /// Takes a received `<id>.zst` (moved into the store) after checking it
     /// decompresses to `id` within `max` bytes. Returns the size.
     pub fn add_compressed(&self, received: &Path, id: &str, max: u64) -> Result<u64> {
-        ensure!(is_id(id), "invalid artifact id");
+        ensure!(
+            is_id(id),
+            "{}",
+            fusion_i18n::t!("invalid artifact id", "id de archivo no válido")
+        );
         let size = decompress_checked(received, id, max, &mut io::sink())?;
         fs::create_dir_all(&self.dir)?;
         let target = self.dir.join(format!("{id}.zst"));
@@ -302,7 +380,10 @@ impl Store {
     /// Writes artifact `id` to `dest`, checking its contents.
     pub fn extract(&self, id: &str, dest: &Path) -> Result<u64> {
         let Some(path) = self.path(id) else {
-            bail!("artifact {id} is not in the store");
+            bail!(fusion_i18n::t!(
+                "artifact {id} is not in the store",
+                "el archivo {id} no está en el almacén"
+            ));
         };
         unpack(&path, id, MAX_FILE_BYTES, dest)
     }

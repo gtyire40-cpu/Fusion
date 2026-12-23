@@ -184,9 +184,10 @@ with W = total work on the local machine, N = free cores, s = how many times slo
 
 1. Profiles without source code to choose adapters (B1).
 2. Intercepting library calls (B3).
-3. Dynamic binary parallelization with Janus and DynamoRIO (C1), first with simple loops and then with a real tool.
-4. Thread-level speculation without hardware help (C2): check whether usable implementations exist.
-5. Speculative process copies (C3), together with predictive compute.
+3. Transparent execution of programs and scripts (widened A3): security, reproducible environment, dependencies, validation, communication and parallelism, in [transparent-execution.md](transparent-execution.md).
+4. Dynamic binary parallelization with Janus and DynamoRIO (C1), first with simple loops and then with a real tool.
+5. Thread-level speculation without hardware help (C2): check whether usable implementations exist.
+6. Speculative process copies (C3), together with predictive compute.
 
 ## 10. Planned changes in Fusion
 

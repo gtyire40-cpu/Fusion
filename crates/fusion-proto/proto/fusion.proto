@@ -686,6 +686,10 @@ message JobComplete {
   uint64 memory_peak_bytes = 9;
   // Protocol 7: its result files (out/), already uploaded with PutArtifact.
   repeated ArtifactEntry outputs = 10;
+  // FCM A1: how many of its threads wanted a CPU at once, running or
+  // waiting (the median of samples every 2 s; 0: unknown, as from Workers
+  // from before).
+  uint32 busy_threads = 11;
 }
 
 enum JobFailureKind {
@@ -709,4 +713,5 @@ message JobFailed {
   // As in JobComplete.
   uint64 cpu_usec = 7;
   uint64 memory_peak_bytes = 8;
+  uint32 busy_threads = 9;
 }

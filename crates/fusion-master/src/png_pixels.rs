@@ -187,8 +187,13 @@ impl<R: Read> Read for Guarded<'_, R> {
 }
 
 /// The digest of a PNG's decoded pixels within `limits`: waits for its
-/// turn (L3), then decodes in `limits.time` at most.
-pub(crate) fn digest_limited(reader: impl Read, rules: &'static str, limits: &Limits) -> Outcome {
+/// turn (L3), then decodes in `limits.time` at most. Also the time it held
+/// its turn: what L8 charges, never the wait for it.
+pub(crate) fn digest_limited(
+    reader: impl Read,
+    rules: &'static str,
+    limits: &Limits,
+) -> (Outcome, Duration) {
     let waiting = Run {
         limits,
         rules,
@@ -196,8 +201,9 @@ pub(crate) fn digest_limited(reader: impl Read, rules: &'static str, limits: &Li
         stopped: Cell::new(false),
     };
     let Some(_turn) = TURNS.take(1, || waiting.go_on()) else {
-        return Outcome::Stopped;
+        return (Outcome::Stopped, Duration::ZERO);
     };
+    let started = Instant::now();
     let run = Run {
         limits,
         rules,
@@ -211,11 +217,12 @@ pub(crate) fn digest_limited(reader: impl Read, rules: &'static str, limits: &Li
         },
         &run,
     );
-    match found {
+    let outcome = match found {
         _ if run.stopped.get() => Outcome::Stopped,
         Some((digest, data, pixels)) => Outcome::Pixels(digest, data, pixels),
         None => Outcome::NotPng,
-    }
+    };
+    (outcome, started.elapsed())
 }
 
 /// The digest of a PNG's decoded pixels, or `None` if `reader` is not a
@@ -233,7 +240,7 @@ pub fn digest_as(rules: &'static str, reader: impl Read) -> Option<String> {
         time: Duration::from_secs(3600),
         cancel: &cancel,
     };
-    match digest_limited(reader, rules, &limits) {
+    match digest_limited(reader, rules, &limits).0 {
         Outcome::Pixels(digest, ..) => Some(digest),
         _ => None,
     }
@@ -1465,7 +1472,7 @@ pub(crate) mod tests {
             time,
             cancel: &cancel,
         };
-        digest_limited(bytes, NAME, &limits)
+        digest_limited(bytes, NAME, &limits).0
     }
 
     #[test]
@@ -1486,7 +1493,10 @@ pub(crate) mod tests {
             time: long,
             cancel: &cancel,
         };
-        assert_eq!(digest_limited(png.as_slice(), NAME, &few), Outcome::Stopped);
+        assert_eq!(
+            digest_limited(png.as_slice(), NAME, &few).0,
+            Outcome::Stopped
+        );
         // L2: the job has less decoding left than this image needs.
         assert_eq!(limited(&png, data - 1, long, false), Outcome::Stopped);
         assert!(matches!(

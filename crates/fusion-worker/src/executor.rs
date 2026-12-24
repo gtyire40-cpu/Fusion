@@ -1664,6 +1664,11 @@ async fn run_job(
             sent.clone(),
         ))
     });
+    // FCM A1: how many of its threads want a CPU at once, every 2 s.
+    let busy = cgroup
+        .0
+        .as_ref()
+        .map(|job_cgroup| tokio::spawn(busy_threads(job_cgroup.path().to_owned(), ended.clone())));
     let ending = tokio::select! {
         status = child.wait() => Ending::Exited(status),
         () = active_sleep(timeout, paused) => Ending::TimedOut,
@@ -1696,6 +1701,10 @@ async fn run_job(
     // Readers stop reading 2 s after the end, but never drop a chunk they
     // already read: sending waits for the Master, like the final event does.
     let _ = ended_tx.send(true);
+    let busy = match busy {
+        Some(sampler) => sampler.await.unwrap_or(0),
+        None => 0,
+    };
     for reader in readers {
         let _ = reader.await;
     }
@@ -1826,14 +1835,39 @@ async fn run_job(
         Event::Complete(done) => {
             done.cpu_usec = cpu_usec.unwrap_or(0);
             done.memory_peak_bytes = peak.unwrap_or(0);
+            done.busy_threads = busy;
         }
         Event::Failed(failure) => {
             failure.cpu_usec = cpu_usec.unwrap_or(0);
             failure.memory_peak_bytes = peak.unwrap_or(0);
+            failure.busy_threads = busy;
         }
         _ => {}
     }
     event
+}
+
+/// FCM A1: the median of how many threads of the cgroup at `dir` wanted a
+/// CPU at once, sampled every 2 s until `ended`; samples with none (paused,
+/// or waiting for input) do not count. 0: unknown (it ended before one).
+async fn busy_threads(dir: std::path::PathBuf, mut ended: watch::Receiver<bool>) -> u32 {
+    const EVERY: Duration = Duration::from_secs(2);
+    let mut before = fusion_resources::thread_cpu_ns(&dir);
+    let mut samples = Vec::new();
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(EVERY) => {}
+            _ = ended.wait_for(|ended| *ended) => break,
+        }
+        let now = fusion_resources::thread_cpu_ns(&dir);
+        let busy = fusion_resources::busy_threads(&before, &now, EVERY);
+        if busy > 0 {
+            samples.push(busy);
+        }
+        before = now;
+    }
+    samples.sort_unstable();
+    samples.get(samples.len() / 2).copied().unwrap_or(0)
 }
 
 /// Sleeps for `total`, not counting the time spent paused.

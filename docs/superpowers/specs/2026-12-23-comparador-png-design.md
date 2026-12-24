@@ -173,7 +173,7 @@ Queda opcional: el recuento de X1 con el comparador sobre una copia de la base.
 
 **Lo que sí cuenta en Blender:** `File`, `Time` (código de tiempo del fotograma), `Frame`, `Camera`, `Scene` y `cycles.<capa>.samples`.
 
-**Cómo se lee la clave.** En los tres tipos de texto, la clave va al principio, sin comprimir, y termina en un byte 0. `zTXt` e `iTXt` **no se descomprimen**: así no se abre otra vía para bombas de compresión. Una clave vacía, sin byte 0 en los primeros 80 bytes o fuera de la lista, cuenta.
+**Cómo se lee la clave.** En los tres tipos de texto, la clave va al principio, sin comprimir, y termina en un byte 0. `zTXt` e `iTXt` **no se descomprimen**: así no se abre otra vía para bombas de compresión. Por eso un texto comprimido que cuenta se compara por sus bytes comprimidos: el mismo texto comprimido por otra zlib daría otra huella. No pasa entre resultados comparables, que tienen el mismo entorno E (el mismo programa y las mismas bibliotecas); si un programa comprimiera distinto en cada ejecución, el resultado quedaría en disputa, nunca dado por bueno (revisión del 23-12-2026, noche). Una clave vacía, sin byte 0 en los primeros 80 bytes o fuera de la lista, cuenta.
 
 **Qué se entrega.** El archivo de una de las ejecuciones, byte a byte. Sus metadatos volátiles son los de esa ejecución y nadie los ha confirmado. Los mensajes lo dicen: el registro del trabajo pone «fechas y tiempos de render ignorados», y la línea «Resultado:» de `fusion job show`, «fechas y tiempos de render sin confirmar».
 

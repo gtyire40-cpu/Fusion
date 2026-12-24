@@ -16,7 +16,7 @@
 //! systemd service with `Delegate=yes`.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -462,7 +462,6 @@ impl JobCgroup {
             .is_some_and(|count| count > 0)
     }
 
-    /// Peak memory use, when the kernel reports it (Linux 5.19+).
     /// CPU time its processes used (`usage_usec` of `cpu.stat`).
     pub fn cpu_usec(&self) -> Option<u64> {
         fs::read_to_string(self.path.join("cpu.stat"))
@@ -472,6 +471,7 @@ impl JobCgroup {
             .and_then(|value| value.trim().parse().ok())
     }
 
+    /// Peak memory use, when the kernel reports it (Linux 5.19+).
     pub fn memory_peak(&self) -> Option<u64> {
         fs::read_to_string(self.path.join("memory.peak"))
             .ok()
@@ -493,6 +493,42 @@ impl JobCgroup {
             }
         }
     }
+}
+
+/// FCM A1: the time so far, in ns, that each thread in the cgroup at `dir`
+/// ran or waited to run (`/proc/<thread>/schedstat`: waiting includes the
+/// time its CPU limit held it back); threads that ended are missing.
+pub fn thread_cpu_ns(dir: &Path) -> HashMap<u64, u64> {
+    let Ok(threads) = fs::read_to_string(dir.join("cgroup.threads")) else {
+        return HashMap::new();
+    };
+    threads
+        .split_whitespace()
+        .filter_map(|thread| {
+            let stat = fs::read_to_string(format!("/proc/{thread}/schedstat")).ok()?;
+            let mut fields = stat.split_whitespace().map(str::parse::<u64>);
+            let (ran, waited) = (fields.next()?.ok()?, fields.next()?.ok()?);
+            Some((thread.parse().ok()?, ran.saturating_add(waited)))
+        })
+        .collect()
+}
+
+/// FCM A1: how many threads wanted a CPU (ran or waited) at least half of
+/// `interval` between two samples of [`thread_cpu_ns`] (a thread new in
+/// `now` counts from 0). Not the time they ran: within a CPU limit, the
+/// more threads, the less each one runs (30 busy threads on 2 CPUs: each
+/// ran under 10 %, and each wanted a CPU all the time; measured).
+pub fn busy_threads(
+    before: &HashMap<u64, u64>,
+    now: &HashMap<u64, u64>,
+    interval: Duration,
+) -> u32 {
+    let enough = u64::try_from(interval.as_nanos() / 2).unwrap_or(u64::MAX);
+    let busy = now
+        .iter()
+        .filter(|(thread, ns)| **ns - before.get(thread).copied().unwrap_or(0).min(**ns) >= enough)
+        .count();
+    u32::try_from(busy).unwrap_or(u32::MAX)
 }
 
 fn apply_limits(path: &Path, controllers: Controllers, limits: &Limits) -> Result<()> {
@@ -684,6 +720,35 @@ pub fn format_cpus(millicores: u32) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn busy_threads_count_who_worked_between_two_samples() {
+        use super::{HashMap, busy_threads, thread_cpu_ns};
+        use std::time::Duration;
+        let second = Duration::from_secs(1);
+        let before = HashMap::from([(1, 0), (2, 0), (3, 500_000_000)]);
+        // 1 wanted a CPU 0.5 s, 2 only 0.05 s, 3 none, 4 is new with 0.6 s.
+        let now = HashMap::from([
+            (1, 500_000_000),
+            (2, 50_000_000),
+            (3, 500_000_000),
+            (4, 600_000_000),
+        ]);
+        assert_eq!(busy_threads(&before, &now, second), 2);
+        assert_eq!(busy_threads(&now, &now, second), 0);
+        // This process's own thread, read as a cgroup would list it.
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            dir.path().join("cgroup.threads"),
+            format!("{}\n", std::process::id()),
+        )
+        .expect("threads");
+        let own = thread_cpu_ns(dir.path());
+        if std::path::Path::new("/proc/self/schedstat").exists() {
+            assert_eq!(own.len(), 1, "{own:?}");
+        }
+        assert!(thread_cpu_ns(&dir.path().join("gone")).is_empty());
+    }
+
     #[test]
     fn headroom_is_what_running_jobs_may_still_grow_by() {
         const GIB: u64 = 1 << 30;

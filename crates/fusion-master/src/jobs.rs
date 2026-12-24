@@ -2165,6 +2165,7 @@ impl JobService for JobApi {
                             matches!(event.event, Some(Event::Complete(_) | Event::Failed(_)));
                         // FCC: PNG results decoded here, not inside the
                         // write transaction that every other writer waits for.
+                        let mut pins = None;
                         if let Some(Event::Complete(complete)) = &event.event {
                             if let Some((rules, outputs)) =
                                 png_outputs(&connection, &node_id, &session, complete)
@@ -2185,15 +2186,16 @@ impl JobService for JobApi {
                                 });
                                 // L7: a Worker that went away stops its decoding.
                                 tokio::select! {
-                                    _ = &mut decoding => {}
+                                    done = &mut decoding => pins = done.ok(),
                                     () = own_commands.closed() => {
                                         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                                        let _ = decoding.await;
+                                        pins = decoding.await.ok();
                                     }
                                 }
                             }
                         }
                         let recorded = record_event(&connection, &node_id, &session, event);
+                        drop(pins);
                         if ended {
                             JOB_ENDED.notify_one();
                         }
@@ -4011,8 +4013,8 @@ fn record_result(
         if first != serde_json::to_string(&sorted)? {
             let note = if comparator == crate::png_pixels::NAME_2 {
                 t!(
-                    "result confirmed by {comparator}: the same pixels, other bytes (compression, or dates and render times, ignored)",
-                    "resultado confirmado por {comparator}: los mismos píxeles, otros bytes (compresión, o fechas y tiempos de render, ignorados)"
+                    "result confirmed by {comparator}: the same pixels, other bytes (image compression, or dates and render times, ignored)",
+                    "resultado confirmado por {comparator}: los mismos píxeles, otros bytes (compresión de la imagen, o fechas y tiempos de render, ignorados)"
                 )
             } else {
                 t!(
@@ -4227,11 +4229,15 @@ pub(crate) fn result_origin(connection: &Connection, job_id: &str) -> Result<Opt
 static PNG_DIGESTS: std::sync::LazyLock<std::sync::Mutex<Recent>> =
     std::sync::LazyLock::new(Default::default);
 
-/// L9: a small table that forgets the entry used longest ago.
+/// L9: a small table that forgets the entry used longest ago, except the
+/// pinned ones: a job's digests from `prepare_png_digests` until its event
+/// is recorded (others' inserts in between would make one file go by its
+/// bytes). Pinned entries can take it past SIZE for that long.
 #[derive(Default)]
 struct Recent {
     entries: HashMap<String, (Option<String>, u64)>,
     clock: u64,
+    pinned: HashMap<String, usize>,
 }
 
 impl Recent {
@@ -4250,6 +4256,7 @@ impl Recent {
             let oldest = self
                 .entries
                 .iter()
+                .filter(|(key, _)| !self.pinned.contains_key(*key))
                 .min_by_key(|(_, (_, used))| *used)
                 .map(|(key, _)| key.clone());
             if let Some(oldest) = oldest {
@@ -4257,6 +4264,33 @@ impl Recent {
             }
         }
         self.entries.insert(sha256.to_owned(), (digest, self.clock));
+    }
+}
+
+/// A job's entries in PNG_DIGESTS, kept until this is dropped (after its
+/// event is recorded).
+#[must_use]
+pub(crate) struct PinnedDigests(Vec<String>);
+
+impl PinnedDigests {
+    fn pin(known: &mut Recent, entry: &str, pins: &mut Vec<String>) {
+        *known.pinned.entry(entry.to_owned()).or_default() += 1;
+        pins.push(entry.to_owned());
+    }
+}
+
+impl Drop for PinnedDigests {
+    fn drop(&mut self) {
+        if let Ok(mut known) = PNG_DIGESTS.lock() {
+            for entry in &self.0 {
+                if let Some(count) = known.pinned.get_mut(entry) {
+                    *count -= 1;
+                    if *count == 0 {
+                        known.pinned.remove(entry);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -4270,7 +4304,8 @@ fn known_png_digest(rules: &str, sha256: &str) -> Option<String> {
         .flatten()
 }
 
-/// L2: what one job's results may make the Master decode.
+/// L2: what one job's results may make the Master decode (files already
+/// decoded do not count).
 const PNG_JOB_FILES: usize = 256;
 const PNG_JOB_BYTES: u64 = 4 << 30;
 /// Hashing 2^31 pixels takes about 14 s on the ASUS (6.7 ns each,
@@ -4342,27 +4377,31 @@ fn node_decoded(node_id: &str, node_name: &str, spent: Duration) {
 /// for) does not wait for the decoding: an 8K frame takes about 270 ms.
 /// Run it off the async threads; `record_result` then finds the digests.
 /// Within L2 (per job), L8 (per Worker) and the decoder's limits; a file
-/// left out is compared by its bytes.
+/// left out is compared by its bytes. Keep what it returns until the
+/// event is recorded.
 pub(crate) fn prepare_png_digests(
     data_dir: &Path,
     (node_id, node_name): (&str, &str),
     rules: &'static str,
     outputs: &[String],
     cancel: &std::sync::atomic::AtomicBool,
-) {
+) -> PinnedDigests {
     let store = artifact_store(data_dir);
     let (mut data_left, mut pixels_left) = (PNG_JOB_BYTES, PNG_JOB_PIXELS);
-    for sha256 in outputs.iter().take(PNG_JOB_FILES) {
+    let mut pins = Vec::new();
+    let mut decoded = 0;
+    for sha256 in outputs {
         let entry = format!("{rules}:{sha256}");
-        if PNG_DIGESTS
-            .lock()
-            .is_ok_and(|mut known| known.get(&entry).is_some())
-        {
-            continue;
+        if let Ok(mut known) = PNG_DIGESTS.lock() {
+            if known.get(&entry).is_some() {
+                PinnedDigests::pin(&mut known, &entry, &mut pins);
+                continue;
+            }
         }
-        if !node_may_decode(node_id) {
-            return;
+        if decoded >= PNG_JOB_FILES || !node_may_decode(node_id) {
+            break;
         }
+        decoded += 1;
         let Some(file) = store
             .path(sha256)
             .and_then(|path| fs::File::open(path).ok())
@@ -4378,9 +4417,8 @@ pub(crate) fn prepare_png_digests(
             time: crate::png_pixels::FILE_TIME,
             cancel,
         };
-        let started = std::time::Instant::now();
-        let outcome = crate::png_pixels::digest_limited(reader, rules, &limits);
-        node_decoded(node_id, node_name, started.elapsed());
+        let (outcome, spent) = crate::png_pixels::digest_limited(reader, rules, &limits);
+        node_decoded(node_id, node_name, spent);
         let digest = match outcome {
             crate::png_pixels::Outcome::Pixels(digest, data, pixels) => {
                 data_left = data_left.saturating_sub(data);
@@ -4392,15 +4430,19 @@ pub(crate) fn prepare_png_digests(
         };
         if let Ok(mut known) = PNG_DIGESTS.lock() {
             known.insert(&entry, digest);
+            PinnedDigests::pin(&mut known, &entry, &mut pins);
         }
     }
+    PinnedDigests(pins)
 }
 
 /// L1: the PNG comparator of `complete`'s job and the results it will
 /// compare, only if the job runs on this Worker's session and uses one
 /// (read outside a transaction), in the order of their paths. Each path's
-/// stored result for the same key comes before it: both sides are decoded
-/// or neither (L2), so identical work is never told apart by a budget.
+/// stored result for the same key comes right before it, so both usually
+/// fall on the same side of the budgets. A limit can still stop one side
+/// only: two files with the same pixels and other bytes are then disputed,
+/// as the design accepts; identical files are one entry and never are.
 pub(crate) fn png_outputs(
     connection: &Connection,
     node_id: &str,
@@ -5032,6 +5074,7 @@ fn record_event_in(
                 &job_id,
                 complete.cpu_usec,
                 complete.memory_peak_bytes,
+                complete.busy_threads,
             )?;
             // Results count only if every file arrived whole (PutArtifact
             // checked each one); otherwise the job failed.
@@ -5092,6 +5135,7 @@ fn record_event_in(
                 &job_id,
                 failed.cpu_usec,
                 failed.memory_peak_bytes,
+                failed.busy_threads,
             )?;
             let (state, cause) = match JobFailureKind::try_from(failed.kind) {
                 Ok(JobFailureKind::Timeout) => ("timed_out", Some("timeout")),
@@ -5148,12 +5192,40 @@ fn storage_failed(error: &anyhow::Error) -> bool {
 }
 
 /// E2: what a job really used (0 from the Worker: unknown, kept NULL).
-fn record_usage(connection: &Connection, job_id: &str, cpu_usec: u64, peak: u64) -> Result<()> {
+/// FCM A1: more than twice as many threads wanting a CPU at once as it has
+/// CPUs (`busy`) gets a line in its log that suggests `inner_threads`.
+fn record_usage(
+    connection: &Connection,
+    job_id: &str,
+    cpu_usec: u64,
+    peak: u64,
+    busy: u32,
+) -> Result<()> {
     let known = |value: u64| (value > 0).then(|| i64::try_from(value).unwrap_or(i64::MAX));
     connection.execute(
         "UPDATE jobs SET used_cpu_usec = ?2, used_memory_peak_bytes = ?3 WHERE job_id = ?1",
         params![job_id, known(cpu_usec), known(peak)],
     )?;
+    let millicores: Option<i64> = connection
+        .query_row(
+            "SELECT eff_cpu_millicores FROM jobs WHERE job_id = ?1",
+            [job_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    if let Some(cpus) = millicores.filter(|m| *m > 0).map(|m| (m + 999) / 1000) {
+        if i64::from(busy) > 2 * cpus {
+            append_system_log(
+                connection,
+                job_id,
+                &t!(
+                    "WARNING: {busy} threads of this job wanted a CPU at once, with {cpus} CPUs; they slow each other down. If its program already starts one process per CPU, try \"inner_threads\": 1 in its job type.",
+                    "AVISO: {busy} hilos de este trabajo querían CPU a la vez, con {cpus} CPU; se frenan unos a otros. Si su programa ya abre un proceso por CPU, prueba \"inner_threads\": 1 en su tipo de trabajo."
+                ),
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -6375,6 +6447,44 @@ mod tests {
         Ok(())
     }
 
+    /// FCM A1: more than twice as many busy threads as CPUs is told in the
+    /// job's log; up to twice, or unknown, nothing.
+    #[test]
+    fn too_many_busy_threads_are_told() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let mut jobs = Vec::new();
+        for busy in [12, 6, 0] {
+            let job_id = submit(dir.path(), 0)?;
+            jobs.push((job_id, busy));
+        }
+        collect_commands(&connection, "node-a", "s1")?;
+        for (job_id, busy) in &jobs {
+            connection.execute(
+                "UPDATE jobs SET eff_cpu_millicores = 3000 WHERE job_id = ?1",
+                [job_id],
+            )?;
+            record_event(
+                &connection,
+                "node-a",
+                "s1",
+                event(Event::Complete(JobComplete {
+                    job_id: job_id.clone(),
+                    busy_threads: *busy,
+                    ..JobComplete::default()
+                })),
+            )?;
+        }
+        let log = |job_id: &str| system_log(&connection, job_id);
+        assert!(
+            log(&jobs[0].0).contains("inner_threads"),
+            "{}",
+            log(&jobs[0].0)
+        );
+        assert!(!log(&jobs[1].0).contains("inner_threads"));
+        assert!(!log(&jobs[2].0).contains("inner_threads"));
+        Ok(())
+    }
+
     #[test]
     fn disconnect_requeues_until_retries_are_exhausted() -> Result<()> {
         let (dir, connection) = setup()?;
@@ -6467,14 +6577,15 @@ mod tests {
             .collect();
         expected.push(sha256.clone());
         assert_eq!(prepared, png.map(|rules| (rules, expected)));
+        let mut _pins = None;
         if let Some((rules, outputs)) = prepared {
-            prepare_png_digests(
+            _pins = Some(prepare_png_digests(
                 dir,
                 ("node-a", "worker-a"),
                 rules,
                 &outputs,
                 &std::sync::atomic::AtomicBool::new(false),
-            );
+            ));
             let known = PNG_DIGESTS
                 .lock()
                 .unwrap()
@@ -8244,7 +8355,17 @@ mod tests {
         }
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let rules = crate::png_pixels::NAME;
-        prepare_png_digests(dir.path(), ("node-l2", "l2"), rules, &outputs, &cancel);
+        let pins = prepare_png_digests(dir.path(), ("node-l2", "l2"), rules, &outputs, &cancel);
+        let pinned = |sha256: &String| {
+            PNG_DIGESTS
+                .lock()
+                .unwrap()
+                .pinned
+                .contains_key(&format!("{rules}:{sha256}"))
+        };
+        assert!(pinned(&outputs[0]), "kept until its event is recorded");
+        drop(pins);
+        assert!(!pinned(&outputs[0]));
         let known = |sha256: &String| {
             PNG_DIGESTS
                 .lock()
@@ -8276,7 +8397,7 @@ mod tests {
         assert!(node_may_decode("node-l8"));
         node_decoded("node-l8", "l8", PNG_NODE_TIME + Duration::from_secs(1));
         assert!(!node_may_decode("node-l8"));
-        prepare_png_digests(
+        let _ = prepare_png_digests(
             dir.path(),
             ("node-l8", "l8"),
             rules,
@@ -8285,7 +8406,7 @@ mod tests {
         );
         assert!(!known(&outputs[PNG_JOB_FILES]));
         // Another Worker is not affected.
-        prepare_png_digests(
+        let _ = prepare_png_digests(
             dir.path(),
             ("node-l8b", "l8b"),
             rules,
@@ -8293,6 +8414,13 @@ mod tests {
             &cancel,
         );
         assert!(known(&outputs[PNG_JOB_FILES]));
+
+        // L2 counts decodings: files decoded before do not use it up.
+        let file = dir.path().join("frame.png");
+        fs::write(&file, Png::rgba(9, 9, 1).encode())?;
+        outputs.push(store.add_file(&file)?.0);
+        let _ = prepare_png_digests(dir.path(), ("node-l2", "l2"), rules, &outputs, &cancel);
+        assert!(known(outputs.last().unwrap()), "file 258, the only new one");
 
         // L9.
         let mut recent = Recent::default();
@@ -8304,6 +8432,11 @@ mod tests {
         assert_eq!(recent.entries.len(), Recent::SIZE);
         assert!(recent.get("k0").is_some(), "used lately: kept");
         assert!(recent.get("k1").is_none(), "used longest ago: forgotten");
+        // A pinned entry is not forgotten, however old.
+        PinnedDigests::pin(&mut recent, "k2", &mut Vec::new());
+        recent.insert("newer", None);
+        assert!(recent.get("k2").is_some(), "pinned: kept");
+        assert!(recent.get("k3").is_none());
         Ok(())
     }
 }

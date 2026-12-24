@@ -193,7 +193,7 @@ pub fn render(data_dir: &Path, options: RenderOptions) -> Result<()> {
                     )
                 );
             }
-            return batch::fetch_batch(data_dir, &batch_id, Some(out));
+            return batch::fetch_batch(data_dir, &batch_id, Some(out), false);
         }
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -314,7 +314,7 @@ fn progress(data_dir: &Path, batch_id: &str) -> Result<(u64, u64, u64, u64)> {
         count(&|piece| piece.state == "completed"),
         count(&|piece| matches!(piece.state.as_str(), "queued" | "dispatched" | "running")),
         count(&batch::ended_otherwise),
-        pieces.len() as u64,
+        batch::expected(&pieces).unwrap_or(pieces.len() as u64),
     ))
 }
 

@@ -4,7 +4,7 @@
 
 Widen, step by step, which Linux programs and scripts can use Fusion's Workers, even if they were not written for distributed computing, without changing them and without weakening Fusion's trust model.
 
-**Status:** research specification approved (21-12-2026). Only phase F0 (security and test battery) is in progress; **nothing is implemented**, and each later phase depends on its feasibility tests and on the user's decision. It is a line of the [core manager](core-manager.md) (FCM) that widens technique A3 (intercepting commands). It starts from the [A3 design](../superpowers/specs/2026-12-21-interceptar-ordenes-design.md), which becomes phase 1 of this document. It builds on the [computational cache](computational-cache.md) (key, confirmation, disputes) and on the [computational architecture](computational-architecture.md) (a single scheduler). No performance gain counts as shown until it is tested on the real machines (ASUS, X280, T410).
+**Status:** research specification approved (21-12-2026). Only phase F0 (security and test battery) is in progress; **nothing is implemented**, and each later phase depends on its feasibility tests and on the user's decision. It is a line of the [core manager](core-manager.md) (FCM) that widens technique A3 (intercepting commands). It starts from the A3 design, which becomes phase 1 of this document. It builds on the [computational cache](computational-cache.md) (key, confirmation, disputes) and on the [computational architecture](computational-architecture.md) (a single scheduler). No performance gain counts as shown until it is tested on the real machines (ASUS, X280, T410).
 
 | Mark | Means |
 | --- | --- |
@@ -571,7 +571,7 @@ Each phase has entry criteria, feasibility tests (FT) and a GO/NO-GO measured on
 ### F1. Intercepting with arguments and a reproducible environment
 
 - **Entry:** F0 at GO.
-- **Work:** the [A3 design](../superpowers/specs/2026-12-21-interceptar-ordenes-design.md) plus identical paths, dates and variables (section 7), with the four interchangeable components from the start.
+- **Work:** the A3 design plus identical paths, dates and variables (section 7), with the four interchangeable components from the start.
 - **FT1a:** how many controls become distributable with the identical environment alone (3, 4 and 17).
 - **FT1b:** overhead per command and cost of qualification.
 - **GO:** at least **2 of the 6 applications improve in T** (≥ 1.25×); none gets more than 5 % worse; control 23 no more than 5 % slower.

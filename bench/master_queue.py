@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Reproduces two problems of the Master's queue with a temporary Master and
-Workers of its own, on this machine (docs/superpowers/specs/
-2026-12-24-integridad-y-cola-design.md). Never touches a real Master.
+Workers of its own, on this machine. Never touches a real Master.
 
-    python3 bench/master_queue.py forget            # is a batch with deleted pieces told apart?
+    python3 bench/master_queue.py forget            # does a finished batch survive forgetting a Worker?
     python3 bench/master_queue.py speed [FILES...]  # how long small jobs wait behind one with FILES files
 
 FUSION: the fusion binary (default: fusion). HISTORY: finished jobs in the
@@ -126,8 +125,9 @@ def forget(lab):
     fetched = lab.fusion("batch", "fetch", batch, f"{lab.root}/out", ok=False)
     parts = len(os.listdir(f"{lab.root}/out")) if os.path.isdir(f"{lab.root}/out") else 0
     print(f"batch fetch: exit {fetched.returncode}, {parts} of 8 results; {fetched.stdout.strip()}")
-    wrong = fetched.returncode == 0 and parts < 8
-    print("PROBLEM: an incomplete batch was given as complete" if wrong else "OK: never given as complete")
+    # Every piece ended before its Worker was forgotten: nothing may be missing.
+    wrong = fetched.returncode != 0 or parts < 8
+    print("PROBLEM: a finished batch lost results" if wrong else "OK: all the results are there")
     return wrong
 
 

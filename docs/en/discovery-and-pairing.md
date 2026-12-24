@@ -78,7 +78,7 @@ A 6-digit code cannot be used as a key directly: whoever watches one exchange wo
 ## 5. Revocation
 
 - `fusion master revoke <node>`: the node is refused on every connection, its job channel is closed and its unfinished jobs are cancelled.
-- `fusion master forget <node>`: deletes a revoked node's records; its identity stays blocked.
+- `fusion master forget <node>`: deletes a revoked node's records, except the pieces of batches it did; its identity stays blocked.
 
 ## 6. Commands
 

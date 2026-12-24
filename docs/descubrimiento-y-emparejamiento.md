@@ -78,7 +78,7 @@ Un código de 6 dígitos no puede usarse como clave directa: quien observe un in
 ## 5. Revocación
 
 - `fusion master revoke <nodo>`: el nodo queda rechazado en toda conexión, se cierra su canal de trabajos y se cancelan sus trabajos sin terminar.
-- `fusion master forget <nodo>`: borra los datos de un nodo ya revocado; su identidad sigue bloqueada.
+- `fusion master forget <nodo>`: borra los datos de un nodo ya revocado, salvo los trozos de lotes que hizo; su identidad sigue bloqueada.
 
 ## 6. Órdenes
 

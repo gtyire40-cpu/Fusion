@@ -11,6 +11,8 @@ use fusion_worker::{isolation, sandbox};
 
 /// bubblewrap, or None (a failure where it is required).
 fn bwrap() -> Option<std::path::PathBuf> {
+    // As the Worker does: what started the tests may have left files open.
+    isolation::keep_open_files_here();
     match sandbox::probe() {
         Ok(bwrap) => Some(bwrap),
         Err(reason) => {
@@ -152,7 +154,7 @@ fn a_job_does_not_inherit_what_the_worker_had_open() {
     let ports = common::free_ports();
     let (_master, _master_out, fingerprint) = start_master(data_dir.path(), ports);
     // A Worker started by a shell that had the file open at 9.
-    let mut shell = Command::new("bash");
+    let mut shell = Command::new("sh");
     shell
         .args(["-c", "exec 9<\"$0\"; exec \"$@\""])
         .arg(&secret)
@@ -201,8 +203,8 @@ fn a_file_the_terminal_left_open_is_not_told() {
         r#"{ "look": { "program": "/bin/true", "sandbox": true } }"#,
     )
     .expect("job types");
-    let output = Command::new("bash")
-        .args(["-c", "exec 9</etc/passwd; exec \"$@\"", "bash", BINARY])
+    let output = Command::new("sh")
+        .args(["-c", "exec 9</etc/passwd; exec \"$@\"", "sh", BINARY])
         .args(["worker", "types", "--data-dir"])
         .arg(data.path())
         .output()
@@ -330,7 +332,9 @@ fn a_program_beside_the_workers_data_does_not_see_it() {
     let key = data.join("node.key");
     std::fs::write(&key, "CLAVE").expect("key");
     std::fs::write(share.join("beside.txt"), "SUYO").expect("beside");
-    for program in [share.join("app"), data.join("app")] {
+    // Not renamed: where `cat` is one program with many names (Alpine, new
+    // Ubuntu), it does what its own name says.
+    for program in [share.join("cat"), data.join("cat")] {
         std::fs::copy("/bin/cat", &program).expect("program");
         let args = sandbox::sandbox_args(&program, &job, "1", "1", "1", &[]);
         let reads = |path: &Path| {

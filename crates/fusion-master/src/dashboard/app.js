@@ -222,6 +222,38 @@ const T = {
     ad_lf_action: "Action", ad_lf_all: "All", ad_lf_any: "Any machine",
     ad_log_job_submit: "Job {d} queued", ad_log_job_cancel: "Job {d} cancelled", ad_log_job_retry: "Job {d} queued again",
     ad_log_cache_clear: "Cache emptied ({d})", ad_log_toolchain_pack: "Compiler packaged ({d})", ad_log_toolchain_remove: "Compiler package removed ({d})",
+    nav_apps: "Applications", nav_apps_library: "Application library", nav_apps_detected: "Detected applications",
+    app_library_intro: "What Fusion knows how to share out, and what the machines of your network offer.",
+    app_detected_intro: "Only what each owner lets their Worker offer. A machine that is off says nothing until it is back.",
+    app_col_app: "Application", app_name_blender: "Blender", app_name_mpi: "MPI", app_name_compile: "C/C++ compiling", app_name_generic: "Program as a job type",
+    app_announced: "announced", app_level_checked: "checked", app_checked: "checked on {date}", app_finished_unversioned: "finished well on {date} (no version declared)",
+    app_same_version: "same version", app_unchecked: "not checked",
+    app_available: "available", app_paused: "paused", app_drained: "draining", app_no_networks: "no private networks",
+    app_not_announced: "does not announce it", app_old_worker: "older Fusion: does not tell", app_offline: "offline: no data",
+    app_versions_differ: "Different versions of {apps}. Not an error: a job that asks for a given version only goes to the machines that have it.",
+    app_compile_cell: "{arch}, {slots} at once", app_generic: "job type", app_integration: "integration",
+    app_omitted: "There are {n} more types not shown: the table shows at most 100, with names of up to 128 characters.",
+    app_filter_node: "Machine", app_filter_level: "Level", app_filter_kind: "Kind",
+    card_what: "What it does", card_needs: "What it needs", card_limits: "What it does not do", card_validated: "Validation", card_open: "See card",
+    card_in_network: "In your network: {announced} announce it · {checked} checked · {available} available now",
+    card_in_network_compile: "In your network: {n} can compile · {m} available now",
+    card_generic_in_network: "In your network: {n} job types announced by the connected machines",
+    card_blender_what: "Shares out the frames of an animation among Workers (fusion render).",
+    card_blender_needs: "Blender on each Worker and a blender-render job type that uses the blender adapter. It runs in the sandbox, without network.",
+    card_blender_limits: "It shares out by frames: one frame is never split among machines. The scene is checked, with Blender, on the machine that launches the command before it is sent.",
+    card_blender_validated: "Tested on real machines (ASUS, X280 and T410, December 2026, Blender 4.5 LTS): a project shared out among two machines, and a Worker cut halfway without lost or repeated frames. Frames from different processors are compared with a tolerance (PSNR of at least 60 dB), not byte for byte.",
+    card_mpi_what: "Runs the processes of an MPI program in a private network among Workers (fusion mpi run).",
+    card_mpi_needs: "Open MPI on each Worker, a job type that uses the mpi adapter, and a Worker that can run private networks.",
+    card_mpi_limits: "If a member falls, fusion mpi run stops the group but does not start it again (without checkpoints it would start from scratch). Starting again is for templates with \"restart\".",
+    card_mpi_validated: "Tested between the ASUS and the X280 over Wi-Fi (Open MPI 4.1.6) and between the ASUS and the T410 (18-12-2026, unpublished program).",
+    card_compile_what: "Shares out compile commands (cc, c++, gcc, g++, clang, clang++) with fusion build.",
+    card_compile_needs: "A Worker started with --compile-units and a sandbox that works. The Master packages the compiler and sends it to the Worker.",
+    card_compile_limits: "It does not compile Rust (rustc). Linking and the other compiler calls run on the machine that launches the build. Launched from the fastest machine, sharing out does not help.",
+    card_compile_validated: "Tested with Git and AWS-LC on the ASUS, X280 and T410 (December 2026): Git launched from the T410 by cable takes 58.5 s shared out against 138.5 s without Fusion. Not tested between real machines: telling the Master when the sampled check of a unit differs.",
+    card_generic_what: "Nothing by itself: each job is one run of the program as its owner set it up. Sharing out means splitting the task into jobs yourself (for example fusion job submit --range … --per …).",
+    card_generic_needs: "A job type in the Worker's job-types.json.",
+    card_generic_limits: "Fusion does not know how to split the program. The cache only applies to types marked cacheable.",
+    card_generic_validated: "No validation of its own: each type is its owner's program. «Checked» in Detected applications says which machine ran it well.",
     e_args: "Too many arguments (64 at most)",
   },
   es: {
@@ -438,6 +470,38 @@ const T = {
     ad_lf_action: "Acción", ad_lf_all: "Todas", ad_lf_any: "Cualquier equipo",
     ad_log_job_submit: "Trabajo {d} en cola", ad_log_job_cancel: "Trabajo {d} cancelado", ad_log_job_retry: "Trabajo {d} otra vez en cola",
     ad_log_cache_clear: "Caché vaciada ({d})", ad_log_toolchain_pack: "Compilador empaquetado ({d})", ad_log_toolchain_remove: "Paquete de compilador quitado ({d})",
+    nav_apps: "Aplicaciones", nav_apps_library: "Biblioteca de aplicaciones", nav_apps_detected: "Aplicaciones detectadas",
+    app_library_intro: "Qué sabe repartir Fusion y qué ofrecen los equipos de tu red.",
+    app_detected_intro: "Solo lo que cada dueño deja ofrecer a su Worker. Un equipo apagado no dice nada hasta que vuelve.",
+    app_col_app: "Aplicación", app_name_blender: "Blender", app_name_mpi: "MPI", app_name_compile: "Compilación de C/C++", app_name_generic: "Programa como tipo de trabajo",
+    app_announced: "anunciado", app_level_checked: "comprobado", app_checked: "comprobado el {date}", app_finished_unversioned: "terminó bien el {date} (versión sin declarar)",
+    app_same_version: "misma versión", app_unchecked: "sin comprobar",
+    app_available: "disponible", app_paused: "en pausa", app_drained: "vaciándose", app_no_networks: "sin redes privadas",
+    app_not_announced: "no lo anuncia", app_old_worker: "Fusion antiguo: no informa", app_offline: "desconectado: sin datos",
+    app_versions_differ: "Versiones distintas de {apps}. No es un error: un trabajo que pida una versión concreta solo irá a los equipos que la tengan.",
+    app_compile_cell: "{arch}, {slots} a la vez", app_generic: "tipo de trabajo", app_integration: "integración",
+    app_omitted: "Hay {n} tipos más que no se muestran: la tabla enseña como mucho 100, con nombres de hasta 128 caracteres.",
+    app_filter_node: "Equipo", app_filter_level: "Nivel", app_filter_kind: "Clase",
+    card_what: "Qué hace", card_needs: "Qué necesita", card_limits: "Qué no hace", card_validated: "Estado de validación", card_open: "Ver ficha",
+    card_in_network: "En tu red: {announced} lo anuncian · {checked} comprobados · {available} disponibles ahora",
+    card_in_network_compile: "En tu red: {n} pueden compilar · {m} disponibles ahora",
+    card_generic_in_network: "En tu red: {n} tipos de trabajo anunciados por los equipos conectados",
+    card_blender_what: "Reparte los fotogramas de una animación entre Workers (fusion render).",
+    card_blender_needs: "Blender en cada Worker y un tipo blender-render que use el adaptador blender. Se ejecuta en caja y sin red.",
+    card_blender_limits: "Reparte por fotogramas: un fotograma nunca se divide entre equipos. La escena se revisa, con Blender, en el equipo que lanza la orden antes de enviarla.",
+    card_blender_validated: "Probado en equipos reales (ASUS, X280 y T410, diciembre de 2026, Blender 4.5 LTS): un proyecto repartido entre dos equipos y un Worker cortado a mitad sin fotogramas perdidos ni repetidos. Los fotogramas de procesadores distintos se comparan con tolerancia (PSNR de al menos 60 dB), no byte a byte.",
+    card_mpi_what: "Ejecuta los procesos de un programa MPI en una red privada entre Workers (fusion mpi run).",
+    card_mpi_needs: "Open MPI en cada Worker, un tipo que use el adaptador mpi y un Worker que pueda usar redes privadas.",
+    card_mpi_limits: "Si cae un miembro, fusion mpi run para el grupo pero no lo vuelve a lanzar (sin puntos de control, empezaría de cero). Volver a lanzarlo es de las plantillas con \"restart\".",
+    card_mpi_validated: "Probado entre el ASUS y el X280 por Wi-Fi (Open MPI 4.1.6) y entre el ASUS y el T410 (18-12-2026, programa sin publicar).",
+    card_compile_what: "Reparte las órdenes de compilación (cc, c++, gcc, g++, clang, clang++) con fusion build.",
+    card_compile_needs: "Un Worker arrancado con --compile-units y una caja que funcione. El compilador lo empaqueta el Master y se lo manda al Worker.",
+    card_compile_limits: "No compila Rust (rustc). Enlazar y las demás llamadas al compilador se hacen en el equipo que lanza la compilación. Lanzado desde el equipo más rápido, repartir no ayuda.",
+    card_compile_validated: "Probado con Git y AWS-LC en el ASUS, el X280 y el T410 (diciembre de 2026): Git lanzado desde el T410 por cable tarda 58,5 s repartido frente a 138,5 s sin Fusion. Sin probar entre equipos reales: avisar al Master cuando la verificación por muestreo de una unidad difiere.",
+    card_generic_what: "Nada por sí solo: cada trabajo es una ejecución del programa tal como lo configuró su dueño. Repartir es dividir uno mismo la tarea en trabajos (por ejemplo fusion job submit --range … --per …).",
+    card_generic_needs: "Un tipo de trabajo en el job-types.json del Worker.",
+    card_generic_limits: "Fusion no sabe dividir el programa. La caché solo vale para tipos marcados cacheable.",
+    card_generic_validated: "Sin validación propia: cada tipo es un programa de su dueño. «Comprobado» en Aplicaciones detectadas dice qué equipo lo ejecutó bien.",
     e_args: "Demasiados argumentos (como mucho 64)",
   },
 };
@@ -456,6 +520,8 @@ let series = null; // last good /api/v1/history
 let logsData = null; // last good /api/v1/logs
 let benchData = null; // last good /api/v1/benchmarks
 let adminData = null; // last good /api/v1/admin
+let appsData = null; // last good /api/v1/apps
+let appsRow = ""; // the row asked for in #/apps/detected/<id>, until it is shown
 let adminCaches = null; // last /api/v1/admin/caches
 let cachesMs = 0; // when it was asked for: it lists every entry, so not on every refresh
 let adminSkew = 0; // this browser's clock minus the Master's, for the code's countdown
@@ -555,6 +621,10 @@ function listen(data) {
 }
 
 const $ = (id) => document.getElementById(id);
+
+// The opening animation: once per window, not on every reload.
+if (sessionStorage.getItem("fusion-opened")) $("splash").remove();
+sessionStorage.setItem("fusion-opened", "1");
 
 function t(key, vars = {}) {
   let text = T[lang][key] ?? T.en[key] ?? key;
@@ -2458,6 +2528,136 @@ function drawPrefs() {
   $("pref-sound").value = soundPref;
 }
 
+// ---- Applications: the library of integrations and what each machine announces ----
+
+const appsTab = () => routeArg === "detected" ? "detected" : "library";
+// The library's cards, with their texts card_<id>_*: adding an integration
+// adds one here and one in INTEGRATIONS (apps.rs).
+const APP_CARDS = [{ id: "blender" }, { id: "mpi" }, { id: "compile" }, { id: "generic" }];
+const appDate = (ms) => new Date(ms).toLocaleString(lang, { dateStyle: "short", timeStyle: "short", hour12 });
+const appName = (app) => app.kind === "generic" ? app.type : t(`app_name_${app.id}`);
+// «Checked» needs a version: a type without one only «finished well».
+const appChecked = (cell) => cell?.checked_ms != null && !!cell.version;
+const appLabel = (node) => node.alias || node.name;
+
+function appCell(app, node) {
+  const td = el("td", node.state === "online" ? "apps-cell" : "apps-cell apps-off");
+  const line = (text, cls) => {
+    const part = el("span", cls ? `apps-line ${cls}` : "apps-line", text);
+    part.title = text;
+    td.append(part);
+  };
+  if (node.state !== "online") {
+    line("—");
+    return td;
+  }
+  const cell = app.cells[node.id];
+  const compile = app.type == null;
+  if (!cell) {
+    line(t(compile || node.tells_jobs ? "app_not_announced" : "app_old_worker"), "muted");
+    if (compile && node.compile_reason) line(node.compile_reason, "muted");
+    return td;
+  }
+  if (compile) line(cell.slots ? t("app_compile_cell", { arch: cell.arch, slots: num(cell.slots) }) : cell.arch);
+  else {
+    if (cell.version) line(cell.version);
+    if (cell.checked_ms == null) line(t("app_unchecked"), "muted");
+    else if (!cell.version) line(t("app_finished_unversioned", { date: appDate(cell.checked_ms) }));
+    else line(t("app_checked", { date: appDate(cell.checked_ms) }) + (cell.hash_announced ? "" : ` · ${t("app_same_version")}`), "state-ok");
+  }
+  line(cell.no_networks ? t("app_no_networks") : node.paused ? t("app_paused") : node.drained ? t("app_drained") : t("app_available"), cell.available ? "" : "muted");
+  return td;
+}
+
+// Returns the row asked for in the link, to be scrolled to once it shows.
+function drawAppsDetected(data) {
+  const nodes = [...data.nodes].sort((a, b) => (a.state === "online" ? 0 : 1) - (b.state === "online" ? 0 : 1));
+  fillSelect("apps-f-node", [["", t("ad_lf_any")], ...nodes.map((node) => [node.id, appLabel(node)])]);
+  fillSelect("apps-f-level", [["", t("ad_lf_all")], ["announced", t("app_announced")], ["checked", t("app_level_checked")], ["available", t("app_available")]]);
+  fillSelect("apps-f-kind", [["", t("ad_lf_all")], ["integration", t("app_integration")], ["generic", t("app_generic")]]);
+  const only = $("apps-f-node").value;
+  const level = $("apps-f-level").value;
+  const kind = $("apps-f-kind").value;
+  const shown = nodes.filter((node) => !only || node.id === only);
+  const meets = (cell) => !!cell && (level === "announced" || (level === "checked" ? appChecked(cell) : cell.available));
+
+  const corner = el("th", "", t("app_col_app"));
+  corner.scope = "col";
+  $("apps-head").replaceChildren(corner, ...shown.map((node) => {
+    const th = el("th", node.state === "online" ? "" : "apps-off");
+    th.scope = "col";
+    const name = el("span", "apps-line", appLabel(node));
+    name.title = appLabel(node);
+    th.append(name);
+    if (node.state !== "online") th.append(el("span", "apps-line", t("app_offline")));
+    return th;
+  }));
+
+  const differ = [];
+  const rows = data.apps.map((app) => {
+    const row = el("tr");
+    row.dataset.app = app.id;
+    const head = el("th");
+    head.scope = "row";
+    const name = el("span", "apps-line", appName(app));
+    name.title = appName(app);
+    head.append(name, el("span", "apps-line muted", t(app.kind === "generic" ? "app_generic" : "app_integration")));
+    row.append(head, ...shown.map((node) => appCell(app, node)));
+    if (new Set(shown.map((node) => app.cells[node.id]?.version).filter(Boolean)).size > 1) differ.push(appName(app));
+    row.hidden = (!!kind && app.kind !== kind) || (!!level && !shown.some((node) => meets(app.cells[node.id])));
+    return row;
+  });
+  $("apps-rows").replaceChildren(...rows);
+  $("apps-differ").hidden = differ.length === 0;
+  $("apps-differ").textContent = differ.length ? t("app_versions_differ", { apps: differ.join(", ") }) : "";
+  $("apps-omitted").hidden = !data.omitted_types;
+  $("apps-omitted").textContent = data.omitted_types ? t("app_omitted", { n: num(data.omitted_types) }) : "";
+
+  if (!appsRow) return null;
+  const target = rows.find((row) => row.dataset.app === appsRow);
+  if (target?.hidden) {
+    // A filter hides the row the link asks for: the filter goes.
+    $("apps-f-level").value = "";
+    $("apps-f-kind").value = "";
+    return drawAppsDetected(data);
+  }
+  appsRow = "";
+  return target ?? null;
+}
+
+function drawAppsLibrary(data) {
+  const box = $("apps-cards");
+  // Built once per language: rebuilt on every refresh, an open card would close.
+  if (box.dataset.lang !== lang) {
+    box.dataset.lang = lang;
+    box.replaceChildren(...APP_CARDS.map(({ id }) => {
+      const card = el("article", "apps-card");
+      card.dataset.card = id;
+      const head = el("header");
+      head.append(el("h3", "", t(`app_name_${id}`)), el("span", "muted", t(id === "generic" ? "app_generic" : "app_integration")));
+      const net = el("a", "apps-net");
+      net.href = id === "generic" ? "#/apps/detected" : `#/apps/detected/${encodeURIComponent(id)}`;
+      const more = el("details");
+      const facts = el("dl", "facts");
+      for (const part of ["needs", "limits", "validated"]) facts.append(el("dt", "", t(`card_${part}`)), el("dd", "", t(`card_${id}_${part}`)));
+      more.append(el("summary", "", t("card_open")), facts);
+      card.append(head, el("p", "", t(`card_${id}_what`)), net, more);
+      return card;
+    }));
+  }
+  for (const card of box.children) {
+    const id = card.dataset.card;
+    const cells = Object.values(data.apps.find((app) => app.id === id)?.cells ?? {});
+    const available = cells.filter((cell) => cell.available).length;
+    const text = id === "generic"
+      ? t("card_generic_in_network", { n: num(data.apps.filter((app) => app.kind === "generic").length + data.omitted_types) })
+      : id === "compile" ? t("card_in_network_compile", { n: num(cells.length), m: num(available) })
+      : t("card_in_network", { announced: num(cells.length), checked: num(cells.filter(appChecked).length), available: num(available) });
+    const net = card.querySelector(".apps-net");
+    if (net.textContent !== text) net.textContent = text;
+  }
+}
+
 function translatePage() {
   document.documentElement.lang = lang;
   for (const node of document.querySelectorAll("[data-i18n]")) node.textContent = t(node.dataset.i18n);
@@ -2474,11 +2674,13 @@ function drawChrome() {
   $("master-clock").textContent = clock(Date.now()); // this browser's time, also without the Master
   $("master-clock").title = last ? t("seen", { ago: span(Date.now() - lastOkMs) }) : "";
   $("updated").textContent = last ? t("updated", { time: clock(lastOkMs) }) : "";
+  // One link: an Applications one also by its tab.
+  const current = [...document.querySelectorAll("[data-route]")]
+    .find((link) => link.dataset.route === route && (!link.dataset.arg || link.dataset.arg === appsTab()));
   for (const link of document.querySelectorAll("[data-route]")) {
-    if (link.dataset.route === route) link.setAttribute("aria-current", "page");
+    if (link === current) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   }
-  const current = document.querySelector(`[data-route="${route}"]`);
   const sheet = route === "nodes" && routeArg ? last?.nodes.find((node) => node.id === routeArg)?.name
     : route === "jobs" && routeArg && jobData?.id === routeArg ? `${jobData.id.slice(0, 8)} ${jobData.type}` : null;
   $("title").textContent = sheet ?? (route === "" || !current ? t("title_overview") : current.textContent);
@@ -2583,6 +2785,15 @@ function draw() {
     drawAdmin(adminData);
     return setState(failing ? "admin-error" : "admin");
   }
+  if (route === "apps") {
+    if (!appsData) return setState(failing ? "error-sin-datos" : "cargando");
+    if (failing) $("error-text").textContent = t("error_stale", { ago: span(Date.now() - lastOkMs) });
+    for (const win of document.querySelectorAll(".view-apps [data-tab]")) win.hidden = win.dataset.tab !== appsTab();
+    const target = appsTab() === "detected" ? drawAppsDetected(appsData) : drawAppsLibrary(appsData);
+    setState(failing ? "apps-error" : "apps");
+    target?.scrollIntoView({ block: "center" });
+    return;
+  }
   if (route === "logs") {
     if (!logsData) return setState(failing ? "error-sin-datos" : "cargando");
     if (failing) $("error-text").textContent = t("error_stale", { ago: span(Date.now() - lastOkMs) });
@@ -2671,6 +2882,11 @@ async function poll() {
         if (caches.ok) adminCaches = await caches.json();
       }
     }
+    if (route === "apps") {
+      const answer = await fetch("/api/v1/apps", { cache: "no-store" });
+      if (!answer.ok) throw new Error(String(answer.status));
+      appsData = await answer.json();
+    }
     if (route === "logs") {
       const answer = await fetch("/api/v1/logs", { cache: "no-store" });
       if (!answer.ok) throw new Error(String(answer.status));
@@ -2712,16 +2928,19 @@ function parseRoute() {
   // A link to no section shows the Overview, not "coming soon".
   route = document.querySelector(`[data-route="${CSS.escape(parts[0])}"]`) ? parts[0] : "";
   try {
-    routeArg = route === "nodes" || route === "jobs" || route === "admin" ? decodeURIComponent(parts[1] ?? "") : "";
+    routeArg = route === "nodes" || route === "jobs" || route === "admin" || route === "apps" ? decodeURIComponent(parts[1] ?? "") : "";
+    appsRow = route === "apps" ? decodeURIComponent(parts[2] ?? "") : "";
   } catch {
     routeArg = parts[1]; // a malformed link: no machine has that ID
+    appsRow = "";
   }
+  if (route === "apps") $("nav-apps").open = true; // not on each refresh: it can be closed from inside
 }
 
 function readRoute() {
   parseRoute();
   window.scrollTo(0, 0);
-  const stale = (route === "settings" && !settings) || (route === "resources" && !series) || (route === "logs" && !logsData) || (route === "benchmarks" && !benchData) || (route === "admin" && (!adminData || (adminTab() === "build" && !adminCaches))) || (route === "jobs" && !routeArg && !jobsData)
+  const stale = (route === "apps" && !appsData) || (route === "settings" && !settings) || (route === "resources" && !series) || (route === "logs" && !logsData) || (route === "benchmarks" && !benchData) || (route === "admin" && (!adminData || (adminTab() === "build" && !adminCaches))) || (route === "jobs" && !routeArg && !jobsData)
     || (route === "nodes" && routeArg && nodeChart?.id !== routeArg)
     || (route === "jobs" && routeArg && jobData?.id !== routeArg && jobData?.missing !== routeArg);
   if (stale) poll().then(schedule);
@@ -2794,6 +3013,10 @@ for (const key of ["state", "type", "node", "lnode", "ljob", "lstream"]) {
     draw();
   });
 }
+for (const id of ["apps-f-node", "apps-f-level", "apps-f-kind"]) $(id).addEventListener("change", () => draw());
+// The Applications menu stays as it was left; entering #/apps/… opens it.
+$("nav-apps").open = localStorage.getItem("fusion-apps-open") === "1";
+$("nav-apps").addEventListener("toggle", () => localStorage.setItem("fusion-apps-open", $("nav-apps").open ? "1" : "0"));
 $("unfold-all").addEventListener("click", () => {
   for (const button of document.querySelectorAll(".fold[aria-expanded='false']")) button.click();
 });

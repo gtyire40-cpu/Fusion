@@ -33,6 +33,7 @@ dir=${output%/*}
 writable=no
 touch "${scene%/*}/x" 2>/dev/null && writable=yes
 for frame in $(seq "$first" "$last"); do
+    grep -q SKIPS "$scene" && [ $((frame % 2)) = 0 ] && continue
     {
         echo "frame $frame of $(cat "$scene")"
         echo "home: $(ls -A /home 2>/dev/null | wc -l)"
@@ -168,6 +169,33 @@ fn a_render_is_checked_shared_and_collected_and_runs_sandboxed() {
         "{}",
         told.join("\n")
     );
+
+    // A Blender that leaves a frame out and ends well: never a whole render.
+    std::fs::write(&scene, "SKIPS").expect("scene");
+    let holes = data_dir.path().join("holes");
+    let refused = Command::new(BINARY)
+        .args(["render", "--data-dir"])
+        .arg(data_dir.path())
+        .arg(&scene)
+        .args([
+            "--blender",
+            program,
+            "--frames",
+            "1-4",
+            "--per",
+            "4",
+            "--out",
+        ])
+        .arg(&holes)
+        .output()
+        .expect("run fusion");
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("frame_000002.png") && stderr.contains("frame_000004.png"),
+        "{stderr}"
+    );
+    assert!(!holes.exists(), "an incomplete render was copied");
 
     // A scene that needs files from outside: nothing starts.
     std::fs::write(&scene, "UNPACKED").expect("scene");

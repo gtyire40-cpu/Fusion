@@ -102,8 +102,8 @@ Report vulnerabilities privately: see [SECURITY.en.md](SECURITY.en.md).
 `sh packaging/build.sh` makes in `target/packages` a `.deb` and a `.tar.gz` with `fusion` and the `fusion-app` window:
 
 ```bash
-sudo apt install ./fusion_0.1.6_amd64.deb                              # Debian, Ubuntu, Mint
-tar xzf fusion-0.1.6-x86_64.tar.gz && fusion-0.1.6-x86_64/install.sh   # any distribution, in ~/.local
+sudo apt install ./fusion_0.1.7_amd64.deb                              # Debian, Ubuntu, Mint
+tar xzf fusion-0.1.7-x86_64.tar.gz && fusion-0.1.7-x86_64/install.sh   # any distribution, in ~/.local
 ```
 
 `install.sh --rollback` goes back to the previous version and `install.sh --uninstall` removes the programs (not your data).
@@ -175,7 +175,7 @@ Options go before the job type:
 | `--speculative --useful-for 10m` | Compute it ahead, in case it is asked for later. Only for `cacheable` types ([Predictive Compute](docs/en/predictive-compute.md)) |
 | `--retries <n>` and `--retry-on disconnect,error,exit,timeout,oom,rejected` | Which failures are retried, with growing waits |
 | `--file PATH[=NAME]` | Input files, read-only in `in/`. What the job leaves in `out/` is collected with `fusion job fetch <id>` |
-| `--range 1-100 --per 5 <type> {first} {last}` | Batch: splits the job into pieces shared among the free Workers (`fusion batch show\|fetch\|cancel`) |
+| `--range 1-100 --per 5 <type> {first} {last}` | Batch: splits the job into pieces shared among the free Workers (`fusion batch show\|fetch\|retry\|cancel`) |
 
 If the connection drops, the Worker keeps its running jobs up to 120 s, and the results of finished ones until it comes back, however long that takes. A job type with `"idempotent": false` is never retried by itself.
 

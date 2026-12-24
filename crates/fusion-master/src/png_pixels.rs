@@ -4,7 +4,6 @@
 //! dates. Only the Master runs it, on the files it stores; it never
 //! changes them. Anything it cannot read whole and check gives `None`, and
 //! the caller then compares the file's bytes, as without a comparator.
-//! Design: docs/superpowers/specs/2026-12-23-comparador-png-design.md.
 //!
 //! The digest covers the width, the height, every pixel as RGBA with 16
 //! bits per channel (palette and transparency applied, smaller depths
@@ -1380,9 +1379,10 @@ pub(crate) mod tests {
     #[test]
     fn a_compression_bomb_or_a_huge_image_stops_early() {
         // 1 × 1 pixel, but 50 MB of zeros behind it.
-        let tiny = Png::rgba(1, 1, 0);
+        // Made before the clock starts: that takes a slow machine seconds.
+        let bomb = Png::rgba(1, 1, 0).encode_with(&vec![0u8; 50 << 20]);
         let started = std::time::Instant::now();
-        assert_eq!(of(&tiny.encode_with(&vec![0u8; 50 << 20])), None);
+        assert_eq!(of(&bomb), None);
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         // An interlaced image larger than the limit is never put together.
         let mut huge = Png::rgba(1, 1, 0);

@@ -361,6 +361,19 @@ enum BatchCommand {
         batch: String,
         /// Folder to copy them to (created if missing). Default: the batch ID.
         dir: Option<std::path::PathBuf>,
+        /// Copy what there is of a batch that is not complete, saying what is missing.
+        #[arg(long)]
+        partial: bool,
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
+    /// Queue again the pieces of a batch that failed, were cancelled or lost their files.
+    Retry {
+        /// Batch ID or a unique prefix.
+        batch: String,
+        /// Also read every result file whole and repeat the pieces with a damaged one.
+        #[arg(long)]
+        check: bool,
         #[arg(long)]
         data_dir: Option<std::path::PathBuf>,
     },
@@ -405,7 +418,7 @@ enum MpiCommand {
         /// Input file for every process, placed read-only in its in/ folder: PATH, or PATH=NAME. Repeat it for more files.
         #[arg(long = "file", value_name = "PATH[=NAME]")]
         files: Vec<String>,
-        /// The Open MPI every Worker must have (default: this machine's, from mpirun --version), e.g. "Open MPI 4.1.6".
+        /// The Open MPI every Worker must have (default: this machine's, from mpirun --version), whole: e.g. "Open MPI 4.1.6 (Debian OpenMPI)".
         #[arg(long)]
         mpi_version: Option<String>,
         /// Arguments for the program.
@@ -798,8 +811,14 @@ async fn run() -> Result<()> {
                 BatchCommand::Fetch {
                     batch: id,
                     dir,
+                    partial,
                     data_dir,
-                } => batch::fetch_batch(&resolve_data_dir(data_dir)?, &id, dir),
+                } => batch::fetch_batch(&resolve_data_dir(data_dir)?, &id, dir, partial),
+                BatchCommand::Retry {
+                    batch: id,
+                    check,
+                    data_dir,
+                } => batch::retry_batch(&resolve_data_dir(data_dir)?, &id, check).map(|_| ()),
                 BatchCommand::Cancel {
                     batch: id,
                     data_dir,

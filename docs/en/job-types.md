@@ -94,10 +94,19 @@ A batch, split into pieces (`{first}` and `{last}` become each piece's range):
 fusion job submit --range 0-119 --per 30 --file video.mp4 video {first} {last}
 fusion batch show <batch>
 fusion batch fetch <batch> parts/
+fusion batch retry <batch>
 fusion batch cancel <batch>
 ```
 
 Each free Worker takes the next piece, and a piece whose Worker goes away is retried (3 times by default).
+
+**`batch fetch` only delivers complete batches:** every piece finished and every file whole. If something is missing it says what, and copies nothing.
+- `fusion batch retry <batch>` queues again the pieces that failed, were cancelled or lost their files. With `--check` it also reads every file whole and repeats the pieces with a damaged one.
+- `fusion batch fetch <batch> --partial` copies what there is and says what is missing.
+- Files are kept for 7 days from the end of the batch's **last** piece.
+- `fusion master forget` keeps the pieces that Worker did: without them the batch would lose results.
+- A batch from before this version, sent before some Worker was revoked and forgotten, may have lost pieces without a trace. Its size is shown as unknown and it is only copied with `--partial`.
+- Fusion checks that each file is the one the Worker sent, not that the Worker computed it right.
 
 **Several pieces at once on a Worker:**
 - A piece without `--cpus` or `--memory` takes the Worker's whole budget, so each Worker does one at a time.
@@ -130,7 +139,7 @@ for f in part_*.mp4; do echo "file '$f'"; done > list.txt
 ffmpeg -f concat -safe 0 -i list.txt -c copy joined.mp4
 ```
 
-**`--per auto`:** if you do not know how many numbers to put in each piece, Fusion chooses: pieces of about 3 s going by how long the last batches of the same type took, but never fewer than 4 pieces per thread of the connected Workers. The first time, without history, it goes one at a time. It always says what it chose and why. With units of 10 ms, on the ASUS and the T410, a batch of 2000 took 2.3 s instead of 35 s ([measurements](../superpowers/specs/2026-12-23-per-auto-design.md), in Spanish). If each number takes seconds, it chooses 1, as without `--per`.
+**`--per auto`:** if you do not know how many numbers to put in each piece, Fusion chooses: pieces of about 3 s going by how long the last batches of the same type took, but never fewer than 4 pieces per thread of the connected Workers. The first time, without history, it goes one at a time. It always says what it chose and why. With units of 10 ms, on the ASUS and the T410, a batch of 2000 took 2.3 s instead of 35 s. If each number takes seconds, it chooses 1, as without `--per`.
 
 **Memory:** without `--memory`, each job reserves the Worker's whole memory budget, so a Worker does only one piece at a time. For small single-threaded pieces, ask for `--cpus 1 --memory 256M` (or what the program needs): then several fit on each Worker at once.
 

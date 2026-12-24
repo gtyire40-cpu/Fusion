@@ -68,6 +68,11 @@ const T = {
 };
 
 const $ = (id) => document.getElementById(id);
+
+// The opening animation: once per window, not on every reload.
+if (sessionStorage.getItem("fusion-opened")) $("splash").remove();
+sessionStorage.setItem("fusion-opened", "1");
+
 const stored = localStorage.getItem("fusion-lang");
 let prefLang = ["es", "en"].includes(stored) ? stored : "auto";
 let lang = (navigator.language || "en").toLowerCase().startsWith("es") ? "es" : "en";

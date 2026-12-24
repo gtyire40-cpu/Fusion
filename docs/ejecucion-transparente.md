@@ -4,7 +4,7 @@
 
 Ampliar poco a poco qué programas y scripts Linux pueden aprovechar los Workers de Fusion, aunque no se hicieran para computación distribuida, sin modificarlos y sin debilitar el modelo de confianza de Fusion.
 
-**Estado:** especificación de investigación aprobada (21-12-2026). En curso solo la fase F0 (seguridad y batería); **no hay nada implementado**, y cada fase siguiente depende de sus pruebas de viabilidad y de la decisión del usuario. Es una línea del [gestor de núcleos](gestor-de-nucleos.md) (FCM) que amplía la técnica A3 (interceptar órdenes). Parte del [diseño de A3](superpowers/specs/2026-12-21-interceptar-ordenes-design.md), que queda como fase 1 de este documento. Se apoya en la [caché computacional](cache-computacional.md) (clave, confirmación, disputas) y en la [arquitectura computacional](arquitectura-computacional.md) (un solo planificador). Ninguna mejora de rendimiento se da por demostrada sin probarla en los equipos reales (ASUS, X280, T410).
+**Estado:** especificación de investigación aprobada (21-12-2026). En curso solo la fase F0 (seguridad y batería); **no hay nada implementado**, y cada fase siguiente depende de sus pruebas de viabilidad y de la decisión del usuario. Es una línea del [gestor de núcleos](gestor-de-nucleos.md) (FCM) que amplía la técnica A3 (interceptar órdenes). Parte del diseño de A3, que queda como fase 1 de este documento. Se apoya en la [caché computacional](cache-computacional.md) (clave, confirmación, disputas) y en la [arquitectura computacional](arquitectura-computacional.md) (un solo planificador). Ninguna mejora de rendimiento se da por demostrada sin probarla en los equipos reales (ASUS, X280, T410).
 
 | Marca | Significa |
 | --- | --- |
@@ -571,7 +571,7 @@ Cada fase tiene criterios de entrada, pruebas de viabilidad (PV) y un GO/NO-GO m
 ### F1. Interceptar con argumentos y entorno reproducible
 
 - **Entrada:** F0 en GO.
-- **Trabajo:** el [diseño de A3](superpowers/specs/2026-12-21-interceptar-ordenes-design.md) más rutas, fechas y variables idénticas (sección 7), con los cuatro componentes intercambiables desde el principio.
+- **Trabajo:** el diseño de A3 más rutas, fechas y variables idénticas (sección 7), con los cuatro componentes intercambiables desde el principio.
 - **PV1a:** cuántos controles pasan a distribuible solo con el entorno idéntico (3, 4 y 17).
 - **PV1b:** sobrecoste por orden y coste de la calificación.
 - **GO:** al menos **2 de las 6 aplicaciones mejoran en T** (≥ 1,25×); ninguna empeora más de un 5 %; el control 23 no más de un 5 % más lento.

@@ -119,7 +119,7 @@ The same as in predictive compute: key version, type, declared type version, `fi
 - **By default, binary equality:** same SHA-256 for each output file.
 - **[Proposal] Semantic equivalence** (for example gzip against pigz, or a PNG with a date in its metadata): only with a comparator declared by the type's owner. The comparator's version is part of the key.
 - **Risk:** a buggy comparator accepts bad results. That is why it is never the default.
-- **[Done, tested on the ASUS, 23-12-2026]** A first comparator, `png-pixels-1`: two PNG files are the same result when their decoded pixels are exactly equal, even if the compression, filters, interlacing, text or date differ. The Master computes it on its stored files, without changing them; a broken file is compared byte for byte. On the ASUS, two Blender renders that used to end in dispute are confirmed, and the fourth request comes from the cache in 0 s. Known and accepted limit: two different programs (for example, Blender and ImageMagick) writing the same pixels do not give the same digest, because each writes its own ancillary chunks (colour profile, `pHYs`...), which do count as a precaution; within one job type it does not matter, because both runs use the same program. The X280 test is still needed to close the prototype. [Design and results](../superpowers/specs/2026-12-23-comparador-png-design.md), in Spanish; field `comparator` in [job types](job-types.md).
+- **[Done, tested on the ASUS, 23-12-2026]** A first comparator, `png-pixels-1`: two PNG files are the same result when their decoded pixels are exactly equal, even if the compression, filters, interlacing, text or date differ. The Master computes it on its stored files, without changing them; a broken file is compared byte for byte. On the ASUS, two Blender renders that used to end in dispute are confirmed, and the fourth request comes from the cache in 0 s. Known and accepted limit: two different programs (for example, Blender and ImageMagick) writing the same pixels do not give the same digest, because each writes its own ancillary chunks (colour profile, `pHYs`...), which do count as a precaution; within one job type it does not matter, because both runs use the same program. The X280 test is still needed to close the prototype. Field `comparator` in [job types](job-types.md).
 
 ### 4.5 Key
 
@@ -272,7 +272,7 @@ Status on 23-12-2026. What is **[Fact]** is in the code, with automated tests, a
 | `JobTypeInfo` | Each type's E fingerprint: the program's SHA-256, the program's name, the libraries the loader resolves, fixed arguments and architecture (plus the CPU if `hardware_sensitive`) | **[Fact]** |
 | `sandbox.rs` | Closed root for cacheable types | **[Proposal]** |
 | Portable environment | A fingerprinted package that travels to each Worker (section 4.3) | **[Proposal]** |
-| Dashboard and `fusion job show` | Where the result came from: computed here, confirmed, reused from which job and Worker, or disputed ([design](../superpowers/specs/2026-12-23-procedencia-resultado-design.md), in Spanish) | **[Done]**, tested on the ASUS |
+| Dashboard and `fusion job show` | Where the result came from: computed here, confirmed, reused from which job and Worker, or disputed | **[Done]**, tested on the ASUS |
 
 ## 14. Experiments
 

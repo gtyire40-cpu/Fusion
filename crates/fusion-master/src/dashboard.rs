@@ -27,6 +27,7 @@ use tokio::net::TcpListener;
 use crate::{build::UnitHub, shared_cache::SharedCache};
 
 pub(crate) mod admin;
+mod apps;
 
 /// Where `--dashboard` listens without an address.
 pub const DEFAULT_BIND: &str = "127.0.0.1:50055";
@@ -65,6 +66,8 @@ pub struct Dashboard {
     history: Mutex<VecDeque<Sample>>,
     /// Entries, bytes and when they were counted.
     cache_usage: Mutex<Option<(u64, u64, i64)>>,
+    /// The Applications screen's last good runs, and when they were read.
+    checked: Mutex<Option<(std::time::Instant, apps::Checked)>>,
     setup: Setup,
 }
 
@@ -253,6 +256,7 @@ impl Dashboard {
             started_ms: crate::now_unix_ms()?,
             history: Mutex::new(VecDeque::new()),
             cache_usage: Mutex::new(None),
+            checked: Mutex::new(None),
             setup,
         })
     }
@@ -1003,7 +1007,8 @@ impl Dashboard {
             | "/api/v1/logs"
             | "/api/v1/benchmarks"
             | "/api/v1/admin"
-            | "/api/v1/admin/caches") => {
+            | "/api/v1/admin/caches"
+            | "/api/v1/apps") => {
                 let dashboard = Arc::clone(&self);
                 let path = path.to_owned();
                 match tokio::task::spawn_blocking(move || match path.as_str() {
@@ -1013,6 +1018,7 @@ impl Dashboard {
                     "/api/v1/benchmarks" => dashboard.benchmarks(),
                     "/api/v1/admin" => dashboard.admin(),
                     "/api/v1/admin/caches" => dashboard.caches(),
+                    "/api/v1/apps" => dashboard.apps(),
                     _ => dashboard.overview(),
                 })
                 .await

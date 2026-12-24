@@ -119,7 +119,7 @@ La misma que en el cálculo anticipado: versión de la clave, tipo, versión dec
 - **Por defecto, igualdad binaria:** mismo SHA-256 de cada archivo de salida.
 - **[Propuesta] Equivalencia semántica** (por ejemplo, gzip frente a pigz, o PNG con una fecha en sus metadatos): solo con un comparador que declara el dueño del tipo. La versión del comparador entra en la clave.
 - **Riesgo:** un comparador con fallos acepta resultados malos. Por eso nunca es la opción por defecto.
-- **[Hecho, probado en el ASUS, 23-12-2026]** Primer comparador, `png-pixels-1`: dos PNG son el mismo resultado si sus píxeles decodificados son exactamente iguales, aunque cambien la compresión, los filtros, el entrelazado, el texto o la fecha. Lo calcula el Master sobre sus archivos, sin tocarlos; un archivo roto se compara byte a byte. En el ASUS, dos renders de Blender que antes quedaban en disputa quedan confirmados y la cuarta petición sale de la caché en 0 s. Límite conocido y aceptado: dos programas distintos (por ejemplo, Blender e ImageMagick) que escriben los mismos píxeles no dan la misma huella, porque cada uno pone sus propios bloques auxiliares (perfil de color, `pHYs`…), que sí cuentan por precaución; dentro de un mismo tipo de trabajo no importa, porque las dos ejecuciones usan el mismo programa. Falta la prueba con el X280 para cerrar el prototipo. [Diseño y resultados](superpowers/specs/2026-12-23-comparador-png-design.md); campo `comparator` en [tipos de trabajo](tipos-de-trabajo.md).
+- **[Hecho, probado en el ASUS, 23-12-2026]** Primer comparador, `png-pixels-1`: dos PNG son el mismo resultado si sus píxeles decodificados son exactamente iguales, aunque cambien la compresión, los filtros, el entrelazado, el texto o la fecha. Lo calcula el Master sobre sus archivos, sin tocarlos; un archivo roto se compara byte a byte. En el ASUS, dos renders de Blender que antes quedaban en disputa quedan confirmados y la cuarta petición sale de la caché en 0 s. Límite conocido y aceptado: dos programas distintos (por ejemplo, Blender e ImageMagick) que escriben los mismos píxeles no dan la misma huella, porque cada uno pone sus propios bloques auxiliares (perfil de color, `pHYs`…), que sí cuentan por precaución; dentro de un mismo tipo de trabajo no importa, porque las dos ejecuciones usan el mismo programa. Falta la prueba con el X280 para cerrar el prototipo. Campo `comparator` en [tipos de trabajo](tipos-de-trabajo.md).
 
 ### 4.5 Clave
 
@@ -272,7 +272,7 @@ Estado el 23-12-2026. Lo **[Hecho]** está en el código, con pruebas automátic
 | `JobTypeInfo` | Huella E de cada tipo: SHA-256 del programa, nombre del programa, librerías que resuelve el cargador, argumentos fijos y arquitectura (más la CPU si es `hardware_sensitive`) | **[Hecho]** |
 | `sandbox.rs` | Raíz cerrada para los tipos cacheables | **[Propuesta]** |
 | Entorno portátil | Un paquete con huella que viaja a cada Worker (sección 4.3) | **[Propuesta]** |
-| Panel y `fusion job show` | Procedencia del resultado: calculado aquí, confirmado, reutilizado de qué trabajo y Worker, o en disputa ([diseño](superpowers/specs/2026-12-23-procedencia-resultado-design.md)) | **[Hecho]**, probado en el ASUS |
+| Panel y `fusion job show` | Procedencia del resultado: calculado aquí, confirmado, reutilizado de qué trabajo y Worker, o en disputa | **[Hecho]**, probado en el ASUS |
 
 ## 14. Experimentos
 

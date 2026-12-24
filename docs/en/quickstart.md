@@ -21,15 +21,15 @@ Each machine needs 64-bit Linux (x86_64) with glibc 2.34 or newer: Ubuntu
 With the `.deb` (Debian, Ubuntu, Pop!_OS, Mint):
 
 ```bash
-sudo apt install ./fusion_0.1.6_amd64.deb
+sudo apt install ./fusion_0.1.7_amd64.deb
 ```
 
 On any other distribution, with the `.tar.gz` (installs in `~/.local`, no
 `sudo`):
 
 ```bash
-tar xzf fusion-0.1.6-x86_64.tar.gz
-fusion-0.1.6-x86_64/install.sh
+tar xzf fusion-0.1.7-x86_64.tar.gz
+fusion-0.1.7-x86_64/install.sh
 ```
 
 If it ends by asking you to add `~/.local/bin` to `PATH`, do it (or open a

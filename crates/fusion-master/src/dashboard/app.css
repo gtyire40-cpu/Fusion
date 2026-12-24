@@ -64,6 +64,29 @@ body { line-height: 1.2; background: var(--color-frame-dark); }
 .side nav a:active { transform: translateY(1px); }
 .side nav a[aria-current="page"] { background: var(--color-accent); color: var(--color-accent-ink); border-color: var(--color-focus) var(--color-title-2) var(--color-title-2) var(--color-focus); }
 .side nav a[aria-current="page"] .icon { color: var(--color-accent-ink); }
+/* Opening: the three faces of the cube come together, 1.2 s. It ends hidden by
+   itself and never takes a click. */
+.splash { position: fixed; inset: 0; z-index: var(--z-tooltip); display: grid; place-content: center; justify-items: center; gap: var(--space-sm); background: var(--color-frame-dark); color: var(--color-cpu); font-size: var(--text-3xl); line-height: 1; pointer-events: none; animation: splash-out 260ms var(--ease-in) 940ms both; }
+.splash svg { width: 9rem; height: 9rem; overflow: visible; }
+.splash path { fill: currentColor; stroke: var(--color-frame-dark); stroke-width: 1; stroke-linejoin: round; animation: splash-join 520ms var(--ease-out) both; }
+.splash .splash-top { --from: translate(0, -14px); }
+.splash .splash-left { --from: translate(-13px, 8px); opacity: .75; }
+.splash .splash-right { --from: translate(13px, 8px); opacity: .5; }
+.splash .splash-edge { fill: none; stroke: var(--color-use); stroke-width: 3.5; stroke-dasharray: 1; animation: splash-draw 460ms var(--ease-in-out) 380ms both; }
+.splash span { animation: splash-in 260ms var(--ease-out) 560ms both; }
+@keyframes splash-join { from { transform: var(--from); opacity: 0; } }
+@keyframes splash-draw { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
+@keyframes splash-in { from { opacity: 0; } }
+@keyframes splash-out { to { opacity: 0; visibility: hidden; } }
+@media (prefers-reduced-motion: reduce) { .splash { display: none; } }
+/* Applications: a menu entry that folds out, with the browser's own <details> */
+.side nav summary { display: flex; align-items: center; gap: var(--space-sm); padding: var(--space-2xs) var(--space-sm); min-height: 40px; cursor: pointer; list-style: none; font-size: var(--text-lg); border: var(--bevel) solid transparent; }
+.side nav summary::-webkit-details-marker { display: none; }
+.side nav summary::after { content: "▸"; content: "▸" / ""; margin-left: auto; }
+.side nav details[open] > summary::after { content: "▾"; content: "▾" / ""; }
+.side nav summary .icon { width: 1.3em; height: 1.3em; }
+.side nav summary:hover { background: var(--color-paper-3); }
+.side nav details ul { margin: var(--space-3xs) 0 0 var(--space-md); }
 /* The switch between the Master's dashboard and this machine's Worker panel */
 .side-pick.field { margin-top: auto; grid-template-columns: minmax(0, 1fr); gap: var(--space-3xs); }
 .side-pick select { width: 100%; }
@@ -390,6 +413,17 @@ a.btn { display: inline-flex; align-items: center; text-decoration: none; justif
 .set-access { grid-column: span 7; }
 .set-page { grid-column: span 5; }
 .set-master tbody th { white-space: normal; }
+.apps-win { grid-column: span 12; }
+.apps-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 22rem), 1fr)); gap: var(--space-sm); }
+.apps-card { border: var(--bevel) solid var(--color-rule); padding: var(--space-sm); display: grid; gap: var(--space-xs); align-content: start; }
+.apps-card header { display: flex; justify-content: space-between; align-items: baseline; gap: var(--space-xs); }
+.apps-card h3 { margin: 0; font-size: var(--text-lg); font-weight: 400; }
+.apps-card summary { cursor: pointer; min-height: 44px; display: flex; align-items: center; }
+.apps-card summary::after { content: "▸"; content: "▸" / ""; margin-left: var(--space-2xs); }
+.apps-card details[open] > summary::after { content: "▾"; content: "▾" / ""; }
+.apps-table th, .apps-table td { min-width: 9rem; }
+.apps-line { display: block; max-width: 18rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.apps-off { color: var(--color-muted); }
 .facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--space-2xs) var(--space-md); margin: 0; }
 .facts dt { color: var(--color-ink-2); }
 .facts dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
@@ -419,6 +453,8 @@ body:not([data-estado^="builds"]) .view-builds { display: none; }
 body:not([data-estado^="registros"]) .view-logs { display: none; }
 body:not([data-estado^="pruebas"]) .view-bench { display: none; }
 body:not([data-estado^="admin"]) .view-admin { display: none; }
+body:not([data-estado^="apps"]) .view-apps { display: none; }
+[data-estado="apps-error"] .view-apps { opacity: 0.55; }
 [data-estado="admin-error"] .view-admin { opacity: 0.55; pointer-events: none; }
 [data-estado="pruebas-error"] .view-bench { opacity: 0.55; }
 [data-estado="builds-error"] .view-builds, [data-estado="registros-error"] .view-logs { opacity: 0.55; }
@@ -433,7 +469,7 @@ body:not([data-estado="trabajo"]):not([data-estado="trabajo-error"]) .view-job {
 body:not([data-estado="completo"]):not([data-estado="error"]) .view-full { display: none; }
 [data-estado="cargando"] .view-loading { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: var(--space-sm); }
 [data-estado="vacio"] .view-empty, [data-estado="pronto"] .view-soon { display: flex; }
-[data-estado="error"] .view-error, [data-estado="error-sin-datos"] .view-error, [data-estado="ajustes-error"] .view-error, [data-estado="ajustes-sin-datos"] .view-error, [data-estado="equipos-error"] .view-error, [data-estado="ficha-error"] .view-error, [data-estado="trabajos-error"] .view-error, [data-estado="trabajo-error"] .view-error, [data-estado="error-sin-datos-ficha"] .view-error, [data-estado="recursos-error"] .view-error, [data-estado="builds-error"] .view-error, [data-estado="registros-error"] .view-error, [data-estado="pruebas-error"] .view-error, [data-estado="admin-error"] .view-error { display: flex; border-color: var(--color-bad); }
+[data-estado="error"] .view-error, [data-estado="error-sin-datos"] .view-error, [data-estado="ajustes-error"] .view-error, [data-estado="ajustes-sin-datos"] .view-error, [data-estado="equipos-error"] .view-error, [data-estado="ficha-error"] .view-error, [data-estado="trabajos-error"] .view-error, [data-estado="trabajo-error"] .view-error, [data-estado="error-sin-datos-ficha"] .view-error, [data-estado="recursos-error"] .view-error, [data-estado="builds-error"] .view-error, [data-estado="registros-error"] .view-error, [data-estado="pruebas-error"] .view-error, [data-estado="admin-error"] .view-error, [data-estado="apps-error"] .view-error { display: flex; border-color: var(--color-bad); }
 [data-estado="error"] .view-full { opacity: 0.55; }
 .skel { background: var(--color-paper); border: var(--bevel) solid var(--color-rule); }
 .skel-tiles { grid-column: span 12; height: 120px; }

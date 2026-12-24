@@ -810,6 +810,8 @@ pub(crate) struct Forgotten {
     pairing_request: bool,
     jobs: usize,
     log_entries: usize,
+    /// Pieces of batches it ran: kept, their batch needs them.
+    kept_pieces: usize,
 }
 
 impl std::fmt::Display for Forgotten {
@@ -821,6 +823,7 @@ impl std::fmt::Display for Forgotten {
             pairing_request,
             jobs,
             log_entries,
+            kept_pieces,
         } = self;
         if !node_record && !pairing_request && *jobs == 0 {
             return write!(
@@ -842,6 +845,16 @@ impl std::fmt::Display for Forgotten {
                  emparejamiento y {jobs} trabajo(s) con {log_entries} líneas de registro."
             )
         )?;
+        if *kept_pieces > 0 {
+            writeln!(
+                f,
+                "{}",
+                fusion_i18n::t!(
+                    "Its {kept_pieces} piece(s) of batches are kept: those batches need them.",
+                    "Se conservan sus {kept_pieces} trozo(s) de lotes: esos lotes los necesitan."
+                )
+            )?;
+        }
         write!(
             f,
             "{}",
@@ -855,7 +868,8 @@ impl std::fmt::Display for Forgotten {
 
 /// Deletes a revoked node's records. Refuses nodes that are not revoked,
 /// so an authorised Worker is never removed by mistake. The revocation
-/// itself is kept, so the old identity stays refused.
+/// itself is kept, so the old identity stays refused, and so are the
+/// pieces of batches it ran: without their rows a batch looks complete.
 pub(crate) fn forget(data_dir: &Path, node: &str) -> Result<Forgotten> {
     let connection = open_database(data_dir)?;
     let (node_id, node_name) = resolve_known_node(&connection, node)?;
@@ -867,10 +881,29 @@ pub(crate) fn forget(data_dir: &Path, node: &str) -> Result<Forgotten> {
     }
     let transaction = connection.unchecked_transaction()?;
     let log_entries = transaction.execute(
-        "DELETE FROM job_logs WHERE job_id IN (SELECT job_id FROM jobs WHERE node_id = ?1)",
+        "DELETE FROM job_logs WHERE job_id IN
+             (SELECT job_id FROM jobs WHERE node_id = ?1 AND batch_id IS NULL)",
         [&node_id],
     )?;
-    let jobs = transaction.execute("DELETE FROM jobs WHERE node_id = ?1", [&node_id])?;
+    let jobs = transaction.execute(
+        "DELETE FROM jobs WHERE node_id = ?1 AND batch_id IS NULL",
+        [&node_id],
+    )?;
+    // Whatever it still ran will never come back.
+    transaction.execute(
+        &format!(
+            "UPDATE jobs SET state = 'cancelled', cancel_requested = 1, finished_ms = ?2,
+                    message = 'cancelled: the node was revoked'
+             WHERE node_id = ?1 AND (state = 'queued' OR state IN {})",
+            jobs::ACTIVE_STATES
+        ),
+        params![node_id, now_unix_ms()?],
+    )?;
+    let kept_pieces = transaction.query_row(
+        "SELECT COUNT(*) FROM jobs WHERE node_id = ?1",
+        [&node_id],
+        |row| row.get(0),
+    )?;
     let node_record = transaction.execute("DELETE FROM nodes WHERE node_id = ?1", [&node_id])? > 0;
     transaction.execute(
         "DELETE FROM build_permissions WHERE node_id = ?1",
@@ -889,6 +922,7 @@ pub(crate) fn forget(data_dir: &Path, node: &str) -> Result<Forgotten> {
         pairing_request,
         jobs,
         log_entries,
+        kept_pieces,
     })
 }
 
@@ -2281,7 +2315,8 @@ fn node_status(node_id: String, node_name: String, last_seen: i64) -> NodeStatus
 /// `result_key` and `result_program` (Predictive Compute 1a).
 /// 6: the job column `useful_until_ms` (Predictive Compute 1b).
 /// 7: the job column `result_comparator` (FCC).
-const SCHEMA_VERSION: i64 = 7;
+/// 8: the job column `batch_pieces` (how many pieces its batch has).
+const SCHEMA_VERSION: i64 = 8;
 
 fn schema_version(connection: &Connection) -> Result<i64> {
     Ok(connection.query_row("PRAGMA user_version", [], |row| row.get(0))?)
@@ -2466,6 +2501,9 @@ fn initialize_database(data_dir: &Path) -> Result<()> {
     build::ensure_schema(&migration)?;
     code_pairing::ensure_schema(&migration)?;
     dashboard::admin::ensure_schema(&migration)?;
+    if version < 8 {
+        batch::size_old_batches(&migration)?;
+    }
     migration.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     migration.commit()?;
     Ok(())
@@ -2990,6 +3028,7 @@ mod tests {
                 pairing_request: true,
                 jobs: 1,
                 log_entries: 1,
+                kept_pieces: 0,
             }
         );
         for sql in [

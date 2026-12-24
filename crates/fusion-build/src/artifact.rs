@@ -492,6 +492,38 @@ impl Store {
         Ok(size)
     }
 
+    /// Reads artifact `id` whole and checks its contents, writing nothing.
+    pub fn check(&self, id: &str) -> Result<u64> {
+        let Some(path) = self.path(id) else {
+            bail!(fusion_i18n::t!(
+                "artifact {id} is not in the store",
+                "el archivo {id} no está en el almacén"
+            ));
+        };
+        decompress_checked(&path, id, MAX_FILE_BYTES, &mut io::sink())
+    }
+
+    /// Deletes artifact `id` if its contents are wrong: while it is there,
+    /// a good one that arrives is dropped as already stored.
+    pub fn remove_damaged(&self, id: &str) -> Result<bool> {
+        // One that cannot even be opened may be fine: it is not deleted.
+        let damaged = || {
+            self.path(id)
+                .is_some_and(|path| fs::File::open(path).is_ok())
+                && self.check(id).is_err()
+        };
+        if !damaged() {
+            return Ok(false);
+        }
+        let _lock = self.lock(true)?;
+        // Again with the lock: it may have been replaced meanwhile.
+        if !damaged() {
+            return Ok(false);
+        }
+        fs::remove_file(self.dir.join(format!("{id}.zst")))?;
+        Ok(true)
+    }
+
     /// Writes artifact `id` to `dest`, checking its contents.
     pub fn extract(&self, id: &str, dest: &Path) -> Result<u64> {
         let Some(path) = self.path(id) else {

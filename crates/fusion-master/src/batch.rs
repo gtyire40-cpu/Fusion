@@ -9,14 +9,14 @@
 //! The input files are stored once for all the pieces.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail};
-use fusion_build::artifact;
+use fusion_build::{artifact, blender};
 use fusion_i18n::t;
-use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OptionalExtension};
 
 use crate::{
     jobs::{self, Piece, SubmitOptions},
@@ -33,6 +33,8 @@ const PIECE_TARGET_MS: f64 = 3000.0;
 const PIECES_PER_THREAD: u64 = 4;
 /// Earlier completed pieces of the type that `--per auto` looks at.
 const HISTORY_PIECES: u32 = 200;
+/// Most things that are missing from a batch listed one by one.
+const GAPS_SHOWN: usize = 20;
 
 /// `FIRST-LAST`, or one number.
 pub fn parse_range(text: &str) -> Result<(u64, u64)> {
@@ -194,6 +196,7 @@ pub fn submit_batch(
                 batch_id: &batch_id,
                 first: start,
                 last: end,
+                pieces: count,
                 inputs: &inputs,
             }),
         )?;
@@ -252,6 +255,15 @@ pub(crate) struct PieceRow {
     /// How many times it ran or was queued: 2 with a copy (see
     /// `jobs::copy_slow_pieces`).
     runs: usize,
+    /// How many pieces its batch has (None: from before schema 8).
+    pieces: Option<u64>,
+    /// Its result files, as stored (JSON).
+    outputs: Option<String>,
+    /// The frames this piece must leave, if it is a render.
+    frames: bool,
+    /// Its other run, if this one completed and that one also did or is
+    /// still active.
+    twin: Option<Box<PieceRow>>,
 }
 
 /// One row per piece. A piece with a copy counts once: the run that
@@ -262,19 +274,30 @@ pub(crate) fn piece_rows(
 ) -> Result<Vec<PieceRow>> {
     let mut statement = connection.prepare(
         "SELECT jobs.job_id, batch_first, batch_last, state,
-                CASE WHEN jobs.node_id = '' THEN '' ELSE COALESCE(nodes.node_name, jobs.node_id) END,
-                attempts, started_ms, finished_ms, copy_of IS NOT NULL
+                CASE WHEN jobs.node_id = '' THEN ''
+                     ELSE COALESCE(nodes.node_name, revoked_nodes.node_name, jobs.node_id) END,
+                attempts, started_ms, finished_ms, copy_of IS NOT NULL,
+                batch_pieces, outputs_json, job_type, args_json
          FROM jobs LEFT JOIN nodes ON nodes.node_id = jobs.node_id
+                   LEFT JOIN revoked_nodes ON revoked_nodes.node_id = jobs.node_id
          WHERE batch_id = ?1 ORDER BY batch_first, copy_of IS NOT NULL, created_ms",
     )?;
     let rows = statement
         .query_map([batch_id], |row| {
             let started: Option<i64> = row.get(6)?;
             let finished: Option<i64> = row.get(7)?;
+            let first = row.get::<_, i64>(1)?.try_into().unwrap_or(0);
+            let last = row.get::<_, i64>(2)?.try_into().unwrap_or(0);
+            let frames = row.get::<_, String>(11)? == blender::RENDER_TYPE
+                && serde_json::from_str::<Vec<String>>(&row.get::<_, String>(12)?).is_ok_and(
+                    |args| {
+                        blender::check_args(&args).is_ok_and(|(_, a, b)| (a, b) == (first, last))
+                    },
+                );
             Ok(PieceRow {
                 job_id: row.get(0)?,
-                first: row.get::<_, i64>(1)?.try_into().unwrap_or(0),
-                last: row.get::<_, i64>(2)?.try_into().unwrap_or(0),
+                first,
+                last,
                 state: row.get(3)?,
                 node: row.get(4)?,
                 attempts: row.get(5)?,
@@ -284,6 +307,12 @@ pub(crate) fn piece_rows(
                 finished_ms: finished,
                 copy: row.get(8)?,
                 runs: 1,
+                pieces: row
+                    .get::<_, Option<i64>>(9)?
+                    .and_then(|count| count.try_into().ok()),
+                outputs: row.get(10)?,
+                frames,
+                twin: None,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -292,10 +321,14 @@ pub(crate) fn piece_rows(
         match pieces.last_mut() {
             Some(piece) if piece.first == row.first => {
                 let runs = piece.runs + 1;
-                if counts_before(&row, piece) {
-                    *piece = row;
+                let mut other = row;
+                if counts_before(&other, piece) {
+                    std::mem::swap(piece, &mut other);
                 }
                 piece.runs = runs;
+                if !ended_otherwise(&other) {
+                    piece.twin = Some(Box::new(other));
+                }
             }
             _ => pieces.push(row),
         }
@@ -306,6 +339,37 @@ pub(crate) fn piece_rows(
 impl PieceRow {
     pub(crate) fn job_id(&self) -> &str {
         &self.job_id
+    }
+
+    /// Its result files in the store, and the paths of those that are not
+    /// there or that it never left (a frame Blender skipped). None if it
+    /// did not complete.
+    fn files(&self, store: &artifact::Store) -> Result<(Vec<artifact::Entry>, Vec<String>)> {
+        if self.state != "completed" {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let entries: Vec<artifact::Entry> = match &self.outputs {
+            Some(json) => serde_json::from_str(json)
+                .with_context(|| t!("stored job files", "archivos guardados del trabajo"))?,
+            None => Vec::new(),
+        };
+        let mut lost = Vec::new();
+        if self.frames {
+            let left: BTreeSet<u64> = entries
+                .iter()
+                .filter_map(|entry| blender::frame_of(&entry.path))
+                .collect();
+            lost.extend(
+                (self.first..=self.last)
+                    .filter(|frame| !left.contains(frame))
+                    .map(blender::frame_file),
+            );
+        }
+        let (there, gone): (Vec<_>, Vec<_>) = entries
+            .into_iter()
+            .partition(|entry| store.path(&entry.sha256).is_some());
+        lost.extend(gone.into_iter().map(|entry| entry.path));
+        Ok((there, lost))
     }
 }
 
@@ -332,11 +396,186 @@ fn counts_before(a: &PieceRow, b: &PieceRow) -> bool {
     }
 }
 
+/// How many pieces the batch of `rows` has; None: from before schema 8.
+pub(crate) fn expected(rows: &[PieceRow]) -> Option<u64> {
+    rows.iter().filter_map(|row| row.pieces).max()
+}
+
+/// Something a batch lacks to be complete.
+#[derive(Debug, PartialEq, Eq)]
+enum Gap {
+    NotDone {
+        first: u64,
+        last: u64,
+        state: String,
+    },
+    /// Pieces whose rows are gone.
+    Missing {
+        have: u64,
+        expected: u64,
+    },
+    /// ...and where, if it shows.
+    Hole {
+        after: u64,
+        before: u64,
+    },
+    FileGone {
+        first: u64,
+        last: u64,
+        path: String,
+    },
+}
+
+impl std::fmt::Display for Gap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = match self {
+            Self::NotDone { first, last, state } => format!("{first}-{last} ({state})"),
+            Self::Missing { have, expected } => t!(
+                "only {have} of its {expected} pieces are left",
+                "solo quedan {have} de sus {expected} trozos"
+            ),
+            Self::Hole { after, before } => t!(
+                "there is nothing between {after} and {before}",
+                "no hay nada entre {after} y {before}"
+            ),
+            Self::FileGone { first, last, path } => t!(
+                "{path} (piece {first}-{last})",
+                "{path} (trozo {first}-{last})"
+            ),
+        };
+        f.write_str(&text)
+    }
+}
+
+/// `gaps`, one per line, at most [`GAPS_SHOWN`].
+fn list_gaps<'a>(gaps: impl ExactSizeIterator<Item = &'a Gap>) -> String {
+    let more = gaps.len().saturating_sub(GAPS_SHOWN);
+    let mut lines: Vec<String> = gaps
+        .take(GAPS_SHOWN)
+        .map(|gap| format!("  {gap}"))
+        .collect();
+    if more > 0 {
+        lines.push(t!("  and {more} more", "  y {more} más"));
+    }
+    lines.join("\n")
+}
+
+/// What [`judge`] found.
+struct Judgement {
+    pieces: Vec<PieceRow>,
+    /// Their files in the store, in the same order.
+    files: Vec<Vec<artifact::Entry>>,
+    expected: Option<u64>,
+    gaps: Vec<Gap>,
+}
+
+impl Judgement {
+    fn complete(&self) -> bool {
+        self.gaps.is_empty() && self.expected.is_some()
+    }
+
+    /// It ended so long ago that its files were deleted, all of them:
+    /// nothing else is missing.
+    fn expired(&self) -> bool {
+        let keep = i64::try_from(jobs::KEEP_FILES.as_millis()).unwrap_or(i64::MAX);
+        let ended = self.pieces.iter().filter_map(|row| row.finished_ms).max();
+        !self.gaps.is_empty()
+            && self.files.iter().all(Vec::is_empty)
+            && self
+                .gaps
+                .iter()
+                .all(|gap| matches!(gap, Gap::FileGone { .. }))
+            && ended
+                .zip(crate::now_unix_ms().ok())
+                .is_some_and(|(ended, now)| now - ended > keep)
+    }
+}
+
+/// The one place that says whether a batch is complete: all the pieces it
+/// was made of, one after another, completed, with every file in the store
+/// (their contents are checked when they are copied out).
+fn judge(connection: &Connection, data_dir: &Path, batch_id: &str) -> Result<Judgement> {
+    // One query for states and files: read apart, a piece queued again in
+    // between would count as completed without files.
+    let mut pieces = piece_rows(connection, batch_id)?;
+    let store = jobs::artifact_store(data_dir);
+    let expected = expected(&pieces);
+    let mut gaps = Vec::new();
+    let have = pieces.len() as u64;
+    if let Some(expected) = expected.filter(|expected| have != *expected) {
+        gaps.push(Gap::Missing { have, expected });
+    }
+    gaps.extend(
+        pieces
+            .windows(2)
+            .filter(|pair| pair[0].last.checked_add(1) != Some(pair[1].first))
+            .map(|pair| Gap::Hole {
+                after: pair[0].last,
+                before: pair[1].first,
+            }),
+    );
+    let mut files = Vec::new();
+    for piece in &mut pieces {
+        let (mut entries, mut lost) = piece.files(&store)?;
+        // This run completed and lacks a file: the other one may have it, or
+        // be repeating the piece now.
+        if let Some(twin) = piece.twin.take().filter(|_| !lost.is_empty()) {
+            let (twin_entries, twin_lost) = twin.files(&store)?;
+            if twin_lost.is_empty() {
+                let runs = piece.runs;
+                *piece = *twin;
+                piece.runs = runs;
+                (entries, lost) = (twin_entries, twin_lost);
+            }
+        }
+        if piece.state != "completed" {
+            gaps.push(Gap::NotDone {
+                first: piece.first,
+                last: piece.last,
+                state: piece.state.clone(),
+            });
+        }
+        gaps.extend(lost.into_iter().map(|path| Gap::FileGone {
+            first: piece.first,
+            last: piece.last,
+            path,
+        }));
+        files.push(entries);
+    }
+    Ok(Judgement {
+        pieces,
+        files,
+        expected,
+        gaps,
+    })
+}
+
+/// Schema 8: batches from before it get the size they have now if nothing
+/// can have been lost. Only `fusion master forget` deleted pieces, those of
+/// a revoked Worker (its record in `nodes` goes too): a batch sent after
+/// every such revocation is whole. A day apart, in case the clock changed.
+/// The others keep no size and never count as complete.
+pub(crate) fn size_old_batches(connection: &Connection) -> Result<()> {
+    connection.execute(
+        "UPDATE jobs SET batch_pieces = sizes.pieces
+         FROM (SELECT batch_id AS id, COUNT(DISTINCT batch_first) AS pieces,
+                      MIN(created_ms) FILTER (WHERE copy_of IS NULL) AS sent
+               FROM jobs WHERE batch_id IS NOT NULL GROUP BY batch_id) AS sizes
+         WHERE jobs.batch_id = sizes.id AND sizes.sent IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM revoked_nodes
+                           WHERE node_id NOT IN (SELECT node_id FROM nodes)
+                             AND revoked_ms >= sizes.sent - 86400000)",
+        [],
+    )?;
+    Ok(())
+}
+
 /// `fusion batch show`: how far it got and which piece ran where.
 pub fn show_batch(data_dir: &Path, batch: &str) -> Result<()> {
     let connection = open_database(data_dir)?;
     let batch_id = resolve_batch(&connection, batch)?;
-    let rows = piece_rows(&connection, &batch_id)?;
+    let judged = judge(&connection, data_dir, &batch_id)?;
+    let rows = &judged.pieces;
     let job_type: Option<String> = connection
         .query_row(
             "SELECT job_type FROM jobs WHERE batch_id = ?1 LIMIT 1",
@@ -345,11 +584,13 @@ pub fn show_batch(data_dir: &Path, batch: &str) -> Result<()> {
         )
         .optional()?;
     let mut by_state: BTreeMap<&str, usize> = BTreeMap::new();
-    for row in &rows {
+    for row in rows {
         *by_state.entry(row.state.as_str()).or_default() += 1;
     }
     let done = by_state.get("completed").copied().unwrap_or(0);
-    let total = rows.len();
+    let total = judged
+        .expected
+        .map_or_else(|| rows.len().to_string(), |count| count.to_string());
     let (first, last) = (
         rows.first().map_or(0, |row| row.first),
         rows.last().map_or(0, |row| row.last),
@@ -375,6 +616,24 @@ pub fn show_batch(data_dir: &Path, batch: &str) -> Result<()> {
             states.join(", ")
         )
     );
+    if judged.expected.is_none() {
+        println!("{}", unknown_size());
+    }
+    // The unfinished ones are in the list below.
+    let lost: Vec<&Gap> = judged
+        .gaps
+        .iter()
+        .filter(|gap| !matches!(gap, Gap::NotDone { .. }))
+        .collect();
+    if judged.expired() {
+        println!("{}", jobs::results_deleted());
+    } else if !lost.is_empty() {
+        println!(
+            "{}\n{}",
+            t!("Missing:", "Falta:"),
+            list_gaps(lost.into_iter())
+        );
+    }
     // Per Worker: how many pieces each did, so a fast one shows.
     let mut by_node: BTreeMap<&str, usize> = BTreeMap::new();
     for row in rows.iter().filter(|row| row.state == "completed") {
@@ -388,14 +647,16 @@ pub fn show_batch(data_dir: &Path, batch: &str) -> Result<()> {
         println!("{}", t!("Done by: {}", "Hechos por: {}", shares.join(", ")));
     }
     println!();
-    for row in &rows {
+    for row in rows {
         let seconds = row
             .seconds
             .map_or_else(|| "-".to_owned(), |value| format!("{value:.1} s"));
         let runs = match (row.runs, row.copy) {
             (1, _) => String::new(),
-            (_, true) => t!("  (its copy, done first)", "  (su copia, acabó antes)"),
-            (_, false) => t!("  (it had a copy)", "  (tuvo una copia)"),
+            (_, true) if row.state == "completed" => {
+                t!("  (its copy, done first)", "  (su copia, acabó antes)")
+            }
+            _ => t!("  (it had a copy)", "  (tuvo una copia)"),
         };
         println!(
             "{:>13}  {:<11}  {:<16}  {:>8}  {}x  {}{runs}",
@@ -439,31 +700,66 @@ pub fn cancel_batch(data_dir: &Path, batch: &str) -> Result<(usize, usize)> {
     Ok((waiting, running))
 }
 
+fn unknown_size() -> String {
+    t!(
+        "Size unknown: this batch is from before this version and may have lost pieces",
+        "Tamaño desconocido: el lote es de antes de esta versión y puede haber perdido trozos"
+    )
+}
+
 /// `fusion batch fetch`: the results of all its pieces in one folder.
-/// Only once every piece completed; two pieces that wrote the same path
-/// with different contents are an error, never one overwriting the other.
-pub fn fetch_batch(data_dir: &Path, batch: &str, dir: Option<PathBuf>) -> Result<()> {
+/// Only of a complete batch, unless `partial`: then what there is, saying
+/// what is missing. Two pieces that wrote the same path with different
+/// contents are an error, never one overwriting the other.
+pub fn fetch_batch(
+    data_dir: &Path,
+    batch: &str,
+    dir: Option<PathBuf>,
+    partial: bool,
+) -> Result<()> {
     let connection = open_database(data_dir)?;
     let batch_id = resolve_batch(&connection, batch)?;
-    let rows = piece_rows(&connection, &batch_id)?;
-    let missing: Vec<String> = rows
-        .iter()
-        .filter(|row| row.state != "completed")
-        .map(|row| format!("{}-{} ({})", row.first, row.last, row.state))
-        .collect();
-    if !missing.is_empty() {
-        let (count, list) = (missing.len(), missing.join(", "));
-        bail!(
+    let judged = judge(&connection, data_dir, &batch_id)?;
+    if judged.expired() {
+        bail!("{}", jobs::results_deleted());
+    }
+    if !judged.complete() {
+        let mut why = Vec::new();
+        if judged.expected.is_none() {
+            why.push(unknown_size());
+        }
+        if !judged.gaps.is_empty() {
+            why.push(t!("Missing:", "Falta:"));
+            why.push(list_gaps(judged.gaps.iter()));
+        }
+        let why = why.join("\n");
+        if !partial {
+            bail!(
+                "{}",
+                t!(
+                    "batch {batch_id} is not complete, nothing was copied.\n{why}\nfusion batch retry {batch_id} repeats the pieces that can be repeated; fusion batch fetch --partial copies what there is",
+                    "el lote {batch_id} no está completo, no se ha copiado nada.\n{why}\nfusion batch retry {batch_id} repite los trozos que se puedan repetir; fusion batch fetch --partial copia lo que haya"
+                )
+            );
+        }
+        eprintln!(
             "{}",
             t!(
-                "{count} piece(s) of batch {batch_id} are not completed: {list}",
-                "{count} trozo(s) del lote {batch_id} no están terminados: {list}"
+                "WARNING: batch {batch_id} is not complete.\n{why}",
+                "AVISO: el lote {batch_id} no está completo.\n{why}"
             )
         );
     }
+    let store = jobs::artifact_store(data_dir);
     let mut merged: BTreeMap<String, artifact::Entry> = BTreeMap::new();
-    for row in &rows {
-        for entry in jobs::manifest(&connection, &row.job_id, "outputs_json")? {
+    for (row, entries) in judged.pieces.iter().zip(judged.files) {
+        for entry in entries {
+            if partial {
+                if let Err(error) = store.check(&entry.sha256) {
+                    eprintln!("  {}: {error:#}", entry.path);
+                    continue;
+                }
+            }
             match merged.get(&entry.path) {
                 Some(earlier) if earlier.sha256 != entry.sha256 => bail!(
                     "{}",
@@ -484,6 +780,100 @@ pub fn fetch_batch(data_dir: &Path, batch: &str, dir: Option<PathBuf>) -> Result
     let outputs: Vec<artifact::Entry> = merged.into_values().collect();
     let dir = dir.unwrap_or_else(|| PathBuf::from(&batch_id));
     jobs::write_outputs(data_dir, &outputs, &dir)
+}
+
+/// `fusion batch retry`: queues again the pieces that ended without
+/// completing and those whose files are gone, or also damaged with
+/// `check` (every file is read whole). Nothing is queued if one of them
+/// could not run. Returns how many.
+pub fn retry_batch(data_dir: &Path, batch: &str, check: bool) -> Result<usize> {
+    let mut connection = open_database(data_dir)?;
+    let batch_id = resolve_batch(&connection, batch)?;
+    let store = jobs::artifact_store(data_dir);
+    if check {
+        for entry in judge(&connection, data_dir, &batch_id)?
+            .files
+            .iter()
+            .flatten()
+        {
+            if store.remove_damaged(&entry.sha256)? {
+                let path = &entry.path;
+                println!("{}", t!("Damaged: {path}", "Dañado: {path}"));
+            }
+        }
+    }
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let judged = judge(&transaction, data_dir, &batch_id)?;
+    let mut again = BTreeSet::new();
+    for gap in &judged.gaps {
+        match gap {
+            Gap::Missing { .. } | Gap::Hole { .. } => bail!(
+                "{}",
+                t!(
+                    "batch {batch_id}: {gap}. What those pieces were is not known any more: send the batch again",
+                    "lote {batch_id}: {gap}. Ya no se sabe qué eran esos trozos: vuelve a enviar el lote"
+                )
+            ),
+            Gap::NotDone { first, .. } | Gap::FileGone { first, .. } => again.insert(*first),
+        };
+    }
+    let pieces: Vec<&PieceRow> = judged
+        .pieces
+        .iter()
+        .filter(|piece| again.contains(&piece.first))
+        .filter(|piece| piece.state == "completed" || ended_otherwise(piece))
+        .collect();
+    for piece in &pieces {
+        let (first, last) = (piece.first, piece.last);
+        let stuck: bool = transaction.query_row(
+            "SELECT placement IS NULL AND node_id IN (SELECT node_id FROM revoked_nodes)
+             FROM jobs WHERE job_id = ?1",
+            [&piece.job_id],
+            |row| row.get(0),
+        )?;
+        if stuck {
+            let node = &piece.node;
+            bail!(
+                "{}",
+                t!(
+                    "piece {first}-{last} only runs on {node}, which is revoked: send the batch again",
+                    "el trozo {first}-{last} solo puede correr en {node}, que está revocado: vuelve a enviar el lote"
+                )
+            );
+        }
+        for entry in jobs::manifest(&transaction, &piece.job_id, "inputs_json")? {
+            if store.path(&entry.sha256).is_none() {
+                let path = &entry.path;
+                bail!(
+                    "{}",
+                    t!(
+                        "the input file {path} was already deleted: send the batch again",
+                        "el archivo de entrada {path} ya se borró: vuelve a enviar el lote"
+                    )
+                );
+            }
+        }
+    }
+    let mut queued = 0;
+    for piece in &pieces {
+        let why = t!(
+            "queued again by the user (fusion batch retry)",
+            "puesto otra vez en cola por el usuario (fusion batch retry)"
+        );
+        if jobs::queue_again(&transaction, &piece.job_id, true, &why)? {
+            queued += 1;
+        }
+    }
+    transaction.commit()?;
+    println!(
+        "{}",
+        t!(
+            "Batch {batch_id}: {queued} piece(s) queued again.",
+            "Lote {batch_id}: {queued} trozo(s) otra vez en cola."
+        )
+    );
+    Ok(queued)
 }
 
 #[cfg(test)]

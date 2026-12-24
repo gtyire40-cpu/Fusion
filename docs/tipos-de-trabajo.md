@@ -94,10 +94,19 @@ Un lote, partido en trozos (`{first}` y `{last}` se cambian por cada trozo):
 fusion job submit --range 0-119 --per 30 --file video.mp4 video {first} {last}
 fusion batch show <lote>
 fusion batch fetch <lote> partes/
+fusion batch retry <lote>
 fusion batch cancel <lote>
 ```
 
 Cada Worker libre coge el siguiente trozo, y un trozo cuyo Worker se cae se reintenta (3 veces por defecto).
+
+**`batch fetch` solo entrega lotes completos:** todos los trozos terminados y todos sus archivos enteros. Si falta algo, dice qué y no copia nada.
+- `fusion batch retry <lote>` vuelve a poner en cola los trozos que fallaron, se cancelaron o perdieron sus archivos. Con `--check` lee además cada archivo entero y repite los trozos que tengan uno dañado.
+- `fusion batch fetch <lote> --partial` copia lo que haya y avisa de lo que falta.
+- Los archivos se guardan 7 días desde que termina el **último** trozo del lote.
+- `fusion master forget` conserva los trozos que hizo ese Worker: sin ellos, el lote perdería resultados.
+- Un lote de antes de esta versión, enviado antes de revocar y olvidar algún Worker, pudo perder trozos sin dejar rastro. Su tamaño sale como desconocido y solo se copia con `--partial`.
+- Fusion comprueba que cada archivo es el que mandó el Worker, no que el Worker lo calculara bien.
 
 **Varios trozos a la vez en un Worker:**
 - Un trozo sin `--cpus` ni `--memory` ocupa todo el presupuesto del Worker, así que cada Worker hace uno cada vez.
@@ -130,7 +139,7 @@ for f in parte_*.mp4; do echo "file '$f'"; done > lista.txt
 ffmpeg -f concat -safe 0 -i lista.txt -c copy junto.mp4
 ```
 
-**`--per auto`:** si no sabes cuántos números poner en cada trozo, Fusion lo elige: trozos de unos 3 s según lo que tardaron los últimos lotes del mismo tipo, pero nunca menos de 4 trozos por hilo de los Workers conectados. La primera vez, sin historial, va de 1 en 1. Siempre dice qué eligió y por qué. Con unidades de 10 ms, en el ASUS y el T410, un lote de 2000 tardó 2,3 s en lugar de 35 s ([medidas](superpowers/specs/2026-12-23-per-auto-design.md)). Si cada número tarda segundos, elige 1, como sin `--per`.
+**`--per auto`:** si no sabes cuántos números poner en cada trozo, Fusion lo elige: trozos de unos 3 s según lo que tardaron los últimos lotes del mismo tipo, pero nunca menos de 4 trozos por hilo de los Workers conectados. La primera vez, sin historial, va de 1 en 1. Siempre dice qué eligió y por qué. Con unidades de 10 ms, en el ASUS y el T410, un lote de 2000 tardó 2,3 s en lugar de 35 s. Si cada número tarda segundos, elige 1, como sin `--per`.
 
 **Memoria:** sin `--memory`, cada trabajo reserva toda la memoria del presupuesto del Worker, así que un Worker solo hace un trozo a la vez. Para trozos pequeños de un solo hilo, pide `--cpus 1 --memory 256M` (o lo que necesite el programa): así caben varios a la vez en cada Worker.
 

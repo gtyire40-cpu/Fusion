@@ -401,6 +401,15 @@ fn es(en: &str) -> Option<&'static str> {
         "Copy the results of all the pieces of a finished batch to one folder" => {
             "Copiar a una carpeta los resultados de todos los trozos de un lote terminado"
         }
+        "Copy what there is of a batch that is not complete, saying what is missing" => {
+            "Copiar lo que haya de un lote incompleto, diciendo qué falta"
+        }
+        "Queue again the pieces of a batch that failed, were cancelled or lost their files" => {
+            "Poner otra vez en cola los trozos de un lote que fallaron, se cancelaron o perdieron sus archivos"
+        }
+        "Also read every result file whole and repeat the pieces with a damaged one" => {
+            "Leer además entero cada archivo de resultado y repetir los trozos que tengan uno dañado"
+        }
         "Batch ID or a unique prefix" => "ID del lote o un prefijo único",
         "Services: several processes of a program started together in one private network, each with its name there (run on the Master)" => {
             "Servicios: varios procesos de un programa arrancados juntos en una red privada, cada uno con su nombre en ella (en el Master)"
@@ -445,8 +454,8 @@ fn es(en: &str) -> Option<&'static str> {
         "Input file for every process, placed read-only in its in/ folder: PATH, or PATH=NAME. Repeat it for more files" => {
             "Archivo de entrada para cada proceso, puesto de solo lectura en su carpeta in/: RUTA, o RUTA=NOMBRE. Repítelo para más archivos"
         }
-        "The Open MPI every Worker must have (default: this machine's, from mpirun --version), e.g. \"Open MPI 4.1.6\"" => {
-            "El Open MPI que debe tener cada Worker (por defecto: el de este equipo, según mpirun --version), p. ej. \"Open MPI 4.1.6\""
+        "The Open MPI every Worker must have (default: this machine's, from mpirun --version), whole: e.g. \"Open MPI 4.1.6 (Debian OpenMPI)\"" => {
+            "El Open MPI que debe tener cada Worker (por defecto: el de este equipo, según mpirun --version), entero: p. ej. \"Open MPI 4.1.6 (Debian OpenMPI)\""
         }
         "Arguments for the program" => "Argumentos para el programa",
         "Each member of a service: its name, address, Worker and state" => {

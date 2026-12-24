@@ -132,6 +132,24 @@ pub fn check_args(args: &[String]) -> Result<(&str, u64, u64)> {
     Ok((scene, first, last))
 }
 
+const FRAME_PREFIX: &str = "frame_";
+
+/// The file [`render_args`] leaves for `frame`.
+pub fn frame_file(frame: u64) -> String {
+    format!("{FRAME_PREFIX}{frame:06}.png")
+}
+
+/// The frame of a file [`render_args`] left. The scene has a say in the rest
+/// of the name: a stereo one leaves `frame_000001_L.png` and `…_R.png`, one
+/// saved without file extensions `frame_000001`.
+pub fn frame_of(path: &str) -> Option<u64> {
+    let name = path.strip_prefix(FRAME_PREFIX)?;
+    let end = name
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(name.len());
+    name[..end].parse().ok()
+}
+
 /// The Blender command for frames `first..=last` of `input/scene`, written
 /// as PNG to `output`. Never runs a script of the scene, and CPU only.
 /// How Blender is told the threads it may use (A1): it does not read
@@ -146,13 +164,16 @@ pub fn render_args(scene: &str, first: u64, last: u64, input: &str, output: &str
         "-noaudio",
         &format!("{input}/{scene}"),
         "--render-output",
-        &format!("{output}/frame_######"),
+        &format!("{output}/{FRAME_PREFIX}######"),
         "--render-format",
         "PNG",
         "--frame-start",
         &first.to_string(),
         "--frame-end",
         &last.to_string(),
+        // The scene may be saved with a step: every frame is wanted here.
+        "--frame-jump",
+        "1",
         "--render-anim",
         "--",
         "--cycles-device",
@@ -289,6 +310,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_frame_is_known_whatever_the_scene_adds_to_its_name() {
+        assert_eq!(frame_of(&frame_file(1)), Some(1));
+        assert_eq!(frame_of("frame_000001_L.png"), Some(1));
+        assert_eq!(frame_of("frame_000012"), Some(12));
+        assert_eq!(frame_of("frame_1000001.png"), Some(1_000_001));
+        for other in [
+            "frame_.png",
+            "frame_x1.png",
+            "passes/frame_000001.png",
+            "log",
+        ] {
+            assert_eq!(frame_of(other), None, "{other}");
+        }
+    }
+
+    #[test]
     fn the_worker_builds_the_command_and_refuses_anything_else() {
         let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
         let given = args(&["scene.blend", "3", "7"]);
@@ -297,6 +334,10 @@ mod tests {
         assert!(command.contains(&"--disable-autoexec".to_owned()));
         assert!(command.contains(&"/in/scene.blend".to_owned()));
         assert_eq!(command.last().unwrap(), "CPU");
+        // A scene saved with a step would skip frames.
+        let place = |arg: &str| command.iter().position(|given| given == arg).unwrap();
+        assert_eq!(command[place("--frame-jump") + 1], "1");
+        assert!(place("--frame-jump") < place("--render-anim"));
         for bad in [
             &["scene.blend", "3"][..],
             &["scene.blend", "3", "7", "--python-expr"],

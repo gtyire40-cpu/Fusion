@@ -241,6 +241,9 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
         ("batch_id", "TEXT"),
         ("batch_first", "INTEGER"),
         ("batch_last", "INTEGER"),
+        // How many pieces its batch has: rows that are gone leave no other
+        // trace (NULL: a batch from before schema 8 that may have lost some).
+        ("batch_pieces", "INTEGER"),
         // Alfa 1a: the version of its type a Worker must run (e.g. the
         // same Blender for every piece of a render).
         ("req_type_version", "TEXT"),
@@ -459,12 +462,13 @@ pub(crate) fn queue_job(data_dir: &Path, options: SubmitOptions) -> Result<(Stri
     Ok(queued)
 }
 
-/// One piece of a batch (Alfa 1a): its batch, its range, and the batch's
-/// input files, already stored once for all the pieces.
+/// One piece of a batch (Alfa 1a): its batch, its range, how many pieces
+/// the batch has, and its input files, already stored once for all.
 pub(crate) struct Piece<'a> {
     pub batch_id: &'a str,
     pub first: u64,
     pub last: u64,
+    pub pieces: u64,
     pub inputs: &'a [artifact::Entry],
 }
 
@@ -606,9 +610,9 @@ pub(crate) fn queue_piece(
                            req_min_cpus, req_min_memory_bytes, req_architectures,
                            timeout_default, placement, priority, retry_on, inputs_json,
                            batch_id, batch_first, batch_last, req_type_version,
-                           run_id, net_address, useful_until_ms, hint_until_ms)
+                           run_id, net_address, useful_until_ms, hint_until_ms, batch_pieces)
          VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                 ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?25)",
+                 ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?25, ?26)",
         params![
             job_id,
             node_id,
@@ -668,6 +672,10 @@ pub(crate) fn queue_piece(
             options
                 .useful_for_secs
                 .map(|secs| -> Result<i64> { Ok(now_unix_ms()? + i64::try_from(secs)? * 1000) })
+                .transpose()?,
+            piece
+                .as_ref()
+                .map(|piece| i64::try_from(piece.pieces))
                 .transpose()?,
         ],
     )?;
@@ -757,7 +765,8 @@ pub async fn clean_files_hourly(data_dir: PathBuf) {
 }
 
 /// Deletes from the store the files no job needs: not used by a job that
-/// waits, runs or ended less than [`KEEP_FILES`] ago. Also leftovers of
+/// waits, runs or ended less than [`KEEP_FILES`] ago; a batch's pieces
+/// count from the end of its last one. Also leftovers of
 /// cut uploads. A file stored in the last hour stays (its job may be
 /// being created). Returns how many files it deleted.
 pub(crate) fn clean_files(data_dir: &Path) -> Result<usize> {
@@ -789,7 +798,11 @@ pub(crate) fn clean_files(data_dir: &Path) -> Result<usize> {
     let mut statement = connection.prepare(
         "SELECT inputs_json, outputs_json FROM jobs
          WHERE (inputs_json IS NOT NULL OR outputs_json IS NOT NULL)
-           AND (finished_ms IS NULL OR finished_ms >= ?1 OR state IN ('queued', 'dispatched', 'running'))",
+           AND (finished_ms IS NULL OR finished_ms >= ?1 OR state IN ('queued', 'dispatched', 'running')
+                OR batch_id IN (
+                    SELECT batch_id FROM jobs WHERE batch_id IS NOT NULL
+                       AND (finished_ms IS NULL OR finished_ms >= ?1
+                            OR state IN ('queued', 'dispatched', 'running'))))",
     )?;
     let rows = statement.query_map([cutoff], |row| {
         Ok((
@@ -920,6 +933,14 @@ pub fn fetch_outputs(data_dir: &Path, job: &str, dir: Option<PathBuf>) -> Result
     write_outputs(data_dir, &outputs, &dir)
 }
 
+pub(crate) fn results_deleted() -> String {
+    let days = KEEP_FILES.as_secs() / 86_400;
+    t!(
+        "the results were deleted: job files are kept {days} days after the job ends",
+        "los resultados se borraron: los archivos se guardan {days} días después de terminar el trabajo"
+    )
+}
+
 /// Writes result files from the store into `dir`.
 pub(crate) fn write_outputs(
     data_dir: &Path,
@@ -933,14 +954,14 @@ pub(crate) fn write_outputs(
         .iter()
         .any(|entry| store.path(&entry.sha256).is_none())
     {
-        let days = KEEP_FILES.as_secs() / 86_400;
-        bail!(
-            "{}",
-            t!(
-                "the results were deleted: job files are kept {days} days after the job ends",
-                "los resultados se borraron: los archivos se guardan {days} días después de terminar el trabajo"
-            )
-        );
+        bail!("{}", results_deleted());
+    }
+    // All of them before the first is written: a damaged one must not leave
+    // a folder that looks like the results.
+    for entry in outputs {
+        store
+            .check(&entry.sha256)
+            .with_context(|| entry.path.clone())?;
     }
     for entry in outputs {
         let target = dir.join(&entry.path);
@@ -1743,18 +1764,11 @@ pub(crate) fn retry(data_dir: &Path, job: &str) -> Result<String> {
             "el trabajo {job_id} es miembro de un grupo, que solo arranca entero: arranca el servicio de nuevo"
         ));
     }
-    let changed = connection.execute(
-        &format!(
-            "UPDATE jobs SET state = 'queued', max_attempts = attempts + 1, dispatch_session = NULL,
-                    cancel_requested = 0, cancel_sent = 0, exit_code = NULL, message = NULL,
-                    finished_ms = NULL, not_before_ms = NULL,
-                    node_id = CASE WHEN placement IS NULL THEN node_id ELSE '' END,
-                    placement = CASE WHEN placement IS NULL THEN NULL ELSE '{CHOOSING}' END
-             WHERE job_id = ?1 AND state NOT IN {ACTIVE_STATES} AND state NOT IN ('queued', 'completed')"
-        ),
-        [&job_id],
-    )?;
-    if changed == 0 {
+    let why = t!(
+        "queued again by the user (fusion job retry)",
+        "puesto otra vez en cola por el usuario (fusion job retry)"
+    );
+    if !queue_again(&connection, &job_id, false, &why)? {
         let state: String = connection.query_row(
             "SELECT state FROM jobs WHERE job_id = ?1",
             [&job_id],
@@ -1766,11 +1780,37 @@ pub(crate) fn retry(data_dir: &Path, job: &str) -> Result<String> {
             "el trabajo {job_id} está {state}; solo se puede reintentar uno que terminó sin completarse"
         ));
     }
+    Ok(job_id)
+}
+
+/// Queues again a job that ended (one that completed only with
+/// `completed_too`), forgetting what it left; `false` if it is not one.
+pub(crate) fn queue_again(
+    connection: &Connection,
+    job_id: &str,
+    completed_too: bool,
+    why: &str,
+) -> Result<bool> {
+    let changed = connection.execute(
+        &format!(
+            "UPDATE jobs SET state = 'queued', max_attempts = attempts + 1, dispatch_session = NULL,
+                    cancel_requested = 0, cancel_sent = 0, preempted = 0, exit_code = NULL,
+                    message = NULL, finished_ms = NULL, not_before_ms = NULL, outputs_json = NULL,
+                    node_id = CASE WHEN placement IS NULL THEN node_id ELSE '' END,
+                    placement = CASE WHEN placement IS NULL THEN NULL ELSE '{CHOOSING}' END
+             WHERE job_id = ?1 AND state NOT IN {ACTIVE_STATES} AND state != 'queued'
+               AND (?2 OR state != 'completed')"
+        ),
+        params![job_id, completed_too],
+    )?;
+    if changed == 0 {
+        return Ok(false);
+    }
     // In a private network its address may have gone to another job.
     let network: Option<(String, String)> = connection
         .query_row(
             "SELECT run_id, net_address FROM jobs WHERE job_id = ?1 AND run_id IS NOT NULL",
-            [&job_id],
+            [job_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
@@ -1782,22 +1822,15 @@ pub(crate) fn retry(data_dir: &Path, job: &str) -> Result<String> {
             |row| row.get(0),
         )?;
         if taken {
-            let free = network_address(&connection, &run)?;
+            let free = network_address(connection, &run)?;
             connection.execute(
                 "UPDATE jobs SET net_address = ?2 WHERE job_id = ?1",
                 params![job_id, free],
             )?;
         }
     }
-    append_system_log(
-        &connection,
-        &job_id,
-        &t!(
-            "queued again by the user (fusion job retry)",
-            "puesto otra vez en cola por el usuario (fusion job retry)"
-        ),
-    )?;
-    Ok(job_id)
+    append_system_log(connection, job_id, why)?;
+    Ok(true)
 }
 
 /// Prints a job's output: of its last attempt only, unless `all_attempts`
@@ -1946,7 +1979,7 @@ pub(crate) fn resolve_job_id(connection: &Connection, job: &str) -> Result<Strin
     }
 }
 
-fn truncate(value: &str, width: usize) -> String {
+pub(crate) fn truncate(value: &str, width: usize) -> String {
     if value.chars().count() <= width {
         value.to_owned()
     } else {
@@ -3217,12 +3250,12 @@ fn copy_slow_pieces(connection: &Connection) -> Result<()> {
                                    pids_max, req_min_cpus, req_min_memory_bytes,
                                    req_architectures, timeout_default, placement, priority,
                                    retry_on, inputs_json, batch_id, batch_first, batch_last,
-                                   req_type_version, copy_of)
+                                   req_type_version, batch_pieces, copy_of)
                  SELECT ?2, '', job_type, args_json, timeout_secs, 'queued', 1, ?3,
                         memory_max_bytes, cpu_millicores, pids_max, req_min_cpus,
                         req_min_memory_bytes, req_architectures, timeout_default, '{CHOOSING}',
                         priority, retry_on, inputs_json, batch_id, batch_first, batch_last,
-                        req_type_version, job_id
+                        req_type_version, batch_pieces, job_id
                  FROM jobs WHERE job_id = ?1"
             ),
             params![job_id, copy_id, now],
@@ -4070,40 +4103,35 @@ fn record_result(
     Ok(())
 }
 
+/// Whether a completed job really ran on its node: a reused result is
+/// completed there too, with the version and hash of the run that made it.
+pub(crate) const RAN: &str = "(jobs.result_key IS NULL OR jobs.started_ms IS NULL
+    OR jobs.started_ms IS NOT jobs.finished_ms
+    OR EXISTS (SELECT 1 FROM executions WHERE executions.job_id = jobs.job_id))";
+
 /// FCC: where a completed job's result comes from, for `fusion job show`
 /// and the dashboard. `None` for a job without a result key (its type is
 /// not cacheable) or not completed. Only reads.
 pub(crate) fn result_origin(connection: &Connection, job_id: &str) -> Result<Option<String>> {
-    type Row = (
-        Option<String>,
-        String,
-        Option<String>,
-        Option<i64>,
-        Option<i64>,
-    );
+    type Row = (Option<String>, String, Option<String>, bool);
     let found: Option<(Row, String, Option<String>)> = connection
         .query_row(
-            "SELECT result_key, state, waits_for, started_ms, finished_ms,
-                    COALESCE(result_comparator, ''), outputs_json
-             FROM jobs WHERE job_id = ?1",
+            &format!(
+                "SELECT result_key, state, waits_for, {RAN},
+                        COALESCE(result_comparator, ''), outputs_json
+                 FROM jobs WHERE job_id = ?1"
+            ),
             [job_id],
             |row| {
                 Ok((
-                    (
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ),
+                    (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?),
+                    row.get(4)?,
                     row.get(5)?,
-                    row.get(6)?,
                 ))
             },
         )
         .optional()?;
-    let Some(((Some(key), state, waits_for, started, finished), comparator, outputs)) = found
-    else {
+    let Some(((Some(key), state, waits_for, ran), comparator, outputs)) = found else {
         return Ok(None);
     };
     if state != "completed" {
@@ -4163,7 +4191,7 @@ pub(crate) fn result_origin(connection: &Connection, job_id: &str) -> Result<Opt
                 "calculado aquí; su resultado guardado se borró después (clave {short})"
             ),
         }
-    } else if started.is_some() && started == finished {
+    } else if !ran {
         // waits_for is never cleared: it counts only if that job gave
         // this one its result (same key, same files).
         let waited = match &waits_for {
@@ -4725,8 +4753,11 @@ fn collect_commands_for(
             Some(json) => serde_json::from_str(json).context("stored job files")?,
             None => Vec::new(),
         };
+        // An earlier run's result key says nothing of this one: another
+        // node may have another program. `use_results` sets it again.
         let changed = connection.execute(
             "UPDATE jobs SET state = 'dispatched', dispatch_session = ?2, attempts = attempts + 1,
+                    result_key = NULL, result_program = NULL, result_comparator = NULL,
                     cancel_sent = 0, freeze_wanted = 0, freeze_sent = 0,
                     message = CASE WHEN message LIKE 'waiting: this Worker''s Fusion is too old%'
                                    THEN NULL ELSE message END
@@ -7963,6 +7994,728 @@ mod tests {
             crate::batch::piece_rows(&connection, &batch_id)?[1].job_id(),
             copy
         );
+        Ok(())
+    }
+
+    /// Completes a job with `files` (path, contents), stored as PutArtifact does.
+    fn complete_with(
+        dir: &Path,
+        connection: &Connection,
+        node: &str,
+        job_id: &str,
+        files: &[(&str, &str)],
+    ) -> Result<()> {
+        let mut outputs = Vec::new();
+        for (path, contents) in files {
+            let source = dir.join("result.tmp");
+            fs::write(&source, contents)?;
+            let (sha256, size) = artifact_store(dir).add_file(&source)?;
+            outputs.push(ArtifactEntry {
+                path: (*path).to_owned(),
+                sha256,
+                size,
+                executable: false,
+            });
+        }
+        let done = event(Event::Complete(JobComplete {
+            job_id: job_id.to_owned(),
+            outputs,
+            ..JobComplete::default()
+        }));
+        record_event(connection, node, node, done)
+    }
+
+    /// A batch with one piece per owner, each run by it, all running or
+    /// completed except those in `running`: piece N leaves `part_N`.
+    fn batch_done_by(
+        dir: &Path,
+        connection: &Connection,
+        owners: &[&str],
+        running: &[usize],
+    ) -> Result<String> {
+        let batch_id = crate::batch::submit_batch(
+            dir,
+            SubmitOptions {
+                node: None,
+                args: vec!["{first}".to_owned()],
+                cpu_millicores: Some(1),
+                memory_max_bytes: Some(1 << 20),
+                ..options(0)
+            },
+            (1, owners.len() as u64),
+            Some(1),
+        )?;
+        for (index, owner) in owners.iter().enumerate() {
+            let number = index + 1;
+            let job = job_at(connection, &batch_id, number as i64, false);
+            // Straight to its owner: who gets which piece is not tested here.
+            connection.execute(
+                "UPDATE jobs SET node_id = ?2, placement = 'chosen' WHERE job_id = ?1",
+                params![job, owner],
+            )?;
+            run_on(connection, owner, owner, 1_000)?;
+            if !running.contains(&number) {
+                let (path, contents) = (format!("part_{number}"), format!("result {number}"));
+                complete_with(dir, connection, owner, &job, &[(&path, &contents)])?;
+            }
+        }
+        Ok(batch_id)
+    }
+
+    fn revoke_and_forget_b(dir: &Path, connection: &Connection) -> Result<()> {
+        crate::revoke_node(connection, "node-b", "worker-b", now_unix_ms()?)?;
+        crate::forget(dir, "worker-b")?;
+        Ok(())
+    }
+
+    fn assert_parts(out: &Path, count: usize) {
+        for number in 1..=count {
+            let part = out.join(format!("part_{number}"));
+            let text = fs::read_to_string(&part).unwrap_or_else(|_| panic!("{part:?} is missing"));
+            assert_eq!(text, format!("result {number}"));
+        }
+        assert_eq!(fs::read_dir(out).expect("folder").count(), count);
+    }
+
+    #[test]
+    fn forgetting_a_worker_keeps_the_results_of_its_pieces() -> Result<()> {
+        let (a, b) = ("node-a", "node-b");
+        for owners in [[b, a, a, a], [a, a, b, a], [a, a, a, b], [b, b, b, b]] {
+            let (dir, connection) = setup()?;
+            let batch = batch_done_by(dir.path(), &connection, &owners, &[])?;
+            connection.execute(
+                "INSERT INTO jobs (job_id, node_id, job_type, args_json, timeout_secs, state, created_ms)
+                 VALUES ('alone', 'node-b', 'echo', '[]', 60, 'completed', 1)",
+                [],
+            )?;
+            revoke_and_forget_b(dir.path(), &connection)?;
+            let out = dir.path().join("out");
+            crate::batch::fetch_batch(dir.path(), &batch, Some(out.clone()), false)?;
+            assert_parts(&out, 4);
+            let alone: i64 = connection.query_row(
+                "SELECT COUNT(*) FROM jobs WHERE job_id = 'alone'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(alone, 0, "a job of its own goes with the Worker");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn forgetting_a_worker_with_an_unfinished_piece_is_not_complete() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let owners = ["node-a", "node-b", "node-a"];
+        let batch = batch_done_by(dir.path(), &connection, &owners, &[2])?;
+        revoke_and_forget_b(dir.path(), &connection)?;
+        let out = dir.path().join("out");
+        let error = crate::batch::fetch_batch(dir.path(), &batch, Some(out.clone()), false)
+            .expect_err("a piece never finished");
+        // Its channel never closed here: the piece is not left as running.
+        assert!(error.to_string().contains("2-2 (cancelled)"), "{error}");
+        assert!(!out.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_batch_keeps_its_files_until_its_last_piece_is_old() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let batch = batch_done_by(dir.path(), &connection, &["node-a", "node-b"], &[2])?;
+        let store = artifact_store(dir.path());
+        let first = job_at(&connection, &batch, 1, false);
+        let kept = manifest(&connection, &first, "outputs_json")?[0]
+            .sha256
+            .clone();
+        let alone = submit(dir.path(), 0)?;
+        run_on(&connection, "node-a", "node-a", 1_000)?;
+        complete_with(dir.path(), &connection, "node-a", &alone, &[("x", "alone")])?;
+        let gone = manifest(&connection, &alone, "outputs_json")?[0]
+            .sha256
+            .clone();
+        for id in [&kept, &gone] {
+            fs::File::options()
+                .write(true)
+                .open(store.path(id).expect("stored"))?
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(2 * 3600))?;
+        }
+        let old = now_unix_ms()? - 8 * 86_400_000;
+        connection.execute(
+            "UPDATE jobs SET finished_ms = ?1 WHERE state = 'completed'",
+            [old],
+        )?;
+        assert_eq!(clean_files(dir.path())?, 1, "only the job of its own");
+        assert!(store.path(&gone).is_none());
+        assert!(
+            store.path(&kept).is_some(),
+            "its batch has not finished: still wanted"
+        );
+        connection.execute(
+            "UPDATE jobs SET state = 'completed', finished_ms = ?1 WHERE state = 'running'",
+            [old],
+        )?;
+        assert_eq!(clean_files(dir.path())?, 1);
+        assert!(store.path(&kept).is_none());
+        Ok(())
+    }
+
+    fn fetch(dir: &Path, batch: &str, partial: bool) -> std::result::Result<PathBuf, String> {
+        let out = dir.join(uuid::Uuid::new_v4().to_string());
+        match crate::batch::fetch_batch(dir, batch, Some(out.clone()), partial) {
+            Ok(()) => Ok(out),
+            Err(error) => {
+                assert!(!out.exists(), "a refused batch wrote something");
+                Err(format!("{error:#}"))
+            }
+        }
+    }
+
+    /// The stored file with `part_<number>`.
+    fn stored_part(dir: &Path, connection: &Connection, batch: &str, number: i64) -> PathBuf {
+        let job = job_at(connection, batch, number, false);
+        let entries = manifest(connection, &job, "outputs_json").expect("manifest");
+        artifact_store(dir)
+            .path(&entries[0].sha256)
+            .expect("stored")
+    }
+
+    const FOUR: [&str; 4] = ["node-a", "node-b", "node-a", "node-b"];
+
+    #[test]
+    fn a_whole_batch_is_fetched_also_with_reused_copied_and_empty_pieces() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let batch = batch_done_by(dir.path(), &connection, &FOUR, &[2])?;
+        // Piece 1's result came from the cache: it never ran.
+        connection.execute(
+            "UPDATE jobs SET result_key = 'k', started_ms = finished_ms WHERE batch_first = 1",
+            [],
+        )?;
+        // Piece 2 is finished by its copy.
+        connection.execute(
+            "UPDATE jobs SET started_ms = started_ms - 60000 WHERE batch_first = 2",
+            [],
+        )?;
+        copy_slow_pieces(&connection)?;
+        let copy = job_at(&connection, &batch, 2, true);
+        connection.execute(
+            "UPDATE jobs SET node_id = 'node-a', placement = 'chosen' WHERE job_id = ?1",
+            [&copy],
+        )?;
+        run_on(&connection, "node-a", "node-a", 1_000)?;
+        let two = [("part_2", "result 2")];
+        complete_with(dir.path(), &connection, "node-a", &copy, &two)?;
+        // Piece 4 only wrote text.
+        connection.execute(
+            "UPDATE jobs SET outputs_json = NULL WHERE batch_first = 4",
+            [],
+        )?;
+        let sizes: (i64, i64) = connection.query_row(
+            "SELECT MIN(batch_pieces), COUNT(batch_pieces) FROM jobs WHERE batch_id = ?1",
+            [&batch],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(sizes, (4, 5), "the copy says its batch's size too");
+        assert_parts(&fetch(dir.path(), &batch, false).expect("whole"), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn a_batch_with_fewer_pieces_is_never_complete() -> Result<()> {
+        for (gone, hole) in [(1, false), (2, true), (4, false)] {
+            let (dir, connection) = setup()?;
+            let batch = batch_done_by(dir.path(), &connection, &FOUR, &[])?;
+            connection.execute("DELETE FROM jobs WHERE batch_first = ?1", [gone])?;
+            let error = fetch(dir.path(), &batch, false).expect_err("a piece is gone");
+            assert!(error.contains("only 3 of its 4 pieces"), "{error}");
+            assert_eq!(
+                error.contains("nothing between 1 and 3"),
+                hole,
+                "{gone}: {error}"
+            );
+            let out = fetch(dir.path(), &batch, true).expect("what there is");
+            assert_eq!(fs::read_dir(out)?.count(), 3);
+            // What it was is not known: nothing to repeat.
+            assert!(crate::batch::retry_batch(dir.path(), &batch, false).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_file_is_named_unless_the_pieces_other_run_has_it() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let batch = batch_done_by(dir.path(), &connection, &FOUR, &[])?;
+        fs::remove_file(stored_part(dir.path(), &connection, &batch, 3))?;
+        let error = fetch(dir.path(), &batch, false).expect_err("a file is gone");
+        assert!(error.contains("part_3 (piece 3-3)"), "{error}");
+        // Its copy completed too, with a file that is there.
+        connection.execute(
+            "INSERT INTO jobs (job_id, node_id, job_type, args_json, timeout_secs, state,
+                               created_ms, finished_ms, batch_id, batch_first, batch_last,
+                               batch_pieces, copy_of, outputs_json)
+             SELECT 'twin', 'node-b', job_type, args_json, 60, 'completed', created_ms + 1,
+                    finished_ms + 1, batch_id, 3, 3, batch_pieces, 'x',
+                    (SELECT replace(outputs_json, 'part_4', 'part_3') FROM jobs WHERE batch_first = 4)
+             FROM jobs WHERE batch_first = 3",
+            [],
+        )?;
+        let out = fetch(dir.path(), &batch, false).expect("the copy has it");
+        assert_eq!(fs::read_to_string(out.join("part_3"))?, "result 4");
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_file_stops_the_copy_before_it_starts() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let batch = batch_done_by(dir.path(), &connection, &FOUR, &[])?;
+        let good = stored_part(dir.path(), &connection, &batch, 1);
+        fs::copy(good, stored_part(dir.path(), &connection, &batch, 4))?;
+        let error = fetch(dir.path(), &batch, false).expect_err("damaged");
+        assert!(error.contains("part_4"), "{error}");
+        assert_parts(&fetch(dir.path(), &batch, true).expect("the good ones"), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn a_batch_whose_files_expired_says_so() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let batch = batch_done_by(dir.path(), &connection, &FOUR, &[])?;
+        for number in 1..=4 {
+            fs::remove_file(stored_part(dir.path(), &connection, &batch, number))?;
+        }
+        connection.execute(
+            "UPDATE jobs SET finished_ms = ?1",
+            [now_unix_ms()? - 8 * 86_400_000],
+        )?;
+        for partial in [false, true] {
+            let error = fetch(dir.path(), &batch, partial).expect_err("expired");
+            assert_eq!(error, results_deleted());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_render_piece_without_a_frame_is_not_complete() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let scene = dir.path().join("s.blend");
+        fs::write(&scene, "scene")?;
+        let batch = crate::batch::submit_batch(
+            dir.path(),
+            SubmitOptions {
+                job_type: fusion_build::blender::RENDER_TYPE.to_owned(),
+                args: ["s.blend", "{first}", "{last}"].map(str::to_owned).to_vec(),
+                files: vec![(scene, "s.blend".to_owned())],
+                ..options(0)
+            },
+            (1, 4),
+            Some(4),
+        )?;
+        run_on(&connection, "node-a", "node-a", 1_000)?;
+        let job = job_at(&connection, &batch, 1, false);
+        let frames = ["frame_000001.png", "frame_000003.png"].map(|name| (name, name));
+        complete_with(dir.path(), &connection, "node-a", &job, &frames)?;
+        let error = fetch(dir.path(), &batch, false).expect_err("two frames are missing");
+        assert!(
+            error.contains("frame_000002.png (piece 1-4)")
+                && error.contains("frame_000004.png")
+                && !error.contains("frame_000003.png"),
+            "{error}"
+        );
+        // Repeated, now with all of them.
+        assert_eq!(crate::batch::retry_batch(dir.path(), &batch, false)?, 1);
+        run_on(&connection, "node-a", "node-a", 1_000)?;
+        let names: Vec<String> = (1..=4).map(fusion_build::blender::frame_file).collect();
+        let frames: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), n.as_str())).collect();
+        complete_with(dir.path(), &connection, "node-a", &job, &frames)?;
+        let out = fetch(dir.path(), &batch, false).expect("every frame");
+        assert_eq!(fs::read_dir(out)?.count(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn a_render_whose_scene_changes_the_names_is_whole() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let scene = dir.path().join("s.blend");
+        fs::write(&scene, "scene")?;
+        for names in [
+            ["frame_000001_L.png", "frame_000001_R.png"],
+            ["frame_000001", "other.txt"],
+        ] {
+            let batch = crate::batch::submit_batch(
+                dir.path(),
+                SubmitOptions {
+                    node: None,
+                    job_type: fusion_build::blender::RENDER_TYPE.to_owned(),
+                    args: ["s.blend", "{first}", "{last}"].map(str::to_owned).to_vec(),
+                    files: vec![(scene.clone(), "s.blend".to_owned())],
+                    ..options(0)
+                },
+                (1, 1),
+                Some(1),
+            )?;
+            let job = job_at(&connection, &batch, 1, false);
+            place(&connection, &job, "node-a")?;
+            start_on(&connection, "node-a", false, "p")?;
+            let files = names.map(|name| (name, name));
+            complete_with(dir.path(), &connection, "node-a", &job, &files)?;
+            let out = fetch(dir.path(), &batch, false).expect("whole");
+            assert_eq!(fs::read_dir(out)?.count(), 2);
+        }
+        Ok(())
+    }
+
+    /// One-piece batch, placed on `node`.
+    fn piece_on(dir: &Path, connection: &Connection, node: &str) -> Result<(String, String)> {
+        let batch = crate::batch::submit_batch(
+            dir,
+            SubmitOptions {
+                node: None,
+                args: vec!["{first}".to_owned()],
+                ..options(0)
+            },
+            (1, 1),
+            Some(1),
+        )?;
+        let job = job_at(connection, &batch, 1, false);
+        place(connection, &job, node)?;
+        Ok((batch, job))
+    }
+
+    fn place(connection: &Connection, job: &str, node: &str) -> Result<()> {
+        connection.execute(
+            "UPDATE jobs SET node_id = ?2, placement = 'chosen', not_before_ms = NULL WHERE job_id = ?1",
+            params![job, node],
+        )?;
+        Ok(())
+    }
+
+    /// What `node` is given starts there, with `program`. Returns how much.
+    fn start_on(
+        connection: &Connection,
+        node: &str,
+        cacheable: bool,
+        program: &str,
+    ) -> Result<usize> {
+        let types = [fusion_proto::v1::JobTypeInfo {
+            name: "echo".to_owned(),
+            cacheable,
+            program_sha256: if cacheable {
+                program.repeat(64)
+            } else {
+                String::new()
+            },
+            environment: if cacheable {
+                "a".repeat(64)
+            } else {
+                String::new()
+            },
+            ..Default::default()
+        }];
+        let mut commands = collect_commands(connection, node, node)?;
+        use_results(connection, &mut commands, &types)?;
+        for submit in dispatched(&commands) {
+            let start = JobStart {
+                job_id: submit.job_id.clone(),
+                program_sha256: program.repeat(64),
+                ..JobStart::default()
+            };
+            record_event(connection, node, node, event(Event::Start(start)))?;
+        }
+        Ok(commands.len())
+    }
+
+    #[test]
+    fn a_repeated_piece_does_not_keep_the_result_key_of_its_earlier_run() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let (batch, piece) = piece_on(dir.path(), &connection, "node-a")?;
+        assert_eq!(start_on(&connection, "node-a", true, "p")?, 1);
+        complete_with(
+            dir.path(),
+            &connection,
+            "node-a",
+            &piece,
+            &[("r", "from A")],
+        )?;
+        fs::remove_file(stored_part(dir.path(), &connection, &batch, 1))?;
+        assert_eq!(crate::batch::retry_batch(dir.path(), &batch, false)?, 1);
+        // Now on B: another program, not cacheable there.
+        place(&connection, &piece, "node-b")?;
+        assert_eq!(start_on(&connection, "node-b", false, "q")?, 1);
+        // The same request on A runs there: it does not wait for B's.
+        let (_, other) = piece_on(dir.path(), &connection, "node-a")?;
+        assert_eq!(start_on(&connection, "node-a", true, "p")?, 1);
+        complete_with(
+            dir.path(),
+            &connection,
+            "node-b",
+            &piece,
+            &[("r", "from B")],
+        )?;
+        assert_eq!(state(&connection, &other), "running");
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_piece_repeated_elsewhere_is_not_recorded_under_the_earlier_key() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let (batch, piece) = piece_on(dir.path(), &connection, "node-a")?;
+        start_on(&connection, "node-a", true, "p")?;
+        connection.execute("UPDATE jobs SET state = 'failed', finished_ms = 1", [])?;
+        assert_eq!(crate::batch::retry_batch(dir.path(), &batch, false)?, 1);
+        place(&connection, &piece, "node-b")?;
+        start_on(&connection, "node-b", false, "p")?;
+        complete_with(
+            dir.path(),
+            &connection,
+            "node-b",
+            &piece,
+            &[("r", "from B")],
+        )?;
+        assert_eq!(state(&connection, &piece), "completed");
+        let recorded: i64 =
+            connection.query_row("SELECT COUNT(*) FROM executions", [], |row| row.get(0))?;
+        assert_eq!(recorded, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_repeated_piece_forgets_that_it_was_being_stopped() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let (batch, piece) = piece_on(dir.path(), &connection, "node-a")?;
+        start_on(&connection, "node-a", false, "p")?;
+        connection.execute("UPDATE jobs SET cancel_requested = 1, preempted = 1", [])?;
+        // It completed before the stop arrived.
+        complete_with(dir.path(), &connection, "node-a", &piece, &[("r", "x")])?;
+        fs::remove_file(stored_part(dir.path(), &connection, &batch, 1))?;
+        crate::batch::retry_batch(dir.path(), &batch, false)?;
+        place(&connection, &piece, "node-a")?;
+        start_on(&connection, "node-a", false, "p")?;
+        let failed = fusion_proto::v1::JobFailed {
+            job_id: piece.clone(),
+            kind: JobFailureKind::NonzeroExit.into(),
+            exit_code: Some(1),
+            ..fusion_proto::v1::JobFailed::default()
+        };
+        record_event(
+            &connection,
+            "node-a",
+            "node-a",
+            event(Event::Failed(failed)),
+        )?;
+        assert_eq!(state(&connection, &piece), "failed");
+        Ok(())
+    }
+
+    #[test]
+    fn a_piece_both_runs_of_which_lost_a_file_is_repeated_once() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let (batch, piece) = piece_on(dir.path(), &connection, "node-a")?;
+        start_on(&connection, "node-a", false, "p")?;
+        complete_with(dir.path(), &connection, "node-a", &piece, &[("r", "x")])?;
+        connection.execute(
+            "INSERT INTO jobs (job_id, node_id, job_type, args_json, timeout_secs, state, created_ms,
+                               finished_ms, batch_id, batch_first, batch_last, batch_pieces, copy_of,
+                               outputs_json, placement)
+             SELECT 'twin', 'node-b', job_type, args_json, 60, 'completed', created_ms + 1,
+                    finished_ms + 1, batch_id, 1, 1, 1, job_id, outputs_json, 'chosen' FROM jobs",
+            [],
+        )?;
+        fs::remove_file(stored_part(dir.path(), &connection, &batch, 1))?;
+        assert_eq!(crate::batch::retry_batch(dir.path(), &batch, false)?, 1);
+        assert_eq!(crate::batch::retry_batch(dir.path(), &batch, false)?, 0);
+        let error = fetch(dir.path(), &batch, false).expect_err("it is being repeated");
+        assert!(error.contains("1-1 (queued)"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn an_old_batch_with_files_left_can_be_fetched_in_part() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let batch = batch_done_by(dir.path(), &connection, &FOUR, &[])?;
+        connection.execute(
+            "UPDATE jobs SET finished_ms = ?1",
+            [now_unix_ms()? - 8 * 86_400_000],
+        )?;
+        let parts = (1..=4)
+            .map(|first| stored_part(dir.path(), &connection, &batch, first))
+            .collect::<Vec<_>>();
+        fs::remove_file(&parts[2])?;
+        let out = fetch(dir.path(), &batch, true).expect("the three there are");
+        assert_eq!(fs::read_dir(&out)?.count(), 3);
+        for part in [0, 1, 3] {
+            fs::remove_file(&parts[part])?;
+        }
+        let error = fetch(dir.path(), &batch, true).expect_err("none left");
+        assert!(error.contains("deleted"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn batches_from_before_schema_8_get_a_size_only_if_nothing_was_lost() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let day = 86_400_000;
+        let now = now_unix_ms()?;
+        let before = batch_done_by(dir.path(), &connection, &FOUR, &[])?;
+        let after = batch_done_by(dir.path(), &connection, &FOUR, &[])?;
+        for (batch, sent) in [(&before, now - 10 * day), (&after, now - 2 * day)] {
+            connection.execute(
+                "UPDATE jobs SET created_ms = ?2 WHERE batch_id = ?1",
+                params![batch, sent],
+            )?;
+        }
+        // One forgotten between the two; one revoked and still listed lost nothing.
+        connection.execute(
+            "INSERT INTO revoked_nodes (node_id, node_name, revoked_ms)
+             VALUES ('gone', 'gone', ?1), ('node-b', 'worker-b', ?2)",
+            [now - 5 * day, now],
+        )?;
+        let rows = |connection: &Connection| -> Result<i64> {
+            Ok(connection.query_row("SELECT COUNT(*) FROM jobs", [], |row| row.get(0))?)
+        };
+        let had = rows(&connection)?;
+        connection.execute("ALTER TABLE jobs DROP COLUMN batch_pieces", [])?;
+        connection.pragma_update(None, "user_version", 7)?;
+        drop(connection);
+        crate::initialize_database(dir.path())?;
+        let connection = open_database(dir.path())?;
+        assert_eq!(rows(&connection)?, had);
+        assert!(
+            fs::read_dir(crate::backup::backups_dir(dir.path()))?
+                .flatten()
+                .any(|entry| entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("before-schema-8-")),
+            "no copy was made"
+        );
+        assert_parts(&fetch(dir.path(), &after, false).expect("whole"), 4);
+        let error = fetch(dir.path(), &before, false).expect_err("it may have lost pieces");
+        assert!(error.contains("Size unknown"), "{error}");
+        assert_parts(&fetch(dir.path(), &before, true).expect("what there is"), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn batch_retry_repeats_only_what_is_missing() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let owners = ["node-a"; 4];
+        let batch = batch_done_by(dir.path(), &connection, &owners, &[2, 4])?;
+        connection.execute(
+            "UPDATE jobs SET state = 'cancelled', finished_ms = 1 WHERE batch_first = 2",
+            [],
+        )?;
+        fs::remove_file(stored_part(dir.path(), &connection, &batch, 3))?;
+        // Piece 4 still runs, piece 1 is fine.
+        assert_eq!(crate::batch::retry_batch(dir.path(), &batch, false)?, 2);
+        let states: Vec<String> = pieces_of(&connection, &batch)
+            .into_iter()
+            .map(|piece| piece.2)
+            .collect();
+        assert_eq!(states, ["completed", "queued", "queued", "running"]);
+        // Else, if it leaves no files this time, the old list would stand.
+        let third = job_at(&connection, &batch, 3, false);
+        assert!(manifest(&connection, &third, "outputs_json")?.is_empty());
+        assert_eq!(crate::batch::retry_batch(dir.path(), &batch, false)?, 0);
+        connection.execute(
+            "UPDATE jobs SET node_id = 'node-a', placement = 'chosen' WHERE state = 'queued'",
+            [],
+        )?;
+        run_on(&connection, "node-a", "node-a", 1_000)?;
+        for number in 2..=4 {
+            let job = job_at(&connection, &batch, number, false);
+            let (path, contents) = (format!("part_{number}"), format!("result {number}"));
+            complete_with(
+                dir.path(),
+                &connection,
+                "node-a",
+                &job,
+                &[(&path, &contents)],
+            )?;
+        }
+        assert_parts(&fetch(dir.path(), &batch, false).expect("whole"), 4);
+        // `job retry` still refuses one that completed.
+        assert!(retry(dir.path(), &job_at(&connection, &batch, 1, false)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn batch_retry_refuses_what_could_not_run_and_changes_nothing() -> Result<()> {
+        let states = |connection: &Connection, batch: &str| -> Vec<String> {
+            pieces_of(connection, batch)
+                .into_iter()
+                .map(|piece| piece.2)
+                .collect()
+        };
+        // Sent with --node to a Worker that is revoked now.
+        let (dir, connection) = setup()?;
+        let batch = batch_done_by(dir.path(), &connection, &FOUR, &[2, 3])?;
+        connection.execute(
+            "UPDATE jobs SET state = 'cancelled', placement = NULL WHERE state = 'running'",
+            [],
+        )?;
+        crate::revoke_node(&connection, "node-b", "worker-b", now_unix_ms()?)?;
+        let had = states(&connection, &batch);
+        let error = crate::batch::retry_batch(dir.path(), &batch, false).expect_err("revoked");
+        assert!(error.to_string().contains("worker-b"), "{error}");
+        assert_eq!(states(&connection, &batch), had);
+        // Its input file is gone.
+        connection.execute("DELETE FROM revoked_nodes", [])?;
+        connection.execute(
+            "UPDATE jobs SET inputs_json = ?1 WHERE batch_first = 3",
+            [
+                serde_json::json!([{ "path": "in", "sha256": "a".repeat(64), "size": 1,
+                                   "executable": false }])
+                .to_string(),
+            ],
+        )?;
+        let error = crate::batch::retry_batch(dir.path(), &batch, false).expect_err("no input");
+        assert!(error.to_string().contains("input file in"), "{error}");
+        assert_eq!(states(&connection, &batch), had);
+        Ok(())
+    }
+
+    #[test]
+    fn batch_retry_check_repairs_a_damaged_file() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let batch = batch_done_by(dir.path(), &connection, &["node-a"; 4], &[])?;
+        let good = stored_part(dir.path(), &connection, &batch, 1);
+        fs::copy(good, stored_part(dir.path(), &connection, &batch, 4))?;
+        assert_eq!(crate::batch::retry_batch(dir.path(), &batch, false)?, 0);
+        assert_eq!(crate::batch::retry_batch(dir.path(), &batch, true)?, 1);
+        connection.execute(
+            "UPDATE jobs SET node_id = 'node-a', placement = 'chosen' WHERE state = 'queued'",
+            [],
+        )?;
+        run_on(&connection, "node-a", "node-a", 1_000)?;
+        let job = job_at(&connection, &batch, 4, false);
+        // The same contents: the damaged file must not win over it.
+        let four = [("part_4", "result 4")];
+        complete_with(dir.path(), &connection, "node-a", &job, &four)?;
+        assert_parts(&fetch(dir.path(), &batch, false).expect("repaired"), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_result_of_the_cache_is_computed_again() -> Result<()> {
+        let (dir, connection) = setup()?;
+        for _ in 0..2 {
+            run_cached(dir.path(), &connection, 'a', "x")?;
+        }
+        let (job, reused) = run_cached(dir.path(), &connection, 'a', "x")?;
+        if !reused {
+            // It is reused only once the type is qualified.
+            connection.execute("UPDATE results SET state = 'confirmed'", [])?;
+        }
+        let id = manifest(&connection, &job, "outputs_json")?[0]
+            .sha256
+            .clone();
+        let store = artifact_store(dir.path());
+        fs::write(store.path(&id).expect("stored"), "damaged")?;
+        assert!(store.remove_damaged(&id)?);
+        assert!(!store.remove_damaged(&id)?, "nothing left to remove");
+        let (again, reused) = run_cached(dir.path(), &connection, 'a', "x")?;
+        assert!(!reused, "a result without its file must not be reused");
+        assert_eq!(state(&connection, &again), "completed");
+        store.check(&id)?;
+        assert!(!store.remove_damaged(&id)?, "a good file stays");
         Ok(())
     }
 

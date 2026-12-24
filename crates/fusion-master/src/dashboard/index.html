@@ -9,6 +9,15 @@
 <script src="app.js" defer></script>
 </head>
 <body data-estado="cargando">
+<div class="splash" id="splash" aria-hidden="true">
+  <svg viewBox="0 0 48 48">
+    <path class="splash-top" d="M24 12 35 18.5 24 25 13 18.5Z"/>
+    <path class="splash-left" d="M13 18.5 24 25v11l-11-6.5Z"/>
+    <path class="splash-right" d="M35 18.5v11L24 36V25Z"/>
+    <path class="splash-edge" pathLength="1" d="M33.5 8.5 43 14v20L24 45 5 34V14L24 3Z"/>
+  </svg>
+  <span>Fusion</span>
+</div>
 <svg class="sprite" aria-hidden="true" focusable="false">
   <symbol id="i-logo" viewBox="0 0 48 48"><path d="M24 3 43 14v20L24 45 5 34V14Z M24 3v0M5 14l19 11 19-11M24 25v20" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linejoin="round"/><path d="M24 12 35 18.5v11L24 36 13 29.5v-11Z M13 18.5 24 25l11-6.5M24 25v11" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linejoin="round"/></symbol>
   <symbol id="i-home" viewBox="0 0 24 24"><path d="M12 2 1 12h3v10h6v-6h4v6h6V12h3Z" fill="currentColor"/></symbol>
@@ -96,6 +105,12 @@
           <li><a href="#/benchmarks" data-route="benchmarks"><svg class="icon" aria-hidden="true"><use href="#i-stopwatch"/></svg><span data-i18n="nav_bench">Benchmarks</span></a></li>
           <li><a href="#/logs" data-route="logs"><svg class="icon" aria-hidden="true"><use href="#i-doc"/></svg><span data-i18n="nav_logs">Logs</span></a></li>
           <li><a href="#/settings" data-route="settings"><svg class="icon" aria-hidden="true"><use href="#i-gear"/></svg><span data-i18n="nav_settings">Settings</span></a></li>
+          <li><details id="nav-apps"><summary><svg class="icon" aria-hidden="true"><use href="#i-briefcase"/></svg><span data-i18n="nav_apps">Applications</span></summary>
+            <ul>
+              <li><a href="#/apps/library" data-route="apps" data-arg="library"><svg class="icon" aria-hidden="true"><use href="#i-list"/></svg><span data-i18n="nav_apps_library">Application library</span></a></li>
+              <li><a href="#/apps/detected" data-route="apps" data-arg="detected"><svg class="icon" aria-hidden="true"><use href="#i-monitor"/></svg><span data-i18n="nav_apps_detected">Detected applications</span></a></li>
+            </ul>
+          </details></li>
         </ul>
       </nav>
       <div class="side-pick field">
@@ -544,6 +559,33 @@
           <header class="win-title"><svg class="icon c-muted" aria-hidden="true"><use href="#i-journal"/></svg><h2 id="t-l-sys" data-i18n="l_sys_title">Master and Worker logs</h2><button type="button" class="fold" aria-controls="b-l-sys" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
           <div class="win-body" id="b-l-sys">
             <p class="muted" data-i18n="l_sys_text">Not kept yet: the Master and the Workers write to their terminal. They will be read from the systemd journal once Fusion installs as a service.</p>
+          </div>
+        </section>
+      </div>
+
+      <div class="view view-apps grid">
+        <section class="win apps-win" data-tab="library" aria-labelledby="t-apps-library">
+          <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-list"/></svg><h2 id="t-apps-library" data-i18n="nav_apps_library">Application library</h2></header>
+          <div class="win-body">
+            <p class="muted" data-i18n="app_library_intro">What Fusion knows how to share out, and what each machine of your network offers.</p>
+            <div class="apps-cards" id="apps-cards"></div>
+          </div>
+        </section>
+        <section class="win apps-win" data-tab="detected" aria-labelledby="t-apps-detected">
+          <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-monitor"/></svg><h2 id="t-apps-detected" data-i18n="nav_apps_detected">Detected applications</h2></header>
+          <div class="win-body">
+            <p class="muted" data-i18n="app_detected_intro">Only what each owner lets their Worker offer. A machine that is off says nothing until it is back.</p>
+            <div class="filters">
+              <div class="field"><label for="apps-f-node" data-i18n="app_filter_node">Machine</label><select id="apps-f-node"></select></div>
+              <div class="field"><label for="apps-f-level" data-i18n="app_filter_level">Level</label><select id="apps-f-level"></select></div>
+              <div class="field"><label for="apps-f-kind" data-i18n="app_filter_kind">Kind</label><select id="apps-f-kind"></select></div>
+            </div>
+            <div class="scroll-x"><table class="apps-table">
+              <thead><tr id="apps-head"></tr></thead>
+              <tbody id="apps-rows"></tbody>
+            </table></div>
+            <p class="legend muted" id="apps-differ" hidden></p>
+            <p class="legend muted" id="apps-omitted" hidden></p>
           </div>
         </section>
       </div>

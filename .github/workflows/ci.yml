@@ -50,11 +50,14 @@ jobs:
       # sandbox also mounts its own /proc, which Docker refuses while it
       # masks parts of the container's /proc (systempaths=unconfined). With
       # FUSION_REQUIRE_SANDBOX the sandbox tests fail instead of skipping.
+      # --init: without it nobody collects the processes bubblewrap leaves
+      # behind, each keeps its kernel keyring, and a user may have only 200
+      # ("Disk quota exceeded").
       - name: Allow user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - name: Build and test in ${{ matrix.image }}
         run: >
-          docker run --rm
+          docker run --rm --init
           --security-opt seccomp=unconfined --security-opt apparmor=unconfined
           --security-opt systempaths=unconfined
           -e FUSION_REQUIRE_SANDBOX=1

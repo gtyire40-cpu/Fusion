@@ -67,7 +67,7 @@ cargo clippy --workspace --all-targets -- -D warnings
   dentro de un contenedor. GitHub Actions lo hace en Debian, Ubuntu, Fedora,
   Arch, openSUSE y Alpine. Para probar una a mano:
   ```bash
-  docker run --rm --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+  docker run --rm --init --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
       -e FUSION_REQUIRE_SANDBOX=1 -v "$PWD":/src:ro fedora:latest sh /src/ci/distro-test.sh
   ```
   Las dos opciones `--security-opt` permiten a bubblewrap crear su sandbox

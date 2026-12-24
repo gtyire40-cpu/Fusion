@@ -3,7 +3,7 @@
 # distribution (ROADMAP 4a.2). Used by .github/workflows/ci.yml, and runnable
 # by hand:
 #
-#   docker run --rm -v "$PWD":/src:ro fedora:latest sh /src/ci/distro-test.sh
+#   docker run --rm --init -v "$PWD":/src:ro fedora:latest sh /src/ci/distro-test.sh
 #
 # It runs as root only to install packages; Fusion is built and tested by an
 # unprivileged user, because the Worker refuses to run jobs as root.

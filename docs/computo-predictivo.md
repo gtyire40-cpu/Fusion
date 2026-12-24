@@ -52,7 +52,7 @@ flowchart TB
 
 ## 2. Cuándo compensa
 
-W = segundos de una tarea en el equipo rápido; s = cuántas veces más lento es el Worker; T = transferencia = 2 × RTT + bytes / ancho de banda (por Wi-Fi, RTT ≈ 5 ms y 6–9 MiB/s).
+W = segundos de una tarea en el equipo rápido; s = cuántas veces más lento es el Worker; T = lo que se añade al cálculo = F + 2 × RTT + entrada / bajada + salida / subida. F es el coste fijo de Fusion por trabajo (enviar, cola y reparto, caja y arranque, enterarse del final): unos 0,15 s en el X280. La bajada (hacia el Worker) y la subida del resultado se miden por separado: en el X280 enchufado, por Wi-Fi, unos 9 y 5,7 MiB/s. Hasta el 24-12-2026, T era solo 2 × RTT + bytes / ancho de banda. **La fórmula nueva aún no está validada en los equipos** (E1, [sección 14](#la-fórmula-de-e1-cambiada-24-12-2026)).
 
 - **Compitiendo por las mismas tareas**, un Worker lento aporta poco: la aceleración es como mucho 1 + 1/s (con s = 12, un 8,3 %).
 - **Mientras el equipo rápido está ocupado** con su dueño, todo lo que haga el Worker lento es ganancia.
@@ -274,7 +274,7 @@ Acierto = resultado listo al pedirlo. Los intervalos son del 95 %, con bootstrap
 | Experimento | Criterio |
 | --- | --- |
 | E0. Calibrar s, RTT, MiB/s y julios por tarea | Solo datos |
-| E1. Modelo (B1, 200 tareas, 5 ejecuciones, en otra sesión que E0) | Dentro de ±5 % de la fórmula |
+| E1. Modelo (B1, 200 tareas, 5 ejecuciones, en otra sesión que E0) | La media de cada ejecución, dentro de ±5 % de la fórmula (o de 0,05 s, si es más: tareas cortas). Con la fórmula anterior no se cumplió (24-12-2026); con la nueva, pendiente |
 | E2. Proteger al dueño (carga fija con y sin B3; pares ABBA, tantos como diga un piloto de 10, máximo 60) | Ralentización ≤ 3 % (límite superior) |
 | E3. Aciertos y espera | T1 con B3: acierto ≥ 50 % y espera −30 %. T2: espera −15 %; si no, el resultado vale solo para patrones regulares |
 | E4. Beneficio neto | > 0 en T1 y T2; en T3, no peor que B1 en más de un 1 %, CPU desperdiciada ≤ presupuesto especulativo y energía adicional ≤ 5 % de B1 |
@@ -366,6 +366,34 @@ T3 (peticiones al azar entre 200 archivos) en el Worker de laboratorio del ASUS,
 
 La computación heterogénea CPU/GPU es una línea aparte, con su propio informe.
 
+### La fórmula de E1, cambiada (24-12-2026)
+
+**Estado: cambiada con el visto bueno del usuario, sin validar.** Falta una sesión con el X280 enchufado y el ASUS libre.
+
+- **Antes:** `s·W + 2·RTT + (entrada + salida) / bajada`. En el X280 se quedó corta entre un 19,0 y un 23,5 % (5 tandas de 200, 24-12-2026): E1 no se cumplió, y ese resultado no cambia.
+- **Ahora:** `s·W + F + 2·RTT + entrada / bajada + salida / subida`, con un margen de ±5 % y nunca menor de 0,05 s.
+
+Comparación con los datos que ya había (`target/rm/x280/e1compare.py`; no se ejecutó nada nuevo). F = 0,151 s es la media de total − programa en `xzpartn` de 2 MiB (E1-ext); RTT 0,050 s y bajada 9 MiB/s, de E0; subida 5,73 MiB/s, medida antes de E1. Error = medido / fórmula − 1, con las medias:
+
+| Datos | Fórmula anterior | Fórmula nueva | Nueva, sin 2·RTT |
+| --- | --- | --- | --- |
+| E1, 5 tandas, W = 1,000 s (E0, 20-12) | +19,0 a +23,4 %: 0 de 5 | +1,8 a +5,7 %: **3 de 5** | +9,8 a +13,9 %: 0 de 5 |
+| E1, 5 tandas, W = 1,052 s (la misma noche) | +13,9 a +18,2 %: 0 de 5 | −1,9 a +1,8 %: 5 de 5 | +5,5 a +9,4 %: 0 de 5 |
+| E1-ext, 0,5 MiB | +26,5 %: no | **−17,2 %: no** (se pasa 0,08 s) | +4,9 %: sí |
+| E1-ext, 2 MiB | +13,5 %: no | −2,3 %: sí | +5,1 %: no |
+| E1-ext, 8 MiB | +6,4 %: no | +1,2 %: sí | +2,7 %: sí |
+| E1-ext, 32 MiB | +4,9 %: sí | +1,9 %: sí | +2,2 %: sí |
+
+**Lo que esto no demuestra, y las dudas:**
+
+- **No es una validación.** F sale de E1-ext, así que con E1-ext la comparación es en parte circular; E1 y E1-ext son de la misma noche, y E1 pide otra sesión que E0.
+- **F y 2·RTT se solapan en parte:** F ya incluye los mensajes de un trabajo. Por eso la nueva se pasa con piezas de 0,5 MiB. Pero quitar 2·RTT empeora las de 2 MiB, que son las de E1. Con estos datos, ninguna de las dos acierta en todos los tamaños.
+- **El RTT de 0,050 s es del 20-12** y varió de 4,5 a 109 ms. No se midió la noche de E1. Si el real fuera menor, parte del acierto sería casualidad.
+- **W pesa más que lo demás:** pasar de 1,000 a 1,052 s cambia el resultado de 3 a 5 tandas buenas. E0 tiene que repetirse, no reutilizarse.
+- La fórmula usa medias, porque las medias se suman y las medianas no. La Wi-Fi da picos que suben la media sobre la mediana.
+
+**Cómo se valida:** en una sesión, `target/rm/x280/e0net.py` mide W, F, RTT, bajada, subida y tamaño de la salida; en otra, `target/rm/x280/e1.py` hace las 5 tandas de 200. Los dos se niegan a empezar con el X280 a batería o con el ASUS usando más de 0,5 CPU. Decide solo la fórmula nueva, fijada antes de medir; las otras dos salen al lado para comparar. Los guiones se han probado solo con valores inventados.
+
 ### Condiciones para empezar la fase 1
 
 1. El X280 cumple los requisitos: systemd 252 o más nuevo, Linux 5.15 o más nuevo, el controlador `cpu` delegado y RAPL legible.
@@ -388,15 +416,17 @@ Si fallan la 1 o la 2, solo especula el ASUS. Si falla la 3, no se sigue.
 
 Red ASUS → X280 por Wi-Fi: 8,9–9,3 MiB/s; RTT de 4,5 a 109 ms (media 50). Los dos equipos ya están medidos enchufados y en reposo (el ASUS, con el navegador cerrado: `e0-asus-idle.out`).
 
-Corrección del 23-12-2026 (X280 con batería, orientativo): el resultado viaja en la otra dirección, X280 → ASUS, y esa va más lenta: 3,3–3,9 MiB/s, frente a 5,9–6,1 MiB/s hacia el X280 en la misma sesión (32 MiB por ssh, tres veces). Fusion sube los resultados a esa misma velocidad: el trabajo menos el programa es 0,03 s sin salida y 0,24 s con 790 KB (`target/rm/x280/e1ext/dry-x280-battery.csv`). El T de la fórmula usó la velocidad de bajada. El guion de E1 (`target/rm/x280/e1.py`) mide ahora la subida antes de las tandas y da la diferencia con las dos velocidades. El criterio de E1 no cambia sin decidirlo.
+Corrección del 23-12-2026 (X280 con batería, orientativo): el resultado viaja en la otra dirección, X280 → ASUS, y esa va más lenta: 3,3–3,9 MiB/s, frente a 5,9–6,1 MiB/s hacia el X280 en la misma sesión (32 MiB por ssh, tres veces). Fusion sube los resultados a esa misma velocidad: el trabajo menos el programa es 0,03 s sin salida y 0,24 s con 790 KB (`target/rm/x280/e1ext/dry-x280-battery.csv`). El T de la fórmula usó la velocidad de bajada. El guion de E1 (`target/rm/x280/e1.py`) mide ahora la subida antes de las tandas y da la diferencia con las dos velocidades. El criterio de E1 cambió el 24-12-2026, decidido por el usuario (más abajo).
 
 - **Condición 3, el cálculo** **[Hipótesis, con esos valores]**. s ≈ 2,2 (1,0 / 0,46). Con RTT = 50 ms y 9 MiB/s:
 
-| Caso | T | s·W + T (antelación mínima A) |
-| --- | --- | --- |
-| El X280 ya tiene el archivo de 64 MiB | 0,1 s + 0,75 MiB ≈ 0,2 s | ≈ 1,2 s |
-| Solo se envía el trozo de 2 MiB | ≈ 0,4 s | ≈ 1,4 s |
-| El X280 no tiene el archivo (primera vez) | ≈ 7,2 s | ≈ 8,2 s |
+| Caso | T, fórmula anterior | s·W + T, anterior | T, fórmula nueva | s·W + T, nueva (antelación mínima A) |
+| --- | --- | --- | --- | --- |
+| El X280 ya tiene el archivo de 64 MiB | 0,1 s + 0,75 MiB ≈ 0,2 s | ≈ 1,2 s | ≈ 0,4 s | ≈ 1,4 s |
+| Solo se envía el trozo de 2 MiB | ≈ 0,4 s | ≈ 1,4 s | ≈ 0,6 s | ≈ 1,6 s |
+| El X280 no tiene el archivo (primera vez) | ≈ 7,2 s | ≈ 8,2 s | ≈ 7,5 s | ≈ 8,5 s |
+
+La fórmula nueva (F = 0,15 s, subida a 5,7 MiB/s; 24-12-2026, sin validar) pide unos 0,2–0,3 s más de antelación. No cambia la conclusión de abajo: donde dice 1,2–1,4 s, son 1,4–1,6 s.
 
 Un acierto ahorra L ≈ 0,46 s (lo que tardaría el ASUS al pedirlo). Un fallo cuesta unos 8–10 J en el X280 y, en tiempo del dueño, lo que mida E2 (la CPU cedida ya da ≤ 1 %). Si E2 confirma que el dueño no lo nota, p·L − (1−p)·C > 0 para cualquier acierto p > 0 con al menos 1,2–1,4 s de antelación: **beneficio esperado positivo**, pero pequeño por acierto (0,46 s), así que solo cuenta en lotes de muchos trozos. Con el vigilante, E2 da 0,4 % (límite 1,3 %): la condición 3 se cumple. **A vigilar en E5:** el X280 gasta unos 8,5 J por trozo y el ASUS unos 4,3 J; cada segundo ahorrado cuesta unos 18 J en el X280, casi la potencia del ASUS calculando (unos 18 W), y los fallos lo empeoran. Con el archivo sin enviar, hace falta 8 s de antelación.
 - **Condición 4, piloto de E2 en el X280** **[Hecho]**. Guion `target/rm/pc0/e2pilot.sh`: carga fija del dueño (`xz -6 -T0`, bloques de 2 MiB, 16 MiB, unos 2,9 s) sola (A) y junto a un xz por CPU en el ámbito idle (B), pares ABBA. Corrección: en las primeras tandas, el xz especulativo recibía una ruta relativa y no encontraba el archivo (un servicio de usuario arranca en la carpeta personal): era un bucle que arrancaba procesos sin parar. Se repitieron con la ruta completa (`e2pilot-x280-redo.out`); esta tabla solo tiene las repetidas.

@@ -44,7 +44,7 @@ pub struct CompileContext {
 }
 
 /// Decides at start-up whether this Worker accepts units and why not.
-pub fn support(enabled: bool) -> (CompileSupport, Option<PathBuf>) {
+pub fn support(enabled: bool, data_dir: &Path) -> (CompileSupport, Option<PathBuf>) {
     let arch = std::env::consts::ARCH.to_owned();
     if !enabled {
         return (
@@ -62,7 +62,16 @@ pub fn support(enabled: bool) -> (CompileSupport, Option<PathBuf>) {
             None,
         );
     }
-    match remote::probe_sandbox() {
+    let isolated = remote::probe_sandbox().and_then(|bwrap| {
+        let binary = crate::net::shim_binary(data_dir).map_err(|error| error.to_string())?;
+        // Units are not looked at one by one: a busy machine starting up
+        // gets more than one chance.
+        let look = || crate::isolation::check(&binary, &bwrap, data_dir, true);
+        let result = look().or_else(|_| look()).or_else(|_| look());
+        crate::isolation::verdict(result)?;
+        Ok(bwrap)
+    });
+    match isolated {
         Ok(bwrap) => (
             CompileSupport {
                 available: true,

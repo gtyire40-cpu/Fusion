@@ -200,6 +200,9 @@ struct Network {
 }
 
 struct PreparedJob {
+    /// Told how its sandbox was (Phase 7.0).
+    registry: Arc<JobRegistry>,
+    job_type: String,
     program: PathBuf,
     args: Vec<OsString>,
     /// A compilation unit: the command is built once its package is there.
@@ -838,6 +841,8 @@ impl Executor {
             args.splice(0..0, [flag.into(), OsString::from(&threads)]);
         }
         Ok(PreparedJob {
+            registry: Arc::clone(&self.registry),
+            job_type: submit.job_type.clone(),
             program: resolved.program,
             args,
             compile,
@@ -859,6 +864,9 @@ impl Executor {
 
     async fn submit(&mut self, submit: JobSubmit) {
         let job_id = submit.job_id.clone();
+        // Sent again: the Master settled its earlier attempt here, whose
+        // final event must not be taken for this one's after a reconnection.
+        self.finished.lock().expect("finished lock").remove(&job_id);
         // Phase 5: checked here for every job, --node ones too; one that does
         // not fit now goes back to wait, it has not failed.
         let room = self.memory_room(&submit);
@@ -874,8 +882,16 @@ impl Executor {
                 "the Worker is already running {MAX_CONCURRENT_JOBS} jobs",
                 "el Worker ya tiene {MAX_CONCURRENT_JOBS} trabajos en marcha"
             ))
+        } else if let Some(why) = self.registry.off_now(&submit.job_type) {
+            // Sent before the Master knew: not the job's failure.
+            Some(why)
         } else {
-            room.filter(|room| need > *room).map(|room| {
+            // Asked for more than its budget: never fits, however long it
+            // waits; prepare says so.
+            let asked = submit.limits.and_then(|limits| limits.memory_max_bytes);
+            let budget = self.budget.borrow().memory_max_bytes;
+            let fits = asked.is_none_or(|asked| asked <= budget);
+            room.filter(|room| fits && need > *room).map(|room| {
                 fusion_i18n::t!(
                     "only {} of memory is free on this machine now for jobs (its owner's programs \
                      and the jobs already running keep the rest)",
@@ -1027,6 +1043,14 @@ impl Executor {
                         )
                     );
                 }
+                Event::Accept(refused) => say_err!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "WARNING: job {task_job_id} not run, sent back to wait: {}",
+                        "AVISO: trabajo {task_job_id} sin ejecutar, devuelto a la espera: {}",
+                        refused.reason
+                    )
+                ),
                 _ => {}
             }
             if let Some(entry) = journal
@@ -1038,6 +1062,7 @@ impl Executor {
                 entry.ended_ms = Some(now_unix_ms());
                 (entry.outcome, entry.message) = match &event {
                     Event::Failed(failed) => (Some("failed"), failed.message.clone()),
+                    Event::Accept(refused) => (Some("rejected"), refused.reason.clone()),
                     _ => (Some("ok"), String::new()),
                 };
                 if let Some(output) = entry.output.take() {
@@ -1373,6 +1398,8 @@ async fn run_job(
     events: &mpsc::Sender<WorkerJobEvent>,
 ) -> Event {
     let PreparedJob {
+        registry,
+        job_type,
         program,
         args,
         compile,
@@ -1511,7 +1538,10 @@ async fn run_job(
             // A link inside a read_only folder (a venv's python) already
             // shows, and bubblewrap cannot mount through it.
             let shown = read_only.iter().any(|folder| called.starts_with(folder));
-            if called != real && crate::sandbox::hidden(&called) && !shown {
+            if called != real
+                && crate::sandbox::hidden(&called, work_dir.parent().and_then(Path::parent))
+                && !shown
+            {
                 let end = wrapped.pop();
                 wrapped.extend([
                     "--ro-bind".into(),
@@ -1532,6 +1562,35 @@ async fn run_job(
                         );
                     }
                 }
+            }
+            // Phase 7.0: this job's own sandbox, looked at before it runs.
+            let (checked, with) = (wrapped.clone(), bwrap.clone());
+            let data_dir = work_dir.parent().and_then(Path::parent).map(Path::to_owned);
+            let verdict = tokio::task::spawn_blocking(move || {
+                let data_dir = data_dir.ok_or("the job folder is not in a data folder")?;
+                let binary =
+                    crate::net::shim_binary(&data_dir).map_err(|error| error.to_string())?;
+                crate::isolation::inspect(&binary, &with, &checked)
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()));
+            // Not looked at (a busy machine) is not the same as open.
+            let looked = verdict.is_ok();
+            let verdict = crate::isolation::verdict(verdict).map(drop);
+            registry.checked(
+                network.is_none().then_some(job_type.as_str()),
+                looked,
+                &verdict,
+            );
+            // This Worker's problem, not the job's: it waits for another one
+            // without using an attempt.
+            if let Err(why) = verdict {
+                return Event::Accept(JobAccept {
+                    job_id: job_id.to_owned(),
+                    accepted: false,
+                    reason: why,
+                    retry_later: true,
+                });
             }
             wrapped.push(called.into_os_string());
             wrapped.extend(args);
@@ -1571,6 +1630,9 @@ async fn run_job(
         .stderr(Stdio::piped())
         .process_group(0)
         .kill_on_drop(true);
+    if sandbox.is_some() || compile.is_some() {
+        crate::isolation::own_keyring(command.as_std_mut());
+    }
     // What processes the job, recorded with it (D2). Not for units: they
     // are not kept in the Master's job history.
     let program_sha256 = if compile.is_none() {
@@ -1664,10 +1726,12 @@ async fn run_job(
             sent.clone(),
         ))
     });
-    // FCM A1: how many of its threads want a CPU at once, every 2 s.
+    // FCM A1: how many of its threads want a CPU at once, every 2 s. Only
+    // where the Master uses it: not for units, nor without a CPU limit.
     let busy = cgroup
         .0
         .as_ref()
+        .filter(|_| compile.is_none() && reported.cpu_millicores.is_some())
         .map(|job_cgroup| tokio::spawn(busy_threads(job_cgroup.path().to_owned(), ended.clone())));
     let ending = tokio::select! {
         status = child.wait() => Ending::Exited(status),
@@ -1852,15 +1916,27 @@ async fn run_job(
 /// or waiting for input) do not count. 0: unknown (it ended before one).
 async fn busy_threads(dir: std::path::PathBuf, mut ended: watch::Receiver<bool>) -> u32 {
     const EVERY: Duration = Duration::from_secs(2);
-    let mut before = fusion_resources::thread_cpu_ns(&dir);
+    let dir = Arc::new(dir);
+    // The job has just started: its threads count from 0.
+    let mut before = (Instant::now(), HashMap::new());
     let mut samples = Vec::new();
     loop {
-        tokio::select! {
-            () = tokio::time::sleep(EVERY) => {}
+        // One read of /proc per thread: off the async threads, and the end
+        // of the job does not wait for it.
+        let read = async {
+            tokio::time::sleep(EVERY).await;
+            let dir = Arc::clone(&dir);
+            tokio::task::spawn_blocking(move || {
+                (Instant::now(), fusion_resources::thread_cpu_ns(&dir))
+            })
+            .await
+        };
+        let now = tokio::select! {
+            Ok(now) = read => now,
             _ = ended.wait_for(|ended| *ended) => break,
-        }
-        let now = fusion_resources::thread_cpu_ns(&dir);
-        let busy = fusion_resources::busy_threads(&before, &now, EVERY);
+        };
+        // The real time between reads: a busy machine wakes up late.
+        let busy = fusion_resources::busy_threads(&before.1, &now.1, now.0 - before.0);
         if busy > 0 {
             samples.push(busy);
         }
@@ -2697,5 +2773,63 @@ mod tests {
         }
         let (_, terminal) = collect_until_terminal(&mut events).await;
         assert!(matches!(terminal, Event::Complete(_)), "{terminal:?}");
+    }
+
+    /// FCM A1: a thread that wants a CPU all the time is counted, also in
+    /// the first sample (nothing is read when the job starts).
+    #[tokio::test]
+    async fn a_busy_thread_is_counted() {
+        if !Path::new("/proc/self/schedstat").exists() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tid_tx, tid) = tokio::sync::oneshot::channel();
+        let spinner = std::thread::spawn({
+            let stop = Arc::clone(&stop);
+            move || {
+                tid_tx.send(nix::unistd::gettid()).expect("tid");
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::hint::spin_loop();
+                }
+            }
+        });
+        let tid = tid.await.expect("tid");
+        std::fs::write(dir.path().join("cgroup.threads"), format!("{tid}\n")).expect("threads");
+        let (ended_tx, ended) = watch::channel(false);
+        let sampler = tokio::spawn(busy_threads(dir.path().to_owned(), ended));
+        tokio::time::sleep(Duration::from_millis(3000)).await;
+        ended_tx.send(true).expect("sampler alive");
+        let busy = sampler.await.expect("sampler");
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        spinner.join().expect("spinner");
+        assert_eq!(busy, 1);
+    }
+
+    /// FCM A1: a read that hangs (here, a FIFO nobody writes to) holds back
+    /// neither the async threads (this test has only one) nor the job's end.
+    #[tokio::test]
+    async fn a_slow_thread_sample_holds_nothing_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fifo = dir.path().join("cgroup.threads");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).expect("mkfifo");
+        let (reading_tx, reading) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let writer = std::thread::spawn(move || {
+            // Opens once the sampler reads; that read ends when it closes.
+            let open = std::fs::OpenOptions::new().write(true).open(fifo);
+            let _ = reading_tx.send(Instant::now());
+            let _ = released.recv_timeout(Duration::from_secs(10));
+            drop(open);
+        });
+        let (ended_tx, ended) = watch::channel(false);
+        let sampler = tokio::spawn(busy_threads(dir.path().to_owned(), ended));
+        let reading = reading.await.expect("the sampler reads");
+        ended_tx.send(true).expect("sampler alive");
+        assert_eq!(sampler.await.expect("sampler"), 0);
+        let held = reading.elapsed();
+        let _ = release.send(());
+        writer.join().expect("writer");
+        assert!(held < Duration::from_secs(5), "held back for {held:?}");
     }
 }

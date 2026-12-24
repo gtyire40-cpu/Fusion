@@ -29,7 +29,10 @@ use std::{
 use anyhow::{Context, Result, bail};
 use fusion_proto::v1::{PeerFrame, node_service_client::NodeServiceClient};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-use nix::{libc, sys::socket};
+use nix::{
+    libc,
+    sys::{socket, statvfs::statvfs},
+};
 use tokio::{net::UnixListener, sync::mpsc, task::JoinHandle};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Channel;
@@ -196,11 +199,25 @@ pub(crate) fn shim_binary(data_dir: &Path) -> std::io::Result<PathBuf> {
     if let Some(path) = COPIED.get() {
         return Ok(path.clone());
     }
-    let path = data_dir.join("net-shim");
-    // Written aside, then renamed: jobs running an older copy keep theirs.
-    let part = data_dir.join("net-shim.part");
-    std::fs::copy("/proc/self/exe", &part)?;
-    std::fs::rename(&part, &path)?;
+    let copy = || -> std::io::Result<PathBuf> {
+        let path = data_dir.join("net-shim");
+        // Written aside, then renamed: jobs running an older copy keep theirs.
+        let part = data_dir.join("net-shim.part");
+        if let Err(error) = std::fs::copy("/proc/self/exe", &part) {
+            let _ = std::fs::remove_file(&part);
+            return Err(error);
+        }
+        std::fs::rename(&part, &path)?;
+        Ok(path)
+    };
+    let runs = !statvfs(data_dir)
+        .is_ok_and(|fs| fs.flags().contains(nix::sys::statvfs::FsFlags::ST_NOEXEC));
+    // Nothing can be run from there, or there is no room: the installed file,
+    // good until an update replaces it.
+    let path = match if runs { copy().ok() } else { None } {
+        Some(path) => path,
+        None => std::env::current_exe()?,
+    };
     Ok(COPIED.get_or_init(|| path).clone())
 }
 

@@ -536,18 +536,45 @@ fn apply_limits(path: &Path, controllers: Controllers, limits: &Limits) -> Resul
         write(&path.join("memory.max"), &memory.to_string())?;
         // Without this, a job over its limit is swapped out instead of
         // stopped, and still degrades the machine.
-        let _ = write(&path.join("memory.swap.max"), "0");
+        let swap = path.join("memory.swap.max");
+        let _ = write(&swap, "0");
+        // Not there without swap accounting.
+        if swap.exists() {
+            applied(&swap, |now| now == "0")?;
+        }
+        // The kernel rounds it down to a whole page.
+        applied(&path.join("memory.max"), |now| {
+            now.parse()
+                .is_ok_and(|now: u64| now <= memory && memory - now < 1 << 16)
+        })?;
     }
     if controllers.cpu {
         if let Some(cpu) = limits.cpu_millicores {
             let quota = u64::from(cpu) * CPU_PERIOD_US / 1000;
-            write(&path.join("cpu.max"), &format!("{quota} {CPU_PERIOD_US}"))?;
+            let wanted = format!("{quota} {CPU_PERIOD_US}");
+            write(&path.join("cpu.max"), &wanted)?;
+            applied(&path.join("cpu.max"), |now| now == wanted)?;
         }
     }
     if controllers.pids {
         if let Some(pids) = limits.pids_max {
             write(&path.join("pids.max"), &pids.to_string())?;
+            applied(&path.join("pids.max"), |now| now == pids.to_string())?;
         }
+    }
+    Ok(())
+}
+
+/// Reads a limit back: one that is not there is never taken as applied.
+fn applied(path: &Path, right: impl Fn(&str) -> bool) -> Result<()> {
+    let now = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let now = now.trim();
+    if !right(now) {
+        bail!(fusion_i18n::t!(
+            "the limit was not applied: {} is {now:?}",
+            "el límite no se ha aplicado: {} vale {now:?}",
+            path.display()
+        ));
     }
     Ok(())
 }

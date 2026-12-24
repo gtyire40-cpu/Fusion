@@ -518,6 +518,7 @@ fn main() {
     }
     // Must run before the async runtime starts: it may exec a job program.
     fusion_worker::maybe_run_job_exec_shim();
+    fusion_worker::isolation::maybe_run_isolation_check();
     fusion_worker::net::maybe_run_net_shim();
     fusion_worker::mpi::maybe_run_mpi();
     fusion_worker::benchmark::maybe_run_benchmark();

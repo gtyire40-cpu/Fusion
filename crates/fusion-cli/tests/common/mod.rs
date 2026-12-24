@@ -380,7 +380,7 @@ pub fn start_small_worker(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start_worker_in(
+pub fn start_worker_in(
     mut command: Command,
     data_dir: &Path,
     worker_dir: &Path,

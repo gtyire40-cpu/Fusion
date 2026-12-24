@@ -36,7 +36,7 @@ pub fn thread_value<'a>(var: &str, threads: &'a str, library_threads: &'a str) -
     }
 }
 
-const HIDDEN: &[&str] = &[
+pub(crate) const HIDDEN: &[&str] = &[
     "/home",
     "/root",
     "/run",
@@ -120,33 +120,45 @@ pub fn sandbox_args(
         args.push("--tmpfs".into());
         args.push(path.as_os_str().to_owned());
     };
-    for hidden in HIDDEN {
-        if Path::new(hidden).is_dir() {
-            tmpfs(Path::new(hidden));
-        }
-    }
-    // The Worker's data folder (its key, other jobs), wherever it is.
-    // Not when it is inside a hidden folder already: the empty folders on
-    // the way to it would show (e.g. the owner's name in /home).
-    if let Some(data) = work_dir.parent().and_then(Path::parent) {
-        let hidden = HIDDEN.iter().any(|hidden| data.starts_with(hidden));
-        if !hidden && data.components().count() > 1 && data.is_dir() {
-            tmpfs(data);
-        }
+    let data = work_dir.parent().and_then(Path::parent);
+    for folder in emptied(data) {
+        tmpfs(&folder);
     }
     // The program's folder, which may be in a hidden one (e.g. Blender
     // downloaded into a home; /opt and /usr are not hidden).
-    // A program right in a hidden folder or a home (/home/ana/blender)
-    // gets only its own file: its folder would be the whole home.
+    // A program right in a hidden folder, a home (/home/ana/blender), the
+    // folders of every program's data and settings (~/.local/share,
+    // ~/.config: Fusion's keys too) or the Worker's data gets only its own
+    // file: its folder would be all of it.
+    // Compared by real path: /home may be a link to /data/home.
+    let mut shows = Vec::new();
     if let Some(install) = program.parent() {
+        let is = |path: &Path| install == path || install == real(path);
+        let homes = Path::new("/home");
         let broad = install.parent().is_none()
-            || HIDDEN.iter().any(|hidden| install == Path::new(hidden))
-            || install.parent() == Some(Path::new("/home"));
+            || HIDDEN.iter().any(|hidden| is(Path::new(hidden)))
+            || install.parent() == Some(homes)
+            || install.parent() == Some(&real(homes))
+            || keepers().iter().any(|own| own.starts_with(install))
+            || data.is_some_and(is);
         let shown = if broad { program } else { install };
         args.extend(["--ro-bind".into(), shown.into(), shown.into()]);
+        shows.push(shown.to_owned());
     }
     for shown in read_only {
         args.extend(["--ro-bind".into(), shown.into(), shown.into()]);
+        shows.push(real(shown));
+    }
+    // Fusion's own folders (keys, other jobs) inside one just shown
+    // (/opt/app/data): hidden again, over it.
+    let own = data
+        .map(real)
+        .into_iter()
+        .chain(keepers().into_iter().skip(1));
+    for own in own.collect::<std::collections::BTreeSet<_>>() {
+        if own.is_dir() && shows.iter().any(|shown| own.starts_with(shown)) {
+            args.extend(["--tmpfs".into(), own.into()]);
+        }
     }
     for (flag, from, to) in [
         ("--ro-bind", work_dir.join("in"), PathBuf::from(INPUT)),
@@ -164,9 +176,69 @@ pub fn sandbox_args(
     args
 }
 
-/// Whether `path` is in a folder the sandbox empties.
-pub fn hidden(path: &Path) -> bool {
-    HIDDEN.iter().any(|hidden| path.starts_with(hidden))
+fn real(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.into())
+}
+
+/// The home first and, usually in it, the folders with Fusion's keys: the
+/// Master's and the releases'. By real path.
+fn keepers() -> Vec<PathBuf> {
+    [
+        // First, also when there is none.
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .or(Some("/home".into())),
+        fusion_network::default_data_dir().ok(),
+        fusion_i18n::config_path().and_then(|file| Some(file.parent()?.to_owned())),
+    ]
+    .into_iter()
+    .flatten()
+    // The folder may not be there yet; the one it goes in is.
+    .map(|own| match (own.parent(), own.file_name()) {
+        (Some(above), Some(name)) if !own.exists() => real(above).join(name),
+        _ => real(&own),
+    })
+    .collect()
+}
+
+/// The folders the sandbox empties: [`HIDDEN`] and, wherever they really
+/// are, the owner's home, Fusion's folders and this Worker's data. Not one
+/// inside another: the empty folders on the way to it would show (e.g. the
+/// owner's name in /home).
+pub(crate) fn emptied(data: Option<&Path>) -> Vec<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+    let mut folders: Vec<PathBuf> = HIDDEN
+        .iter()
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir())
+        .collect();
+    let mut more = keepers();
+    // The home of a system user may be / or /usr/sbin.
+    let me = nix::unistd::geteuid().as_raw();
+    if !std::fs::metadata(&more[0]).is_ok_and(|seen| seen.uid() == me) {
+        more.remove(0);
+    }
+    more.extend(data.map(real));
+    // The one outside first.
+    more.sort();
+    for own in more {
+        if own.is_dir() && own.parent().is_some() && !within(&own, &folders) {
+            folders.push(own);
+        }
+    }
+    folders
+}
+
+fn within(path: &Path, folders: &[PathBuf]) -> bool {
+    folders
+        .iter()
+        .any(|folder| path.starts_with(folder) || path.starts_with(real(folder)))
+}
+
+/// Whether `path` is in a folder the sandbox of a Worker with this `data`
+/// empties.
+pub fn hidden(path: &Path, data: Option<&Path>) -> bool {
+    within(path, &emptied(data))
 }
 
 /// The path to call `program` by inside the sandbox: its own file name in
@@ -195,8 +267,62 @@ mod tests {
         assert_eq!(called.file_name().unwrap(), "sh");
         assert_eq!(called.parent(), real.parent());
         assert_eq!(called_as(&real, &real), real);
-        assert!(hidden(Path::new("/home/ana/bin/blender")));
-        assert!(!hidden(Path::new("/bin/sh")));
+        assert!(hidden(Path::new("/home/ana/bin/blender"), None));
+        assert!(!hidden(Path::new("/bin/sh"), None));
+        // The data is a link to another disk: where it really is.
+        let (disk, link) = (dir.path().join("disk"), dir.path().join("data"));
+        std::fs::create_dir(&disk).expect("disk");
+        std::os::unix::fs::symlink(&disk, &link).expect("link");
+        let disk = std::fs::canonicalize(&disk).expect("real");
+        assert!(hidden(&disk.join("node.key"), Some(&link)));
+    }
+
+    /// Among every program's data or settings (~/.local/share, ~/.local,
+    /// ~/.config), or in Fusion's: only the program's file, not its folder.
+    #[test]
+    fn a_program_among_the_owners_data_shows_only_itself() {
+        let own = fusion_network::default_data_dir().expect("HOME");
+        let share = own.parent().expect("share");
+        let share = std::fs::canonicalize(share).unwrap_or_else(|_| share.into());
+        let config = fusion_i18n::config_path().expect("HOME");
+        let config = config.ancestors().nth(2).expect("config");
+        let config = std::fs::canonicalize(config).unwrap_or_else(|_| config.into());
+        for (folder, alone) in [
+            (config.clone(), true),
+            (config.join("fusion"), true),
+            (config.join("blender"), false),
+            (share.join("fusion"), true),
+            (share.clone(), true),
+            (share.parent().expect("above").into(), true),
+            (share.join("blender"), false),
+        ] {
+            let program = folder.join("app");
+            let job = Path::new("/srv/fusion/jobs/1");
+            let args = sandbox_args(&program, job, "1", "1", "1", &[]);
+            let shows = |path: &Path| {
+                args.windows(2)
+                    .any(|two| two == ["--ro-bind".as_ref(), path.as_os_str()])
+            };
+            assert_eq!(shows(&program), alone, "{}", program.display());
+            assert_eq!(shows(&folder), !alone, "{}", program.display());
+        }
+    }
+
+    /// Fusion's folders inside one shown by the type: hidden again after it.
+    #[test]
+    fn a_shown_folder_does_not_show_fusions_own() {
+        let dir = tempfile::tempdir().expect("dir");
+        let shown = std::fs::canonicalize(dir.path()).expect("real");
+        let data = shown.join("data");
+        std::fs::create_dir(&data).expect("data");
+        let job = data.join("jobs/1");
+        let shows = [shown.clone()];
+        let args = sandbox_args(Path::new("/usr/bin/true"), &job, "1", "1", "1", &shows);
+        let at = |flag: &str, path: &Path| {
+            args.windows(2)
+                .rposition(|two| two == [flag.as_ref(), path.as_os_str()])
+        };
+        assert!(at("--ro-bind", &shown).expect("shown") < at("--tmpfs", &data).expect("hidden"));
     }
 
     #[test]

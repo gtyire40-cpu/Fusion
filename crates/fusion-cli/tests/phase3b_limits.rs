@@ -358,11 +358,12 @@ fn an_urgent_job_freezes_a_lower_priority_one() {
 fn the_budget_changes_without_a_restart() {
     let data_dir = tempfile::tempdir().expect("tempdir");
     let worker_dir = tempfile::tempdir().expect("tempdir");
-    // Holds about 100 MB until cancelled.
+    // Holds about 100 MB until cancelled (bash as /bin/sh becomes its last
+    // command, and would let them go).
     std::fs::write(
         worker_dir.path().join("job-types.json"),
         r#"{ "hold": { "program": "/bin/sh", "fixed_args": ["-c",
-            "echo \"cgroup=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)\"; x=$(head -c 100000000 /dev/zero | tr '\\0' a); echo held; sleep 60"] } }"#,
+            "echo \"cgroup=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)\"; x=$(head -c 100000000 /dev/zero | tr '\\0' a); echo held; sleep 60; true"] } }"#,
     )
     .expect("job types");
     let ports = common::free_ports();

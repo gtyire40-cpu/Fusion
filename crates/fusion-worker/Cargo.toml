@@ -34,4 +34,6 @@ zstd.workspace = true
 tempfile = "3"
 
 [dev-dependencies]
+# Paused time, only in tests.
+tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"

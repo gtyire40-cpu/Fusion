@@ -70,7 +70,9 @@ The program runs with bubblewrap:
 - none of the home folders, `/root`, `/run`, `/var`, `/tmp`, `/mnt`, `/media`, `/srv`, the energy counters (`/sys/devices/virtual/powercap`, which leak other programs' data) or the Worker's data;
 - `in/` read-only and `out/` writable, in its working directory, as outside the sandbox.
 
-Its install folder is visible read-only (only the file, if the program sits loose in a home folder). The Worker's CPU, memory and process limits still apply inside. Without bubblewrap on the machine, the type is turned off and the Worker warns when it starts.
+Its install folder is visible read-only (only the file, if the program sits loose in a home folder, in `~/.config`, in `~/.local` or in `~/.local/share`, where your data and Fusion's keys are). Give each program a folder of its own: the job can read everything in it. The Worker's CPU, memory and process limits still apply inside. Without bubblewrap on the machine, the type is turned off and the Worker warns when it starts.
+
+**Fusion checks the sandbox instead of trusting that it started.** When it starts, and before each sandboxed job, the Worker looks from inside at the namespaces, permissions, mounts, open files and network; when it starts, it also tries to get out. If something opens the sandbox, the job never runs unprotected: the type is turned off and it says why, and the job waits for another Worker without using its attempts. If it just could not be looked at (a very busy machine), the job waits too, and the third time in a row the type goes off for 10 minutes. Types without a sandbox go on. `fusion doctor` and `fusion worker types` show it. Passing the check means that the sandbox is set up as designed, not that it cannot be broken.
 
 Use it whenever the program receives other people's files or is not fully trusted. Do not use it if the program needs the network or files of the machine outside its install folder.
 

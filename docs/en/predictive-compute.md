@@ -52,7 +52,7 @@ flowchart TB
 
 ## 2. When it pays off
 
-W = seconds of a task on the fast machine; s = how many times slower the Worker is; T = transfer = 2 × RTT + bytes / bandwidth (over Wi-Fi, RTT ≈ 5 ms and 6–9 MiB/s).
+W = seconds of a task on the fast machine; s = how many times slower the Worker is; T = what is added to the computation = F + 2 × RTT + input / down + output / up. F is Fusion's fixed cost per job (submitting, queue and dispatch, sandbox and start, learning that it ended): about 0.15 s on the X280. Down (towards the Worker) and up (the result) are measured separately: about 9 and 5.7 MiB/s on the plugged-in X280 over Wi-Fi. Until 24-12-2026, T was only 2 × RTT + bytes / bandwidth. **The new formula is not validated on the machines yet** (E1, [section 14](#the-e1-formula-changed-24-12-2026)).
 
 - **Competing for the same tasks**, a slow Worker adds little: the speed-up is at most 1 + 1/s (with s = 12, 8.3 %).
 - **While the fast machine is busy** with its owner, everything the slow Worker does is a gain.
@@ -274,7 +274,7 @@ Hit = result ready when asked for. Intervals are 95 %, with a block bootstrap ov
 | Experiment | Criterion |
 | --- | --- |
 | E0. Calibrate s, RTT, MiB/s and joules per task | Data only |
-| E1. Model (B1, 200 tasks, 5 runs, in a different session from E0) | Within ±5 % of the formula |
+| E1. Model (B1, 200 tasks, 5 runs, in a different session from E0) | Each run's mean within ±5 % of the formula (or 0.05 s, if that is more: short tasks). Not met with the former formula (24-12-2026); pending with the new one |
 | E2. Protect the owner (fixed load with and without B3; ABBA pairs, as many as a pilot of 10 says, 60 at most) | Slowdown ≤ 3 % (upper bound) |
 | E3. Hits and wait | T1 with B3: hit rate ≥ 50 % and wait −30 %. T2: wait −15 %; if not, the result only holds for regular patterns |
 | E4. Net benefit | > 0 on T1 and T2; on T3, not worse than B1 by more than 1 %, wasted CPU ≤ speculative budget and extra energy ≤ 5 % of B1 |
@@ -366,6 +366,34 @@ T3 (random requests among 200 files) on the ASUS lab Worker, 22-12-2026, orienta
 
 Heterogeneous CPU/GPU computing is a separate line, with its own report.
 
+### The E1 formula, changed (24-12-2026)
+
+**Status: changed with the user's approval, not validated.** It needs a session with the X280 plugged in and the ASUS free.
+
+- **Before:** `s·W + 2·RTT + (input + output) / down`. On the X280 it fell short by 19.0 to 23.5 % (5 runs of 200, 24-12-2026): E1 was not met, and that result stands.
+- **Now:** `s·W + F + 2·RTT + input / down + output / up`, with a margin of ±5 %, never under 0.05 s.
+
+Comparison with the data already there (`target/rm/x280/e1compare.py`; nothing new was run). F = 0.151 s is the mean of total − program of the 2 MiB `xzpartn` (E1-ext); RTT 0.050 s and down 9 MiB/s, from E0; up 5.73 MiB/s, measured before E1. Error = measured / formula − 1, with means:
+
+| Data | Former formula | New formula | New, without 2·RTT |
+| --- | --- | --- | --- |
+| E1, 5 runs, W = 1.000 s (E0, 20-12) | +19.0 to +23.4 %: 0 of 5 | +1.8 to +5.7 %: **3 of 5** | +9.8 to +13.9 %: 0 of 5 |
+| E1, 5 runs, W = 1.052 s (the same night) | +13.9 to +18.2 %: 0 of 5 | −1.9 to +1.8 %: 5 of 5 | +5.5 to +9.4 %: 0 of 5 |
+| E1-ext, 0.5 MiB | +26.5 %: no | **−17.2 %: no** (0.08 s too long) | +4.9 %: yes |
+| E1-ext, 2 MiB | +13.5 %: no | −2.3 %: yes | +5.1 %: no |
+| E1-ext, 8 MiB | +6.4 %: no | +1.2 %: yes | +2.7 %: yes |
+| E1-ext, 32 MiB | +4.9 %: yes | +1.9 %: yes | +2.2 %: yes |
+
+**What this does not show, and the doubts:**
+
+- **It is not a validation.** F comes from E1-ext, so against E1-ext the comparison is partly circular; E1 and E1-ext are from the same night, and E1 asks for a different session from E0.
+- **F and 2·RTT overlap in part:** F already includes a job's messages. That is why the new formula is too long for 0.5 MiB pieces. But without 2·RTT the 2 MiB ones, which are E1's, get worse. With these data neither is right at every size.
+- **The 0.050 s RTT is from 20-12** and ranged from 4.5 to 109 ms. It was not measured on the night of E1. If the real one was lower, part of the match is chance.
+- **W weighs more than the rest:** going from 1.000 to 1.052 s turns 3 good runs into 5. E0 must be repeated, not reused.
+- The formula uses means, because means add up and medians do not. Wi-Fi spikes raise the mean above the median.
+
+**How it gets validated:** in one session, `target/rm/x280/e0net.py` measures W, F, RTT, down, up and the output size; in another, `target/rm/x280/e1.py` does the 5 runs of 200. Both refuse to start with the X280 on battery or the ASUS using more than 0.5 CPU. Only the new formula, fixed before measuring, decides; the other two are printed beside it to compare. The scripts have been tried only with made-up values.
+
 ### Conditions to start Phase 1
 
 1. The X280 meets the requirements: systemd 252 or newer, Linux 5.15 or newer, the `cpu` controller delegated and RAPL readable.
@@ -390,11 +418,13 @@ ASUS → X280 network over Wi-Fi: 8.9–9.3 MiB/s; RTT from 4.5 to 109 ms (mean 
 
 - **Condition 3, the calculation** **[Hypothesis, with those values]**. s ≈ 2.2 (1.0 / 0.46). With RTT = 50 ms and 9 MiB/s:
 
-| Case | T | s·W + T (minimum lead time A) |
-| --- | --- | --- |
-| The X280 already has the 64 MiB file | 0.1 s + 0.75 MiB ≈ 0.2 s | ≈ 1.2 s |
-| Only the 2 MiB piece is sent | ≈ 0.4 s | ≈ 1.4 s |
-| The X280 lacks the file (first time) | ≈ 7.2 s | ≈ 8.2 s |
+| Case | T, former formula | s·W + T, former | T, new formula | s·W + T, new (minimum lead time A) |
+| --- | --- | --- | --- | --- |
+| The X280 already has the 64 MiB file | 0.1 s + 0.75 MiB ≈ 0.2 s | ≈ 1.2 s | ≈ 0.4 s | ≈ 1.4 s |
+| Only the 2 MiB piece is sent | ≈ 0.4 s | ≈ 1.4 s | ≈ 0.6 s | ≈ 1.6 s |
+| The X280 lacks the file (first time) | ≈ 7.2 s | ≈ 8.2 s | ≈ 7.5 s | ≈ 8.5 s |
+
+The new formula (F = 0.15 s, up at 5.7 MiB/s; 24-12-2026, not validated) asks for about 0.2–0.3 s more lead time. The conclusion below stands: where it says 1.2–1.4 s, read 1.4–1.6 s.
 
 A hit saves L ≈ 0.46 s (what the ASUS would take when asked). A miss costs about 8–10 J on the X280 and, in owner time, whatever E2 measures (the yielded CPU already gives ≤ 1 %). If E2 confirms the owner does not notice, p·L − (1−p)·C > 0 for any hit rate p > 0 with at least 1.2–1.4 s of lead time: **positive expected benefit**, but small per hit (0.46 s), so it only counts in batches of many pieces. With the watcher, E2 gives 0.4 % (bound 1.3 %): condition 3 is met. **To watch in E5:** the X280 spends about 8.5 J per piece and the ASUS about 4.3 J; each second saved costs about 18 J on the X280, nearly the ASUS's power while computing (about 18 W), and misses make it worse. With the file not yet sent, it needs 8 s of lead time.
 - **Condition 4, E2 pilot on the X280** **[Fact]**. Script `target/rm/pc0/e2pilot.sh`: a fixed owner load (`xz -6 -T0`, 2 MiB blocks, 16 MiB, about 2.9 s) alone (A) and beside one xz per CPU in the idle scope (B), ABBA pairs. Correction: in the first runs, the speculative xz got a relative path and did not find the file (a user service starts in the home folder): it was a loop starting processes nonstop. They were repeated with the full path (`e2pilot-x280-redo.out`); this table has only the repeats.

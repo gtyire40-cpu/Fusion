@@ -9,9 +9,11 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 use anyhow::{Context, Result, bail};
+use tokio::sync::watch;
 
 pub const JOB_TYPES_FILE: &str = "job-types.json";
 const MAX_ARGS: usize = 256;
@@ -19,6 +21,11 @@ const MAX_ARGS: usize = 256;
 /// `-T{threads}` for xz), for programs that take them only by argument.
 pub const THREADS_MARK: &str = "{threads}";
 const MAX_ARG_BYTES: usize = 4096;
+/// Phase 7.0: see [`JobRegistry::checked`].
+const MAX_UNCHECKED: u32 = 3;
+const UNCHECKED_OFF: std::time::Duration = std::time::Duration::from_secs(600);
+/// Job types that went off, and why; None: private networks.
+pub type Lost = BTreeMap<Option<String>, String>;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct JobTypeSpec {
@@ -112,6 +119,10 @@ pub struct JobRegistry {
     /// Block 5: types left out as they were read, and why (a key, a
     /// comparator or an adapter this Fusion does not know).
     off: BTreeMap<String, String>,
+    /// Phase 7.0: what went off while the Worker runs (see `checked`).
+    lost: watch::Sender<Lost>,
+    /// Times in a row a sandbox could not be looked at.
+    unchecked: Arc<Mutex<BTreeMap<Option<String>, u32>>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -223,6 +234,55 @@ impl JobRegistry {
         self.bwrap = sandbox.ok();
     }
 
+    /// Phase 7.0: without a sandbox that really isolates, the types that
+    /// need it are off (never run unprotected); the others go on.
+    pub fn check_isolation(&mut self, data_dir: &Path) {
+        let Some(bwrap) = self.bwrap.clone() else {
+            return;
+        };
+        let result = crate::net::shim_binary(data_dir)
+            .map_err(|error| error.to_string())
+            .and_then(|binary| crate::isolation::check(&binary, &bwrap, data_dir, false));
+        // Not looked at (a busy machine starting up) is not open: every job's
+        // sandbox is looked at again before it runs.
+        let looked = result.is_ok();
+        match crate::isolation::verdict(result) {
+            Err(why) if !looked => eprintln!(
+                "{}",
+                fusion_i18n::t!(
+                    "WARNING: {why}. It is looked at again before each job, which does not run without it.",
+                    "AVISO: {why}. Se vuelve a mirar antes de cada trabajo, que sin eso no se ejecuta."
+                )
+            ),
+            Ok(notes) => {
+                for note in notes {
+                    eprintln!(
+                        "{}",
+                        fusion_i18n::t!(
+                            "Sandbox, to know: {note}.",
+                            "Caja, para que lo sepas: {note}."
+                        )
+                    );
+                }
+            }
+            Err(why) => {
+                self.bwrap = None;
+                self.types.retain(|name, spec| {
+                    if spec.sandboxed() {
+                        eprintln!(
+                            "{}",
+                            fusion_i18n::t!(
+                                "WARNING: job type {name:?} is off: {why}",
+                                "AVISO: el tipo de trabajo {name:?} queda apagado: {why}"
+                            )
+                        );
+                    }
+                    !spec.sandboxed()
+                });
+            }
+        }
+    }
+
     /// Computes each cacheable type's environment; one that cannot have it
     /// runs, but its results are never reused, with a warning.
     fn prepare_environments(&mut self) {
@@ -297,6 +357,8 @@ impl JobRegistry {
             environments: BTreeMap::new(),
             bwrap: None,
             off: BTreeMap::new(),
+            lost: watch::Sender::default(),
+            unchecked: Arc::default(),
         }
     }
 
@@ -439,7 +501,87 @@ impl JobRegistry {
             environments: BTreeMap::new(),
             bwrap: None,
             off,
+            lost: watch::Sender::default(),
+            unchecked: Arc::default(),
         })
+    }
+
+    /// How the sandbox of a job just was, looked at before running it. An
+    /// open one turns its type off until the Worker restarts. One that could
+    /// not be looked at [`MAX_UNCHECKED`] times in a row, for
+    /// [`UNCHECKED_OFF`]: a `read_only` folder on a disk that is not there
+    /// comes back. `job_type` None: a sandbox in a private network, which
+    /// has more in it; then only those go off.
+    pub fn checked(&self, job_type: Option<&str>, looked: bool, verdict: &Result<(), String>) {
+        let part = job_type.map(str::to_owned);
+        let mut unchecked = self.unchecked.lock().expect("unchecked lock");
+        let Err(why) = verdict else {
+            unchecked.remove(&part);
+            return;
+        };
+        // Off already, maybe because it is open: a job that was starting
+        // meanwhile and could not look does not make it for a while only.
+        if !looked && self.lost.borrow().contains_key(&part) {
+            return;
+        }
+        let times = unchecked.entry(part.clone()).or_default();
+        *times += 1;
+        if !looked && *times < MAX_UNCHECKED {
+            return;
+        }
+        let until = if looked {
+            fusion_i18n::t!(
+                "until the Worker restarts",
+                "hasta que se reinicie el Worker"
+            )
+        } else {
+            let minutes = UNCHECKED_OFF.as_secs() / 60;
+            fusion_i18n::t!("for {minutes} minutes", "durante {minutes} minutos")
+        };
+        match job_type {
+            Some(name) => eprintln!(
+                "{}",
+                fusion_i18n::t!(
+                    "WARNING: job type {name:?} is off {until}: {why}",
+                    "AVISO: el tipo de trabajo {name:?} queda apagado {until}: {why}"
+                )
+            ),
+            None => eprintln!(
+                "{}",
+                fusion_i18n::t!(
+                    "WARNING: private networks are off {until}: {why}",
+                    "AVISO: las redes privadas quedan apagadas {until}: {why}"
+                )
+            ),
+        }
+        self.lost
+            .send_modify(|lost| drop(lost.insert(part.clone(), why.clone())));
+        if !looked {
+            // Offered again then; one more failure turns it off again.
+            let (lost, why) = (self.lost.clone(), why.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(UNCHECKED_OFF).await;
+                // Not if it was found open meanwhile.
+                lost.send_if_modified(|lost| {
+                    lost.get(&part) == Some(&why) && lost.remove(&part).is_some()
+                });
+            });
+        }
+    }
+
+    /// What went off while the Worker runs: the Master has to be told.
+    pub fn lost(&self) -> watch::Receiver<Lost> {
+        self.lost.subscribe()
+    }
+
+    /// Why this type is off for now, if it went off while the Worker runs.
+    pub fn off_now(&self, job_type: &str) -> Option<String> {
+        let lost = self.lost.borrow();
+        let why = lost.get(&Some(job_type.to_owned()))?;
+        Some(fusion_i18n::t!(
+            "job type {job_type:?} is off on this Worker: {why}",
+            "el tipo de trabajo {job_type:?} está apagado en este Worker: {why}"
+        ))
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
@@ -449,8 +591,10 @@ impl JobRegistry {
     /// Phase 5: the types and their longest timeout (0: no limit), for the
     /// Master to choose this Worker.
     pub fn announced(&self) -> Vec<fusion_proto::v1::JobTypeInfo> {
+        let lost = self.lost.borrow();
         self.types
             .iter()
+            .filter(|(name, _)| !lost.contains_key(&Some((*name).clone())))
             .map(|(name, spec)| {
                 let (program_sha256, environment) =
                     self.environments.get(name).cloned().unwrap_or_default();
@@ -485,6 +629,9 @@ impl JobRegistry {
             .types
             .get(job_type)
             .with_context(|| format!("job type {job_type:?} is not allowed on this Worker"))?;
+        if let Some(why) = self.off_now(job_type) {
+            bail!(why);
+        }
         if !args.is_empty() && !spec.allow_args && spec.adapter.is_none() {
             bail!(fusion_i18n::t!(
                 "job type {job_type:?} does not accept arguments",
@@ -626,7 +773,7 @@ impl JobRegistry {
             .types
             .values()
             .any(JobTypeSpec::sandboxed)
-            .then(crate::sandbox::probe);
+            .then(|| crate::isolation::look(data_dir));
         let mut reports: Vec<TypeReport> = registry
             .off
             .iter()
@@ -1105,6 +1252,54 @@ mod tests {
                 .timeout_secs,
             3600
         );
+        Ok(())
+    }
+
+    /// Phase 7.0: an open sandbox turns its type off at once; one that could
+    /// not be looked at, only after a few in a row; one in a private
+    /// network, the networks and not the type.
+    #[tokio::test(start_paused = true)]
+    async fn only_what_really_fails_goes_off_while_running() -> Result<()> {
+        let registry = JobRegistry::from_json(
+            r#"{ "open": { "program": "/bin/true" }, "slow": { "program": "/bin/true" } }"#,
+        )?;
+        let on = |name| {
+            assert_eq!(
+                registry.announced().iter().any(|info| info.name == name),
+                registry.resolve(name, &[], 5, false).is_ok()
+            );
+            registry.resolve(name, &[], 5, false).is_ok()
+        };
+        let told = registry.lost();
+        let bad = Err("why".to_owned());
+        for _ in 0..3 {
+            registry.checked(Some("slow"), false, &bad);
+            registry.checked(Some("slow"), false, &bad);
+            assert!(on("slow"));
+            registry.checked(Some("slow"), true, &Ok(()));
+        }
+        assert!(!told.has_changed()?);
+        registry.checked(None, true, &bad);
+        assert!(told.borrow().contains_key(&None));
+        assert!(on("open") && on("slow"));
+        registry.checked(Some("open"), true, &bad);
+        assert!(!on("open") && on("slow"));
+        for _ in 0..3 {
+            registry.checked(Some("slow"), false, &bad);
+        }
+        assert!(!on("slow") && registry.off_now("slow").is_some());
+        // Not for ever: a disk comes back. The open one stays off.
+        tokio::time::sleep(UNCHECKED_OFF + std::time::Duration::from_secs(1)).await;
+        assert!(on("slow") && !on("open"));
+        registry.checked(Some("slow"), false, &bad);
+        assert!(!on("slow"));
+        // Found open meanwhile: that stays.
+        registry.checked(Some("slow"), true, &Err("open".to_owned()));
+        for _ in 0..3 {
+            registry.checked(Some("slow"), false, &bad);
+        }
+        tokio::time::sleep(UNCHECKED_OFF * 2).await;
+        assert!(!on("slow"));
         Ok(())
     }
 

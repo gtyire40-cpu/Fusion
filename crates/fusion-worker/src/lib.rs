@@ -22,6 +22,7 @@ pub mod build_relay;
 pub mod compile;
 pub mod dashboard;
 pub mod executor;
+pub mod isolation;
 pub mod job_types;
 pub mod limits;
 pub mod mpi;
@@ -1710,12 +1711,15 @@ async fn join(options: JoinOptions) -> Result<()> {
             saved_or_code_identity(&options).await?
         }
     };
-    let registry = Arc::new(JobRegistry::load(&options.data_dir).with_context(|| {
+    isolation::keep_open_files_here();
+    let mut registry = JobRegistry::load(&options.data_dir).with_context(|| {
         fusion_i18n::t!(
             "loading the allowed job types",
             "cargando los tipos de trabajo permitidos"
         )
-    })?);
+    })?;
+    registry.check_isolation(&options.data_dir);
+    let registry = Arc::new(registry);
     let names = registry.names().collect::<Vec<_>>().join(", ");
     say!(
         "{}",
@@ -1738,7 +1742,7 @@ async fn join(options: JoinOptions) -> Result<()> {
         options.mdns,
         options.node_port,
     )?;
-    let (compile_support, bwrap) = compile::support(options.compile_units);
+    let (compile_support, bwrap) = compile::support(options.compile_units, &options.data_dir);
     if options.compile_units {
         match &bwrap {
             Some(path) => {
@@ -1915,6 +1919,8 @@ async fn join(options: JoinOptions) -> Result<()> {
         protocol: options.protocol,
         compile: compile_support,
         jobs: job_support,
+        lost: registry.lost(),
+        registry,
         bwrap,
         files: Arc::new(artifacts::Transfer::new(
             options.data_dir.join("artifacts"),
@@ -2046,6 +2052,9 @@ struct Session {
     compile: CompileSupport,
     /// The jobs it runs and its budget, told to the Master (Phase 5).
     jobs: JobSupport,
+    /// Its job types: one can go off while it runs (Phase 7.0).
+    registry: Arc<JobRegistry>,
+    lost: tokio::sync::watch::Receiver<job_types::Lost>,
     /// The sandbox program, when units are accepted.
     bwrap: Option<PathBuf>,
     /// Job files (Alfa 1a): kept across connections, so a download cut by
@@ -2087,7 +2096,14 @@ impl Session {
                 slots: self.unit_slots(&self.budget),
                 ..self.compile.clone()
             });
-            register.jobs = Some(self.jobs.clone());
+            // Phase 7.0: without what is off now. In a copy: it may come back.
+            let mut jobs = self.jobs.clone();
+            if let Some(why) = self.lost.borrow_and_update().get(&None) {
+                jobs.networks = false;
+                jobs.networks_blocked = why.clone();
+            }
+            jobs.types = self.registry.announced();
+            register.jobs = Some(jobs);
         }
         let status = node_client
             .register(register)
@@ -2219,7 +2235,10 @@ impl Session {
                 executor.set_files(None);
             }
             // Private networks too (Alfa 1b), if this machine can make them.
-            if negotiated >= protocol::NETWORKS && self.jobs.networks {
+            if negotiated >= protocol::NETWORKS
+                && self.jobs.networks
+                && !self.lost.borrow().contains_key(&None)
+            {
                 self.net.connect(node_channel.clone());
                 executor.set_net(Some(Arc::clone(&self.net)));
             } else {
@@ -2541,6 +2560,7 @@ impl Session {
         let mut master_latency_ms = None;
         let mut paused = self.paused.clone();
         let mut budget = self.budget.clone();
+        let mut lost = self.lost.clone();
         // Phase 6: what all of Fusion uses here, told with every heartbeat.
         let policy = Arc::clone(&executor.lock().await.policy);
         let own_cgroup = policy
@@ -2553,6 +2573,12 @@ impl Session {
                 // Told to the Master at once, not at the next heartbeat.
                 Ok(()) = paused.changed() => heartbeat.reset_immediately(),
                 Ok(()) = budget.changed() => heartbeat.reset_immediately(),
+                // What it runs is only told when it registers; its jobs go
+                // on through a reconnection.
+                Ok(()) = lost.changed() => bail!("{}", fusion_i18n::t!(
+                    "a job type went off; reconnecting to tell the Master",
+                    "un tipo de trabajo se ha apagado; se reconecta para decírselo al Master"
+                )),
                 result = tokio::signal::ctrl_c() => {
                     result.with_context(|| fusion_i18n::t!("waiting for shutdown signal", "esperando la señal de apagado"))?;
                     say!("{}", t!("Stopping Worker.", "Parando el Worker."));

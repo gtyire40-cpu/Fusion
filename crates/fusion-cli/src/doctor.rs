@@ -69,7 +69,7 @@ pub fn run(data_dir: Option<PathBuf>) -> Result<()> {
         master_service.is_some() || fusion_master::backup::database_path(&master_dir).is_file();
 
     println!("\n{}", t!("This machine", "Este equipo"));
-    machine(&mut report, worker_here);
+    machine(&mut report, worker_here, &worker_dir);
 
     println!("\nWorker ({})", worker_dir.display());
     if worker_here {
@@ -116,7 +116,7 @@ pub fn run(data_dir: Option<PathBuf>) -> Result<()> {
     }
 }
 
-fn machine(report: &mut Report, worker_here: bool) {
+fn machine(report: &mut Report, worker_here: bool, worker_dir: &Path) {
     let systemd = output("systemctl", &["--user", "is-system-running"]);
     match systemd.as_deref() {
         Some("running" | "degraded") => report.line(
@@ -193,7 +193,32 @@ fn machine(report: &mut Report, worker_here: bool) {
     }
 
     match (fusion_build::remote::probe_sandbox(), fusion_worker::sandbox::probe()) {
-        (Ok(bwrap), Ok(_)) => report.line(Mark::Ok, format!("bubblewrap ({})", bwrap.display()), None),
+        (Ok(bwrap), Ok(_)) => {
+            report.line(Mark::Ok, format!("bubblewrap ({})", bwrap.display()), None);
+            match fusion_worker::isolation::look(worker_dir) {
+                Ok(notes) => {
+                    report.line(
+                        Mark::Ok,
+                        t!(
+                            "the sandbox is set up as designed (checked from inside)",
+                            "la caja está puesta como se diseñó (comprobado desde dentro)"
+                        ),
+                        None,
+                    );
+                    for note in notes {
+                        report.line(Mark::Warn, note, None);
+                    }
+                }
+                Err(why) => report.line(
+                    Mark::Fail,
+                    why,
+                    Some(t!(
+                        "sandboxed job types stay off until this is fixed; the others work",
+                        "los tipos con caja quedan apagados hasta que se arregle; los demás funcionan"
+                    )),
+                ),
+            }
+        }
         (Err(why), _) | (_, Err(why)) => report.line(
             Mark::Warn,
             // The probe's reasons are in English (they also go to the Master); the usual one is translated here.

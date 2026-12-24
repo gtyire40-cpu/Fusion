@@ -70,7 +70,9 @@ El programa corre con bubblewrap:
 - sin ver las carpetas personales, `/root`, `/run`, `/var`, `/tmp`, `/mnt`, `/media`, `/srv`, los contadores de energía (`/sys/devices/virtual/powercap`, que delatan datos de otros programas) ni los datos del Worker;
 - con `in/` en solo lectura y `out/` para escribir, en su directorio de trabajo, como fuera de la caja.
 
-Su carpeta de instalación se ve en solo lectura (si el programa está suelto en una carpeta personal, solo el archivo). Los límites de CPU, memoria y procesos del Worker siguen aplicándose dentro. Si el equipo no tiene bubblewrap, el tipo queda apagado y el Worker avisa al arrancar.
+Su carpeta de instalación se ve en solo lectura (si el programa está suelto en una carpeta personal, en `~/.config`, en `~/.local` o en `~/.local/share`, donde están tus datos y las claves de Fusion, solo el archivo). Pon cada programa en una carpeta para él solo: el trabajo puede leer todo lo que haya en ella. Los límites de CPU, memoria y procesos del Worker siguen aplicándose dentro. Si el equipo no tiene bubblewrap, el tipo queda apagado y el Worker avisa al arrancar.
+
+**Fusion comprueba la caja, no se fía de que arranque.** Al arrancar, y antes de cada trabajo con caja, el Worker mira desde dentro los espacios de nombres, los permisos, los montajes, los archivos abiertos y la red; al arrancar, además, intenta salir. Si algo la abre, no ejecuta el trabajo sin protección: el tipo queda apagado y dice por qué, y el trabajo espera a otro Worker sin gastar intentos. Si solo no se pudo mirar (un equipo muy cargado), el trabajo espera igual, y a la tercera vez seguida el tipo se apaga durante 10 minutos. Los tipos sin caja siguen. `fusion doctor` y `fusion worker types` lo enseñan. Pasar la comprobación quiere decir que la caja está puesta como se diseñó, no que sea imposible de romper.
 
 Úsala siempre que el programa reciba archivos de otros o no sea del todo de confianza. No la uses si el programa necesita red. Si necesita archivos de fuera de su carpeta de instalación, enséñaselos con `read_only`.
 

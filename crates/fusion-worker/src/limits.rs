@@ -14,7 +14,10 @@ use fusion_resources::{
     Budget, CgroupManager, DEFAULT_CGROUP_ROOT, format_bytes, format_cpus, parse_cpus, parse_size,
 };
 
-use crate::executor::ExecutionPolicy;
+use crate::{
+    executor::ExecutionPolicy,
+    isolation::{self, Enforceable, Finding},
+};
 
 /// Set inside the systemd scope so the Worker never re-executes twice.
 const IN_SCOPE_ENV: &str = "FUSION_WORKER_IN_SCOPE";
@@ -327,6 +330,52 @@ pub fn budget(options: &LimitOptions) -> Result<Budget> {
     Ok(budget)
 }
 
+/// How systemd-run gives a scope whose cgroup can be divided.
+const SCOPE: [&str; 6] = [
+    "--user",
+    "--scope",
+    "--quiet",
+    "--collect",
+    "-p",
+    "Delegate=yes",
+];
+
+type Look = Result<(Enforceable, Vec<Finding>), String>;
+
+/// Tries the limits as a Worker started here now would, in a scope of its
+/// own (`fusion doctor`), with `binary` (this Fusion). `broken`: with no
+/// limit set, to see that the test notices. An error is why it could not.
+pub fn look(binary: &Path, broken: bool) -> Look {
+    let systemd_run = find_in_path("systemd-run").ok_or("systemd-run is not installed")?;
+    let output = Command::new(systemd_run)
+        .args(SCOPE)
+        .arg("--")
+        .arg(binary)
+        .args([isolation::LIMITS_ARG, "look"])
+        .args(broken.then_some("broken"))
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| error.to_string())?;
+    serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|_| Err(String::from_utf8_lossy(&output.stderr).trim().to_owned()))
+}
+
+/// The other side of [`look`], inside the scope: prints its answer.
+pub(crate) fn answer_look(broken: bool) -> i32 {
+    let answer: Look = fs::read_to_string("/proc/self/cgroup")
+        .map_err(anyhow::Error::from)
+        .and_then(|own| {
+            CgroupManager::prepare(Path::new(DEFAULT_CGROUP_ROOT), &own, std::process::id())
+        })
+        .map_err(|error| format!("{error:#}"))
+        .and_then(|manager| {
+            let binary = std::env::current_exe().map_err(|error| error.to_string())?;
+            isolation::force_limits(&manager, &binary, broken)
+        });
+    println!("{}", serde_json::to_string(&answer).expect("plain data"));
+    0
+}
+
 /// Replaces this process with the same command inside a new delegated
 /// systemd user scope, with a low CPU weight so the owner's programs come
 /// first (Phase 5c). Returns only if that is not possible.
@@ -334,14 +383,7 @@ fn reexec_in_systemd_scope(cpu_weight: u16) {
     let Some(systemd_run) = find_in_path("systemd-run") else {
         return;
     };
-    let base = [
-        "--user",
-        "--scope",
-        "--quiet",
-        "--collect",
-        "-p",
-        "Delegate=yes",
-    ];
+    let base = SCOPE;
     let weight = format!("CPUWeight={cpu_weight}");
     // Probe first: if the user manager is unreachable, exec would replace the
     // Worker with a failing systemd-run. A systemd that refuses the weight

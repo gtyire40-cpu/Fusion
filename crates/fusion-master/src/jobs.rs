@@ -9,7 +9,7 @@
 //! interrupts jobs already sent over the new connection.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::Write,
     os::unix::fs::PermissionsExt,
@@ -23,9 +23,9 @@ use fusion_build::artifact;
 use fusion_i18n::t;
 use fusion_network::protocol;
 use fusion_proto::v1::{
-    ArtifactEntry, JobCancel, JobFailureKind, JobFreeze, JobLimits, JobRequirements, JobSubmit,
-    MasterJobCommand, OutputStream, WorkerJobEvent, job_service_server::JobService,
-    master_job_command::Command, worker_job_event::Event,
+    ArtifactEntry, JobCancel, JobFailureKind, JobFreeze, JobLimits, JobRequirements, JobResume,
+    JobStored, JobSubmit, MasterJobCommand, OutputStream, WorkerJobEvent,
+    job_service_server::JobService, master_job_command::Command, worker_job_event::Event,
 };
 use fusion_resources::{format_bytes, format_cpus};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -81,6 +81,8 @@ pub const SPECULATIVE: i64 = -2;
 /// cacheable type and version needs before any of them is reused. A
 /// program that is not deterministic falls in dispute first.
 pub const QUALIFIED: i64 = 3;
+/// FCM: measured jobs of a type before the dashboard advises limits for it.
+const ADVISED: i64 = 3;
 /// Hint brake: a type's hints stop running while fewer than this percent
 /// of its last [`HINT_WINDOW`] scored hints were used in time (E5: at
 /// most 40 % of the speculative energy wasted)...
@@ -247,6 +249,10 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
         // Alfa 1a: the version of its type a Worker must run (e.g. the
         // same Blender for every piece of a render).
         ("req_type_version", "TEXT"),
+        // Phase 7b: the data sheet its batch uses, set when its first piece
+        // gets a Worker ("": none, its type is set by hand; NULL: not yet,
+        // or not a piece).
+        ("req_sheet", "TEXT"),
         // A second run of a slow batch piece (the job it copies): the
         // first of the two to complete counts, the other is cancelled.
         ("copy_of", "TEXT"),
@@ -283,6 +289,12 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
         // Master's confirmation copies (neither hint nor request), NULL in
         // a request.
         ("hint_until_ms", "INTEGER"),
+        // S3-0: the id of its last sending (NULL: to a Worker that does not
+        // speak protocol 9).
+        ("attempt_id", "TEXT"),
+        // S3-0: 1: it was waiting in the copy the database was restored
+        // from; the Master may have sent it after that copy was made.
+        ("maybe_sent", "INTEGER"),
         // Predictive Compute 1b: the job running the same request that this
         // one waits for; when it completes, this one takes its result.
         ("waits_for", "TEXT"),
@@ -294,6 +306,17 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
             )?;
         }
     }
+    // Phase 7c: the data sheets that batches were split with, as their file
+    // had them: they say how to join the results.
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS sheets (
+             sha256 TEXT PRIMARY KEY NOT NULL,
+             name TEXT NOT NULL,
+             content BLOB NOT NULL,
+             added_ms INTEGER NOT NULL
+         )",
+        [],
+    )?;
     connection.execute(
         "CREATE INDEX IF NOT EXISTS jobs_by_batch ON jobs (batch_id) WHERE batch_id IS NOT NULL",
         [],
@@ -410,10 +433,118 @@ pub struct SubmitOptions {
     /// Predictive Compute 1b: a speculative job, useful for this many
     /// seconds (then cancelled if nobody asked for it).
     pub useful_for_secs: Option<u64>,
+    /// `--at`: it does not start before this instant ([`parse_at`]).
+    pub not_before_ms: Option<i64>,
+}
+
+/// `--at`: `HH:MM`, the next time this machine's clock shows it, or
+/// `YYYY-MM-DD HH:MM`. As an instant, so changing the time zone later does
+/// not move it. Of an hour that the clock change repeats, the second one.
+pub fn parse_at(text: &str) -> Result<i64> {
+    at_instant(text, now_unix_ms()?)
+}
+
+fn at_instant(text: &str, now_ms: i64) -> Result<i64> {
+    let sql = Connection::open_in_memory()?;
+    let shape = |pattern: &str| {
+        text.len() == pattern.len()
+            && text.bytes().zip(pattern.bytes()).all(|(byte, like)| {
+                if like == b'0' {
+                    byte.is_ascii_digit()
+                } else {
+                    byte == like
+                }
+            })
+    };
+    // SQLite moves an hour that does not exist (and 30 February) without a
+    // word: only a time that reads the same on the way back is right.
+    let instant = |local: &str| -> Result<i64> {
+        let secs: Option<i64> = sql.query_row(
+            "SELECT secs FROM (SELECT CAST(strftime('%s', ?1, 'utc') AS INTEGER) AS secs)
+             WHERE strftime('%Y-%m-%d %H:%M', secs, 'unixepoch', 'localtime') = ?1
+             UNION ALL SELECT NULL LIMIT 1",
+            [local],
+            |row| row.get(0),
+        )?;
+        let secs = secs.with_context(|| {
+            fusion_i18n::t!(
+                "--at: {local} does not exist on this machine's clock",
+                "--at: {local} no existe en el reloj de este equipo"
+            )
+        })?;
+        Ok(secs * 1000)
+    };
+    if shape("00:00") {
+        let day = |change: &str| -> Result<String> {
+            Ok(sql.query_row(
+                "SELECT strftime('%Y-%m-%d', ?1, 'unixepoch', 'localtime', ?2)",
+                params![now_ms / 1000, change],
+                |row| row.get(0),
+            )?)
+        };
+        let today = instant(&format!("{} {text}", day("+0 days")?));
+        match today {
+            Ok(at) if at <= now_ms => {}
+            other => return other,
+        }
+        return instant(&format!("{} {text}", day("+1 day")?));
+    }
+    if !shape("0000-00-00 00:00") {
+        bail!(fusion_i18n::t!(
+            "--at {text:?}: use HH:MM or \"YYYY-MM-DD HH:MM\"",
+            "--at {text:?}: usa HH:MM o \"AAAA-MM-DD HH:MM\""
+        ));
+    }
+    let at = instant(text)?;
+    if at <= now_ms {
+        bail!(fusion_i18n::t!(
+            "--at {text}: that time has already passed",
+            "--at {text}: esa hora ya ha pasado"
+        ));
+    }
+    Ok(at)
+}
+
+/// An instant as this machine's clock shows it, with its distance to UTC:
+/// `2026-12-24 23:00 (UTC+01:00)`.
+fn local_time(at_ms: i64) -> Result<String> {
+    Ok(Connection::open_in_memory()?.query_row(
+        "SELECT strftime('%Y-%m-%d %H:%M', ?1, 'unixepoch', 'localtime') || ' (UTC' ||
+                CASE WHEN away < 0 THEN '-' ELSE '+' END || strftime('%H:%M', abs(away), 'unixepoch') || ')'
+         FROM (SELECT CAST(strftime('%s', ?1, 'unixepoch', 'localtime') AS INTEGER) - ?1 AS away)",
+        [at_ms / 1000],
+        |row| row.get(0),
+    )?)
+}
+
+/// What `--at` means, said when the job or batch is queued.
+pub(crate) fn say_at(not_before_ms: Option<i64>, files: bool) -> Result<()> {
+    let Some(at) = not_before_ms else {
+        return Ok(());
+    };
+    let time = local_time(at)?;
+    println!(
+        "{}",
+        t!(
+            "It starts at {time}, or as soon after that as the Master and a Worker are ready.",
+            "Empieza el {time}, o en cuanto el Master y un Worker estén listos después."
+        )
+    );
+    if files {
+        println!(
+            "{}",
+            t!(
+                "Its files were copied now: what you change in them later does not go in.",
+                "Sus archivos se han copiado ahora: lo que cambies después en ellos no entra."
+            )
+        );
+    }
+    Ok(())
 }
 
 pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
     let chosen = options.node.is_some();
+    let (at, files) = (options.not_before_ms, !options.files.is_empty());
     let (job_id, node_name) = queue_job(data_dir, options)?;
     if chosen {
         println!(
@@ -439,6 +570,7 @@ pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
             )
         );
     }
+    say_at(at, files)?;
     println!(
         "{}",
         t!(
@@ -452,30 +584,41 @@ pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
 /// Checks and queues a job: its ID and the name of its Worker (empty
 /// when the Master chooses).
 pub(crate) fn queue_job(data_dir: &Path, options: SubmitOptions) -> Result<(String, String)> {
+    use rusqlite::TransactionBehavior::Immediate;
     let mut connection = open_database(data_dir)?;
+    // Copied before the queue is locked: gigabytes take seconds, and nobody
+    // else, the Master included, could write meanwhile. Tried first without
+    // them, and undone: nothing is copied for a job that is refused anyway.
+    let inputs = if options.files.is_empty() {
+        Vec::new()
+    } else {
+        let trial = connection.transaction_with_behavior(Immediate)?;
+        queue_piece(&trial, options.clone(), &[], None)?;
+        trial.rollback()?;
+        store_inputs(data_dir, &options.files)?
+    };
     // Immediate: two jobs sent at once to one --network never take the
     // same free address.
-    let transaction =
-        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let queued = queue_piece(data_dir, &transaction, options, None)?;
+    let transaction = connection.transaction_with_behavior(Immediate)?;
+    let queued = queue_piece(&transaction, options, &inputs, None)?;
     transaction.commit()?;
     Ok(queued)
 }
 
-/// One piece of a batch (Alfa 1a): its batch, its range, how many pieces
-/// the batch has, and its input files, already stored once for all.
+/// One piece of a batch (Alfa 1a): its batch, its range and how many pieces
+/// the batch has.
 pub(crate) struct Piece<'a> {
     pub batch_id: &'a str,
     pub first: u64,
     pub last: u64,
     pub pieces: u64,
-    pub inputs: &'a [artifact::Entry],
 }
 
+/// `inputs`: its files, already in the store (see [`store_inputs`]).
 pub(crate) fn queue_piece(
-    data_dir: &Path,
     connection: &Connection,
     options: SubmitOptions,
+    inputs: &[artifact::Entry],
     piece: Option<Piece<'_>>,
 ) -> Result<(String, String)> {
     if options.job_type.is_empty() || options.job_type.len() > 64 {
@@ -595,10 +738,6 @@ pub(crate) fn queue_piece(
             )
         );
     }
-    let inputs = match &piece {
-        Some(piece) => piece.inputs.to_vec(),
-        None => store_inputs(data_dir, &options.files)?,
-    };
     let net_address = match &options.network {
         Some(run) => Some(network_address(connection, run)?),
         None => None,
@@ -610,9 +749,10 @@ pub(crate) fn queue_piece(
                            req_min_cpus, req_min_memory_bytes, req_architectures,
                            timeout_default, placement, priority, retry_on, inputs_json,
                            batch_id, batch_first, batch_last, req_type_version,
-                           run_id, net_address, useful_until_ms, hint_until_ms, batch_pieces)
+                           run_id, net_address, useful_until_ms, hint_until_ms, batch_pieces,
+                           not_before_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                 ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?25, ?26)",
+                 ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?25, ?26, ?27)",
         params![
             job_id,
             node_id,
@@ -677,6 +817,7 @@ pub(crate) fn queue_piece(
                 .as_ref()
                 .map(|piece| i64::try_from(piece.pieces))
                 .transpose()?,
+            options.not_before_ms,
         ],
     )?;
     Ok((job_id, node_name))
@@ -827,7 +968,8 @@ pub fn artifact_store(data_dir: &Path) -> artifact::Store {
     artifact::Store::new(data_dir.join("artifacts"))
 }
 
-/// Copies a job's input files into the store; returns their manifest.
+/// Copies a job's input files into the store; returns their manifest. Never
+/// inside a transaction: it can take many seconds.
 pub(crate) fn store_inputs(
     data_dir: &Path,
     files: &[(PathBuf, String)],
@@ -929,6 +1071,7 @@ pub fn fetch_outputs(data_dir: &Path, job: &str, dir: Option<PathBuf>) -> Result
         );
     }
     let outputs = manifest(&connection, &job_id, "outputs_json")?;
+    artifact::check_manifest(&outputs)?;
     let dir = dir.unwrap_or_else(|| PathBuf::from(&job_id));
     write_outputs(data_dir, &outputs, &dir)
 }
@@ -941,20 +1084,34 @@ pub(crate) fn results_deleted() -> String {
     )
 }
 
-/// Writes result files from the store into `dir`.
+/// Writes result files from the store into `dir`. The limits of a job are
+/// checked by the caller: a batch may leave more.
 pub(crate) fn write_outputs(
     data_dir: &Path,
     outputs: &[artifact::Entry],
     dir: &Path,
 ) -> Result<()> {
     // Checked again here: these paths are written on this machine.
-    artifact::check_manifest(outputs)?;
+    artifact::check_paths(outputs)?;
     let store = artifact_store(data_dir);
     if outputs
         .iter()
         .any(|entry| store.path(&entry.sha256).is_none())
     {
         bail!("{}", results_deleted());
+    }
+    // Without the owner's reserve: the owner is who asks for them.
+    let needed = outputs
+        .iter()
+        .fold(0u64, |total, entry| total.saturating_add(entry.size));
+    if let Some((free, _)) = artifact::disk_space(artifact::nearest(dir)) {
+        if free < needed {
+            let (needed, free) = (format_bytes(needed), format_bytes(free));
+            bail!(t!(
+                "not enough disk for the results: {needed} needed, {free} free. Nothing was copied",
+                "no hay sitio en el disco para los resultados: hacen falta {needed} y quedan {free}. No se ha copiado nada"
+            ));
+        }
     }
     // All of them before the first is written: a damaged one must not leave
     // a folder that looks like the results.
@@ -963,7 +1120,26 @@ pub(crate) fn write_outputs(
             .check(&entry.sha256)
             .with_context(|| entry.path.clone())?;
     }
-    for entry in outputs {
+    extract_all(&store, outputs, dir)?;
+    let (count, folder) = (outputs.len(), dir.display());
+    println!(
+        "{}",
+        t!(
+            "{count} result file(s) in {folder}",
+            "{count} archivo(s) de resultado en {folder}"
+        )
+    );
+    Ok(())
+}
+
+/// Writes files from the store into `dir`. Their paths must be checked
+/// already (`check_manifest`).
+pub(crate) fn extract_all<'a>(
+    store: &artifact::Store,
+    files: impl IntoIterator<Item = &'a artifact::Entry>,
+    dir: &Path,
+) -> Result<()> {
+    for entry in files {
         let target = dir.join(&entry.path);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
@@ -975,14 +1151,6 @@ pub(crate) fn write_outputs(
             fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
         }
     }
-    let (count, folder) = (outputs.len(), dir.display());
-    println!(
-        "{}",
-        t!(
-            "{count} result file(s) in {folder}",
-            "{count} archivo(s) de resultado en {folder}"
-        )
-    );
     Ok(())
 }
 
@@ -1108,9 +1276,8 @@ pub fn job_stats(data_dir: &Path, minutes: u32) -> Result<()> {
             "  Ahora: {active} en marcha, {queued} en cola"
         )
     );
-    // From submission to start (retries and their waits included).
     let mut waits = connection
-        .prepare("SELECT started_ms - created_ms FROM jobs WHERE started_ms >= ?1")?
+        .prepare(WAITS)?
         .query_map([since], |row| row.get::<_, i64>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if waits.is_empty() {
@@ -1204,6 +1371,11 @@ pub fn job_stats(data_dir: &Path, minutes: u32) -> Result<()> {
     }
     Ok(())
 }
+
+/// How long each job started since `?1` waited: from its submission, or
+/// from the time it was not to start before (`--at`, or a retry's wait).
+pub(crate) const WAITS: &str = "SELECT started_ms - MAX(created_ms, COALESCE(not_before_ms, 0))
+     FROM jobs WHERE started_ms >= ?1";
 
 /// The `p`-th percentile of sorted `values` (nearest rank).
 fn percentile(values: &[i64], p: usize) -> i64 {
@@ -1315,18 +1487,9 @@ pub fn show_job(data_dir: &Path, job: &str) -> Result<()> {
     if row.5 == "queued" && row.0 != UNCHOSEN {
         let held = connection
             .query_row(
-                "SELECT drained, paused FROM nodes WHERE node_id = ?1",
+                "SELECT drained, paused, busy FROM nodes WHERE node_id = ?1",
                 [&row.0],
-                |held| {
-                    Ok(match (held.get(0)?, held.get(1)?) {
-                        (true, _) => Some(t!(
-                            "drained (fusion nodes undrain to use it again)",
-                            "drenado (fusion nodes undrain para volver a usarlo)"
-                        )),
-                        (false, true) => Some(t!("paused by its owner", "pausado por su dueño")),
-                        (false, false) => None,
-                    })
-                },
+                |held| Ok(crate::hold_reason(held.get(0)?, held.get(1)?, held.get(2)?)),
             )
             .optional()?
             .flatten();
@@ -1401,7 +1564,10 @@ pub fn show_job(data_dir: &Path, job: &str) -> Result<()> {
         );
     }
     if let Some(wait) = row.19.map(|at| at - now_unix_ms().unwrap_or(at)) {
-        if row.5 == "queued" && wait > 0 {
+        if row.5 == "queued" && wait > 60_000 {
+            let time = local_time(row.19.unwrap_or_default())?;
+            println!("{}", t!("Not before: {time}", "No antes de: {time}"));
+        } else if row.5 == "queued" && wait > 0 {
             let wait = wait as f64 / 1000.0;
             println!(
                 "{}",
@@ -1501,16 +1667,34 @@ pub fn show_job(data_dir: &Path, job: &str) -> Result<()> {
 }
 
 fn print_job_requirements(connection: &Connection, job_id: &str) -> Result<()> {
-    type Row = (Option<u32>, Option<i64>, Option<String>, Option<String>);
-    let (cpus, memory, architectures, version): Row = connection.query_row(
-        "SELECT req_min_cpus, req_min_memory_bytes, req_architectures, req_type_version
+    type Row = (
+        Option<u32>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let (cpus, memory, architectures, version, sheet): Row = connection.query_row(
+        "SELECT req_min_cpus, req_min_memory_bytes, req_architectures, req_type_version, req_sheet
              FROM jobs WHERE job_id = ?1",
         [job_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
     )?;
     let mut parts = Vec::new();
     if let Some(version) = version {
         parts.push(t!("type version {version}", "versión del tipo {version}"));
+    }
+    if let Some(sheet) = sheet.filter(|sheet| !sheet.is_empty()) {
+        let sheet = crate::assign::sheet_name(&sheet);
+        parts.push(t!("sheet {sheet}", "ficha {sheet}"));
     }
     if let Some(cpus) = cpus {
         parts.push(t!(
@@ -1694,25 +1878,30 @@ pub fn cancel_job(data_dir: &Path, job: &str) -> Result<()> {
 /// Cancels a job: its ID, and whether it had not started yet (otherwise
 /// the Master stops it on its Worker).
 pub(crate) fn cancel(data_dir: &Path, job: &str) -> Result<(String, bool)> {
-    let connection = open_database(data_dir)?;
+    let mut connection = open_database(data_dir)?;
     let job_id = resolve_job_id(&connection, job)?;
     let now = now_unix_ms()?;
-    let queued = connection.execute(
+    // Both at once: it may go back to the queue in between.
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let queued = transaction.execute(
         "UPDATE jobs SET state = 'cancelled', cancel_requested = 1, finished_ms = ?2,
                 message = 'cancelled before it started'
          WHERE job_id = ?1 AND state = 'queued'",
         params![job_id, now],
     )?;
     if queued == 1 {
+        transaction.commit()?;
         return Ok((job_id, true));
     }
-    let active = connection.execute(
+    let active = transaction.execute(
         &format!(
             "UPDATE jobs SET cancel_requested = 1, preempted = 0
              WHERE job_id = ?1 AND state IN {ACTIVE_STATES}"
         ),
         [&job_id],
     )?;
+    transaction.commit()?;
     if active == 1 {
         return Ok((job_id, false));
     }
@@ -1796,6 +1985,7 @@ pub(crate) fn queue_again(
             "UPDATE jobs SET state = 'queued', max_attempts = attempts + 1, dispatch_session = NULL,
                     cancel_requested = 0, cancel_sent = 0, preempted = 0, exit_code = NULL,
                     message = NULL, finished_ms = NULL, not_before_ms = NULL, outputs_json = NULL,
+                    maybe_sent = NULL,
                     node_id = CASE WHEN placement IS NULL THEN node_id ELSE '' END,
                     placement = CASE WHEN placement IS NULL THEN NULL ELSE '{CHOOSING}' END
              WHERE job_id = ?1 AND state NOT IN {ACTIVE_STATES} AND state != 'queued'
@@ -2059,6 +2249,9 @@ pub struct JobApi {
     pub workers: ConnectedWorkers,
     /// Compilation units in flight (not stored in the database).
     pub hub: std::sync::Arc<crate::build::UnitHub>,
+    /// One task per open channel, for the Master to end them when it stops:
+    /// from then on, `None`.
+    pub channels: Arc<Mutex<Option<tokio::task::JoinSet<()>>>>,
 }
 
 #[tonic::async_trait]
@@ -2072,21 +2265,23 @@ impl JobService for JobApi {
         let node_id = peer_node_id(&request)?;
         let connection = open_database(&self.data_dir)
             .map_err(|error| Status::internal(format!("opening job database: {error}")))?;
-        reject_revoked(&connection, &node_id)?;
-        let node_name: String = connection
-            .query_row(
-                "SELECT node_name FROM nodes WHERE node_id = ?1",
-                [&node_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|error| Status::internal(format!("checking registered worker: {error}")))?
-            .ok_or_else(|| {
-                Status::permission_denied(fusion_i18n::t!(
-                    "worker is not registered",
-                    "el Worker no está registrado"
-                ))
-            })?;
+        crate::blocking(|| reject_revoked(&connection, &node_id))?;
+        let node_name: String = crate::blocking(|| {
+            connection
+                .query_row(
+                    "SELECT node_name FROM nodes WHERE node_id = ?1",
+                    [&node_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| Status::internal(format!("checking registered worker: {error}")))?
+                .ok_or_else(|| {
+                    Status::permission_denied(fusion_i18n::t!(
+                        "worker is not registered",
+                        "el Worker no está registrado"
+                    ))
+                })
+        })?;
 
         let session = uuid::Uuid::new_v4().to_string();
         // A Worker that negotiated protocol 4 keeps its jobs through a short
@@ -2096,9 +2291,15 @@ impl JobService for JobApi {
             .hub
             .features(&node_id)
             .is_some_and(|features| features.protocol >= protocol::RESUMABLE_JOBS);
+        let mut confirms = self
+            .hub
+            .features(&node_id)
+            .is_some_and(|features| features.protocol >= protocol::ATTEMPTS);
         if !resumable {
-            interrupt_jobs(&connection, &node_id, Some(&session), "Worker reconnected")
-                .map_err(|error| Status::internal(format!("recovering jobs: {error}")))?;
+            crate::blocking(|| {
+                interrupt_jobs(&connection, &node_id, Some(&session), "Worker reconnected")
+            })
+            .map_err(|error| Status::internal(format!("recovering jobs: {error}")))?;
         }
 
         let (commands, receiver) = mpsc::channel(64);
@@ -2123,13 +2324,21 @@ impl JobService for JobApi {
         let workers = self.workers.clone();
         let hub = std::sync::Arc::clone(&self.hub);
         let data_dir = self.data_dir.clone();
-        tokio::spawn(async move {
+        let mut channels = self.channels.lock().expect("channels lock");
+        let Some(channels) = channels.as_mut() else {
+            return Err(Status::unavailable("the Master is stopping"));
+        };
+        while channels.try_join_next().is_some() {}
+        channels.spawn(async move {
             loop {
                 match events.message().await {
                     Ok(Some(WorkerJobEvent {
                         event: Some(Event::Resume(resume)),
+                        ..
                     })) => {
-                        match resume_jobs(&connection, &node_id, &session, &resume.job_ids) {
+                        match crate::blocking(|| {
+                            resume_jobs(&connection, &node_id, &session, &resume)
+                        }) {
                             Ok(Resumed {
                                 taken,
                                 not_expected,
@@ -2145,13 +2354,14 @@ impl JobService for JobApi {
                                 }
                                 // Jobs the Master no longer waits for (they
                                 // were interrupted or finished): stop them.
-                                for job_id in not_expected {
+                                for (job_id, attempt_id) in not_expected {
                                     let _ = own_commands
                                         .send(Ok(MasterJobCommand {
                                             command: Some(Command::Cancel(JobCancel {
                                                 job_id,
                                                 reason: "the Master no longer expects this job"
                                                     .to_owned(),
+                                                attempt_id,
                                             })),
                                         }))
                                         .await;
@@ -2176,6 +2386,9 @@ impl JobService for JobApi {
                                 break;
                             }
                             Err(error) => {
+                                // Their final events are refused below, for
+                                // no fault of theirs: the Worker keeps them.
+                                confirms = false;
                                 eprintln!(
                                     "{}",
                                     fusion_i18n::t!(
@@ -2200,9 +2413,9 @@ impl JobService for JobApi {
                         // write transaction that every other writer waits for.
                         let mut pins = None;
                         if let Some(Event::Complete(complete)) = &event.event {
-                            if let Some((rules, outputs)) =
+                            if let Some((rules, outputs)) = crate::blocking(|| {
                                 png_outputs(&connection, &node_id, &session, complete)
-                            {
+                            }) {
                                 let data_dir = data_dir.clone();
                                 let node = (node_id.clone(), node_name.clone());
                                 let cancel =
@@ -2227,8 +2440,21 @@ impl JobService for JobApi {
                                 }
                             }
                         }
-                        let recorded = record_event(&connection, &node_id, &session, event);
+                        let stored = final_attempt(&event).filter(|_| confirms);
+                        let recorded = crate::blocking(|| {
+                            record_event(&connection, &node_id, &session, event)
+                        });
                         drop(pins);
+                        // Also when it was refused: it would be again.
+                        if let Some(stored) = stored.filter(|_| settled(&recorded)) {
+                            // Not waited for here: the Worker may be waiting
+                            // for its events to be read.
+                            let commands = own_commands.clone();
+                            tokio::spawn(async move {
+                                let command = Some(Command::Stored(stored));
+                                let _ = commands.send(Ok(MasterJobCommand { command })).await;
+                            });
+                        }
                         if ended {
                             JOB_ENDED.notify_one();
                         }
@@ -2289,9 +2515,11 @@ impl JobService for JobApi {
                     "Canal de trabajos cerrado para {node_name} ({node_id})."
                 )
             );
-            let revoked = is_revoked(&connection, &node_id).unwrap_or(true);
+            let revoked = crate::blocking(|| is_revoked(&connection, &node_id)).unwrap_or(true);
             if !resumable || revoked {
-                if let Err(error) = interrupt_session(&connection, &session, false) {
+                if let Err(error) =
+                    crate::blocking(|| interrupt_session(&connection, &session, false))
+                {
                     eprintln!(
                         "{}",
                         fusion_i18n::t!(
@@ -2304,7 +2532,7 @@ impl JobService for JobApi {
             }
             // Cancelled jobs end now; the others wait for the Worker to come
             // back and take them over in its new channel.
-            if let Err(error) = interrupt_session(&connection, &session, true) {
+            if let Err(error) = crate::blocking(|| interrupt_session(&connection, &session, true)) {
                 eprintln!(
                     "{}",
                     fusion_i18n::t!(
@@ -2315,8 +2543,10 @@ impl JobService for JobApi {
             }
             drop(connection);
             tokio::time::sleep(GROUP_GRACE).await;
-            let result = open_database(&data_dir)
-                .and_then(|connection| interrupt_where(&connection, &session, GROUP_MEMBERS));
+            let result = crate::blocking(|| {
+                open_database(&data_dir)
+                    .and_then(|connection| interrupt_where(&connection, &session, GROUP_MEMBERS))
+            });
             if let Err(error) = result {
                 eprintln!(
                     "{}",
@@ -2327,8 +2557,10 @@ impl JobService for JobApi {
                 );
             }
             tokio::time::sleep(RESUME_GRACE - GROUP_GRACE).await;
-            let result = open_database(&data_dir)
-                .and_then(|connection| interrupt_session(&connection, &session, false));
+            let result = crate::blocking(|| {
+                open_database(&data_dir)
+                    .and_then(|connection| interrupt_session(&connection, &session, false))
+            });
             if let Err(error) = result {
                 eprintln!(
                     "{}",
@@ -2364,6 +2596,9 @@ pub async fn run_dispatcher(
             .flatten()
     };
     let mut newest = newest_job(&connection);
+    // Collected, not sent and not taken back either (the database failed).
+    let mut owed: Vec<MasterJobCommand> = Vec::new();
+    let mut stuck = false;
     loop {
         tokio::select! {
             _ = interval.tick() => {}
@@ -2374,159 +2609,147 @@ pub async fn run_dispatcher(
                 }
             }
         }
-        newest = newest_job(&connection);
-        let connected: Vec<String> = workers
-            .snapshot()
-            .into_iter()
-            .map(|(node_id, _, _)| node_id)
-            .collect();
-        match held_nodes(&connection) {
-            Ok(held) => {
-                if let Err(error) = crate::service::move_off_held(&connection, &held) {
+        crate::blocking(|| {
+            // Before collecting anything: it could be one of these, sent later.
+            if let Err(error) = unsend(&connection, &owed) {
+                if !std::mem::replace(&mut stuck, true) {
                     eprintln!(
                         "{}",
                         fusion_i18n::t!(
-                            "Moving service members off held nodes failed: {error:#}",
-                            "Falló el traslado de miembros de servicios desde nodos retenidos: {error:#}"
+                            "Sending jobs waits until the database works again: {error:#}",
+                            "El envío de trabajos espera a que la base de datos funcione: {error:#}"
                         )
                     );
                 }
-                hub.set_held(held);
+                return;
             }
-            Err(error) => eprintln!(
-                "{}",
-                fusion_i18n::t!(
-                    "Reading drained and paused nodes failed: {error:#}",
-                    "Falló la lectura de los nodos drenados y en pausa: {error:#}"
-                )
-            ),
-        }
-        let support = |node_id: &str| hub.features(node_id).and_then(|features| features.jobs);
-        if let Err(error) = thaw_frozen(&connection, &connected, support) {
-            eprintln!(
-                "{}",
-                fusion_i18n::t!(
-                    "Thawing frozen jobs failed: {error:#}",
-                    "Falló el descongelado de los trabajos: {error:#}"
-                )
-            );
-        }
-        if let Err(error) = crate::service::stop_after_critical(&connection) {
-            eprintln!(
-                "{}",
-                fusion_i18n::t!(
-                    "Stopping services that lost a critical member failed: {error:#}",
-                    "Falló la parada de servicios que perdieron un miembro crítico: {error:#}"
-                )
-            );
-        }
-        if let Err(error) = crate::service::release(&connection) {
-            eprintln!(
-                "{}",
-                fusion_i18n::t!(
-                    "Starting waiting service members failed: {error:#}",
-                    "Falló el arranque de miembros de servicios en espera: {error:#}"
-                )
-            );
-        }
-        if let Err(error) = copy_slow_pieces(&connection) {
-            eprintln!(
-                "{}",
-                fusion_i18n::t!(
-                    "Copying slow batch pieces failed: {error:#}",
-                    "Falló la copia de trozos lentos de los lotes: {error:#}"
-                )
-            );
-        }
-        if let Err(error) = place_groups(&connection, &connected, support) {
-            eprintln!(
-                "{}",
-                fusion_i18n::t!(
-                    "Choosing Workers for groups failed: {error:#}",
-                    "Falló la elección de Workers para los grupos: {error:#}"
-                )
-            );
-        }
-        if let Err(error) = assign_waiting(&connection, &connected, support) {
-            eprintln!(
-                "{}",
-                fusion_i18n::t!(
-                    "Choosing Workers for jobs failed: {error:#}",
-                    "Falló la elección de Workers para los trabajos: {error:#}"
-                )
-            );
-        }
-        for (node_id, session, sender) in workers.snapshot() {
-            if is_revoked(&connection, &node_id).unwrap_or(false) {
-                // Revoked while connected: tell the Worker why (it stops
-                // instead of reconnecting) and close its channel. The
-                // session end handler then cancels its running jobs.
-                let _ = sender.try_send(Err(Status::permission_denied(crate::revoked_message())));
-                workers.remove_session(&node_id, &session);
-                println!(
-                    "{}",
-                    t!(
-                        "Closed the job channel of revoked node {node_id}.",
-                        "Cerrado el canal de trabajos del nodo revocado {node_id}."
-                    )
-                );
-                continue;
-            }
-            // A Worker that stopped reading fills its channel: it gets
-            // nothing new, and the others still get theirs (sending never
-            // waits below).
-            if sender.capacity() < ROOM_TO_SEND {
-                continue;
-            }
-            let protocol = hub
-                .features(&node_id)
-                .map_or(protocol::LEGACY_PROTOCOL, |features| features.protocol);
-            // A paused node still gets its jobs here, so stored results can
-            // be served (that does not use the Worker); the rest go back.
-            let mut commands =
-                match collect_commands_for(&connection, &node_id, &session, protocol, true) {
-                    Ok(commands) => commands,
-                    Err(error) => {
+            stuck = false;
+            owed.clear();
+            newest = newest_job(&connection);
+            let connected: Vec<String> = workers
+                .snapshot()
+                .into_iter()
+                .map(|(node_id, _, _)| node_id)
+                .collect();
+            // Busy nodes (Aplicaciones C) take nothing new, but what they run
+            // stays: only drained and paused ones lose their service members.
+            match held_nodes(&connection, false) {
+                Ok(held) => {
+                    if let Err(error) = crate::service::move_off_held(&connection, &held) {
                         eprintln!(
                             "{}",
                             fusion_i18n::t!(
-                                "Job dispatch failed for {node_id}: {error:#}",
-                                "Falló el envío de trabajos a {node_id}: {error:#}"
+                                "Moving service members off held nodes failed: {error:#}",
+                                "Falló el traslado de miembros de servicios desde nodos retenidos: {error:#}"
                             )
                         );
-                        continue;
                     }
-                };
-            let types = hub
-                .features(&node_id)
-                .and_then(|features| features.jobs)
-                .map(|jobs| jobs.types)
-                .unwrap_or_default();
-            if let Err(error) = mark_not_idempotent(&connection, &commands, &types)
-                .and_then(|()| use_results(&connection, &mut commands, &types))
-                .and_then(|()| requeue_if_paused(&connection, &node_id, &mut commands))
-            {
+                }
+                Err(error) => eprintln!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "Reading drained and paused nodes failed: {error:#}",
+                        "Falló la lectura de los nodos drenados y en pausa: {error:#}"
+                    )
+                ),
+            }
+            match held_nodes(&connection, true) {
+                Ok(held) => hub.set_held(held),
+                Err(error) => eprintln!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "Reading drained and paused nodes failed: {error:#}",
+                        "Falló la lectura de los nodos drenados y en pausa: {error:#}"
+                    )
+                ),
+            }
+            let support = |node_id: &str| hub.features(node_id).and_then(|features| features.jobs);
+            if let Err(error) = thaw_frozen(&connection, &connected, support) {
                 eprintln!(
                     "{}",
                     fusion_i18n::t!(
-                        "Job dispatch failed for {node_id}: {error:#}",
-                        "Falló el envío de trabajos a {node_id}: {error:#}"
+                        "Thawing frozen jobs failed: {error:#}",
+                        "Falló el descongelado de los trabajos: {error:#}"
                     )
                 );
             }
-            if let Some(budget) = hub.take_budget_request(&node_id) {
-                commands.push(MasterJobCommand {
-                    command: Some(Command::Budget(budget)),
-                });
+            if let Err(error) = crate::service::stop_after_critical(&connection) {
+                eprintln!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "Stopping services that lost a critical member failed: {error:#}",
+                        "Falló la parada de servicios que perdieron un miembro crítico: {error:#}"
+                    )
+                );
             }
-            let mut commands = commands.into_iter();
-            while let Some(command) = commands.next() {
-                match sender.try_send(Ok(command)) {
-                    Ok(()) => {}
-                    // Full: what did not fit is taken back, to be sent again.
-                    Err(mpsc::error::TrySendError::Full(Ok(command))) => {
-                        let rest: Vec<_> = std::iter::once(command).chain(commands).collect();
-                        if let Err(error) = unsend(&connection, &rest) {
+            if let Err(error) = crate::service::release(&connection) {
+                eprintln!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "Starting waiting service members failed: {error:#}",
+                        "Falló el arranque de miembros de servicios en espera: {error:#}"
+                    )
+                );
+            }
+            if let Err(error) = copy_slow_pieces(&connection) {
+                eprintln!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "Copying slow batch pieces failed: {error:#}",
+                        "Falló la copia de trozos lentos de los lotes: {error:#}"
+                    )
+                );
+            }
+            if let Err(error) = place_groups(&connection, &connected, support) {
+                eprintln!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "Choosing Workers for groups failed: {error:#}",
+                        "Falló la elección de Workers para los grupos: {error:#}"
+                    )
+                );
+            }
+            if let Err(error) = assign_waiting(&connection, &connected, support) {
+                eprintln!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "Choosing Workers for jobs failed: {error:#}",
+                        "Falló la elección de Workers para los trabajos: {error:#}"
+                    )
+                );
+            }
+            for (node_id, session, sender) in workers.snapshot() {
+                if is_revoked(&connection, &node_id).unwrap_or(false) {
+                    // Revoked while connected: tell the Worker why (it stops
+                    // instead of reconnecting) and close its channel. The
+                    // session end handler then cancels its running jobs.
+                    let _ =
+                        sender.try_send(Err(Status::permission_denied(crate::revoked_message())));
+                    workers.remove_session(&node_id, &session);
+                    println!(
+                        "{}",
+                        t!(
+                            "Closed the job channel of revoked node {node_id}.",
+                            "Cerrado el canal de trabajos del nodo revocado {node_id}."
+                        )
+                    );
+                    continue;
+                }
+                // A Worker that stopped reading fills its channel: it gets
+                // nothing new, and the others still get theirs (sending never
+                // waits below).
+                if sender.capacity() < ROOM_TO_SEND {
+                    continue;
+                }
+                let protocol = hub
+                    .features(&node_id)
+                    .map_or(protocol::LEGACY_PROTOCOL, |features| features.protocol);
+                // A paused node still gets its jobs here, so stored results can
+                // be served (that does not use the Worker); the rest go back.
+                let mut commands =
+                    match collect_commands_for(&connection, &node_id, &session, protocol, true) {
+                        Ok(commands) => commands,
+                        Err(error) => {
                             eprintln!(
                                 "{}",
                                 fusion_i18n::t!(
@@ -2534,15 +2757,50 @@ pub async fn run_dispatcher(
                                     "Falló el envío de trabajos a {node_id}: {error:#}"
                                 )
                             );
+                            continue;
                         }
-                        break;
+                    };
+                let types = hub
+                    .features(&node_id)
+                    .and_then(|features| features.jobs)
+                    .map(|jobs| jobs.types)
+                    .unwrap_or_default();
+                if let Err(error) = keep_to_sheet(&connection, &mut commands, &types)
+                    .and_then(|()| mark_not_idempotent(&connection, &mut commands, &types))
+                    .and_then(|()| use_results(&connection, &mut commands, &types))
+                    .and_then(|()| requeue_if_paused(&connection, &node_id, &mut commands))
+                {
+                    // Not sent without those checks: tried again the next time.
+                    owed.append(&mut commands);
+                    eprintln!(
+                        "{}",
+                        fusion_i18n::t!(
+                            "Job dispatch failed for {node_id}: {error:#}",
+                            "Falló el envío de trabajos a {node_id}: {error:#}"
+                        )
+                    );
+                }
+                if let Some(budget) = hub.take_budget_request(&node_id) {
+                    commands.push(MasterJobCommand {
+                        command: Some(Command::Budget(budget)),
+                    });
+                }
+                let mut commands = commands.into_iter();
+                while let Some(command) = commands.next() {
+                    match sender.try_send(Ok(command)) {
+                        Ok(()) => {}
+                        // Full: what did not fit is taken back, to be sent again.
+                        Err(mpsc::error::TrySendError::Full(Ok(command))) => {
+                            owed.extend(std::iter::once(command).chain(commands));
+                            break;
+                        }
+                        // Closed: the session is ending; its end handler will
+                        // interrupt or requeue the jobs.
+                        Err(_) => break,
                     }
-                    // Closed: the session is ending; its end handler will
-                    // interrupt or requeue the jobs.
-                    Err(_) => break,
                 }
             }
-        }
+        });
     }
 }
 
@@ -2553,7 +2811,7 @@ const WAITING: &str = "job_id, job_type, timeout_secs, COALESCE(timeout_default,
                     req_type_version, batch_id, copy_of IS NOT NULL,
                     (SELECT original.node_id FROM jobs AS original
                      WHERE original.job_id = jobs.copy_of AND original.state IN ('dispatched', 'running')),
-                    run_id IS NOT NULL";
+                    run_id IS NOT NULL, pids_max, req_sheet";
 
 type WaitingJob = (
     String,
@@ -2585,6 +2843,7 @@ fn waiting_job(row: &rusqlite::Row) -> rusqlite::Result<WaitingJob> {
         input_files,
         held_bytes: Vec::new(),
         type_version: row.get(12)?,
+        sheet: row.get(18)?,
         job_type: row.get(1)?,
         timeout_secs: (!row.get::<_, bool>(3)?)
             .then(|| row.get::<_, i64>(2))
@@ -2593,6 +2852,9 @@ fn waiting_job(row: &rusqlite::Row) -> rusqlite::Result<WaitingJob> {
         cpu_millicores: row.get(4)?,
         memory_max_bytes: row
             .get::<_, Option<i64>>(5)?
+            .and_then(|value| u64::try_from(value).ok()),
+        pids_max: row
+            .get::<_, Option<i64>>(17)?
             .and_then(|value| u64::try_from(value).ok()),
         min_cpus: row.get(6)?,
         min_memory_bytes: row
@@ -2646,6 +2908,19 @@ fn assign_waiting(
 ) -> Result<()> {
     use crate::assign::{Choice, choose, preempt};
     expire_speculative(connection)?;
+    // Chosen, and its Worker went or stopped taking jobs before it was sent:
+    // nobody else would take it back. A member of a group waits for its whole
+    // group again.
+    connection.execute(
+        &format!(
+            "UPDATE jobs SET node_id = '', placement = '{CHOOSING}', {GROUP_HOLD}
+             WHERE state = 'queued' AND placement IS NOT NULL AND node_id != ''
+               AND (node_id NOT IN (SELECT value FROM json_each(?1))
+                    OR node_id IN (SELECT node_id FROM nodes
+                                   WHERE drained = 1 OR paused = 1 OR busy = 1))"
+        ),
+        [serde_json::to_string(connected)?],
+    )?;
     let waiting = connection
         .prepare_cached(&format!(
             "SELECT {WAITING} FROM jobs WHERE node_id = '' AND state = 'queued' AND cancel_requested = 0
@@ -2660,7 +2935,7 @@ fn assign_waiting(
     }
     let mut candidates = load_candidates(connection, connected, support)?;
     // shortcut: at most one speculative job per Worker; a budget S in CPU and memory if one is not enough.
-    let mut speculating: std::collections::HashSet<String> = connection
+    let mut speculating: HashSet<String> = connection
         .prepare_cached(
             "SELECT DISTINCT node_id FROM jobs WHERE priority = ?1 AND node_id != ''
              AND state IN ('queued', 'dispatched', 'running')",
@@ -2669,30 +2944,36 @@ fn assign_waiting(
         .collect::<rusqlite::Result<_>>()?;
     // Per batch: each Worker's seconds per piece, and the pieces not given yet.
     let mut paces: HashMap<String, BatchPace> = HashMap::new();
+    // Per batch without a sheet yet: the one its first piece here chose, and
+    // the batches tied to it.
+    let mut sheets: HashMap<String, Option<String>> = HashMap::new();
+    let mut tied: HashSet<String> = HashSet::new();
     // Per type: whether its hints are braked (see hint_brake).
     let mut brakes: HashMap<String, Option<(i64, i64)>> = HashMap::new();
-    // Whether a Worker completed a job with a file (so has it in its cache).
-    let mut has: HashMap<(String, String), bool> = HashMap::new();
+    // The files each Worker had in its last jobs (so has in its cache).
+    let mut has: HashMap<String, HashSet<String>> = HashMap::new();
     for (job_id, mut wanted, placement, priority, batch_id, copy) in waiting {
         for candidate in &candidates {
             let mut bytes = 0;
+            if !wanted.input_files.is_empty() && !has.contains_key(&candidate.node_id) {
+                let files = recent_files(connection, &candidate.node_id)?;
+                has.insert(candidate.node_id.clone(), files);
+            }
             for (sha256, size) in &wanted.input_files {
-                let key = (candidate.node_id.clone(), sha256.clone());
-                let held = match has.get(&key) {
-                    Some(held) => *held,
-                    None => {
-                        let held = completed_with(connection, &candidate.node_id, sha256)?;
-                        has.insert(key, held);
-                        held
-                    }
-                };
-                if held {
+                if has[&candidate.node_id].contains(sha256) {
                     bytes += size;
                 }
             }
             if bytes > 0 {
                 wanted.held_bytes.push((candidate.node_id.clone(), bytes));
             }
+        }
+        let untied = batch_id.as_ref().filter(|_| wanted.sheet.is_none());
+        if let Some(batch_id) = untied {
+            wanted.sheet = sheets
+                .entry(batch_id.clone())
+                .or_insert_with(|| crate::assign::batch_sheet(&wanted, &candidates))
+                .clone();
         }
         if let Some(batch_id) = &batch_id {
             if !paces.contains_key(batch_id) {
@@ -2718,6 +2999,11 @@ fn assign_waiting(
             }
         }
         if let Some((node_id, name)) = result_holder(connection, &job_id, &wanted, &candidates)? {
+            if let (Some(batch_id), Some(sheet)) = (untied, &wanted.sheet) {
+                if tied.insert(batch_id.clone()) {
+                    tie_to_sheet(connection, batch_id, sheet)?;
+                }
+            }
             connection.execute(
                 "UPDATE jobs SET node_id = ?2, placement = ?3
                  WHERE job_id = ?1 AND node_id = '' AND state = 'queued'",
@@ -2829,6 +3115,11 @@ fn assign_waiting(
         };
         match choice {
             Choice::Chosen(node_id, why) => {
+                if let (Some(batch_id), Some(sheet)) = (untied, &wanted.sheet) {
+                    if tied.insert(batch_id.clone()) {
+                        tie_to_sheet(connection, batch_id, sheet)?;
+                    }
+                }
                 connection.execute(
                     "UPDATE jobs SET node_id = ?2, placement = ?3
                      WHERE job_id = ?1 AND node_id = '' AND state = 'queued'",
@@ -2852,6 +3143,16 @@ fn assign_waiting(
             Choice::Wait(_) => {}
         }
     }
+    Ok(())
+}
+
+/// Phase 7b: from now on every piece of the batch, its retries and its
+/// copies need the same data sheet.
+fn tie_to_sheet(connection: &Connection, batch_id: &str, sheet: &str) -> Result<()> {
+    connection.execute(
+        "UPDATE jobs SET req_sheet = ?2 WHERE batch_id = ?1 AND req_sheet IS NULL",
+        params![batch_id, sheet],
+    )?;
     Ok(())
 }
 
@@ -2919,10 +3220,10 @@ fn place_groups(
             .query_map([&run], |row| {
                 Ok((
                     waiting_job(row)?,
-                    row.get::<_, String>(17)?,
-                    row.get::<_, String>(18)?,
-                    row.get::<_, bool>(19)?,
-                    row.get::<_, Option<i64>>(20)?,
+                    row.get::<_, String>(19)?,
+                    row.get::<_, String>(20)?,
+                    row.get::<_, bool>(21)?,
+                    row.get::<_, Option<i64>>(22)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -3133,18 +3434,27 @@ fn batch_pace(
 /// long to arrive (with those seconds).
 type BatchPace = (Vec<crate::assign::Pace>, u64, Vec<(String, f64)>);
 
-/// Whether `node` completed a job with the input file `sha256`: then it
-/// likely still has it in its cache (which keeps the most recent 5 GiB at
-/// most); if not, it fetches it again, only slower.
-fn completed_with(connection: &Connection, node: &str, sha256: &str) -> Result<bool> {
-    Ok(connection
+/// The input files of the last 200 jobs `node` completed: it likely still
+/// has them in its cache (which keeps the most recent 5 GiB at most); if
+/// not, it fetches them again, only slower. One question per Worker: one
+/// per file made a small job wait 25 s behind one with 2000 files.
+fn recent_files(connection: &Connection, node: &str) -> Result<HashSet<String>> {
+    let lists = connection
         .prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM jobs WHERE node_id = ?1 AND state = 'completed'
-                                AND inputs_json LIKE ?2)",
+            "SELECT DISTINCT inputs_json FROM (
+                 SELECT inputs_json FROM jobs WHERE node_id = ?1 AND state = 'completed'
+                 ORDER BY rowid DESC LIMIT 200)
+             WHERE inputs_json IS NOT NULL",
         )?
-        .query_row(params![node, format!("%\"sha256\":\"{sha256}\"%")], |row| {
-            row.get(0)
-        })?)
+        .query_map([node], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut files = HashSet::new();
+    for list in lists {
+        // Only a preference: a list that cannot be read counts as none.
+        let entries: Vec<artifact::Entry> = serde_json::from_str(&list).unwrap_or_default();
+        files.extend(entries.into_iter().map(|entry| entry.sha256));
+    }
+    Ok(files)
 }
 
 /// How long each of `nodes` takes on a piece of `job_type`, relative to
@@ -3250,12 +3560,12 @@ fn copy_slow_pieces(connection: &Connection) -> Result<()> {
                                    pids_max, req_min_cpus, req_min_memory_bytes,
                                    req_architectures, timeout_default, placement, priority,
                                    retry_on, inputs_json, batch_id, batch_first, batch_last,
-                                   req_type_version, batch_pieces, copy_of)
+                                   req_type_version, req_sheet, batch_pieces, copy_of)
                  SELECT ?2, '', job_type, args_json, timeout_secs, 'queued', 1, ?3,
                         memory_max_bytes, cpu_millicores, pids_max, req_min_cpus,
                         req_min_memory_bytes, req_architectures, timeout_default, '{CHOOSING}',
                         priority, retry_on, inputs_json, batch_id, batch_first, batch_last,
-                        req_type_version, batch_pieces, job_id
+                        req_type_version, req_sheet, batch_pieces, job_id
                  FROM jobs WHERE job_id = ?1"
             ),
             params![job_id, copy_id, now],
@@ -3326,14 +3636,15 @@ fn load_candidates(
         if is_revoked(connection, node_id)? {
             continue;
         }
-        let (name, hardware, drained, paused, download): (
+        let (name, hardware, drained, paused, download, busy): (
             String,
             Option<String>,
             bool,
             bool,
             Option<f64>,
+            bool,
         ) = connection.query_row(
-            "SELECT node_name, capabilities_json, drained, paused, download_bps FROM nodes
+            "SELECT node_name, capabilities_json, drained, paused, download_bps, busy FROM nodes
              WHERE node_id = ?1",
             [node_id],
             |row| {
@@ -3343,19 +3654,22 @@ fn load_candidates(
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
                 ))
             },
         )?;
         let jobs = support(node_id);
-        // What its jobs in flight (or already given to it) take.
+        // What its jobs in flight (or already given to it) take. One that is
+        // not to start yet takes nothing until its time.
         let (mut used_millicores, mut used_memory_bytes, mut pending_memory_bytes) = (0, 0, 0);
         if let Some(budget) = &jobs {
             let mut taking = connection.prepare_cached(
                 "SELECT cpu_millicores, memory_max_bytes, state != 'running' FROM jobs
                  WHERE node_id = ?1 AND state IN ('queued', 'dispatched', 'running')
-                   AND COALESCE(group_hold, 0) = 0",
+                   AND COALESCE(group_hold, 0) = 0
+                   AND NOT (state = 'queued' AND COALESCE(not_before_ms, 0) > ?2)",
             )?;
-            let rows = taking.query_map([node_id], |row| {
+            let rows = taking.query_map(params![node_id, now_unix_ms()?], |row| {
                 Ok((
                     row.get::<_, Option<u32>>(0)?,
                     row.get::<_, Option<i64>>(1)?,
@@ -3413,7 +3727,7 @@ fn load_candidates(
             used_millicores,
             used_memory_bytes,
             pending_memory_bytes,
-            held: crate::hold_reason(drained, paused),
+            held: crate::hold_reason(drained, paused, busy),
             download_bytes_per_sec: download,
         });
     }
@@ -3540,22 +3854,26 @@ fn thaw_frozen(
     Ok(())
 }
 
-/// Phase 5c: the nodes that take no new work, and why.
-fn held_nodes(connection: &Connection) -> Result<HashMap<String, String>> {
+/// Phase 5c: the nodes that take no new work, and why. `busy_too`: also
+/// those busy for their owner (Aplicaciones C), which take nothing new but
+/// keep everything they run, service members too.
+fn held_nodes(connection: &Connection, busy_too: bool) -> Result<HashMap<String, String>> {
     Ok(connection
         .prepare_cached(
-            "SELECT node_id, drained, paused FROM nodes WHERE drained = 1 OR paused = 1",
+            "SELECT node_id, drained, paused, busy AND ?1 FROM nodes
+             WHERE drained = 1 OR paused = 1 OR (busy = 1 AND ?1)",
         )?
-        .query_map([], |row| {
+        .query_map([busy_too], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, bool>(1)?,
                 row.get::<_, bool>(2)?,
+                row.get::<_, bool>(3)?,
             ))
         })?
         .filter_map(|row| match row {
-            Ok((node_id, drained, paused)) => {
-                crate::hold_reason(drained, paused).map(|why| Ok((node_id, why)))
+            Ok((node_id, drained, paused, busy)) => {
+                crate::hold_reason(drained, paused, busy).map(|why| Ok((node_id, why)))
             }
             Err(error) => Some(Err(error)),
         })
@@ -3687,13 +4005,22 @@ fn reusable(info: &fusion_proto::v1::JobTypeInfo) -> bool {
 }
 
 /// Predictive Compute, hint brake: `(hits, scored)` when the type's hints
-/// should not run. A hint is used (a hit) when a request with its recipe
+/// should not run.
+fn hint_brake(connection: &Connection, job_type: &str, now: i64) -> Result<Option<(i64, i64)>> {
+    Ok(Some(hint_score(connection, job_type, now)?).filter(|score| braked(*score)))
+}
+
+fn braked((hits, scored): (i64, i64)) -> bool {
+    scored >= HINT_SCORED_MIN && hits * 100 < scored * HINT_HIT_PERCENT
+}
+
+/// `(hits, scored)` of a type's last hints. A hint is used (a hit) when a request with its recipe
 /// (type, arguments, input files, CPU limit, asked version) came within
 /// its --useful-for; later is the cache's luck, not a prediction. Scored:
 /// hit, or past its time. Hints the brake stopped are scored too, so it
 /// lets go by itself once requests match them again: no CPU spent on probes.
-fn hint_brake(connection: &Connection, job_type: &str, now: i64) -> Result<Option<(i64, i64)>> {
-    let (hits, scored): (i64, i64) = connection.query_row(
+fn hint_score(connection: &Connection, job_type: &str, now: i64) -> Result<(i64, i64)> {
+    Ok(connection.query_row(
         "SELECT COALESCE(SUM(hit), 0), COUNT(*) FROM (
              SELECT hit FROM (
                  SELECT hint.created_ms, hint.hint_until_ms,
@@ -3713,11 +4040,102 @@ fn hint_brake(connection: &Connection, job_type: &str, now: i64) -> Result<Optio
              ORDER BY created_ms DESC LIMIT ?3)",
         params![job_type, now, HINT_WINDOW],
         |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
+}
+
+/// FCM, for the dashboard: what each job type really used in the last 30
+/// days, and the limits that would let several run at once. A job sent
+/// without `--memory` holds a whole Worker, however little it uses. Only
+/// advice, and only from [`ADVISED`] measured jobs on. Only reads.
+pub(crate) fn usage_by_type(connection: &Connection, now: i64) -> Result<Vec<serde_json::Value>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT job_type, COUNT(*), AVG(ran), MAX(cpu / ran), SUM(cpu) / SUM(ran), MAX(peak),
+                SUM(cpu) / SUM(ran * cpus), SUM(unasked)
+         FROM (SELECT job_type, 1.0 * finished_ms - started_ms AS ran,
+                      used_cpu_usec / 1000.0 AS cpu, used_memory_peak_bytes AS peak,
+                      eff_cpu_millicores / 1000.0 AS cpus, memory_max_bytes IS NULL AS unasked
+               FROM jobs
+               WHERE state = 'completed' AND created_ms > ?1 AND finished_ms - started_ms >= 200
+                 AND used_cpu_usec > 0 AND used_memory_peak_bytes > 0
+                 AND job_type NOT IN ('benchmark', 'echo', 'sleep') AND {RAN})
+         GROUP BY job_type ORDER BY job_type"
+    ))?;
+    let rows = statement.query_map([now - 30 * 24 * 3_600_000], |row| {
+        let (jobs, most): (i64, f64) = (row.get(1)?, row.get(3)?);
+        let (peak, unasked): (i64, i64) = (row.get(5)?, row.get(7)?);
+        // Unknown without a CPU limit: then it says nothing of the machine.
+        let share: Option<f64> = row.get(6)?;
+        let whole = share.is_some_and(|share| share > 0.5);
+        // CPUs: a single thread with a helper (a pipe) measures 1.01-1.1 and
+        // needs one. Memory: half more than the most seen, up to the next power of two.
+        let memory = (peak.max(1) as u64 / 2 * 3)
+            .next_power_of_two()
+            .max(64 << 20);
+        let advice = (jobs >= ADVISED && unasked > 0 && share.is_some() && !whole).then(
+            || serde_json::json!({ "cpus": (most - 0.25).ceil().max(1.0), "memory_bytes": memory }),
+        );
+        Ok(serde_json::json!({
+            "type": row.get::<_, String>(0)?, "jobs": jobs, "needed": ADVISED,
+            "mean_ms": row.get::<_, f64>(2)?.round(), "cores": row.get::<_, f64>(4)?,
+            "peak_bytes": peak, "whole": whole, "unasked": unasked, "advice": advice,
+        }))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// For the dashboard: per job type, the results kept of its newest version
+/// (FCC; `needed`: how many confirmed ones it takes to reuse any), the jobs that
+/// got one without running and the time that saved (the mean of the runs
+/// that made it; unknown once those are gone), and its hints. Only reads.
+pub(crate) fn reuse_overview(connection: &Connection, now: i64) -> Result<Vec<serde_json::Value>> {
+    let mut types: std::collections::BTreeMap<String, serde_json::Value> = Default::default();
+    let blank = || {
+        serde_json::json!({ "confirmed": 0, "unconfirmed": 0, "disputed": 0,
+                            "needed": QUALIFIED, "reused": 0, "saved_ms": 0,
+                            "hints": 0, "hits": 0, "braked": false })
+    };
+    let mut rows = connection.prepare(
+        "SELECT job_type, state, COUNT(*) FROM results
+             WHERE type_version = (SELECT newest.type_version FROM results AS newest
+                 WHERE newest.job_type = results.job_type ORDER BY newest.created_ms DESC LIMIT 1)
+             GROUP BY 1, 2",
     )?;
-    Ok(
-        (scored >= HINT_SCORED_MIN && hits * 100 < scored * HINT_HIT_PERCENT)
-            .then_some((hits, scored)),
-    )
+    let mut rows = rows.query([])?;
+    while let Some(row) = rows.next()? {
+        let state: String = row.get(1)?;
+        types.entry(row.get(0)?).or_insert_with(blank)[state] = row.get::<_, i64>(2)?.into();
+    }
+    let mut rows = connection.prepare(&format!(
+        "SELECT job_type, COUNT(*), COALESCE(SUM((
+                SELECT AVG(run.finished_ms - run.started_ms) FROM executions
+                JOIN jobs AS run ON run.job_id = executions.job_id
+                WHERE executions.key = jobs.result_key)), 0.0)
+         FROM jobs WHERE result_key IS NOT NULL AND state = 'completed' AND NOT {RAN} GROUP BY 1"
+    ))?;
+    let mut rows = rows.query([])?;
+    while let Some(row) = rows.next()? {
+        let entry = types.entry(row.get(0)?).or_insert_with(blank);
+        entry["reused"] = row.get::<_, i64>(1)?.into();
+        entry["saved_ms"] = (row.get::<_, f64>(2)?.round() as i64).into();
+    }
+    let hinted = connection
+        .prepare("SELECT DISTINCT job_type FROM jobs WHERE hint_until_ms > 0")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for job_type in hinted {
+        let (hits, scored) = hint_score(connection, &job_type, now)?;
+        let entry = types.entry(job_type).or_insert_with(blank);
+        entry["hits"] = hits.into();
+        entry["hints"] = scored.into();
+        entry["braked"] = braked((hits, scored)).into();
+    }
+    Ok(types
+        .into_iter()
+        .map(|(name, mut entry)| {
+            entry["type"] = name.into();
+            entry
+        })
+        .collect())
 }
 
 /// Predictive Compute 1a: K = H(R, E) of a job sent to a Worker whose
@@ -4566,34 +4984,129 @@ fn take_over(connection: &Connection, job_id: &str, now: i64) -> Result<()> {
     Ok(())
 }
 
+/// Notes which of the collected jobs are not safe to run twice. Those that
+/// may have run before the database was restored (S3-0) are not sent: they
+/// end as interrupted, for a person to decide (`fusion job retry`).
 fn mark_not_idempotent(
     connection: &Connection,
-    commands: &[MasterJobCommand],
+    commands: &mut Vec<MasterJobCommand>,
     types: &[fusion_proto::v1::JobTypeInfo],
 ) -> Result<()> {
-    for command in commands {
-        if let Some(Command::Submit(submit)) = &command.command {
-            if types
-                .iter()
-                .any(|info| info.name == submit.job_type && info.not_idempotent)
-            {
-                connection.execute(
-                    "UPDATE jobs SET not_idempotent = 1 WHERE job_id = ?1",
-                    [&submit.job_id],
-                )?;
-            }
+    let mut held = Vec::new();
+    for command in commands.iter() {
+        let Some(Command::Submit(submit)) = &command.command else {
+            continue;
+        };
+        let job_id = &submit.job_id;
+        if !types
+            .iter()
+            .any(|info| info.name == submit.job_type && info.not_idempotent)
+        {
+            continue;
+        }
+        connection.execute(
+            "UPDATE jobs SET not_idempotent = 1 WHERE job_id = ?1",
+            [job_id],
+        )?;
+        let why = if submit.member_name.is_empty() {
+            t!(
+                "not sent: the database was restored from a copy and this job may have run after it \
+                 was made; if it did not, or if it can run twice: fusion job retry {job_id}",
+                "no se envía: la base de datos se restauró de una copia y este trabajo pudo \
+                 ejecutarse después de hacerla; si no fue así, o si puede repetirse: fusion job retry {job_id}"
+            )
+        } else {
+            t!(
+                "not sent: the database was restored from a copy and this service may have run after \
+                 it was made; if it did not, or if it can run twice, start it again",
+                "no se envía: la base de datos se restauró de una copia y este servicio pudo \
+                 ejecutarse después de hacerla; si no fue así, o si puede repetirse, arráncalo de nuevo"
+            )
+        };
+        let changed = connection.execute(
+            "UPDATE jobs SET state = 'interrupted', dispatch_session = NULL,
+                    attempts = attempts - 1, finished_ms = ?2, message = ?3
+             WHERE job_id = ?1 AND state = 'dispatched' AND maybe_sent = 1",
+            params![job_id, now_unix_ms()?, why],
+        )?;
+        if changed > 0 {
+            append_system_log(connection, job_id, &why)?;
+            held.push(job_id.clone());
         }
     }
+    commands.retain(|command| {
+        !matches!(&command.command, Some(Command::Submit(submit)) if held.contains(&submit.job_id))
+    });
     Ok(())
 }
 
+/// A `--node` piece whose Worker has another sheet now is looked at again
+/// after this long.
+const OTHER_SHEET_WAIT_MS: i64 = 30_000;
+
+/// Phase 7b: each job goes with the data sheet its Worker must have (it
+/// refuses it if that changed meanwhile). A batch sent with `--node`, whose
+/// Worker the Master does not choose, is tied here to the one it has; a
+/// piece whose batch uses another goes back to the queue as if never sent.
+fn keep_to_sheet(
+    connection: &Connection,
+    commands: &mut Vec<MasterJobCommand>,
+    types: &[fusion_proto::v1::JobTypeInfo],
+) -> Result<()> {
+    let mut held = Vec::new();
+    for command in commands.iter_mut() {
+        let Some(Command::Submit(submit)) = &mut command.command else {
+            continue;
+        };
+        let Some(kind) = types.iter().find(|kind| kind.name == submit.job_type) else {
+            continue;
+        };
+        submit.sheet.clone_from(&kind.sheet);
+        let (batch_id, sheet): (Option<String>, Option<String>) = connection.query_row(
+            "SELECT batch_id, req_sheet FROM jobs WHERE job_id = ?1",
+            [&submit.job_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let Some(batch_id) = batch_id else { continue };
+        let Some(sheet) = sheet else {
+            // The Blender adapter does not tie a render (see batch_sheet).
+            if !kind.sheet.is_empty() || kind.name != fusion_build::blender::RENDER_TYPE {
+                tie_to_sheet(connection, &batch_id, &kind.sheet)?;
+            }
+            continue;
+        };
+        let Some(why) = crate::assign::other_sheet(&sheet, kind) else {
+            continue;
+        };
+        let job_id = submit.job_id.clone();
+        unsend(connection, std::slice::from_ref(command))?;
+        connection.execute(
+            "UPDATE jobs SET message = ?2, not_before_ms = ?3
+             WHERE job_id = ?1 AND state = 'queued' AND placement IS NULL",
+            params![job_id, why, now_unix_ms()? + OTHER_SHEET_WAIT_MS],
+        )?;
+        connection.execute(
+            "UPDATE jobs SET node_id = '', placement = ?2
+             WHERE job_id = ?1 AND state = 'queued' AND placement IS NOT NULL",
+            params![job_id, CHOOSING],
+        )?;
+        held.push(job_id);
+    }
+    commands.retain(|command| {
+        !matches!(&command.command, Some(Command::Submit(submit)) if held.contains(&submit.job_id))
+    });
+    Ok(())
+}
+
+/// As for a Worker from before the attempt ids: the tests that need them
+/// ask for that protocol.
 #[cfg(test)]
 fn collect_commands(
     connection: &Connection,
     node_id: &str,
     session: &str,
 ) -> Result<Vec<MasterJobCommand>> {
-    collect_commands_for(connection, node_id, session, protocol::MAX_PROTOCOL, false)
+    collect_commands_for(connection, node_id, session, protocol::NETWORKS, false)
 }
 
 /// After [`use_results`] on a paused node: the jobs it did not serve go
@@ -4605,7 +5118,7 @@ fn requeue_if_paused(
 ) -> Result<()> {
     let paused: bool = connection
         .query_row(
-            "SELECT paused FROM nodes WHERE node_id = ?1",
+            "SELECT paused OR busy FROM nodes WHERE node_id = ?1",
             [node_id],
             |row| row.get(0),
         )
@@ -4627,11 +5140,14 @@ fn requeue_if_paused(
 fn unsend(connection: &Connection, commands: &[MasterJobCommand]) -> Result<()> {
     for command in commands {
         match &command.command {
+            // Cancelled meanwhile: nobody would take it from the queue.
             Some(Command::Submit(submit)) => connection.execute(
-                "UPDATE jobs SET state = 'queued', dispatch_session = NULL,
-                        attempts = attempts - 1
+                "UPDATE jobs SET dispatch_session = NULL, attempts = attempts - 1,
+                        state = iif(cancel_requested = 1, 'cancelled', 'queued'),
+                        finished_ms = iif(cancel_requested = 1, ?2, finished_ms),
+                        message = iif(cancel_requested = 1, 'cancelled before it started', message)
                  WHERE job_id = ?1 AND state = 'dispatched'",
-                [&submit.job_id],
+                params![submit.job_id, now_unix_ms()?],
             )?,
             Some(Command::Cancel(cancel)) => connection.execute(
                 "UPDATE jobs SET cancel_sent = 0 WHERE job_id = ?1",
@@ -4691,7 +5207,7 @@ fn collect_commands_for(
               AND (?4 OR run_id IS NULL) AND wait_members IS NULL
               AND COALESCE(group_hold, 0) = 0
               AND NOT EXISTS (SELECT 1 FROM nodes WHERE nodes.node_id = ?1
-                              AND (drained = 1 OR (paused = 1 AND NOT ?5)))
+                              AND (drained = 1 OR ((paused = 1 OR busy = 1) AND NOT ?5)))
          ORDER BY COALESCE(priority, 0) DESC, created_ms LIMIT 16",
     )?;
     let jobs = queued
@@ -4753,16 +5269,19 @@ fn collect_commands_for(
             Some(json) => serde_json::from_str(json).context("stored job files")?,
             None => Vec::new(),
         };
+        let attempt_id = (protocol >= protocol::ATTEMPTS).then(|| uuid::Uuid::new_v4().to_string());
         // An earlier run's result key says nothing of this one: another
         // node may have another program. `use_results` sets it again.
         let changed = connection.execute(
             "UPDATE jobs SET state = 'dispatched', dispatch_session = ?2, attempts = attempts + 1,
+                    attempt_id = ?3,
                     result_key = NULL, result_program = NULL, result_comparator = NULL,
                     cancel_sent = 0, freeze_wanted = 0, freeze_sent = 0,
-                    message = CASE WHEN message LIKE 'waiting: this Worker''s Fusion is too old%'
+                    message = CASE WHEN message LIKE 'waiting: %' OR message LIKE 'esperando: %'
+                                        OR message LIKE 'F14: %'
                                    THEN NULL ELSE message END
              WHERE job_id = ?1 AND state = 'queued' AND cancel_requested = 0",
-            params![job_id, session],
+            params![job_id, session, attempt_id],
         )?;
         if changed != 1 {
             continue;
@@ -4792,6 +5311,8 @@ fn collect_commands_for(
                 member_name,
                 hosts,
                 wait_for: wait_ports.split_whitespace().map(str::to_owned).collect(),
+                attempt_id: attempt_id.unwrap_or_default(),
+                sheet: String::new(),
             })),
         });
     }
@@ -4824,6 +5345,7 @@ fn collect_commands_for(
         commands.push(MasterJobCommand {
             command: Some(Command::Cancel(JobCancel {
                 job_id,
+                attempt_id: String::new(),
                 reason: if preempted && member {
                     // Moved off a held Worker, or stopped with its group.
                     fusion_i18n::t!("stopped to be queued again", "parado para volver a la cola")
@@ -4901,6 +5423,7 @@ fn record_event_in(
     event: WorkerJobEvent,
 ) -> Result<()> {
     let now = now_unix_ms()?;
+    let (attempt_id, output_bytes) = (event.attempt_id, event.output_bytes);
     let event = event.event.context("empty job event")?;
     let job_id = match &event {
         Event::Accept(e) => &e.job_id,
@@ -4912,17 +5435,55 @@ fn record_event_in(
         Event::BackupKept(_) | Event::UpdateFailed(_) => bail!("not a job event"),
     }
     .clone();
-    let owned: Option<i64> = connection
+    let owned: Option<(i64, bool)> = connection
         .query_row(
             &format!(
-                "SELECT log_bytes FROM jobs WHERE job_id = ?1 AND node_id = ?2
+                "SELECT log_bytes, COALESCE(attempt_id, ?4) = ?4 FROM jobs
+                 WHERE job_id = ?1 AND node_id = ?2
                  AND dispatch_session = ?3 AND state IN {ACTIVE_STATES}"
             ),
-            params![job_id, node_id, session],
-            |row| row.get(0),
+            params![job_id, node_id, session, attempt_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let Some(log_bytes) = owned else {
+    if matches!(owned, Some((_, false))) {
+        // Kept by the Worker from an earlier sending of the same job.
+        bail!("job {job_id}: this is of an earlier attempt, not of the one running now");
+    }
+    let Some((log_bytes, _)) = owned else {
+        // S3-0: the proof that a job waiting in the restored copy had run.
+        let ended = match &event {
+            Event::Complete(complete) => Some(t!(
+                "exit code {}",
+                "código de salida {}",
+                complete.exit_code
+            )),
+            Event::Failed(failed) => Some(truncate(&failed.message, 256)),
+            _ => None,
+        };
+        if let Some(how) = ended {
+            let short = node_id.get(..8).unwrap_or(node_id);
+            let told = t!(
+                "Worker {short} says it already ran this job ({how})",
+                "el Worker {short} dice que ya ejecutó este trabajo ({how})"
+            );
+            // Once, though it may be sent again.
+            let (restored, known): (bool, bool) = connection.query_row(
+                "SELECT EXISTS (SELECT 1 FROM jobs WHERE job_id = ?1 AND maybe_sent = 1
+                     AND state IN ('queued', 'interrupted')),
+                        EXISTS (SELECT 1 FROM job_logs WHERE job_id = ?1 AND stream = 'system'
+                     AND instr(CAST(data AS TEXT), ?2) > 0)",
+                params![job_id, told],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if restored {
+                return if known {
+                    Ok(())
+                } else {
+                    append_system_log(connection, &job_id, &told)
+                };
+            }
+        }
         // A final event sent again after a reconnection, for a job whose
         // result the Master already has: nothing to do.
         let finished: bool = connection.query_row(
@@ -4957,6 +5518,28 @@ fn record_event_in(
         )?;
         Ok(())
     };
+    // Past the most a job may store, the rest was cut on purpose.
+    if let Some(printed) = output_bytes.filter(|_| log_bytes < MAX_LOG_BYTES_PER_JOB) {
+        let have: i64 = connection.query_row(
+            "SELECT COALESCE(SUM(length(data)), 0) FROM job_logs
+             WHERE job_id = ?1 AND stream != 'system'
+               AND attempt = (SELECT attempts FROM jobs WHERE job_id = ?1)",
+            [&job_id],
+            |row| row.get(0),
+        )?;
+        let lost = printed.saturating_sub(u64::try_from(have).unwrap_or(0));
+        if lost > 0 {
+            append_system_log(
+                connection,
+                &job_id,
+                &t!(
+                    "WARNING: this output is not whole: {lost} of its {printed} bytes did not arrive",
+                    "AVISO: esta salida no está entera: no llegaron {lost} de sus {printed} bytes"
+                ),
+            )?;
+        }
+    }
+    let leaves_room = matches!(event, Event::Complete(_) | Event::Failed(_));
     match event {
         Event::Accept(accept) if accept.accepted => {}
         // Phase 5: no memory there now; it waits again without using an
@@ -4972,13 +5555,17 @@ fn record_event_in(
             let queued = connection.execute(
                 &format!(
                     "UPDATE jobs SET state = 'queued', dispatch_session = NULL, cancel_sent = 0,
-                            not_before_ms = ?2, max_attempts = max_attempts + 1,
+                            not_before_ms = ?2, max_attempts = max_attempts + 1, message = ?3,
                             node_id = CASE WHEN placement IS NULL THEN node_id ELSE '' END,
                             placement = CASE WHEN placement IS NULL THEN NULL ELSE '{CHOOSING}' END,
                             {GROUP_HOLD}
                      WHERE job_id = ?1 AND state IN {ACTIVE_STATES} AND cancel_requested = 0"
                 ),
-                params![job_id, now + wait_ms],
+                params![
+                    job_id,
+                    now + wait_ms,
+                    t!("waiting: {reason}", "esperando: {reason}")
+                ],
             )?;
             if queued == 0 {
                 finish("rejected", None, &reason)?;
@@ -5156,6 +5743,7 @@ fn record_event_in(
                     now,
                 )?;
                 finish("completed", Some(complete.exit_code), "")?;
+                crate::dashboard::note_app_check(connection, &job_id, now)?;
                 cancel_twins(connection, &job_id)?;
                 take_over(connection, &job_id, now)?;
             }
@@ -5194,12 +5782,49 @@ fn record_event_in(
             };
             if !retried {
                 finish(state, failed.exit_code, &message)?;
+                crate::dashboard::note_app_check(connection, &job_id, now)?;
             }
         }
         // Rejected above.
         Event::Resume(_) | Event::BackupKept(_) | Event::UpdateFailed(_) => {}
     }
+    if leaves_room {
+        // A --node job this Worker had no room for: the first of them tries
+        // now, instead of sleeping up to a minute beside a free machine.
+        connection.execute(
+            "UPDATE jobs SET not_before_ms = ?2 WHERE job_id = (
+                 SELECT job_id FROM jobs
+                 WHERE node_id = ?1 AND state = 'queued' AND placement IS NULL
+                   AND not_before_ms > ?2
+                   AND (message LIKE 'waiting: %' OR message LIKE 'esperando: %')
+                 ORDER BY COALESCE(priority, 0) DESC, created_ms, rowid LIMIT 1)",
+            params![node_id, now],
+        )?;
+    }
     Ok(())
+}
+
+/// S3-0: the attempt whose end `event` tells; `None` for any other event.
+fn final_attempt(event: &WorkerJobEvent) -> Option<JobStored> {
+    let job_id = match event.event.as_ref()? {
+        Event::Complete(complete) => &complete.job_id,
+        Event::Failed(failed) => &failed.job_id,
+        Event::Accept(accept) if !accept.accepted => &accept.job_id,
+        _ => return None,
+    };
+    Some(JobStored {
+        job_id: job_id.clone(),
+        attempt_id: event.attempt_id.clone(),
+    })
+}
+
+/// Whether the Worker may forget the event: stored, or refused for what it
+/// says. Not if the database failed.
+fn settled(recorded: &Result<()>) -> bool {
+    recorded
+        .as_ref()
+        .err()
+        .is_none_or(|error| !error.chain().any(|cause| cause.is::<rusqlite::Error>()))
 }
 
 /// R6: the database could not be written (full or failing disk), as
@@ -5362,8 +5987,9 @@ fn interrupt_where(connection: &Connection, session: &str, which: &str) -> Resul
 struct Resumed {
     /// Jobs of an earlier channel now in this one.
     taken: usize,
-    /// Jobs the Worker has that the Master no longer waits for.
-    not_expected: Vec<String>,
+    /// Jobs the Worker has that the Master no longer waits for, with the
+    /// attempt it told (S3-0: another one may already be running there).
+    not_expected: Vec<(String, String)>,
 }
 
 /// A Worker reconnected (protocol 4) and still has `job_ids`: the active
@@ -5374,17 +6000,20 @@ fn resume_jobs(
     connection: &Connection,
     node_id: &str,
     session: &str,
-    job_ids: &[String],
+    resume: &JobResume,
 ) -> Result<Resumed> {
     let mut taken = 0;
     let mut not_expected = Vec::new();
-    for job_id in job_ids.iter().take(MAX_RESUMED_JOBS) {
+    for (index, job_id) in resume.job_ids.iter().enumerate().take(MAX_RESUMED_JOBS) {
+        // One of an earlier attempt is stopped, like any not expected.
+        let attempt_id = resume.attempt_ids.get(index).map_or("", String::as_str);
         let changed = connection.execute(
             &format!(
                 "UPDATE jobs SET dispatch_session = ?3, cancel_sent = 0
-                 WHERE job_id = ?1 AND node_id = ?2 AND state IN {ACTIVE_STATES}"
+                 WHERE job_id = ?1 AND node_id = ?2 AND state IN {ACTIVE_STATES}
+                   AND COALESCE(attempt_id, ?4) = ?4"
             ),
-            params![job_id, node_id, session],
+            params![job_id, node_id, session, attempt_id],
         )?;
         if changed == 0 {
             // Finished jobs are kept to send their final event again.
@@ -5397,7 +6026,7 @@ fn resume_jobs(
                 |row| row.get(0),
             )?;
             if !finished {
-                not_expected.push(job_id.clone());
+                not_expected.push((job_id.clone(), attempt_id.to_owned()));
             }
         } else {
             taken += 1;
@@ -5533,7 +6162,7 @@ fn requeue(connection: &Connection, job_id: &str, cause: &str, reason: &str) -> 
         connection.execute(
             &format!(
                 "UPDATE jobs SET state = 'queued', dispatch_session = NULL, cancel_requested = 0,
-                        cancel_sent = 0, preempted = 0, not_before_ms = NULL,
+                        cancel_sent = 0, preempted = 0,
                         max_attempts = max_attempts + 1, node_id = '', placement = '{CHOOSING}',
                         {GROUP_HOLD}
                  WHERE job_id = ?1 AND state IN {ACTIVE_STATES}"
@@ -5609,7 +6238,7 @@ fn requeue(connection: &Connection, job_id: &str, cause: &str, reason: &str) -> 
         connection.execute(
             &format!(
                 "UPDATE jobs SET state = 'queued', dispatch_session = NULL, cancel_sent = 0,
-                        not_before_ms = ?2,
+                        not_before_ms = COALESCE(?2, not_before_ms),
                         node_id = CASE WHEN placement IS NULL THEN node_id ELSE '' END,
                         placement = CASE WHEN placement IS NULL THEN NULL ELSE '{CHOOSING}' END
                  WHERE job_id = ?1 AND state IN {ACTIVE_STATES}"
@@ -5705,6 +6334,7 @@ mod tests {
             type_version: None,
             network: None,
             useful_for_secs: None,
+            not_before_ms: None,
             node: Some("worker-a".to_owned()),
             job_type: "echo".to_owned(),
             args: vec!["hi".to_owned()],
@@ -5723,6 +6353,109 @@ mod tests {
 
     fn submit(dir: &Path, retries: u32) -> Result<String> {
         submit_job(dir, options(retries))
+    }
+
+    /// The time zone belongs to the whole process, so it runs in its own.
+    #[test]
+    fn at_reads_this_machines_clock() -> Result<()> {
+        if std::env::var("FUSION_TEST_AT").is_err() {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "jobs::tests::at_reads_this_machines_clock"])
+                .env("FUSION_TEST_AT", "1")
+                .env("TZ", "Europe/Madrid")
+                .stdout(std::process::Stdio::null())
+                .status()?;
+            assert!(status.success());
+            return Ok(());
+        }
+        let now = 1_798_135_200_000; // 2026-12-24 19:00 in Madrid
+        let hour = 3_600_000;
+        assert_eq!(local_time(now)?, "2026-12-24 19:00 (UTC+01:00)");
+        assert_eq!(at_instant("23:00", now)?, now + 4 * hour);
+        assert_eq!(at_instant("07:30", now)?, now + 12 * hour + hour / 2);
+        assert_eq!(at_instant("19:00", now)?, now + 24 * hour);
+        assert_eq!(at_instant("2026-12-25 19:00", now)?, now + 24 * hour);
+        for wrong in [
+            "2026-12-24 18:59", // gone
+            "2027-03-28 02:30", // the clock jumps from 02:00 to 03:00
+            "2027-02-30 10:00",
+            "24:00",
+            "7:30",
+            "2026-12-25T23:00",
+            "mañana",
+            "",
+        ] {
+            assert!(at_instant(wrong, now).is_err(), "{wrong}");
+        }
+        // 02:30 comes twice on 31 October 2027: the second, in winter time.
+        assert_eq!(
+            local_time(at_instant("2027-10-31 02:30", now)?)?,
+            "2027-10-31 02:30 (UTC+01:00)"
+        );
+        // Asked the day before: the next 02:30 is the one that does not exist.
+        let eve = at_instant("2027-03-27 12:00", now)?;
+        assert!(at_instant("02:30", eve).is_err());
+        assert_eq!(at_instant("12:00", eve)?, eve + 23 * hour);
+        Ok(())
+    }
+
+    #[test]
+    fn a_job_with_a_time_waits_for_it_and_that_is_not_queue_time() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let at = now_unix_ms()? + 3_600_000;
+        let later = |node: Option<&str>| SubmitOptions {
+            node: node.map(str::to_owned),
+            not_before_ms: Some(at),
+            cpu_millicores: Some(1000),
+            memory_max_bytes: Some(1 << 30),
+            ..options(3)
+        };
+        let pinned = submit_job(dir.path(), later(Some("node-a")))?;
+        let free = submit_job(dir.path(), later(None))?;
+        let connected = ["node-a".to_owned()];
+        let send = || -> Result<Vec<String>> {
+            assign_waiting(&connection, &connected, |_| Some(budget()))?;
+            let commands =
+                collect_commands_for(&connection, "node-a", "s1", protocol::MAX_PROTOCOL, true)?;
+            Ok(dispatched(&commands)
+                .into_iter()
+                .map(|job| job.job_id)
+                .collect())
+        };
+        // Meanwhile the one with --node keeps no room there: another job gets in.
+        let now = submit_job(
+            dir.path(),
+            SubmitOptions {
+                node: None,
+                cpu_millicores: Some(4000),
+                ..options(0)
+            },
+        )?;
+        assert_eq!(send()?, vec![now.clone()]);
+        connection.execute("DELETE FROM jobs WHERE job_id = ?1", [now])?;
+        // Its time comes: both go, and only the time since then counts as waiting.
+        let past = now_unix_ms()? - 1000;
+        connection.execute(
+            "UPDATE jobs SET not_before_ms = ?1, created_ms = ?1 - 18000000",
+            [past],
+        )?;
+        let mut sent = send()?;
+        sent.sort();
+        let mut both = vec![pinned.clone(), free];
+        both.sort();
+        assert_eq!(sent, both);
+        connection.execute("UPDATE jobs SET started_ms = ?1 + 1500", [past])?;
+        let waits = || -> Result<Vec<i64>> {
+            Ok(connection
+                .prepare(WAITS)?
+                .query_map([0], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        };
+        assert_eq!(waits()?, [1500, 1500]);
+        // Its Worker goes away: it is queued again and its time is not lost.
+        assert!(requeue(&connection, &pinned, "disconnect", "gone")?);
+        assert_eq!(waits()?, [1500, 1500]);
+        Ok(())
     }
 
     #[test]
@@ -5799,6 +6532,30 @@ mod tests {
             |row| row.get(0),
         )?;
         assert_eq!(distinct, 8);
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_job_copies_no_files_and_a_good_one_is_queued_once() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let file = dir.path().join("data");
+        fs::write(&file, b"data")?;
+        let with_file = |network: &str| SubmitOptions {
+            files: vec![(file.clone(), "data".to_owned())],
+            network: Some(network.to_owned()),
+            ..options(0)
+        };
+        assert!(queue_job(dir.path(), with_file("not a name")).is_err());
+        assert!(!dir.path().join("artifacts").exists());
+        queue_job(dir.path(), with_file("x"))?;
+        let (jobs, address, inputs): (i64, String, String) = connection.query_row(
+            "SELECT COUNT(*), net_address, inputs_json FROM jobs",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        // The trial took the first address and gave it back.
+        assert_eq!((jobs, address.as_str()), (1, "10.77.0.1/24"));
+        assert!(inputs.contains("\"data\""));
         Ok(())
     }
 
@@ -5917,7 +6674,18 @@ mod tests {
     }
 
     fn event(event: Event) -> WorkerJobEvent {
-        WorkerJobEvent { event: Some(event) }
+        WorkerJobEvent {
+            event: Some(event),
+            ..WorkerJobEvent::default()
+        }
+    }
+
+    /// The jobs a Worker from before the attempt ids says it has.
+    fn has(job_ids: &[String]) -> JobResume {
+        JobResume {
+            job_ids: job_ids.to_vec(),
+            ..JobResume::default()
+        }
     }
 
     #[test]
@@ -6023,6 +6791,28 @@ mod tests {
             not_before.is_some(),
             "it waits a little before trying again"
         );
+        // Another one ends there and leaves room: it is sent at once.
+        let waits = |job: &str| row(job).4.expect("wait") > now_unix_ms().expect("now");
+        connection.execute(
+            "UPDATE jobs SET not_before_ms = not_before_ms + 60000 WHERE job_id = ?1",
+            [&job_id],
+        )?;
+        let other = submit(dir.path(), 0)?;
+        assert_eq!(collect_commands(&connection, "node-a", "s1")?.len(), 1);
+        assert!(waits(&job_id));
+        let ended = Event::Complete(JobComplete {
+            job_id: other,
+            ..JobComplete::default()
+        });
+        record_event(&connection, "node-a", "s1", event(ended))?;
+        assert!(!waits(&job_id));
+        assert_eq!(collect_commands(&connection, "node-a", "s1")?.len(), 1);
+        let message: Option<String> = connection.query_row(
+            "SELECT message FROM jobs WHERE job_id = ?1",
+            [&job_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(message, None, "sent: it no longer waits");
         Ok(())
     }
 
@@ -6176,6 +6966,38 @@ mod tests {
         assign_waiting(&connection, &connected, |_| Some(budget()))?;
         assert_eq!(node_of(&connection, &second).0, "node-b");
         assert_eq!(node_of(&connection, &third).0, "");
+        // node-b goes before its job is sent: chosen again. Not one sent
+        // with --node.
+        let there = submit_job(
+            dir.path(),
+            SubmitOptions {
+                node: Some("node-b".to_owned()),
+                ..anywhere(1)
+            },
+        )?;
+        assign_waiting(&connection, &connected[..1], |_| Some(budget()))?;
+        assert_eq!(node_of(&connection, &first).0, "node-a");
+        assert_eq!(node_of(&connection, &second).0, "");
+        assert_eq!(node_of(&connection, &there).0, "node-b");
+        assign_waiting(&connection, &connected, |_| Some(budget()))?;
+        assert_eq!(node_of(&connection, &second).0, "node-b");
+        // The same if node-b takes no jobs meanwhile.
+        for held in ["paused", "drained", "busy"] {
+            let set = |on: i32| {
+                connection.execute(
+                    &format!("UPDATE nodes SET {held} = ?1 WHERE node_id = 'node-b'"),
+                    [on],
+                )
+            };
+            set(1)?;
+            assign_waiting(&connection, &connected, |_| Some(budget()))?;
+            assert_eq!(node_of(&connection, &first).0, "node-a", "{held}");
+            assert_eq!(node_of(&connection, &second).0, "", "{held}");
+            assert_eq!(node_of(&connection, &there).0, "node-b", "{held}");
+            set(0)?;
+            assign_waiting(&connection, &connected, |_| Some(budget()))?;
+            assert_eq!(node_of(&connection, &second).0, "node-b", "{held}");
+        }
         // node-a's job is retried after a disconnection: it is chosen again.
         collect_commands(&connection, "node-a", "s1")?;
         interrupt_session(&connection, "s1", false)?;
@@ -6973,11 +7795,12 @@ mod tests {
             |row| row.get(0),
         )?;
         assert_eq!(attempts, 0);
-        assert_eq!(
-            collect_commands(&connection, "node-a", "s1")?.len(),
-            2,
-            "both again"
-        );
+        let commands = collect_commands(&connection, "node-a", "s1")?;
+        assert_eq!(commands.len(), 2, "both again");
+        // Cancelled before it could be taken back: it does not wait forever.
+        cancel_job(dir.path(), &queued)?;
+        unsend(&connection, &commands)?;
+        assert_eq!(state(&connection, &queued), "cancelled");
         Ok(())
     }
 
@@ -7064,6 +7887,7 @@ mod tests {
         let speculative = |node: Option<&str>| SubmitOptions {
             node: node.map(str::to_owned),
             useful_for_secs: Some(600),
+            not_before_ms: None,
             ..options(0)
         };
         assert!(submit_job(dir, speculative(Some("worker-a"))).is_err());
@@ -7124,6 +7948,7 @@ mod tests {
         let other = |speculative: bool| SubmitOptions {
             node: (!speculative).then(|| "worker-a".to_owned()),
             useful_for_secs: speculative.then_some(600),
+            not_before_ms: None,
             args: vec!["other".to_owned()],
             ..options(0)
         };
@@ -7147,6 +7972,70 @@ mod tests {
         use_results(&connection, &mut commands, &types)?;
         assert!(commands.is_empty());
         assert_eq!(state(&connection, &asked), "completed");
+        // The dashboard says so, with the time of a run as the time saved.
+        connection.execute(
+            "UPDATE jobs SET started_ms = finished_ms - 4000
+             WHERE job_id IN (SELECT job_id FROM executions)",
+            [],
+        )?;
+        let seen = reuse_overview(&connection, now_unix_ms()?)?;
+        println!("{seen:?}");
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0]["type"], "echo");
+        assert_eq!(seen[0]["disputed"], 0);
+        // Only its newest version counts: an older one in dispute blocks nothing.
+        connection.execute(
+            "INSERT INTO results VALUES ('old', 'echo', 'older', 'disputed', '', '[]', 0, 1, 1)",
+            [],
+        )?;
+        assert_eq!(reuse_overview(&connection, now_unix_ms()?)?, seen);
+        let reused = seen[0]["reused"].as_i64().unwrap();
+        assert!(reused >= 1);
+        assert_eq!(seen[0]["saved_ms"], reused * 4000);
+        Ok(())
+    }
+
+    #[test]
+    fn limits_are_advised_only_for_types_that_leave_most_of_the_machine_free() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let now = now_unix_ms()?;
+        // (type, jobs, CPU ms of a 4 s run on 8 CPUs, peak MiB, asked for memory).
+        for (kind, jobs, cpu_ms, peak, asked) in [
+            ("small", 3, 4400, 200, false),
+            ("few", 2, 3800, 200, false),
+            ("all", 5, 30_000, 200, false),
+            ("asks", 5, 3800, 200, true),
+        ] {
+            for _ in 0..jobs {
+                let job = submit(dir.path(), 0)?;
+                connection.execute(
+                    "UPDATE jobs SET job_type = ?2, state = 'completed', started_ms = ?3 - 4000,
+                            finished_ms = ?3, used_cpu_usec = ?4, used_memory_peak_bytes = ?5,
+                            eff_cpu_millicores = 8000, memory_max_bytes = ?6 WHERE job_id = ?1",
+                    params![
+                        job,
+                        kind,
+                        now,
+                        cpu_ms * 1000,
+                        peak << 20,
+                        asked.then_some(1 << 30)
+                    ],
+                )?;
+            }
+        }
+        let seen = usage_by_type(&connection, now)?;
+        let of = |kind: &str| seen.iter().find(|one| one["type"] == kind).unwrap();
+        assert_eq!(
+            of("small")["advice"],
+            serde_json::json!({ "cpus": 1.0, "memory_bytes": 512 << 20 })
+        );
+        assert_eq!(of("small")["cores"], 1.1);
+        for kind in ["few", "all", "asks"] {
+            assert!(of(kind)["advice"].is_null(), "{kind}");
+        }
+        assert_eq!(of("all")["whole"], true);
+        // Old jobs say nothing.
+        assert!(usage_by_type(&connection, now + 40 * 24 * 3_600_000)?.is_empty());
         Ok(())
     }
 
@@ -7157,6 +8046,7 @@ mod tests {
         let hint = |n: i64| SubmitOptions {
             node: None,
             useful_for_secs: Some(60),
+            not_before_ms: None,
             args: vec![format!("item{n}")],
             ..options(0)
         };
@@ -7200,6 +8090,11 @@ mod tests {
             }
         }
         assert_eq!(brake(), Some((11, 20)));
+        let seen = &reuse_overview(&connection, now_unix_ms()?)?[0];
+        assert_eq!(
+            (&seen["hits"], &seen["hints"], &seen["braked"]),
+            (&11.into(), &20.into(), &true.into())
+        );
         // A new hint is not run: cancelled, with the reason.
         let connected = ["node-a".to_owned()];
         let stopped = submit_job(dir, hint(99))?;
@@ -7240,6 +8135,7 @@ mod tests {
         let options = || SubmitOptions {
             node: None,
             useful_for_secs: Some(600),
+            not_before_ms: None,
             ..options(0)
         };
         let queued = submit_job(dir.path(), options())?;
@@ -7314,6 +8210,111 @@ mod tests {
         }))
     }
 
+    /// S3-0: the same job sent twice to the same Worker over the same
+    /// session; what is left of the first time does not end the second.
+    #[test]
+    fn what_a_worker_says_of_an_earlier_attempt_does_not_count() -> Result<()> {
+        use fusion_proto::v1::JobFailed;
+        let (dir, connection) = setup()?;
+        let job = submit(dir.path(), 1)?;
+        let send = |session: &str| -> Result<String> {
+            let commands =
+                collect_commands_for(&connection, "node-a", session, protocol::ATTEMPTS, false)?;
+            Ok(dispatched(&commands)[0].attempt_id.clone())
+        };
+        let of = |attempt_id: &str, mut event: WorkerJobEvent| {
+            event.attempt_id = attempt_id.to_owned();
+            event
+        };
+        let failed = || {
+            event(Event::Failed(JobFailed {
+                job_id: job.clone(),
+                kind: JobFailureKind::NonzeroExit as i32,
+                message: "first".to_owned(),
+                ..JobFailed::default()
+            }))
+        };
+        let first = send("s1")?;
+        interrupt_session(&connection, "s1", false)?;
+        connection.execute("UPDATE jobs SET not_before_ms = 0", [])?;
+        assert_eq!(state(&connection, &job), "queued");
+        let second = send("s1")?;
+        assert!(!first.is_empty() && first != second);
+        for late in [failed(), complete(&job)] {
+            assert!(record_event(&connection, "node-a", "s1", of(&first, late)).is_err());
+            assert_eq!(state(&connection, &job), "dispatched");
+        }
+        // Nor one that does not say of which it is.
+        assert!(record_event(&connection, "node-a", "s1", complete(&job)).is_err());
+        // Reconnected: only the current one is taken back; the other stops.
+        let resume = |attempt_id: &str| JobResume {
+            job_ids: vec![job.clone()],
+            attempt_ids: vec![attempt_id.to_owned()],
+        };
+        let resumed = resume_jobs(&connection, "node-a", "s1", &resume(&first))?;
+        assert_eq!(resumed.taken, 0);
+        // Stopping the first does not stop the second.
+        assert_eq!(resumed.not_expected, [(job.clone(), first.clone())]);
+        let resumed = resume_jobs(&connection, "node-a", "s2", &resume(&second))?;
+        assert_eq!((resumed.taken, resumed.not_expected.len()), (1, 0));
+        record_event(&connection, "node-a", "s2", of(&second, complete(&job)))?;
+        assert_eq!(state(&connection, &job), "completed");
+        // A second final event changes nothing.
+        record_event(&connection, "node-a", "s2", of(&first, failed()))?;
+        assert_eq!(state(&connection, &job), "completed");
+        Ok(())
+    }
+
+    /// A job whose output did not all arrive says so.
+    #[test]
+    fn output_that_did_not_arrive_is_noticed() -> Result<()> {
+        for (printed, whole) in [(Some(5), true), (Some(9), false), (None, true)] {
+            let (dir, connection) = setup()?;
+            let job = submit(dir.path(), 0)?;
+            collect_commands(&connection, "node-a", "s1")?;
+            let progress = event(Event::Progress(JobProgress {
+                job_id: job.clone(),
+                stream: OutputStream::Stdout as i32,
+                data: b"hello".to_vec(),
+                offset: Some(0),
+            }));
+            record_event(&connection, "node-a", "s1", progress)?;
+            let mut done = complete(&job);
+            done.output_bytes = printed;
+            record_event(&connection, "node-a", "s1", done)?;
+            assert_eq!(state(&connection, &job), "completed");
+            let warned = system_log(&connection, &job).contains("4 of its 9 bytes");
+            assert_eq!(warned, !whole);
+        }
+        Ok(())
+    }
+
+    /// S3-0: told to forget how a job ended once it is stored or refused,
+    /// never because the database failed.
+    #[test]
+    fn a_worker_forgets_a_final_event_only_when_it_is_settled() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let job = submit(dir.path(), 0)?;
+        collect_commands(&connection, "node-a", "s1")?;
+        let mut done = complete(&job);
+        done.attempt_id = "one".to_owned();
+        let stored = final_attempt(&done).expect("final");
+        assert_eq!((stored.job_id, stored.attempt_id), (job, "one".to_owned()));
+        assert!(final_attempt(&event(Event::Resume(JobResume::default()))).is_none());
+
+        assert!(settled(&Err(anyhow::anyhow!("of an earlier attempt"))));
+        connection.pragma_update(None, "query_only", true)?;
+        assert!(!settled(&record_event(
+            &connection,
+            "node-a",
+            "s1",
+            done.clone()
+        )));
+        connection.pragma_update(None, "query_only", false)?;
+        assert!(settled(&record_event(&connection, "node-a", "s1", done)));
+        Ok(())
+    }
+
     #[test]
     fn a_reconnected_worker_takes_back_its_jobs_and_only_those() -> Result<()> {
         let (dir, connection) = setup()?;
@@ -7327,18 +8328,21 @@ mod tests {
             &connection,
             "node-a",
             "s2",
-            &[
+            &has(&[
                 kept.clone(),
                 finished.clone(),
                 "4f6c1c84-0000-4000-8000-000000000000".to_owned(),
-            ],
+            ]),
         )?;
         assert_eq!(resumed.taken, 1);
         // The unknown job is not expected; the finished one is (its final
         // event comes again).
         assert_eq!(
             resumed.not_expected,
-            vec!["4f6c1c84-0000-4000-8000-000000000000".to_owned()]
+            vec![(
+                "4f6c1c84-0000-4000-8000-000000000000".to_owned(),
+                String::new()
+            )]
         );
         assert_eq!(state(&connection, &kept), "dispatched");
         // The job the Worker no longer has is interrupted (and retried).
@@ -7354,7 +8358,7 @@ mod tests {
         // Another node cannot take a job that is not its own.
         let other = submit(dir.path(), 0)?;
         collect_commands(&connection, "node-a", "s2")?;
-        let resumed = resume_jobs(&connection, "node-b", "s3", &[other.clone()])?;
+        let resumed = resume_jobs(&connection, "node-b", "s3", &has(&[other.clone()]))?;
         assert_eq!(resumed.taken, 0);
         assert_eq!(state(&connection, &other), "dispatched");
         assert!(record_event(&connection, "node-b", "s3", complete(&other)).is_err());
@@ -7380,7 +8384,7 @@ mod tests {
                 ..JobStart::default()
             })),
         )?;
-        resume_jobs(&connection, "node-a", "s2", &[])?;
+        resume_jobs(&connection, "node-a", "s2", &has(&[]))?;
         assert_eq!(state(&connection, &unreceived), "queued");
         assert_eq!(state(&connection, &started), "interrupted");
         Ok(())
@@ -7408,7 +8412,7 @@ mod tests {
             &connection,
             "node-a",
             "s2",
-            &[running.clone(), late.clone()],
+            &has(&[running.clone(), late.clone()]),
         )?;
         let commands = collect_commands(&connection, "node-a", "s2")?;
         assert!(commands.iter().any(|command| matches!(
@@ -7438,7 +8442,12 @@ mod tests {
         let earlier = active_jobs_at_start(&connection)?;
         assert_eq!(earlier.len(), 2);
         // worker-a comes back and takes its job; worker-b never does.
-        resume_jobs(&connection, "node-a", "s3", std::slice::from_ref(&kept))?;
+        resume_jobs(
+            &connection,
+            "node-a",
+            "s3",
+            &has(std::slice::from_ref(&kept)),
+        )?;
         assert_eq!(state(&connection, &never), "dispatched");
         assert_eq!(expire_jobs_from_before(&connection, &earlier)?, 1);
         assert_eq!(state(&connection, &never), "interrupted");
@@ -7809,11 +8818,11 @@ mod tests {
         connection.execute("UPDATE nodes SET paused = 1 WHERE node_id = 'node-b'", [])?;
         assert!(dispatched(&collect_commands(&connection, "node-a", "s1")?).is_empty());
         assert_eq!(state(&connection, &job_id), "queued");
-        let held = held_nodes(&connection)?;
+        let held = held_nodes(&connection, true)?;
         assert!(held["node-a"].starts_with("drained"), "{held:?}");
         assert_eq!(held["node-b"], "paused by its owner");
         crate::set_drained(dir.path(), "worker-a", false)?;
-        assert!(!held_nodes(&connection)?.contains_key("node-a"));
+        assert!(!held_nodes(&connection, true)?.contains_key("node-a"));
         // A job for that node (--node) waits while its owner has it paused.
         connection.execute("UPDATE nodes SET paused = 1 WHERE node_id = 'node-a'", [])?;
         assert!(dispatched(&collect_commands(&connection, "node-a", "s1")?).is_empty());
@@ -7826,10 +8835,97 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_node_gets_nothing_new_and_keeps_all_it_runs() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let running = submit(dir.path(), 0)?;
+        assert_eq!(
+            dispatched(&collect_commands(&connection, "node-a", "s1")?).len(),
+            1
+        );
+        // A service member runs there too.
+        connection.execute(
+            "UPDATE jobs SET state = 'running', member_name = 'web' WHERE job_id = ?1",
+            [&running],
+        )?;
+        let waiting = submit(dir.path(), 0)?;
+        connection.execute("UPDATE nodes SET busy = 1 WHERE node_id = 'node-a'", [])?;
+        // Nothing new, also with --node: it waits, and says why without
+        // saying which application.
+        assert!(dispatched(&collect_commands(&connection, "node-a", "s1")?).is_empty());
+        assert_eq!(state(&connection, &waiting), "queued");
+        let held = held_nodes(&connection, true)?;
+        assert_eq!(held["node-a"], "busy: its owner is using it");
+        // What runs stays: the dispatcher moves members only off drained and
+        // paused nodes.
+        assert!(!held_nodes(&connection, false)?.contains_key("node-a"));
+        crate::service::move_off_held(&connection, &held_nodes(&connection, false)?)?;
+        let (state_now, cancel): (String, bool) = connection.query_row(
+            "SELECT state, cancel_requested FROM jobs WHERE job_id = ?1",
+            [&running],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!((state_now.as_str(), cancel), ("running", false));
+        // Not busy again: the waiting one goes.
+        connection.execute("UPDATE nodes SET busy = 0 WHERE node_id = 'node-a'", [])?;
+        assert_eq!(
+            dispatched(&collect_commands(&connection, "node-a", "s1")?).len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn closing_a_blender_job_notes_it_in_the_library() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let check = || -> Result<(Option<i64>, Option<i64>, String)> {
+            Ok(connection.query_row(
+                "SELECT ok_ms, failed_ms, reason FROM app_checks
+                 WHERE app = 'blender' AND node_id = 'node-a'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        };
+        let ends = |good: bool| -> Result<()> {
+            let job_id = submit(dir.path(), 0)?;
+            connection.execute(
+                "UPDATE jobs SET job_type = ?2, job_type_version = '4.5.1' WHERE job_id = ?1",
+                params![job_id, fusion_build::blender::RENDER_TYPE],
+            )?;
+            collect_commands(&connection, "node-a", "s1")?;
+            let done = if good {
+                Event::Complete(JobComplete {
+                    job_id,
+                    finished_unix_ms: 2,
+                    ..JobComplete::default()
+                })
+            } else {
+                Event::Failed(fusion_proto::v1::JobFailed {
+                    job_id,
+                    kind: JobFailureKind::NonzeroExit as i32,
+                    message: "exit status 1".to_owned(),
+                    ..fusion_proto::v1::JobFailed::default()
+                })
+            };
+            record_event(&connection, "node-a", "s1", event(done))
+        };
+        ends(true)?;
+        let (ok, failed, _) = check()?;
+        assert!(ok.is_some() && failed.is_none());
+        ends(false)?;
+        let (still_ok, failed, reason) = check()?;
+        assert_eq!(still_ok, ok, "a failure keeps the last good run");
+        assert!(
+            failed.is_some() && reason.contains("exit status 1"),
+            "{reason}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_job_that_is_not_idempotent_waits_for_the_user_to_retry_it() -> Result<()> {
         let (dir, connection) = setup()?;
         let job_id = submit(dir.path(), 3)?;
-        let commands = collect_commands(&connection, "node-a", "s1")?;
+        let mut commands = collect_commands(&connection, "node-a", "s1")?;
         let types = [fusion_proto::v1::JobTypeInfo {
             files: false,
             version: String::new(),
@@ -7838,7 +8934,8 @@ mod tests {
             not_idempotent: true,
             ..Default::default()
         }];
-        mark_not_idempotent(&connection, &commands, &types)?;
+        mark_not_idempotent(&connection, &mut commands, &types)?;
+        assert_eq!(dispatched(&commands).len(), 1);
         interrupt_session(&connection, "s1", false)?;
         assert_eq!(state(&connection, &job_id), "interrupted");
         assert!(system_log(&connection, &job_id).contains("fusion job retry"));
@@ -7857,6 +8954,48 @@ mod tests {
         assert_eq!((attempts, max_attempts), (2, 2));
         // Only jobs that ended without completing.
         assert!(retry_job(dir.path(), &job_id).is_err());
+        Ok(())
+    }
+
+    /// S3-0: a job sent after the copy was made waits again once it is
+    /// restored: only one that can run twice is sent by itself.
+    #[test]
+    fn after_a_restore_a_job_that_may_have_run_waits_for_a_person() -> Result<()> {
+        for not_idempotent in [true, false] {
+            let (dir, connection) = setup()?;
+            let job_id = submit(dir.path(), 3)?;
+            let copy = crate::backup::make(dir.path(), "manual-")?;
+            collect_commands(&connection, "node-a", "s1")?;
+            record_event(&connection, "node-a", "s1", complete(&job_id))?;
+            drop(connection);
+            crate::backup::restore(dir.path(), &copy)?;
+
+            let types = [fusion_proto::v1::JobTypeInfo {
+                name: "echo".to_owned(),
+                not_idempotent,
+                ..Default::default()
+            }];
+            let connection = open_database(dir.path())?;
+            let send = || -> Result<usize> {
+                let mut commands = collect_commands(&connection, "node-a", "s2")?;
+                mark_not_idempotent(&connection, &mut commands, &types)?;
+                Ok(dispatched(&commands).len())
+            };
+            if not_idempotent {
+                assert_eq!(send()?, 0);
+                // The Worker still had how it ended: told, for that person.
+                for _ in 0..2 {
+                    record_event(&connection, "node-a", "s2", complete(&job_id))?;
+                }
+                let log = system_log(&connection, &job_id);
+                assert_eq!(log.matches("already ran this job").count(), 1, "{log}");
+                assert_eq!(state(&connection, &job_id), "interrupted");
+                assert!(system_log(&connection, &job_id).contains("fusion job retry"));
+                retry_job(dir.path(), &job_id)?;
+            }
+            assert_eq!(send()?, 1);
+            assert_eq!(state(&connection, &job_id), "dispatched");
+        }
         Ok(())
     }
 
@@ -7904,6 +9043,263 @@ mod tests {
                 "UPDATE jobs SET started_ms = started_ms - ?2 WHERE job_id = ?1",
                 params![submit.job_id, ago_ms],
             )?;
+        }
+        Ok(())
+    }
+
+    /// A Worker of `cpus` CPUs whose `kind` comes from `sheet` ("": by hand).
+    fn with_sheet(kind: &str, sheet: &str, cpus: u32) -> fusion_proto::v1::JobSupport {
+        let mut support = budget();
+        support.cpu_millicores = cpus * 1000;
+        support.types[0].name = kind.to_owned();
+        support.types[0].sheet = sheet.to_owned();
+        support
+    }
+
+    /// A batch of `pieces` numbers, one CPU each.
+    fn sheet_batch(dir: &Path, kind: &str, node: Option<&str>, pieces: u64) -> Result<String> {
+        crate::batch::submit_batch(
+            dir,
+            SubmitOptions {
+                node: node.map(str::to_owned),
+                job_type: kind.to_owned(),
+                args: vec!["{first}".to_owned()],
+                cpu_millicores: Some(1000),
+                memory_max_bytes: Some(1 << 20),
+                ..options(1)
+            },
+            (1, pieces),
+            Some(1),
+        )
+    }
+
+    fn sheets_of(connection: &Connection, batch: &str) -> Vec<Option<String>> {
+        connection
+            .prepare("SELECT DISTINCT req_sheet FROM jobs WHERE batch_id = ?1")
+            .and_then(|mut all| all.query_map([batch], |row| row.get(0))?.collect())
+            .expect("sheets")
+    }
+
+    /// 7b: two Workers with the same type name and another sheet never share
+    /// a batch, not even within one pass, nor after one of them changes it.
+    #[test]
+    fn a_batch_keeps_to_the_sheet_it_started_with() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let both = ["node-a".to_owned(), "node-b".to_owned()];
+        let (one, two) = ("1".repeat(64), "2".repeat(64));
+        let batch = sheet_batch(dir.path(), "echo", None, 4)?;
+        let at = |a: &'static str, b: &'static str| {
+            move |node: &str| {
+                let sheet = if node == "node-a" { a } else { b };
+                Some(with_sheet("echo", &sheet.repeat(64), 2))
+            }
+        };
+        // One each: the tie is settled the same way every time.
+        assign_waiting(&connection, &both, at("2", "1"))?;
+        assert_eq!(sheets_of(&connection, &batch), [Some(two.clone())]);
+        let nodes = |first: i64| node_of(&connection, &job_at(&connection, &batch, first, false));
+        assert_eq!(
+            [nodes(1).0, nodes(2).0, nodes(3).0, nodes(4).0],
+            ["node-a", "node-a", "", ""]
+        );
+        let why = nodes(1).1.unwrap_or_default();
+        assert!(
+            why.contains("not chosen: worker-b: F14: ") && why.contains("111111111111,"),
+            "{why}"
+        );
+        // It is what the Worker is sent.
+        let mut commands = collect_commands(&connection, "node-a", "s1")?;
+        keep_to_sheet(
+            &connection,
+            &mut commands,
+            &with_sheet("echo", &two, 2).types,
+        )?;
+        let sent = dispatched(&commands);
+        assert_eq!(sent.len(), 2);
+        assert!(sent.iter().all(|submit| submit.sheet == two));
+        // Its owner changes it halfway: nobody has the batch's any more.
+        interrupt_session(&connection, "s1", false)?;
+        connection.execute("UPDATE jobs SET not_before_ms = NULL", [])?;
+        assign_waiting(&connection, &both, at("1", "1"))?;
+        for first in 1..=4 {
+            let (node, why) = nodes(first);
+            assert_eq!(node, "");
+            assert_eq!(why.unwrap_or_default().matches("F14: ").count(), 2);
+        }
+        // Another one has it: the rest go there, a copy of a piece too.
+        assign_waiting(&connection, &both, at("1", "2"))?;
+        assert_eq!(nodes(1).0, "node-b");
+        run_on(&connection, "node-b", "s2", 60_000)?;
+        for first in [1, 2] {
+            let job = job_at(&connection, &batch, first, false);
+            if first == 1 {
+                record_event(&connection, "node-b", "s2", complete(&job))?;
+                connection.execute(
+                    "UPDATE jobs SET finished_ms = started_ms + 100 WHERE job_id = ?1",
+                    [&job],
+                )?;
+            }
+        }
+        connection.execute(
+            "UPDATE jobs SET state = 'completed', started_ms = 1, finished_ms = 101, node_id = 'node-b'
+             WHERE batch_id = ?1 AND state = 'queued'",
+            [&batch],
+        )?;
+        copy_slow_pieces(&connection)?;
+        let copy = job_at(&connection, &batch, 2, true);
+        assign_waiting(&connection, &both, at("1", "2"))?;
+        let (node, why) = node_of(&connection, &copy);
+        assert_eq!(node, "");
+        assert!(why.unwrap_or_default().contains("worker-a: F14: "));
+        // Another batch is free to use the other sheet; a job on its own is
+        // tied to none.
+        let alone = submit_job(
+            dir.path(),
+            SubmitOptions {
+                node: None,
+                ..options(0)
+            },
+        )?;
+        let next = sheet_batch(dir.path(), "echo", None, 1)?;
+        assign_waiting(&connection, &both, at("1", "1"))?;
+        assert_eq!(sheets_of(&connection, &next), [Some(one)]);
+        let tied: Option<String> = connection.query_row(
+            "SELECT req_sheet FROM jobs WHERE job_id = ?1",
+            [&alone],
+            |row| row.get(0),
+        )?;
+        assert_eq!(tied, None);
+        Ok(())
+    }
+
+    /// 7b: with `--node` the Master does not choose; what it sends is looked
+    /// at. The same for a piece whose Worker changed its sheet in between.
+    #[test]
+    fn a_piece_is_not_sent_to_a_worker_whose_sheet_changed() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let (one, two) = ("1".repeat(64), "2".repeat(64));
+        for node in [Some("worker-a"), None] {
+            let batch = sheet_batch(dir.path(), "echo", node, 2)?;
+            let second = job_at(&connection, &batch, 2, false);
+            let send = |sheet: &str| -> Result<Vec<JobSubmit>> {
+                let support = with_sheet("echo", sheet, 1);
+                assign_waiting(&connection, &["node-a".to_owned()], |_| {
+                    Some(with_sheet("echo", &one, 4))
+                })?;
+                let mut commands = collect_commands(&connection, "node-a", "s1")?;
+                keep_to_sheet(&connection, &mut commands, &support.types)?;
+                Ok(dispatched(&commands))
+            };
+            connection.execute(
+                "UPDATE jobs SET not_before_ms = 1 << 60 WHERE job_id = ?1",
+                [&second],
+            )?;
+            assert_eq!(send(&one)?.len(), 1);
+            assert_eq!(sheets_of(&connection, &batch), [Some(one.clone())]);
+            for sheet in [two.as_str(), ""] {
+                connection.execute(
+                    "UPDATE jobs SET not_before_ms = NULL WHERE job_id = ?1",
+                    [&second],
+                )?;
+                assert!(send(sheet)?.is_empty());
+                assert_eq!(state(&connection, &second), "queued");
+                let (attempts, waits, why): (i64, bool, Option<String>) = connection.query_row(
+                    "SELECT attempts, not_before_ms > created_ms, message FROM jobs WHERE job_id = ?1",
+                    [&second],
+                    |row| Ok((row.get(0)?, row.get::<_, Option<bool>>(1)?.unwrap_or(false), row.get(2)?)),
+                )?;
+                assert_eq!((attempts, waits), (0, node.is_some()));
+                // Chosen by the Master, it is chosen again; where, says why.
+                assert_eq!(
+                    why.is_some_and(|why| why.starts_with("F14: ")),
+                    node.is_some()
+                );
+                let expected = if node.is_some() { "node-a" } else { "" };
+                assert_eq!(node_of(&connection, &second).0, expected);
+            }
+            // The sheet comes back: it goes, and no longer says it waits.
+            connection.execute("UPDATE jobs SET not_before_ms = NULL", [])?;
+            assert_eq!(send(&one)?.len(), 1);
+            let why: Option<String> = connection.query_row(
+                "SELECT message FROM jobs WHERE job_id = ?1",
+                [&second],
+                |row| row.get(0),
+            )?;
+            assert_eq!(why, None);
+            connection.execute("UPDATE jobs SET state = 'completed'", [])?;
+        }
+        Ok(())
+    }
+
+    /// 7b (H2): the Blender adapter and one sheet of it share a render, two
+    /// sheets do not.
+    #[test]
+    fn the_blender_adapter_shares_a_render_with_a_sheet() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let kind = fusion_build::blender::RENDER_TYPE;
+        let one = "1".repeat(64);
+        let send = |node: &str, sheet: &str| -> Result<usize> {
+            let mut commands = collect_commands(&connection, node, "s1")?;
+            keep_to_sheet(
+                &connection,
+                &mut commands,
+                &with_sheet(kind, sheet, 1).types,
+            )?;
+            Ok(dispatched(&commands).len())
+        };
+        let batch = sheet_batch(dir.path(), kind, None, 3)?;
+        assign_waiting(&connection, &["node-a".to_owned()], |_| {
+            Some(with_sheet(kind, "", 1))
+        })?;
+        assert_eq!(send("node-a", "")?, 1);
+        assert_eq!(sheets_of(&connection, &batch), [None]);
+        let both = ["node-a".to_owned(), "node-b".to_owned()];
+        assign_waiting(&connection, &both, |node| {
+            Some(with_sheet(
+                kind,
+                if node == "node-a" { "" } else { &one },
+                1,
+            ))
+        })?;
+        assert_eq!(sheets_of(&connection, &batch), [Some(one.clone())]);
+        assert_eq!(send("node-b", &one)?, 1);
+        connection.execute(
+            "UPDATE jobs SET state = 'completed' WHERE state = 'dispatched'",
+            [],
+        )?;
+        // The adapter may still take the last one; another sheet may not.
+        let last = job_at(&connection, &batch, 3, false);
+        assign_waiting(&connection, &both[1..], |_| {
+            Some(with_sheet(kind, &"2".repeat(64), 1))
+        })?;
+        assert_eq!(node_of(&connection, &last).0, "");
+        assign_waiting(&connection, &both[..1], |_| Some(with_sheet(kind, "", 1)))?;
+        assert_eq!(send("node-a", "")?, 1);
+        Ok(())
+    }
+
+    /// 7b: a mended sheet is chosen by `batch retry` only while no piece is
+    /// done: it would mix two.
+    #[test]
+    fn a_batch_chooses_its_sheet_again_only_with_nothing_done() -> Result<()> {
+        for done in [false, true] {
+            let (dir, connection) = setup()?;
+            let batch = sheet_batch(dir.path(), "echo", None, 2)?;
+            let on = |sheet: &'static str| {
+                assign_waiting(&connection, &["node-a".to_owned()], move |_| {
+                    Some(with_sheet("echo", &sheet.repeat(64), 1))
+                })
+            };
+            on("1")?;
+            let end = if done { "completed" } else { "failed" };
+            connection.execute(
+                "UPDATE jobs SET state = ?2 WHERE batch_id = ?1 AND node_id != ''",
+                params![batch, end],
+            )?;
+            crate::batch::retry_batch(dir.path(), &batch, false)?;
+            on("2")?;
+            let kept = if done { "1" } else { "2" };
+            assert_eq!(sheets_of(&connection, &batch), [Some(kept.repeat(64))]);
         }
         Ok(())
     }
@@ -8167,6 +9563,65 @@ mod tests {
                 Err(format!("{error:#}"))
             }
         }
+    }
+
+    #[test]
+    fn a_batch_may_leave_more_than_a_job() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let batch = batch_done_by(dir.path(), &connection, &FOUR[..3], &[])?;
+        // 6 GiB as far as the manifests say, without writing them.
+        let large = connection.execute(
+            "UPDATE jobs SET outputs_json = replace(outputs_json, '\"size\":8', '\"size\":2147483648')",
+            [],
+        )?;
+        assert_eq!(large, 3);
+        match fetch(dir.path(), &batch, false) {
+            Ok(out) => assert_parts(&out, 3),
+            // This disk may not have 6 GiB free; the limit is not the reason.
+            Err(error) => assert!(error.contains("not enough disk"), "{error}"),
+        }
+        // A job on its own, and each piece, keep their limit.
+        let first = job_at(&connection, &batch, 1, false);
+        let mut files = manifest(&connection, &first, "outputs_json")?;
+        assert_eq!(files[0].size, artifact::MAX_FILE_BYTES);
+        for name in ["x", "y"] {
+            files.push(artifact::Entry {
+                path: name.to_owned(),
+                ..files[0].clone()
+            });
+        }
+        connection.execute(
+            "UPDATE jobs SET outputs_json = ?2 WHERE job_id = ?1",
+            params![first, serde_json::to_string(&files)?],
+        )?;
+        let error = fetch(dir.path(), &batch, false).expect_err("a piece over the limit");
+        assert!(error.contains("too large"), "{error}");
+        let out = dir.path().join("job");
+        let error = fetch_outputs(dir.path(), &first, Some(out.clone())).expect_err("a job");
+        assert!(error.to_string().contains("too large"), "{error}");
+        assert!(!out.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn results_that_do_not_fit_leave_nothing_half_copied() -> Result<()> {
+        let (dir, connection) = setup()?;
+        let batch = batch_done_by(dir.path(), &connection, &FOUR[..1], &[])?;
+        let job = job_at(&connection, &batch, 1, false);
+        let one = manifest(&connection, &job, "outputs_json")?.remove(0);
+        // About 200 TB, as far as the list says.
+        let many: Vec<_> = (0..100_000)
+            .map(|number| artifact::Entry {
+                path: format!("f{number}"),
+                size: artifact::MAX_FILE_BYTES,
+                ..one.clone()
+            })
+            .collect();
+        let out = dir.path().join("out");
+        let error = write_outputs(dir.path(), &many, &out).expect_err("it cannot fit");
+        assert!(error.to_string().contains("not enough disk"), "{error}");
+        assert!(!out.exists());
+        Ok(())
     }
 
     /// The stored file with `part_<number>`.
@@ -8583,7 +10038,7 @@ mod tests {
                 .any(|entry| entry
                     .file_name()
                     .to_string_lossy()
-                    .contains("before-schema-8-")),
+                    .contains("before-schema-")),
             "no copy was made"
         );
         assert_parts(&fetch(dir.path(), &after, false).expect("whole"), 4);
@@ -8875,9 +10330,9 @@ mod tests {
                 params![job, node, state],
             )?;
         }
-        assert!(completed_with(&connection, "node-a", "abc")?);
-        assert!(!completed_with(&connection, "node-a", "abd")?);
-        assert!(!completed_with(&connection, "node-b", "abc")?);
+        assert!(recent_files(&connection, "node-a")?.contains("abc"));
+        assert_eq!(recent_files(&connection, "node-a")?.len(), 1);
+        assert!(recent_files(&connection, "node-b")?.is_empty());
         Ok(())
     }
 
@@ -8967,6 +10422,30 @@ mod tests {
         let mut nodes = members()?.into_iter().map(|m| m.1).collect::<Vec<_>>();
         nodes.sort();
         assert_eq!(nodes, ["node-a", "node-b", "node-c"]);
+        // One goes before its member is sent, and another has its own
+        // already: that one is stopped, and all wait to go together again.
+        run_on(&connection, "node-a", "sa", 0)?;
+        assign_waiting(&connection, &two, support)?;
+        crate::service::stop_after_critical(&connection)?;
+        crate::service::release(&connection)?;
+        for (job_id, node, state, _) in members()? {
+            if state == "queued" {
+                assert_eq!(node, "");
+                continue;
+            }
+            assert_eq!(node, "node-a");
+            assert!(system_log(&connection, &job_id).contains("another member of its group"));
+            record_event(
+                &connection,
+                &node,
+                "sa",
+                fail(&job_id, JobFailureKind::Cancelled),
+            )?;
+        }
+        place_groups(&connection, &two, support)?;
+        assert!(members()?.iter().all(|m| m.1.is_empty()));
+        place_groups(&connection, &three, support)?;
+        assert!(members()?.iter().all(|m| !m.1.is_empty()));
         for (node, session) in [("node-a", "sa"), ("node-b", "sb"), ("node-c", "sc")] {
             run_on(&connection, node, session, 0)?;
         }
@@ -8994,7 +10473,12 @@ mod tests {
                 fail(&job_id, JobFailureKind::Cancelled),
             )?;
         }
-        // All wait again, none sent until the pause ends; then all go.
+        // All wait again, none sent until the pause ends; then all go. The
+        // pause is 1 s, which a busy machine may take to get here.
+        connection.execute(
+            "UPDATE jobs SET not_before_ms = not_before_ms + 60000 WHERE run_id = ?1",
+            [&run],
+        )?;
         assert!(members()?.iter().all(|m| m.1.is_empty() && m.2 == "queued"));
         place_groups(&connection, &three, support)?;
         assert!(members()?.iter().all(|m| m.1.is_empty()));

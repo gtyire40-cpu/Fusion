@@ -187,6 +187,13 @@ message JobSupport {
   // Phase 5: kept by the Master from the last heartbeat
   // (HeartbeatRequest.jobs_memory_headroom_bytes); a Worker leaves it 0.
   uint64 jobs_memory_headroom_bytes = 12;
+  // Phase 7.0: the limits it really applies: the controller is delegated
+  // and going over the limit on purpose was stopped. limits_known false: a
+  // Worker from before; the Master sends it jobs as before.
+  bool limits_known = 13;
+  bool limit_memory = 14;
+  bool limit_cpu = 15;
+  bool limit_pids = 16;
 }
 
 message JobTypeInfo {
@@ -212,6 +219,12 @@ message JobTypeInfo {
   // "png-pixels-1" (PNG files equal when their decoded pixels are). Empty:
   // byte for byte. It joins the result key, so it never mixes with bytes.
   string comparator = 9;
+  // Phase 7.0: its owner's file does not say whether it uses the sandbox. A
+  // later version turns such a type off: its Master must know before it
+  // sends that version to this Worker.
+  bool sandbox_unsaid = 10;
+  // Phase 7b: the SHA-256 of the data sheet it comes from (empty: from none).
+  string sheet = 11;
 }
 
 message CompileSupport {
@@ -438,6 +451,29 @@ message HeartbeatRequest {
   // less what it uses now): the Master keeps it out of the room for a new
   // job. Absent from Workers from before and without cgroups.
   optional uint64 jobs_memory_headroom_bytes = 7;
+  // Protocol 9 (Aplicaciones): the applications of its menu, only when
+  // they changed or the connection is new; absent: as last sent.
+  AppList apps = 8;
+  // Protocol 9: an application its owner marked is open, so it takes no
+  // new jobs or units (what runs stays). Never which one. Absent: false.
+  bool busy = 9;
+}
+
+// What a Worker's owner lets the Master see of its applications.
+message AppList {
+  // False: its owner shares nothing (and apps is empty).
+  bool shared = 1;
+  repeated DetectedApp apps = 2;
+}
+
+// One entry of its menu (.desktop): never paths, commands or files.
+message DetectedApp {
+  // Its desktop id without ".desktop", e.g. "org.blender.Blender".
+  string id = 1;
+  string name = 2;
+  // game, settings, development, graphics, media, network, office,
+  // science or other.
+  string category = 3;
 }
 
 message JobBudget {
@@ -523,7 +559,16 @@ message MasterJobCommand {
     KeepBackup keep_backup = 5;
     // D4: replace your program with this one. Only to self_update.
     SelfUpdate self_update = 6;
+    // S3-0: only sent to Workers with protocol 9.
+    JobStored stored = 7;
   }
+}
+
+// The Master has stored how this attempt ended (or has no use for it): the
+// Worker need not keep its final event any longer.
+message JobStored {
+  string job_id = 1;
+  string attempt_id = 2;
 }
 
 message KeepBackup {
@@ -564,6 +609,14 @@ message JobSubmit {
   // "name:port" of the members whose port must answer before its program
   // starts (the "ready" of the role it comes after).
   repeated string wait_for = 14;
+  // Protocol 9 (S3-0): this sending of the job, new each time. The Worker
+  // repeats it in every event, and the Master ignores those of another one.
+  // Empty for older Workers and for compilation units.
+  string attempt_id = 15;
+  // Phase 7b: the data sheet the Master counts on (JobTypeInfo.sheet). A
+  // Worker with another one starts nothing. Empty: any. Older Workers, which
+  // have no sheets, ignore it.
+  string sheet = 16;
 }
 
 // Minimum hardware a job needs, unlike JobLimits (the most it may use).
@@ -585,6 +638,8 @@ message JobLimits {
 message JobCancel {
   string job_id = 1;
   string reason = 2;
+  // S3-0: only this attempt; empty: whichever runs.
+  string attempt_id = 3;
 }
 
 // Phase 5d (P2): freeze a running job without losing its state, to make
@@ -609,6 +664,11 @@ message WorkerJobEvent {
     // D4: a SelfUpdate was refused or failed; it goes on with its program.
     UpdateFailed update_failed = 8;
   }
+  // Protocol 9: the attempt_id of the JobSubmit it is about.
+  string attempt_id = 9;
+  // S3-0: with complete and failed: all the job printed (stdout and stderr),
+  // for the Master to notice what did not arrive.
+  optional uint64 output_bytes = 10;
 }
 
 message BackupKept {
@@ -626,6 +686,8 @@ message UpdateFailed {
 // interrupted.
 message JobResume {
   repeated string job_ids = 1;
+  // Protocol 9: the attempt of each one, in the same order.
+  repeated string attempt_ids = 2;
 }
 
 message JobAccept {

@@ -61,7 +61,7 @@ pub fn socket_path(data_dir: &Path) -> PathBuf {
 }
 
 /// Extra time for a Worker to download a compiler package the first time.
-const DOWNLOAD_ALLOWANCE: Duration = Duration::from_secs(120);
+pub(crate) const DOWNLOAD_ALLOWANCE: Duration = Duration::from_secs(120);
 const MAX_UNIT_TIMEOUT_SECS: u64 = 3600;
 
 #[derive(Clone, Debug)]
@@ -70,6 +70,9 @@ pub(crate) struct NodeFeatures {
     pub(crate) compile: CompileSupport,
     /// Phase 5: its job types and budget (`None` from older Workers).
     pub(crate) jobs: Option<JobSupport>,
+    /// Aplicaciones: its menu as its owner shares it, from its heartbeats
+    /// (`None` until one brings it: older Workers never do).
+    pub(crate) apps: Option<fusion_proto::v1::AppList>,
 }
 
 /// A unit sent to a Worker and waiting for its result.
@@ -207,8 +210,21 @@ impl UnitHub {
                 protocol,
                 compile,
                 jobs,
+                apps: None,
             },
         );
+    }
+
+    /// Aplicaciones: what a heartbeat brought, already checked.
+    pub(crate) fn set_apps(&self, node_id: &str, apps: fusion_proto::v1::AppList) {
+        if let Some(features) = self
+            .features
+            .lock()
+            .expect("features lock")
+            .get_mut(node_id)
+        {
+            features.apps = Some(apps);
+        }
     }
 
     /// A Worker's budget for jobs now (heartbeat): the Master places jobs
@@ -592,15 +608,16 @@ pub struct BuildApi {
 impl BuildApi {
     pub(crate) async fn compile(&self, request: UnitRequest) -> Result<UnitResult, String> {
         let unit = request.unit.ok_or("the request has no unit")?;
-        let (node_id, node_name) = {
-            let connection = open_database(&self.data_dir).map_err(|e| format!("{e:#}"))?;
-            let (node_id, node_name) = crate::jobs::resolve_node(&connection, &request.node)
-                .map_err(|e| format!("{e:#}"))?;
-            if crate::is_revoked(&connection, &node_id).map_err(|e| format!("{e:#}"))? {
-                return Err(format!("{node_name} has been revoked"));
-            }
-            (node_id, node_name)
-        };
+        let (node_id, node_name, revoked) = crate::blocking(|| {
+            let connection = open_database(&self.data_dir)?;
+            let (node_id, node_name) = crate::jobs::resolve_node(&connection, &request.node)?;
+            let revoked = crate::is_revoked(&connection, &node_id)?;
+            anyhow::Ok((node_id, node_name, revoked))
+        })
+        .map_err(|error| format!("{error:#}"))?;
+        if revoked {
+            return Err(format!("{node_name} has been revoked"));
+        }
         let features = self
             .hub
             .features(&node_id)
@@ -769,6 +786,7 @@ impl Drop for PendingGuard<'_> {
                         "nobody waits for this unit any more",
                         "ya nadie espera esta unidad"
                     ),
+                    attempt_id: String::new(),
                 })),
             }));
         }
@@ -1301,7 +1319,7 @@ pub(crate) async fn connect_socket(
 
 /// The stored package of `compiler_path` (packing it the first time) and
 /// the compiler's identity.
-fn toolchain_for(data_dir: &Path, compiler_path: &Path) -> Result<(String, String)> {
+pub(crate) fn toolchain_for(data_dir: &Path, compiler_path: &Path) -> Result<(String, String)> {
     use fusion_build::{compiler, toolchain};
     let store = toolchain_dir(data_dir);
     let identity = compiler::identity_uncached(&std::fs::canonicalize(compiler_path)?)?;

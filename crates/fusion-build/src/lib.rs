@@ -16,6 +16,7 @@ pub mod direct;
 pub mod history;
 pub mod invocation;
 pub mod remote;
+pub mod sheet;
 pub mod socket;
 pub mod toolchain;
 pub mod tree;

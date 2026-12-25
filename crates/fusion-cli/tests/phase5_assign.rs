@@ -217,7 +217,19 @@ fn the_master_chooses_a_worker_that_runs_the_job_and_has_room() {
     }
     assert!(last.contains("its budget is 0.5 CPUs"), "{last}");
     fusion(dir_b.path(), &["worker", "budget", "--reset"]);
-    wait_for_state(data_dir.path(), &too_big, "completed");
+    // Within its budget again, but here nothing limits the CPU: it is not
+    // run without the limit it asks for, although --allow-unlimited.
+    wait_until(|| {
+        fusion(data_dir.path(), &["job", "show", &too_big]).contains("e2e-b: cannot limit the CPU")
+    });
+    let show = fusion(data_dir.path(), &["job", "show", &too_big]);
+    assert!(show.contains("State: queued"), "{show}");
+    fusion(data_dir.path(), &["job", "cancel", &too_big]);
+    let many = submit_anywhere(data_dir.path(), &["--pids", "9", "sleep", "1"]);
+    wait_until(|| {
+        fusion(data_dir.path(), &["job", "show", &many]).contains("e2e-b: cannot limit processes")
+    });
+    fusion(data_dir.path(), &["job", "cancel", &many]);
 
     // 5d (E2): the jobs that ended, the queue and the Workers. Without
     // cgroups, their real use is unknown.

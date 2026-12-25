@@ -147,7 +147,7 @@ A paired Worker remembers its Master and reconnects by itself, also when it chan
 
 **Direct cable without a router.** The `fe80::` addresses Linux gives each interface are enough. If NetworkManager turns the connection off for lack of DHCP: `nmcli connection modify "<connection>" ipv4.method link-local ipv6.method link-local`. Typed by hand, an `fe80::` address carries its interface: `fusion worker join fe80::67e6:…%enp0s25`.
 
-**Master backups.** The Master keeps a daily copy of its database (the last 7) and another before each migration. `fusion master backup` makes one now; `fusion master restore <copy>` brings it back with the Master stopped. `fusion master offsite enable <worker>` also keeps an encrypted daily copy on a Worker. Backups do not include the CA: keep `ca.pem` and `ca-key.pem` apart, and keep the key private.
+**Master backups.** The Master keeps a daily copy of its database (the last 7) and another before each migration. `fusion master backup` makes one now; `fusion master restore <copy>` brings it back with the Master stopped; jobs that were waiting in that copy and are not safe to run twice are not sent by themselves, as they may have run already: they stay interrupted until you use `fusion job retry`. `fusion master offsite enable <worker>` also keeps an encrypted daily copy on a Worker. Backups do not include the CA: keep `ca.pem` and `ca-key.pem` apart, and keep the key private.
 
 Worker certificates last one year and are not renewed automatically yet.
 
@@ -173,6 +173,7 @@ Options go before the job type:
 | `--timeout <s>` | Maximum time (by default, the job type's or 3600 s) |
 | `--priority low\|normal\|high` | Queue order. With no room, an urgent job freezes lower-priority ones |
 | `--speculative --useful-for 10m` | Compute it ahead, in case it is asked for later. Only for `cacheable` types ([Predictive Compute](docs/en/predictive-compute.md)) |
+| `--at 23:00` or `--at "2026-12-25 23:00"` | Do not start before that time, by the Master's clock. It waits in the queue without taking a Worker, also for a batch or with `fusion render`. If the Master is off at that time, it starts when it is back; Fusion does not wake sleeping machines |
 | `--retries <n>` and `--retry-on disconnect,error,exit,timeout,oom,rejected` | Which failures are retried, with growing waits |
 | `--file PATH[=NAME]` | Input files, read-only in `in/`. What the job leaves in `out/` is collected with `fusion job fetch <id>` |
 | `--range 1-100 --per 5 <type> {first} {last}` | Batch: splits the job into pieces shared among the free Workers (`fusion batch show\|fetch\|retry\|cancel`) |
@@ -187,7 +188,7 @@ If the connection drops, the Worker keeps its running jobs up to 120 s, and the 
 }
 ```
 
-Full guide: [docs/en/job-types.md](docs/en/job-types.md). `fusion worker types` checks the file. Register only programs you trust: `/bin/sh` with arguments allowed amounts to arbitrary execution.
+To split a big job and get its result already joined, without scripts, there are **sheets** (format on trial): `fusion type run <sheet> --input … --out …`. Full guide: [docs/en/job-types.md](docs/en/job-types.md). `fusion worker types` checks the file. Register only programs you trust: `/bin/sh` with arguments allowed amounts to arbitrary execution.
 
 ### Budget, pause and game mode
 
@@ -199,6 +200,16 @@ fusion worker budget --reset
 fusion worker pause                         # freezes the jobs; resume goes on
 fusion nodes drain <node>                   # on the Master: sends it nothing new (undrain gives it back)
 ```
+
+A machine can also step aside on its own while you use an application. It is set on that machine, here or in its panel, without restarting the Worker:
+
+```bash
+fusion worker apps                          # the applications of its menu; it opens none
+fusion worker apps room blender             # while Blender is open, it takes no new jobs (unroom undoes it)
+fusion worker apps see                      # lets the Master see the names (off at first; off turns it off)
+```
+
+What was already running goes on. Once the application is closed, it takes jobs again in about 20 seconds. Fusion's own jobs do not count as an open application.
 
 With the package installed, the Fusion icon menu has "Game mode (pause this machine)". The Worker freezes its jobs while the owner uses the CPU and lets them go on a second later (`--share-cpu` turns it off), and runs with less CPU weight than the rest of the machine (`--cpu-weight`, 20 by default), and `--cpu-affinity 2-3` keeps it to some CPUs.
 

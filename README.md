@@ -147,7 +147,7 @@ Un Worker emparejado recuerda su Master y se reconecta solo, también si cambia 
 
 **Cable directo sin router.** Basta con las direcciones `fe80::` que Linux da a cada interfaz. Si NetworkManager desactiva la conexión al no recibir DHCP: `nmcli connection modify "<conexión>" ipv4.method link-local ipv6.method link-local`. Escrita a mano, una dirección `fe80::` lleva su interfaz: `fusion worker join fe80::67e6:…%enp0s25`.
 
-**Copias del Master.** El Master guarda una copia diaria de su base de datos (las 7 últimas) y otra antes de cada migración. `fusion master backup` hace una ahora; `fusion master restore <copia>` la recupera con el Master parado. `fusion master offsite enable <worker>` guarda además cada día una copia cifrada en un Worker. Las copias no incluyen la CA: guarda aparte `ca.pem` y `ca-key.pem`, y mantén privada la clave.
+**Copias del Master.** El Master guarda una copia diaria de su base de datos (las 7 últimas) y otra antes de cada migración. `fusion master backup` hace una ahora; `fusion master restore <copia>` la recupera con el Master parado; los trabajos que esperaban en esa copia y no se pueden repetir no se envían solos, porque quizá ya se hicieron: quedan interrumpidos hasta que uses `fusion job retry`. `fusion master offsite enable <worker>` guarda además cada día una copia cifrada en un Worker. Las copias no incluyen la CA: guarda aparte `ca.pem` y `ca-key.pem`, y mantén privada la clave.
 
 Los certificados de los Workers duran un año y todavía no se renuevan solos.
 
@@ -173,6 +173,7 @@ Las opciones van antes del tipo de trabajo:
 | `--timeout <s>` | Tiempo máximo (por defecto, el del tipo de trabajo o 3600 s) |
 | `--priority low\|normal\|high` | Orden en la cola. Si no hay sitio, un trabajo urgente congela los de menor prioridad |
 | `--speculative --useful-for 10m` | Calcularlo por adelantado, por si se pide luego. Solo con tipos `cacheable` ([cálculo anticipado](docs/computo-predictivo.md)) |
+| `--at 23:00` o `--at "2026-12-25 23:00"` | No empezar antes de esa hora, la del reloj del Master. Espera en la cola sin ocupar ningún Worker, también en un lote o en `fusion render`. Si el Master está apagado a esa hora, empieza al volver; Fusion no despierta equipos dormidos |
 | `--retries <n>` y `--retry-on disconnect,error,exit,timeout,oom,rejected` | Qué fallos se reintentan, con espera creciente |
 | `--file RUTA[=NOMBRE]` | Archivos de entrada, en solo lectura en `in/`. Lo que el trabajo deja en `out/` se recoge con `fusion job fetch <id>` |
 | `--range 1-100 --per 5 <tipo> {first} {last}` | Lote: parte el trabajo en trozos que reparte entre los Workers libres (`fusion batch show\|fetch\|retry\|cancel`). `--per auto` elige el tamaño de los trozos según los lotes anteriores del mismo tipo |
@@ -187,7 +188,7 @@ Si se corta la conexión, el Worker conserva sus trabajos en marcha hasta 120 s,
 }
 ```
 
-Guía completa: [docs/tipos-de-trabajo.md](docs/tipos-de-trabajo.md). `fusion worker types` comprueba el archivo. Registra solo programas en los que confíes: `/bin/sh` con argumentos permitidos equivale a ejecución arbitraria.
+Para partir un trabajo grande y recibir el resultado ya unido, sin scripts, hay **fichas** (formato en pruebas): `fusion type run <ficha> --input … --out …`. Guía completa: [docs/tipos-de-trabajo.md](docs/tipos-de-trabajo.md). `fusion worker types` comprueba el archivo. Registra solo programas en los que confíes: `/bin/sh` con argumentos permitidos equivale a ejecución arbitraria.
 
 ### Presupuesto, pausa y modo juego
 
@@ -199,6 +200,16 @@ fusion worker budget --reset
 fusion worker pause                         # congela los trabajos; resume los reanuda
 fusion nodes drain <nodo>                   # en el Master: no le manda nada nuevo (undrain lo devuelve)
 ```
+
+Un equipo también puede apartarse solo mientras usas una aplicación. Se hace en ese equipo, aquí o en su panel, y no necesita reiniciar el Worker:
+
+```bash
+fusion worker apps                          # las aplicaciones de su menú; no abre ninguna
+fusion worker apps room blender             # mientras Blender esté abierto, no recibe trabajos nuevos (unroom lo quita)
+fusion worker apps see                      # el Master puede ver los nombres (apagado al principio; off lo apaga)
+```
+
+Lo que ya estaba en marcha sigue. Al cerrar la aplicación vuelve a recibir trabajos en unos 20 segundos. Los trabajos del propio Fusion no cuentan como aplicación abierta.
 
 Con el paquete instalado, el menú del icono de Fusion tiene «Modo juego (pausar este equipo)». El Worker congela sus trabajos mientras el dueño usa la CPU y siguen un segundo después (`--share-cpu` lo desactiva), y corre con menos peso de CPU que el resto del equipo (`--cpu-weight`, 20 por defecto), y `--cpu-affinity 2-3` lo limita a unas CPUs.
 

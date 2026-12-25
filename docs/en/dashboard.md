@@ -78,6 +78,8 @@ A sidebar with the Master's name and status, and nine sections. Each view has it
 
 A 15 min, 1 h or 2 h window. CPU and memory charts (one line per machine: solid the whole machine, dotted what Fusion uses, dashed the budget), temperature and load. A machine that sent nothing leaves a gap, never a zero. GPU and Disk: "Fusion does not measure this yet".
 
+**What each job type uses:** the cores and memory that the jobs of the last 30 days really used, and advice. A job sent without `--memory` holds a whole machine however little it uses; when a type leaves more than half of the CPU free, the panel proposes `--cpus` and `--memory` and how many would fit at once. It is only advice: Fusion changes nothing by itself. Jobs under 0.2 s and those on machines without limits are not measured.
+
 ### 4.4 Jobs
 
 - **Running:** type, machine, priority, time against the maximum, applied CPU and memory, and whether it is frozen.
@@ -90,6 +92,8 @@ A 15 min, 1 h or 2 h window. CPU and memory charts (one line per machine: solid 
 ### 4.5 Builds and cache
 
 Since the Master started: which machines sent units and which Worker or the shared cache answered them (bands thicker with more units); per Worker, compiled, errors, failed, average time, in flight and its calibration; and the shared cache (entries, size, answers). The Master does not see each machine's local cache.
+
+**Work already done:** per `cacheable` job type, the results kept, the jobs delivered without running them again, the time that saved (the average of the runs that gave that result) and how many of the last guesses computed ahead were used. It warns when two runs do not match, or when guessing has stopped because little of it was used.
 
 ### 4.6 Benchmarks
 
@@ -164,8 +168,18 @@ Returns JSON. A value that does not exist is `null`, never `0`.
 | `POST /api/v1/benchmarks` | Runs the benchmark on the free Workers |
 | `GET /api/v1/admin` | Manage machines data |
 | `GET /api/v1/admin/caches` | What the shared and local caches hold |
-| `POST /api/v1/admin/{action}` | `code`, `code-cancel`, `approve`, `reject`, `drain`, `build`, `drain-all`, `revoke`, `forget`, `note`, `backup`, `benchmark`, `job-submit`, `job-cancel`, `job-retry`, `cache-clear`, `toolchain-pack`, `toolchain-remove`, `discover` |
+| `POST /api/v1/admin/{action}` | `code`, `code-cancel`, `approve`, `reject`, `drain`, `build`, `drain-all`, `revoke`, `forget`, `note`, `backup`, `benchmark`, `job-submit`, `job-cancel`, `job-retry`, `cache-clear`, `toolchain-pack`, `toolchain-remove`, `discover`, `app-check`, `app-check-stop`, `app-render`, `app-render-stop`, `app-sheet`, `app-sheet-stop` |
 | `POST /api/v1/nodes/{id}/budget` | New budget for a Worker that allows it |
+| `GET /api/v1/apps` | Application library, detected applications and data sheets |
+| `GET /api/v1/apps/check` | The check of an application under way, or the last one: each machine, how it goes and whether the frames match |
+| `GET /api/v1/apps/check/{job id}` | The frame (PNG) that machine drew |
+| `GET /api/v1/apps/render` | The animation launched from the page, under way or the last one: frames done, what each machine does and where they are saved |
+| `GET /api/v1/apps/render/{SHA-256}` | A machine's last frame, only those the page shows |
+| `GET /api/v1/apps/scenes` | The `.blend` files of the home folder (no hidden folders), to choose one |
+| `GET /api/v1/apps/sheet-run` | The sheet launched from the page, under way or the last one: pieces done, which machine did each and where it is saved |
+| `GET /api/v1/apps/sheet/{SHA-256}` | The file of a kept sheet, for an owner to authorise it on their machine |
+| `GET /api/v1/usage` | CPU and memory used per job type (30 days) and the limits advised |
+| `GET /api/v1/reuse` | Results reused and guesses computed ahead, per job type |
 | `GET /api/v1/panels` | Whether this machine's Worker panel is running |
 
 The Worker panel serves `GET /api/v1/worker`, `GET /api/v1/worker/cache`, `GET /api/v1/panels` and `POST /api/v1/worker/{action}` (`pause`, `resume`, `budget`, `budget-reset`, `cache-clear`).
@@ -178,7 +192,7 @@ The Worker panel serves `GET /api/v1/worker`, `GET /api/v1/worker/cache`, `GET /
 - **Headers:** `Content-Security-Policy: default-src 'self'`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store` on the API.
 - **`POST`** only on the action routes, with a small body (16 KiB on the Master, 4 KiB on the Worker). Against CSRF: only `Content-Type: application/json`, and `Origin` / `Sec-Fetch-Site` must be this same page.
 - **No secrets in the API:** no keys, no certificates. The exception is the active pairing code, shown on purpose (it lasts minutes and is used once).
-- **Careful on a machine with several users:** without a token, any user of the machine can open `127.0.0.1:50055` and make codes, approve, drain or revoke, or pause the Worker from its panel. On a shared machine, do not turn on `--dashboard`.
+- **Careful on a machine with several users:** without a token, any user of the machine can open `127.0.0.1:50055` and make codes, approve, drain or revoke, or pause the Worker from its panel. They can also see the names of your `.blend` files, send one to be rendered, and run a kept sheet on any file of yours and save its result in your folders. On a shared machine, do not turn on `--dashboard`.
 
 ## 8. Mobile
 

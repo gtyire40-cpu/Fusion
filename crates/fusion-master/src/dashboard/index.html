@@ -6,6 +6,7 @@
 <title>Fusion dashboard</title>
 <meta name="description" content="The state of the Fusion cluster: machines, resources, jobs and builds.">
 <link rel="stylesheet" href="app.css">
+<script src="motion.js" defer></script>
 <script src="app.js" defer></script>
 </head>
 <body data-estado="cargando">
@@ -109,6 +110,7 @@
             <ul>
               <li><a href="#/apps/library" data-route="apps" data-arg="library"><svg class="icon" aria-hidden="true"><use href="#i-list"/></svg><span data-i18n="nav_apps_library">Application library</span></a></li>
               <li><a href="#/apps/detected" data-route="apps" data-arg="detected"><svg class="icon" aria-hidden="true"><use href="#i-monitor"/></svg><span data-i18n="nav_apps_detected">Detected applications</span></a></li>
+              <li><a href="#/apps/sheets" data-route="apps" data-arg="sheets"><svg class="icon" aria-hidden="true"><use href="#i-doc"/></svg><span data-i18n="nav_apps_sheets">Data sheets</span></a></li>
             </ul>
           </details></li>
         </ul>
@@ -304,6 +306,16 @@
             <p class="legend muted" data-i18n="r_load_note">Processes running or waiting for a CPU. Above the machine’s threads, it is overloaded.</p>
           </div>
         </section>
+        <section class="win r-usage" aria-labelledby="t-r-usage">
+          <header class="win-title"><svg class="icon c-queue" aria-hidden="true"><use href="#i-gauge"/></svg><h2 id="t-r-usage" data-i18n="r_usage_title">What each job type uses</h2><button type="button" class="fold" aria-controls="b-r-usage" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-r-usage">
+            <div class="scroll-x"><table>
+              <thead><tr><th scope="col" data-i18n="col_type">Type</th><th scope="col" class="r" data-i18n="col_measured">Jobs measured</th><th scope="col" class="r" data-i18n="col_mean">Usual time</th><th scope="col" class="r" data-i18n="col_cores">Cores</th><th scope="col" class="r" data-i18n="col_peak">Most memory</th><th scope="col" data-i18n="col_advice">Advice</th></tr></thead>
+              <tbody id="r-usage-rows"></tbody>
+            </table></div>
+            <p class="legend muted" data-i18n="r_usage_note">Last 30 days. A job sent without --memory holds a whole machine, however little it uses. The advice leaves room over the most memory seen; a job that goes over its limit is stopped.</p>
+          </div>
+        </section>
         <section class="win r-gpu" aria-labelledby="t-r-gpu">
           <header class="win-title"><svg class="icon c-muted" aria-hidden="true"><use href="#i-gpu"/></svg><h2 id="t-r-gpu" data-i18n="r_gpu_title">GPU</h2><button type="button" class="fold" aria-controls="b-r-gpu" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
           <div class="win-body" id="b-r-gpu">
@@ -341,6 +353,17 @@
           <header class="win-title"><svg class="icon c-mem" aria-hidden="true"><use href="#i-archive"/></svg><h2 id="t-b-cache" data-i18n="b_cache_title">Shared cache</h2><button type="button" class="fold" aria-controls="b-b-cache" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
           <div class="win-body" id="b-b-cache">
             <dl class="facts" id="b-cache-facts"></dl>
+          </div>
+        </section>
+        <section class="win b-reuse" aria-labelledby="t-b-reuse">
+          <header class="win-title"><svg class="icon c-queue" aria-hidden="true"><use href="#i-history"/></svg><h2 id="t-b-reuse" data-i18n="b_reuse_title">Work already done</h2><button type="button" class="fold" aria-controls="b-b-reuse" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-b-reuse">
+            <p class="b-saved" id="b-saved" role="status"></p>
+            <div class="scroll-x" id="b-reuse-box"><table>
+              <thead><tr><th scope="col" data-i18n="col_type">Type</th><th scope="col" class="r" data-i18n="col_results">Results kept</th><th scope="col" class="r" data-i18n="col_reused">Delivered without running</th><th scope="col" class="r" data-i18n="col_saved">Time saved</th><th scope="col" data-i18n="col_hints">Computed ahead</th><th scope="col" data-i18n="col_state">State</th></tr></thead>
+              <tbody id="b-reuse-rows"></tbody>
+            </table></div>
+            <p class="legend muted" data-i18n="b_reuse_note">Only job types marked "cacheable". A result is delivered to others once two runs gave the same; computed ahead: hints asked for in time, of the last ones.</p>
           </div>
         </section>
       </div>
@@ -541,6 +564,25 @@
         </div>
       </dialog>
 
+      <dialog class="mg-dialog ck-dialog" id="ck-dialog" aria-labelledby="ck-title">
+        <h2 id="ck-title"></h2>
+        <div class="mg-d-body">
+          <p class="muted" id="ck-intro" data-i18n="ck_intro">A small sample that comes with Fusion runs on each machine; none of your files are used.</p>
+          <div class="ck-stage">
+            <svg class="ck-cube" id="ck-cube" viewBox="0 0 48 48" aria-hidden="true"></svg>
+            <ul class="ck-shots" id="ck-shots"></ul>
+          </div>
+          <ol class="ck-steps" id="ck-steps"></ol>
+          <p class="ck-result" id="ck-result" role="status"></p>
+          <div id="ck-command"></div>
+        </div>
+        <div class="mg-d-buttons">
+          <button type="button" class="btn" id="ck-again" data-i18n="ck_again" hidden>Check again</button>
+          <button type="button" class="btn danger" id="ck-stop" data-i18n="rn_stop" hidden>Cancel the job</button>
+          <button type="button" class="btn" id="ck-close"></button>
+        </div>
+      </dialog>
+
       <div class="view view-logs grid">
         <section class="win l-out" aria-labelledby="t-l-out">
           <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-terminal"/></svg><h2 id="t-l-out" data-i18n="l_title">Output of the jobs</h2><button type="button" class="fold" aria-controls="b-l-out" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
@@ -567,25 +609,41 @@
         <section class="win apps-win" data-tab="library" aria-labelledby="t-apps-library">
           <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-list"/></svg><h2 id="t-apps-library" data-i18n="nav_apps_library">Application library</h2></header>
           <div class="win-body">
-            <p class="muted" data-i18n="app_library_intro">What Fusion knows how to share out, and what each machine of your network offers.</p>
+            <p class="muted" data-i18n="app_library_intro">Only what passed a real check, with when, where and which version.</p>
             <div class="apps-cards" id="apps-cards"></div>
+            <div id="apps-lib-empty" hidden>
+              <p class="legend muted" data-i18n="app_lib_empty">Nothing has passed a check yet.</p>
+              <p><a class="btn" href="#/apps/detected" data-i18n="app_lib_go">Check one in Detected applications</a></p>
+            </div>
           </div>
         </section>
         <section class="win apps-win" data-tab="detected" aria-labelledby="t-apps-detected">
           <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-monitor"/></svg><h2 id="t-apps-detected" data-i18n="nav_apps_detected">Detected applications</h2></header>
           <div class="win-body">
-            <p class="muted" data-i18n="app_detected_intro">Only what each owner lets their Worker offer. A machine that is off says nothing until it is back.</p>
+            <p class="muted" data-i18n="app_detected_intro">The applications in the menu of each machine whose owner shares them.</p>
+            <ul class="apps-share" id="apps-share"></ul>
             <div class="filters">
+              <div class="field"><label for="apps-f-search" data-i18n="app_search">Search</label><input type="search" id="apps-f-search" autocomplete="off"></div>
               <div class="field"><label for="apps-f-node" data-i18n="app_filter_node">Machine</label><select id="apps-f-node"></select></div>
-              <div class="field"><label for="apps-f-level" data-i18n="app_filter_level">Level</label><select id="apps-f-level"></select></div>
-              <div class="field"><label for="apps-f-kind" data-i18n="app_filter_kind">Kind</label><select id="apps-f-kind"></select></div>
+              <div class="field mg-check"><input type="checkbox" id="apps-f-all"><label for="apps-f-all" data-i18n="app_show_all">Also settings and games</label></div>
             </div>
             <div class="scroll-x"><table class="apps-table">
-              <thead><tr id="apps-head"></tr></thead>
+              <thead><tr><th scope="col" data-i18n="app_col_app">Application</th><th scope="col" data-i18n="app_col_does">What Fusion does</th><th scope="col" data-i18n="app_col_where">Machines</th><th scope="col" data-i18n="app_col_status">State</th></tr></thead>
               <tbody id="apps-rows"></tbody>
             </table></div>
-            <p class="legend muted" id="apps-differ" hidden></p>
+            <p class="legend muted" id="apps-none" data-i18n="app_none_detected" hidden>No application to show.</p>
+            <p class="legend muted" data-i18n="app_check_note">Tick an application to try it for real.</p>
+            <p class="legend muted" id="apps-room" hidden><span data-i18n="app_room_where">Marked in the panel of each machine.</span> <a id="apps-room-here" href="http://127.0.0.1:50056/" target="_blank" rel="noopener" data-i18n="app_room_here" hidden>Mark it in this machine's panel</a></p>
+            <details class="apps-manual" id="apps-manual"><summary id="apps-manual-title"></summary><ul id="apps-manual-list"></ul></details>
             <p class="legend muted" id="apps-omitted" hidden></p>
+          </div>
+        </section>
+        <section class="win apps-win" data-tab="sheets" aria-labelledby="t-apps-sheets">
+          <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-doc"/></svg><h2 id="t-apps-sheets" data-i18n="nav_apps_sheets">Data sheets</h2></header>
+          <div class="win-body">
+            <p class="muted" data-i18n="sh_intro">The sheets kept in this Master.</p>
+            <div class="apps-cards" id="apps-sheets"></div>
+            <p class="legend muted" id="apps-sheets-empty" data-i18n="sh_empty" hidden>No sheets kept.</p>
           </div>
         </section>
       </div>
@@ -750,10 +808,10 @@
               <p class="legend" id="builds-legend"></p>
               <p class="muted" id="cache-note"></p>
             </div>
-            <table>
+            <div class="scroll-x"><table>
               <thead><tr><th scope="col">Worker</th><th scope="col" class="r" data-i18n="col_compiled">Compiled</th><th scope="col" class="r" data-i18n="col_code_errors">Code errors</th><th scope="col" class="r" data-i18n="col_failed">Failed</th><th scope="col" class="r" data-i18n="col_mean">Mean time</th><th scope="col" class="r" data-i18n="col_flight">In flight</th></tr></thead>
               <tbody id="builds-rows"></tbody>
-            </table>
+            </table></div>
           </div>
         </section>
       </div>

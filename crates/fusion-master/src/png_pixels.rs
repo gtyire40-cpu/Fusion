@@ -15,7 +15,7 @@
 //! whole unless its keyword is in the closed list of [`volatile`] ones.
 //! The rules of `png-pixels-1` never change: it is part of stored keys.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
@@ -154,6 +154,8 @@ struct Run<'a> {
     rules: &'static str,
     deadline: Instant,
     stopped: Cell<bool>,
+    /// Where the pixels go, if they are wanted besides their digest.
+    kept: Option<RefCell<Vec<u8>>>,
 }
 
 impl Run<'_> {
@@ -198,6 +200,7 @@ pub(crate) fn digest_limited(
         rules,
         deadline: Instant::now() + TURN_WAIT,
         stopped: Cell::new(false),
+        kept: None,
     };
     let Some(_turn) = TURNS.take(1, || waiting.go_on()) else {
         return (Outcome::Stopped, Duration::ZERO);
@@ -208,6 +211,7 @@ pub(crate) fn digest_limited(
         rules,
         deadline: Instant::now() + limits.time,
         stopped: Cell::new(false),
+        kept: None,
     };
     let found = decode(
         Guarded {
@@ -243,6 +247,35 @@ pub fn digest_as(rules: &'static str, reader: impl Read) -> Option<String> {
         Outcome::Pixels(digest, ..) => Some(digest),
         _ => None,
     }
+}
+
+/// A small PNG as width, height and its pixels (RGBA, 16 bits per channel):
+/// a megapixel at most, or `None`.
+pub(crate) fn small_image(bytes: &[u8]) -> Option<(u32, u32, Vec<u16>)> {
+    let cancel = AtomicBool::new(false);
+    let limits = Limits {
+        max_data: 16 << 20,
+        max_pixels: 1 << 20,
+        time: FILE_TIME,
+        cancel: &cancel,
+    };
+    let run = Run {
+        limits: &limits,
+        rules: NAME,
+        deadline: Instant::now() + limits.time,
+        stopped: Cell::new(false),
+        kept: Some(RefCell::new(Vec::new())),
+    };
+    decode(bytes, &run)?;
+    // The size is right after "IHDR", which decode has just checked.
+    let size = |at: usize| Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    let pixels = run.kept?.into_inner();
+    let channel = |pair: &[u8]| u16::from_be_bytes([pair[0], pair[1]]);
+    Some((
+        size(16)?,
+        size(20)?,
+        pixels.chunks_exact(2).map(channel).collect(),
+    ))
 }
 
 fn decode(mut reader: impl Read, run: &Run) -> Option<(String, u64, u64)> {
@@ -392,9 +425,12 @@ fn decode(mut reader: impl Read, run: &Run) -> Option<(String, u64, u64)> {
     }
     let pixels = pixels?;
     let (data, count) = (pixels.data, pixels.pixels());
-    let mut hash = pixels.finish()?;
-    hash.update(extra.finalize());
-    Some((hex::encode(hash.finalize()), data, count))
+    let mut sink = pixels.finish()?;
+    if let (Some(into), Some(kept)) = (&run.kept, sink.kept) {
+        into.replace(kept);
+    }
+    sink.hash.update(extra.finalize());
+    Some((hex::encode(sink.hash.finalize()), data, count))
 }
 
 #[derive(Clone, Debug)]
@@ -506,6 +542,21 @@ fn passes(header: &Header) -> Vec<Pass> {
         .collect()
 }
 
+/// Where the pixels go: their digest and, for [`small_image`], themselves.
+struct Sink {
+    hash: Sha256,
+    kept: Option<Vec<u8>>,
+}
+
+impl Sink {
+    fn update(&mut self, pixels: &[u8]) {
+        self.hash.update(pixels);
+        if let Some(kept) = &mut self.kept {
+            kept.extend_from_slice(pixels);
+        }
+    }
+}
+
 /// Inflates the image data and unfilters it row by row, hashing the
 /// pixels in order (an interlaced image is put together first).
 struct Pixels {
@@ -523,7 +574,7 @@ struct Pixels {
     filled: usize,
     previous: Vec<u8>,
     image: Option<Vec<u8>>,
-    hash: Sha256,
+    sink: Sink,
     /// Decompressed bytes the image has in all (L2).
     data: u64,
     /// L4: the memory it may use, taken before it allocates any.
@@ -604,7 +655,10 @@ impl Pixels {
             pass: 0,
             row_in_pass: 0,
             image,
-            hash,
+            sink: Sink {
+                hash,
+                kept: run.kept.as_ref().map(|_| Vec::new()),
+            },
             header,
             data,
             _memory: taken,
@@ -697,7 +751,7 @@ impl Pixels {
                 &self.palette,
                 &self.trns,
                 &expanded,
-                &mut self.hash,
+                &mut self.sink,
             )?,
             Some(image) => {
                 let unit = self.header.unit();
@@ -739,7 +793,7 @@ impl Pixels {
     }
 
     /// The pixel hash, once every row arrived and the stream ended.
-    fn finish(mut self) -> Option<Sha256> {
+    fn finish(mut self) -> Option<Sink> {
         while !self.ended {
             let mut out = std::mem::take(&mut self.out);
             let result = inflate(&mut self.inflater, &[], &mut out, MZFlush::Finish);
@@ -763,11 +817,11 @@ impl Pixels {
                     &self.palette,
                     &self.trns,
                     line,
-                    &mut self.hash,
+                    &mut self.sink,
                 )?;
             }
         }
-        Some(self.hash)
+        Some(self.sink)
     }
 }
 
@@ -808,7 +862,7 @@ fn hash_row(
     palette: &[[u8; 3]],
     trns: &[u8],
     row: &[u8],
-    hash: &mut Sha256,
+    sink: &mut Sink,
 ) -> Option<()> {
     let depth = header.depth;
     let scale = |value: u16| -> u16 {
@@ -832,7 +886,7 @@ fn hash_row(
     let mut out = Vec::with_capacity(PIECE);
     for pixel in row.chunks(samples * size) {
         if out.len() + 8 > PIECE {
-            hash.update(&out);
+            sink.update(&out);
             out.clear();
         }
         let rgba: [u16; 4] = match header.color {
@@ -883,7 +937,7 @@ fn hash_row(
             out.extend_from_slice(&channel.to_be_bytes());
         }
     }
-    hash.update(&out);
+    sink.update(&out);
     Some(())
 }
 
@@ -1411,6 +1465,7 @@ pub(crate) mod tests {
             rules: NAME,
             deadline: Instant::now() + limits.time,
             stopped: Cell::new(false),
+            kept: None,
         };
         assert!(Pixels::new(header(16_800), None, None, &run).is_none());
         assert!(Pixels::new(header(16_700), None, None, &run).is_some());

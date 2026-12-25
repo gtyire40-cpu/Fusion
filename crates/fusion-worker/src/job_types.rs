@@ -6,14 +6,18 @@
 //! so arguments are never interpreted as shell syntax.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
 use anyhow::{Context, Result, bail};
+use fusion_build::sheet::{self, Limit, Refused, Sheet};
+use fusion_resources::CgroupManager;
 use tokio::sync::watch;
+
+use crate::isolation::{Enforceable, Finding};
 
 pub const JOB_TYPES_FILE: &str = "job-types.json";
 const MAX_ARGS: usize = 256;
@@ -92,6 +96,10 @@ pub struct JobTypeSpec {
     /// rule, and the type would run with fewer guarantees.
     #[serde(flatten)]
     pub unknown: BTreeMap<String, serde_json::Value>,
+    /// Phase 7a: the data sheet it comes from (see crate::types_d). Never
+    /// from job-types.json, where "sheet" is one more unknown key.
+    #[serde(skip)]
+    pub sheet: Option<Arc<Sheet>>,
 }
 
 impl JobTypeSpec {
@@ -119,10 +127,15 @@ pub struct JobRegistry {
     /// Block 5: types left out as they were read, and why (a key, a
     /// comparator or an adapter this Fusion does not know).
     off: BTreeMap<String, String>,
+    /// Types of the owner's file that do not say whether they use the
+    /// sandbox (see [`sandbox_unsaid`]).
+    unsaid: BTreeSet<String>,
     /// Phase 7.0: what went off while the Worker runs (see `checked`).
     lost: watch::Sender<Lost>,
     /// Times in a row a sandbox could not be looked at.
     unchecked: Arc<Mutex<BTreeMap<Option<String>, u32>>>,
+    /// The limits this Worker really applies (see `limits_checked`).
+    enforceable: Arc<Mutex<Enforceable>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -135,8 +148,11 @@ pub struct ResolvedJob {
     pub files: bool,
     /// Run inside this bubblewrap, without network (see crate::sandbox).
     pub sandbox: Option<PathBuf>,
-    /// The input file it cannot run without (the Blender adapter's scene).
-    pub required_input: Option<String>,
+    /// The input files it cannot run without (the Blender adapter's scene,
+    /// a sheet's inputs).
+    pub required_inputs: Vec<String>,
+    /// The files it must leave, no more and no fewer (a sheet's `outputs`).
+    pub outputs: Option<u64>,
     /// Folders shown read-only in its sandbox.
     pub read_only: Vec<PathBuf>,
     /// The argument that gives it its thread count, put first (A1: an
@@ -164,13 +180,8 @@ impl JobRegistry {
         if let Ok(program) = std::env::current_exe() {
             registry.add_benchmark(program);
         }
-        let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-        let data = real(data_dir);
         for (name, spec) in &registry.types {
-            if let Some(shown) = spec.read_only.iter().find(|shown| {
-                let shown = real(shown);
-                data.starts_with(&shown) || shown.starts_with(&data)
-            }) {
+            if let Some(shown) = shows_data(data_dir, &spec.read_only) {
                 bail!(fusion_i18n::t!(
                     "job type {name:?}: read_only {} shows this Worker's own data ({})",
                     "tipo de trabajo {name:?}: read_only {} deja ver los datos de este Worker ({})",
@@ -178,6 +189,10 @@ impl JobRegistry {
                     data_dir.display()
                 ));
             }
+        }
+        for name in registry.add_sheets(data_dir) {
+            let text = sheet_not_used(&name);
+            eprintln!("{}", fusion_i18n::t!("WARNING: {text}", "AVISO: {text}"));
         }
         for (name, why) in &registry.off {
             eprintln!(
@@ -188,15 +203,72 @@ impl JobRegistry {
                 )
             );
         }
-        registry.prepare_sandbox();
+        for name in &registry.unsaid {
+            let text = sandbox_unsaid(name, &path);
+            eprintln!("{}", fusion_i18n::t!("WARNING: {text}", "AVISO: {text}"));
+        }
+        registry.prepare_sandbox(data_dir);
         registry.prepare_environments();
         Ok(registry)
     }
 
-    /// A type in a sandbox needs bubblewrap, and the Blender adapter
-    /// announces its Blender's version; a type that cannot have what it
-    /// needs is left out, with a warning.
-    fn prepare_sandbox(&mut self) {
+    /// Phase 7a: the sheets of `types.d/`, over the types already there. One
+    /// that is wrong only turns itself off. The names that are in
+    /// job-types.json too, on or off: that file wins.
+    fn add_sheets(&mut self, data_dir: &Path) -> Vec<String> {
+        let mut unused = Vec::new();
+        for found in crate::types_d::found(data_dir) {
+            if self.types.contains_key(&found.name)
+                || self.off.contains_key(&found.name)
+                || found.name == crate::benchmark::BENCHMARK_TYPE
+            {
+                unused.push(found.name);
+                continue;
+            }
+            match found.spec {
+                Ok(spec) => drop(self.types.insert(found.name, spec)),
+                Err(refused) => drop(self.off.insert(found.name, refused.to_string())),
+            }
+        }
+        unused
+    }
+
+    /// `why` a sandbox is not used, with a sheet's code (F12) for its type.
+    pub fn coded(&self, job_type: &str, why: String) -> String {
+        match self.types.get(job_type) {
+            Some(JobTypeSpec { sheet: Some(_), .. }) => Refused::new("F12", why).to_string(),
+            _ => why,
+        }
+    }
+
+    /// The limit a sheet demands and this Worker does not apply (F15).
+    pub fn missing_limit(&self, job_type: &str) -> Option<String> {
+        let sheet = self.types.get(job_type)?.sheet.as_ref()?;
+        let missing = missing_limits(sheet, self.enforceable());
+        (!missing.is_empty()).then(|| limits_missing(&missing).to_string())
+    }
+
+    /// The Master counts on another sheet than the one here (F08): this one
+    /// was changed after the Master last knew.
+    pub fn other_sheet(&self, submit: &fusion_proto::v1::JobSubmit) -> Option<String> {
+        let here = self.types.get(&submit.job_type)?.sheet.as_ref();
+        let here = here.map_or("", |sheet| sheet.sha256.as_str());
+        (!submit.sheet.is_empty() && submit.sheet != here).then(|| {
+            format!(
+                "F08: {}",
+                fusion_i18n::t!(
+                    "{:?} does not come here from the sheet this job was sent for",
+                    "aquí {:?} no viene de la ficha para la que se envió este trabajo",
+                    submit.job_type
+                )
+            )
+        })
+    }
+
+    /// A type in a sandbox needs bubblewrap, and the Blender adapter and the
+    /// sheets announce their program's version; a type that cannot have what
+    /// it needs is left out, with a warning.
+    fn prepare_sandbox(&mut self, data_dir: &Path) {
         let names: Vec<String> = self
             .types
             .iter()
@@ -208,18 +280,21 @@ impl JobRegistry {
         }
         let sandbox = crate::sandbox::probe();
         for name in names {
+            let usable = sandbox.clone().map_err(|why| self.coded(&name, why));
             let spec = self.types.get_mut(&name).expect("listed");
-            let ready =
-                sandbox
-                    .clone()
-                    .map_err(anyhow::Error::msg)
-                    .and_then(|_| match &spec.version {
-                        Some(_) => Ok(()),
-                        None if spec.adapter.is_none() => Ok(()),
-                        None => spec.adapter_version().map(|version| {
-                            spec.version = Some(version);
-                        }),
-                    });
+            let ready = usable
+                .map_err(anyhow::Error::msg)
+                .and_then(|bwrap| match &spec.version {
+                    None if spec.sheet.is_some() => {
+                        spec.version = Some(crate::types_d::version(&bwrap, data_dir, spec)?);
+                        Ok(())
+                    }
+                    Some(_) => Ok(()),
+                    None if spec.adapter.is_none() => Ok(()),
+                    None => spec.adapter_version().map(|version| {
+                        spec.version = Some(version);
+                    }),
+                });
             if let Err(error) = ready {
                 eprintln!(
                     "{}",
@@ -268,6 +343,10 @@ impl JobRegistry {
             Err(why) => {
                 self.bwrap = None;
                 self.types.retain(|name, spec| {
+                    let why = match spec.sheet {
+                        Some(_) => Refused::new("F12", why.clone()).to_string(),
+                        None => why.clone(),
+                    };
                     if spec.sandboxed() {
                         eprintln!(
                             "{}",
@@ -325,6 +404,7 @@ impl JobRegistry {
                 comparator: None,
                 inner_threads: None,
                 unknown: BTreeMap::new(),
+                sheet: None,
             });
     }
 
@@ -349,6 +429,7 @@ impl JobRegistry {
                     comparator: None,
                     inner_threads: None,
                     unknown: BTreeMap::new(),
+                    sheet: None,
                 },
             );
         }
@@ -357,9 +438,21 @@ impl JobRegistry {
             environments: BTreeMap::new(),
             bwrap: None,
             off: BTreeMap::new(),
+            unsaid: BTreeSet::new(),
             lost: watch::Sender::default(),
             unchecked: Arc::default(),
+            enforceable: Arc::default(),
         }
+    }
+
+    /// The default types and the sheets of `data_dir`, as if bubblewrap were
+    /// here and their programs had said their version.
+    #[cfg(test)]
+    pub(crate) fn with_sheets(data_dir: &Path) -> Self {
+        let mut registry = Self::defaults();
+        registry.add_sheets(data_dir);
+        registry.bwrap = Some("/bin/false".into());
+        registry
     }
 
     pub fn from_json(contents: &str) -> Result<Self> {
@@ -496,13 +589,20 @@ impl JobRegistry {
                 Some(_) => {}
             }
         }
+        let unsaid = types
+            .iter()
+            .filter(|(_, spec)| spec.sandbox.is_none() && spec.adapter.is_none())
+            .map(|(name, _)| name.clone())
+            .collect();
         Ok(Self {
             types,
             environments: BTreeMap::new(),
             bwrap: None,
             off,
+            unsaid,
             lost: watch::Sender::default(),
             unchecked: Arc::default(),
+            enforceable: Arc::default(),
         })
     }
 
@@ -519,6 +619,7 @@ impl JobRegistry {
             unchecked.remove(&part);
             return;
         };
+        let why = &job_type.map_or_else(|| why.clone(), |name| self.coded(name, why.clone()));
         // Off already, maybe because it is open: a job that was starting
         // meanwhile and could not look does not make it for a while only.
         if !looked && self.lost.borrow().contains_key(&part) {
@@ -569,6 +670,91 @@ impl JobRegistry {
         }
     }
 
+    /// [`checked`](Self::checked) for every type with a sandbox at once: the
+    /// check that is repeated while the Worker runs.
+    pub fn all_checked(&self, looked: bool, verdict: &Result<(), String>) {
+        for (name, _) in self.types.iter().filter(|(_, spec)| spec.sandboxed()) {
+            self.checked(Some(name), looked, verdict);
+        }
+    }
+
+    /// bubblewrap, if a type here uses it.
+    pub fn sandbox_program(&self) -> Option<&Path> {
+        self.bwrap.as_deref()
+    }
+
+    /// The limits this Worker applies: a job that asks for another one goes
+    /// elsewhere.
+    pub fn enforceable(&self) -> Enforceable {
+        *self.enforceable.lock().expect("enforceable lock")
+    }
+
+    /// Goes over the limits on purpose when the Worker starts, to know which
+    /// ones it applies. Whether it could be tried.
+    pub fn check_limits(&self, cgroups: Option<&CgroupManager>, data_dir: &Path) -> bool {
+        let mut looked = true;
+        if let Some(manager) = cgroups {
+            let result = crate::net::shim_binary(data_dir)
+                .map_err(|error| error.to_string())
+                .and_then(|binary| crate::isolation::force_limits(manager, &binary, false));
+            looked = result.is_ok();
+            self.limits_checked(result, 1);
+        }
+        for name in self.types.keys() {
+            if let Some(why) = self.missing_limit(name) {
+                eprintln!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "WARNING: job type {name:?} is not offered: {why}",
+                        "AVISO: el tipo de trabajo {name:?} no se ofrece: {why}"
+                    )
+                );
+            }
+        }
+        looked
+    }
+
+    /// How the limits just did. Those that could not be tried `times` in a
+    /// row stay as they were, until [`MAX_UNCHECKED`].
+    pub fn limits_checked(&self, result: Result<(Enforceable, Vec<Finding>), String>, times: u32) {
+        let now = match result {
+            Ok((now, found)) => {
+                for one in found {
+                    let why = one.explain();
+                    eprintln!(
+                        "{}",
+                        fusion_i18n::t!(
+                            "WARNING: {why}. Jobs that ask for that limit go to another Worker.",
+                            "AVISO: {why}. Los trabajos que piden ese límite van a otro Worker."
+                        )
+                    );
+                }
+                now
+            }
+            Err(why) => {
+                eprintln!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "WARNING: the limits could not be tried: {why}. They are tried again in a few minutes; meanwhile, one never tried does not count as applied.",
+                        "AVISO: no se pudieron probar los límites: {why}. Se vuelven a probar en unos minutos; mientras, uno que nunca se ha probado no cuenta como aplicado."
+                    )
+                );
+                if times < MAX_UNCHECKED {
+                    return;
+                }
+                Enforceable::default()
+            }
+        };
+        let before = std::mem::replace(
+            &mut *self.enforceable.lock().expect("enforceable lock"),
+            now,
+        );
+        if before != now {
+            // Nothing went off, but the Master has to be told too.
+            self.lost.send_modify(|_| {});
+        }
+    }
+
     /// What went off while the Worker runs: the Master has to be told.
     pub fn lost(&self) -> watch::Receiver<Lost> {
         self.lost.subscribe()
@@ -595,6 +781,8 @@ impl JobRegistry {
         self.types
             .iter()
             .filter(|(name, _)| !lost.contains_key(&Some((*name).clone())))
+            // Offered again as soon as the limit it demands is applied.
+            .filter(|(name, _)| self.missing_limit(name).is_none())
             .map(|(name, spec)| {
                 let (program_sha256, environment) =
                     self.environments.get(name).cloned().unwrap_or_default();
@@ -612,6 +800,12 @@ impl JobRegistry {
                         spec.comparator.clone().unwrap_or_default()
                     },
                     environment,
+                    sandbox_unsaid: self.unsaid.contains(name),
+                    sheet: spec
+                        .sheet
+                        .as_ref()
+                        .map(|sheet| sheet.sha256.clone())
+                        .unwrap_or_default(),
                 }
             })
             .collect()
@@ -682,6 +876,23 @@ impl JobRegistry {
         } else {
             None
         };
+        if let Some(sheet) = &spec.sheet {
+            // The Master only sends values: each one is checked here.
+            let built = sheet.build(args, crate::sandbox::INPUT, crate::sandbox::OUTPUT)?;
+            return Ok(ResolvedJob {
+                program: spec.program.clone(),
+                args: built.args,
+                timeout_secs,
+                version: spec.version.clone(),
+                files: true,
+                sandbox,
+                required_inputs: built.inputs,
+                outputs: Some(built.outputs),
+                read_only: spec.read_only.clone(),
+                threads_arg: None,
+                inner_threads: spec.inner_threads,
+            });
+        }
         if spec.adapter.as_deref() == Some("mpi") {
             // Fusion itself inside the sandbox (see crate::mpi).
             let (args, required_input) = crate::mpi::adapter_args(&spec.program, args)?;
@@ -692,7 +903,8 @@ impl JobRegistry {
                 version: spec.version.clone(),
                 files: true,
                 sandbox,
-                required_input,
+                required_inputs: required_input.into_iter().collect(),
+                outputs: None,
                 read_only: spec.read_only.clone(),
                 threads_arg: None,
                 inner_threads: spec.inner_threads,
@@ -713,7 +925,8 @@ impl JobRegistry {
                 version: spec.version.clone(),
                 files: true,
                 sandbox,
-                required_input: Some(scene.to_owned()),
+                required_inputs: vec![scene.to_owned()],
+                outputs: None,
                 read_only: Vec::new(),
                 threads_arg: Some(fusion_build::blender::THREADS_ARG),
                 inner_threads: spec.inner_threads,
@@ -726,12 +939,85 @@ impl JobRegistry {
             version: spec.version.clone(),
             files: spec.files == Some(true),
             sandbox,
-            required_input: None,
+            required_inputs: Vec::new(),
+            outputs: None,
             read_only: spec.read_only.clone(),
             threads_arg: None,
             inner_threads: spec.inner_threads,
         })
     }
+}
+
+/// A type without `"sandbox"` runs as always, open. A later version will turn
+/// it off, so its owner is told now, with both ways out.
+fn sandbox_unsaid(name: &str, file: &Path) -> String {
+    let file = file.display();
+    fusion_i18n::t!(
+        "Job type {name:?} ({file}) does not say whether it uses the sandbox. Add one of these lines:\n  \"sandbox\": true    isolated: no network and none of your files. Try it with: fusion worker types\n  \"sandbox\": false   with access to everything your user has, as until now",
+        "El tipo {name:?} ({file}) no dice si usa la caja. Añade una de estas líneas:\n  \"sandbox\": true    aislado: sin red y sin tus archivos. Pruébalo con: fusion worker types\n  \"sandbox\": false   con acceso a todo lo de tu usuario, como hasta ahora"
+    )
+}
+
+fn sheet_not_used(name: &str) -> String {
+    fusion_i18n::t!(
+        "the sheet {name:?} is not used: this Worker already has its own type with that name (job-types.json, or built in), which wins",
+        "la ficha {name:?} no se usa: este Worker ya tiene su propio tipo con ese nombre (en job-types.json, o de fábrica), y manda ese"
+    )
+}
+
+fn missing_limits(sheet: &Sheet, applied: Enforceable) -> Vec<Limit> {
+    let applies = |limit: &Limit| match limit {
+        Limit::Cpu => applied.cpu,
+        Limit::Memory => applied.memory,
+        Limit::Processes => applied.pids,
+    };
+    let demanded = sheet.requires_limits.iter().copied();
+    demanded.filter(|limit| !applies(limit)).collect()
+}
+
+fn limits_missing(missing: &[Limit]) -> Refused {
+    let what = crate::types_d::limit_names(missing);
+    Refused::new(
+        "F15",
+        fusion_i18n::t!(
+            "this sheet demands a limit that this Worker cannot apply: {what} (see fusion doctor)",
+            "esta ficha exige un límite que este Worker no puede aplicar: {what} (mira fusion doctor)"
+        ),
+    )
+}
+
+/// The first of these folders that shows the data of the Worker in
+/// `data_dir`, or is in it.
+pub(crate) fn shows_data<'a>(data_dir: &Path, folders: &'a [PathBuf]) -> Option<&'a PathBuf> {
+    let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let data = real(data_dir);
+    folders.iter().find(|shown| {
+        let shown = real(shown);
+        data.starts_with(&shown) || shown.starts_with(&data)
+    })
+}
+
+/// The types of the Worker in `data_dir` that are not sheets, those that
+/// are off too.
+pub fn own_names(data_dir: &Path) -> Result<Vec<String>> {
+    let (_, mut registry) = JobRegistry::own(data_dir)?;
+    registry.add_benchmark(PathBuf::new());
+    let names = registry.types.into_keys().chain(registry.off.into_keys());
+    Ok(names.collect())
+}
+
+/// [`sandbox_unsaid`] for each type of the Worker in `data_dir` that needs
+/// it (`fusion doctor`). An error is what is wrong with the file.
+pub fn unsaid(data_dir: &Path) -> Result<Vec<String>> {
+    let path = data_dir.join(JOB_TYPES_FILE);
+    let contents = match fs::read_to_string(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        read => read.with_context(|| format!("reading {}", path.display()))?,
+    };
+    let registry = JobRegistry::from_json(&contents)
+        .with_context(|| fusion_i18n::t!("{} is wrong", "{} está mal", path.display()))?;
+    let told = registry.unsaid.iter();
+    Ok(told.map(|name| sandbox_unsaid(name, &path)).collect())
 }
 
 /// What `fusion worker types` says of one job type.
@@ -746,34 +1032,59 @@ pub struct TypeReport {
     pub warnings: Vec<String>,
 }
 
-/// Interpreters that run whatever they are given.
+/// Whether a program of this name runs whatever it is given.
+pub(crate) fn interpreter(program: &str) -> bool {
+    SHELLS.contains(&program)
+        || ["python", "perl", "lua", "php", "tclsh"]
+            .iter()
+            .any(|name| program.starts_with(name))
+}
+
 const SHELLS: &[&str] = &[
-    "sh", "bash", "dash", "zsh", "ksh", "fish", "python", "python3", "perl", "ruby", "node", "env",
+    "sh", "bash", "dash", "zsh", "ksh", "fish", "ruby", "node", "env", "awk", "gawk", "mawk",
+    "nawk", "Rscript",
 ];
 
 impl JobRegistry {
+    /// The owner's file, if there is one, and its types or the default ones.
+    fn own(data_dir: &Path) -> Result<(Option<PathBuf>, Self)> {
+        let path = data_dir.join(JOB_TYPES_FILE);
+        match fs::read_to_string(&path) {
+            Ok(contents) => {
+                let registry = Self::from_json(&contents).with_context(|| {
+                    fusion_i18n::t!("{} is wrong", "{} está mal", path.display())
+                })?;
+                Ok((Some(path), registry))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok((None, Self::defaults()))
+            }
+            Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
     /// Checks the job types of the Worker in `data_dir` as it would start
     /// them: the file itself (an error says where it is wrong), and per type
     /// its program, its sandbox and its version.
     pub fn report(data_dir: &Path) -> Result<(Option<PathBuf>, Vec<TypeReport>)> {
         let path = data_dir.join(JOB_TYPES_FILE);
-        let (file, registry) = match fs::read_to_string(&path) {
-            Ok(contents) => (
-                Some(path.clone()),
-                Self::from_json(&contents).with_context(|| {
-                    fusion_i18n::t!("{} is wrong", "{} está mal", path.display())
-                })?,
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, Self::defaults()),
-            Err(error) => {
-                return Err(error).with_context(|| format!("reading {}", path.display()));
-            }
-        };
+        let (file, mut registry) = Self::own(data_dir)?;
+        let unused = registry.add_sheets(data_dir);
         let sandbox = registry
             .types
             .values()
             .any(JobTypeSpec::sandboxed)
             .then(|| crate::isolation::look(data_dir));
+        // Only if a sheet demands one: it takes about a second.
+        let demands = |spec: &JobTypeSpec| {
+            let sheet = spec.sheet.as_ref();
+            sheet.is_some_and(|sheet| !sheet.requires_limits.is_empty())
+        };
+        let limits = registry.types.values().any(demands).then(|| {
+            std::env::current_exe()
+                .map_err(|error| error.to_string())
+                .and_then(|binary| crate::limits::look(&binary, false))
+        });
         let mut reports: Vec<TypeReport> = registry
             .off
             .iter()
@@ -784,6 +1095,21 @@ impl JobRegistry {
                 warnings: Vec::new(),
             })
             .collect();
+        for name in unused
+            .iter()
+            .filter(|name| !registry.types.contains_key(*name))
+        {
+            match reports.iter_mut().find(|one| one.name == *name) {
+                Some(off) => off.warnings.push(sheet_not_used(name)),
+                // The built-in benchmark, which is not listed.
+                None => reports.push(TypeReport {
+                    name: name.clone(),
+                    problems: Vec::new(),
+                    notes: Vec::new(),
+                    warnings: vec![sheet_not_used(name)],
+                }),
+            }
+        }
         for (name, spec) in &registry.types {
             let mut report = TypeReport {
                 name: name.clone(),
@@ -808,9 +1134,12 @@ impl JobRegistry {
             }
             if spec.sandboxed() {
                 match &sandbox {
-                    Some(Err(why)) => report.problems.push(fusion_i18n::t!(
-                        "it runs in the sandbox, but {why}",
-                        "va en la caja, pero {why}"
+                    Some(Err(why)) => report.problems.push(registry.coded(
+                        name,
+                        fusion_i18n::t!(
+                            "it runs in the sandbox, but {why}",
+                            "va en la caja, pero {why}"
+                        ),
                     )),
                     _ => report.notes.push(fusion_i18n::t!("sandbox", "caja")),
                 }
@@ -820,6 +1149,35 @@ impl JobRegistry {
                 match spec.adapter_version() {
                     Ok(found) => version = Some(found),
                     Err(error) => report.problems.push(format!("{error:#}")),
+                }
+            }
+            if let Some(sheet) = &spec.sheet {
+                report
+                    .notes
+                    .push(fusion_i18n::t!("sheet {}", "ficha {}", &sheet.sha256[..12]));
+                if report.problems.is_empty() {
+                    let asked = crate::sandbox::probe()
+                        .map_err(|why| Refused::new("F12", why))
+                        .and_then(|bwrap| crate::types_d::version(&bwrap, data_dir, spec));
+                    match asked {
+                        Ok(found) => version = Some(found),
+                        Err(refused) => report.problems.push(refused.to_string()),
+                    }
+                }
+                match &limits {
+                    Some(Ok((applied, _))) => {
+                        let missing = missing_limits(sheet, *applied);
+                        if !missing.is_empty() {
+                            report.problems.push(limits_missing(&missing).to_string());
+                        }
+                    }
+                    Some(Err(why)) if demands(spec) => {
+                        report.warnings.push(fusion_i18n::t!(
+                            "it demands limits, and they could not be tried here: {why}",
+                            "exige límites, y aquí no se han podido probar: {why}"
+                        ));
+                    }
+                    _ => {}
                 }
             }
             if let Some(adapter) = &spec.adapter {
@@ -850,9 +1208,7 @@ impl JobRegistry {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or_default();
-            let shell = SHELLS.contains(&program)
-                || program.starts_with("python")
-                || program.starts_with("perl");
+            let shell = interpreter(program);
             // Open when the Master's first argument is the program to run: no fixed
             // arguments, or they end in an option such as `-c`.
             let open = spec
@@ -871,6 +1227,12 @@ impl JobRegistry {
                         "el Master le puede dar cualquier orden, con los permisos de tu usuario: escribe un script fijo en fixed_args, o añade \"sandbox\": true"
                     )
                 });
+            }
+            if registry.unsaid.contains(name) {
+                report.warnings.push(sandbox_unsaid(name, &path));
+            }
+            if unused.contains(name) {
+                report.warnings.push(sheet_not_used(name));
             }
             reports.push(report);
         }
@@ -926,8 +1288,8 @@ pub fn print_report(data_dir: &Path) -> Result<()> {
     println!(
         "{}",
         fusion_i18n::t!(
-            "The built-in type benchmark is always there too. The Worker reads this file when it starts: restart it after a change.",
-            "El tipo propio benchmark también está siempre. El Worker lee este archivo al arrancar: reinícialo tras un cambio."
+            "The built-in type benchmark is always there too. The Worker reads its types when it starts: restart it after a change.",
+            "El tipo propio benchmark también está siempre. El Worker lee sus tipos al arrancar: reinícialo tras un cambio."
         )
     );
     if off > 0 {
@@ -943,12 +1305,7 @@ pub fn print_report(data_dir: &Path) -> Result<()> {
 }
 
 fn validate_type_name(name: &str) -> Result<()> {
-    if name.is_empty()
-        || name.len() > 64
-        || !name.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_.".contains(&byte)
-        })
-    {
+    if !sheet::valid_type_name(name) {
         bail!(fusion_i18n::t!(
             "invalid job type name {name:?} (use 1-64 characters: a-z, 0-9, '-', '_', '.')",
             "nombre de tipo de trabajo no válido {name:?} (usa de 1 a 64 caracteres: a-z, 0-9, '-', '_', '.')"
@@ -980,6 +1337,12 @@ fn validate_argument(argument: &str) -> Result<()> {
 // shortcut: computed when the Worker starts; a library updated while it runs keeps the old E until it restarts (a changed output then shows as a dispute and stops reuse).
 fn environment(spec: &JobTypeSpec) -> Result<(String, String)> {
     use sha2::{Digest, Sha256};
+    if spec.sheet.is_some() && !spec.read_only.is_empty() {
+        bail!(fusion_i18n::t!(
+            "its authorisation has read_only folders, which may change",
+            "su autorización lleva carpetas read_only, que pueden cambiar"
+        ));
+    }
     let hex = fusion_build::compiler::hex;
     let program =
         fs::read(&spec.program).with_context(|| format!("reading {}", spec.program.display()))?;
@@ -1019,6 +1382,11 @@ fn environment(spec: &JobTypeSpec) -> Result<(String, String)> {
     // Only when set, so every E from before stays the same.
     if let Some(inner) = spec.inner_threads {
         key_field(&mut hash, "inner_threads", inner.to_string().as_bytes());
+    }
+    // Two sheets may run the same program in different ways: without this
+    // each would get the other's results.
+    if let Some(sheet) = &spec.sheet {
+        key_field(&mut hash, "sheet", sheet.sha256.as_bytes());
     }
     if spec.hardware_sensitive == Some(true) {
         let cpuinfo = fs::read_to_string("/proc/cpuinfo").context("reading /proc/cpuinfo")?;
@@ -1091,6 +1459,76 @@ mod tests {
     }
 
     #[test]
+    fn a_type_that_does_not_say_sandbox_is_warned_with_both_ways_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let told = |json: &str| {
+            fs::write(dir.path().join(JOB_TYPES_FILE), json).unwrap();
+            let (_, reports) = JobRegistry::report(dir.path()).unwrap();
+            let warned: Vec<String> = reports
+                .into_iter()
+                .filter(|one| {
+                    let both = [r#""sandbox": true"#, r#""sandbox": false"#];
+                    let warns = |text: &String| both.iter().all(|way| text.contains(way));
+                    one.warnings.iter().any(warns)
+                })
+                .map(|one| one.name)
+                .collect();
+            assert_eq!(unsaid(dir.path()).unwrap().len(), warned.len());
+            warned
+        };
+        assert_eq!(
+            told(
+                r#"{ "backup": { "program": "/bin/true" },
+                     "aislado": { "program": "/bin/true", "sandbox": true },
+                     "abierto": { "program": "/bin/true", "sandbox": false },
+                     "render": { "program": "/no/blender", "adapter": "blender" } }"#
+            ),
+            ["backup"]
+        );
+        // It works as always, and the Master knows. Fusion's own types and a
+        // Worker without the file have nothing to say.
+        let registry = JobRegistry::load(dir.path()).unwrap();
+        assert!(registry.resolve("backup", &[], 10, true).is_ok());
+        let marked = |registry: &JobRegistry| {
+            let types = registry.announced().into_iter();
+            types
+                .filter(|kind| kind.sandbox_unsaid)
+                .map(|kind| kind.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(marked(&registry), ["backup"]);
+        fs::remove_file(dir.path().join(JOB_TYPES_FILE)).unwrap();
+        assert!(marked(&JobRegistry::load(dir.path()).unwrap()).is_empty());
+        assert!(unsaid(dir.path()).unwrap().is_empty());
+        // A file that is wrong is said, not taken as nothing to say.
+        fs::write(dir.path().join(JOB_TYPES_FILE), "{").unwrap();
+        assert!(unsaid(dir.path()).is_err());
+    }
+
+    #[test]
+    fn limits_that_could_not_be_tried_stay_until_the_third_time() {
+        let registry = JobRegistry::defaults();
+        let mut lost = registry.lost();
+        let all = Enforceable {
+            memory: true,
+            cpu: true,
+            pids: true,
+        };
+        registry.limits_checked(Ok((all, Vec::new())), 0);
+        // The Master is told of a change, and only of a change.
+        assert!(lost.has_changed().unwrap());
+        lost.mark_unchanged();
+        registry.limits_checked(Ok((all, Vec::new())), 0);
+        registry.limits_checked(Err("busy".into()), 1);
+        registry.limits_checked(Err("busy".into()), 2);
+        assert!(!lost.has_changed().unwrap());
+        assert_eq!(registry.enforceable(), all);
+        registry.limits_checked(Err("busy".into()), 3);
+        assert_eq!(registry.enforceable(), Enforceable::default());
+        assert!(lost.has_changed().unwrap() && lost.borrow().is_empty());
+    }
+
+    #[test]
     fn inner_threads_is_read_checked_and_joins_the_environment_only_when_set() {
         let registry =
             JobRegistry::from_json(r#"{"x": {"program": "/bin/sh", "inner_threads": 1}}"#).unwrap();
@@ -1122,6 +1560,144 @@ mod tests {
         let mut sensitive = cacheable("/bin/sh", &[]);
         sensitive.hardware_sensitive = Some(true);
         assert_ne!(environment(&sensitive).unwrap().1, plain);
+    }
+
+    /// Computed before sheets existed: the results a Master already keeps
+    /// for a type without one must go on being found.
+    #[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+    #[test]
+    fn the_environment_of_a_type_without_a_sheet_never_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("prog");
+        fs::write(&program, b"\x7fELF fusion").unwrap();
+        let mut spec = cacheable(program.to_str().unwrap(), &["-x", "1"]);
+        spec.inner_threads = Some(2);
+        assert_eq!(
+            environment(&spec).unwrap().1,
+            "3c8cf1bbde0374d73e23afa33535f2fad021823baeaeffce6a53fea8cc707b21"
+        );
+    }
+
+    #[test]
+    fn a_sheet_s_command_is_part_of_its_environment() {
+        let data = tempfile::tempdir().unwrap();
+        crate::types_d::tests::put(data.path(), "a", r#""cacheable": true,"#);
+        crate::types_d::tests::put(
+            data.path(),
+            "b",
+            r#""cacheable": true, "inner_threads": 1,"#,
+        );
+        let mut registry = JobRegistry::with_sheets(data.path());
+        let e = |spec: &JobTypeSpec| environment(spec).unwrap().1;
+        let (a, mut b) = (registry.types["a"].clone(), registry.types["b"].clone());
+        // The same program and nothing else different but the sheet.
+        b.inner_threads = None;
+        let mut plain = a.clone();
+        plain.sheet = None;
+        assert!(e(&a) != e(&b) && e(&a) != e(&plain) && e(&a) == e(&a));
+        // With folders that may change its results are not reused; it runs.
+        let shown = &mut registry.types.get_mut("b").unwrap().read_only;
+        shown.push("/opt".into());
+        registry.prepare_environments();
+        let types = registry.announced();
+        let of = |name: &str| types.iter().find(|info| info.name == name).unwrap();
+        assert!(of("a").cacheable && !of("b").cacheable);
+    }
+
+    /// T10: without `types.d/` nothing changes.
+    #[test]
+    fn a_worker_without_sheets_announces_what_it_always_did() {
+        let data = tempfile::tempdir().unwrap();
+        let json = r#"{ "x": { "program": "/bin/echo", "allow_args": true, "version": "3" } }"#;
+        fs::write(data.path().join(JOB_TYPES_FILE), json).unwrap();
+        let mut plain = JobRegistry::from_json(json).unwrap();
+        plain.add_benchmark(std::env::current_exe().unwrap());
+        let loaded = JobRegistry::load(data.path()).unwrap();
+        assert_eq!(loaded.types, plain.types);
+        assert_eq!(loaded.announced(), plain.announced());
+        assert!(!data.path().join(crate::types_d::DIR).exists());
+        // "sheet" there is one more key nobody knows.
+        let json = r#"{ "x": { "program": "/bin/echo", "sheet": null } }"#;
+        assert!(JobRegistry::from_json(json).unwrap().off["x"].contains("sheet"));
+    }
+
+    #[test]
+    fn a_sheet_s_job_gets_the_whole_command() {
+        let data = tempfile::tempdir().unwrap();
+        crate::types_d::tests::put(data.path(), "copy", "");
+        let registry = JobRegistry::with_sheets(data.path());
+        let args = ["a.txt".to_owned(), "3".to_owned()];
+        let job = registry.resolve("copy", &args, 10, true).unwrap();
+        assert_eq!(job.program, Path::new("/bin/ls"));
+        let wanted = [
+            "-T{threads}",
+            "-3",
+            "/tmp/job/in/a.txt",
+            "/tmp/job/out/a.txt.x",
+        ];
+        assert_eq!(job.args, wanted);
+        assert_eq!(
+            (job.required_inputs, job.outputs),
+            (vec!["a.txt".to_owned()], Some(1))
+        );
+        assert!(job.files && job.sandbox.is_some());
+        assert_eq!(registry.coded("copy", "I2".to_owned()), "F12: I2");
+        assert_eq!(registry.coded("echo", "I2".to_owned()), "I2");
+    }
+
+    #[test]
+    fn a_type_says_which_sheet_it_comes_from() {
+        let data = tempfile::tempdir().unwrap();
+        crate::types_d::tests::put(data.path(), "copy", "");
+        let announced = JobRegistry::with_sheets(data.path()).announced();
+        let sheet = |name: &str| {
+            &announced
+                .iter()
+                .find(|info| info.name == name)
+                .unwrap()
+                .sheet
+        };
+        assert_eq!(sheet("copy").len(), 64);
+        assert_eq!(sheet("echo"), "");
+    }
+
+    /// T11: demanded and not applied, it is not even offered.
+    #[tokio::test]
+    async fn a_sheet_s_demanded_limit_is_never_skipped() {
+        let data = tempfile::tempdir().unwrap();
+        let demands = r#""requires_limits": ["cpu", "memory", "processes"],"#;
+        crate::types_d::tests::put(data.path(), "strict", demands);
+        crate::types_d::tests::put(data.path(), "easy", "");
+        let registry = JobRegistry::with_sheets(data.path());
+        let offers = |name: &str| registry.announced().iter().any(|info| info.name == name);
+        let all = Enforceable {
+            memory: true,
+            cpu: true,
+            pids: true,
+        };
+        for (applied, missing) in [
+            (Enforceable::default(), "CPU, memory, processes"),
+            (Enforceable { cpu: false, ..all }, "CPU"),
+            (
+                Enforceable {
+                    memory: false,
+                    ..all
+                },
+                "memory",
+            ),
+            (Enforceable { pids: false, ..all }, "processes"),
+        ] {
+            registry.limits_checked(Ok((applied, Vec::new())), 1);
+            let why = registry.missing_limit("strict").expect("refused");
+            assert!(
+                why.starts_with("F15: ") && why.contains(&format!(": {missing} (")),
+                "{why}"
+            );
+            assert!(!offers("strict") && offers("easy"));
+        }
+        registry.limits_checked(Ok((all, Vec::new())), 1);
+        assert!(registry.missing_limit("strict").is_none() && offers("strict"));
+        assert!(registry.missing_limit("echo").is_none());
     }
 
     #[test]
@@ -1167,7 +1743,7 @@ mod tests {
                 "fine": { "program": "/bin/echo", "allow_args": true, "max_timeout_secs": 60 },
                 "missing": { "program": "/no/such/program" },
                 "open-shell": { "program": "/bin/sh", "allow_args": true },
-                "fixed-shell": { "program": "/bin/sh", "fixed_args": ["-c", "echo $1", "x"], "allow_args": true },
+                "fixed-shell": { "program": "/bin/sh", "fixed_args": ["-c", "echo $1", "x"], "allow_args": true, "sandbox": false },
                 "dash-c": { "program": "/bin/sh", "fixed_args": ["-c"], "allow_args": true }
             }"#,
         )

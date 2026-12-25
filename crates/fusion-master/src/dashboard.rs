@@ -28,6 +28,10 @@ use crate::{build::UnitHub, shared_cache::SharedCache};
 
 pub(crate) mod admin;
 mod apps;
+mod check;
+mod launch;
+mod sheet_run;
+pub(crate) use apps::{checked_apps, ensure_schema as ensure_apps_schema, note_app_check};
 
 /// Where `--dashboard` listens without an address.
 pub const DEFAULT_BIND: &str = "127.0.0.1:50055";
@@ -50,6 +54,7 @@ const CACHE_USAGE_EVERY: u64 = 2;
 
 const INDEX: &str = include_str!("dashboard/index.html");
 const APP_JS: &str = include_str!("dashboard/app.js");
+const MOTION_JS: &str = include_str!("dashboard/motion.js");
 const APP_CSS: &str = include_str!("dashboard/app.css");
 const TOKENS_CSS: &str = include_str!("dashboard/tokens.css");
 const BASE_CSS: &str = include_str!("dashboard/base.css");
@@ -66,9 +71,15 @@ pub struct Dashboard {
     history: Mutex<VecDeque<Sample>>,
     /// Entries, bytes and when they were counted.
     cache_usage: Mutex<Option<(u64, u64, i64)>>,
-    /// The Applications screen's last good runs, and when they were read.
-    checked: Mutex<Option<(std::time::Instant, apps::Checked)>>,
     setup: Setup,
+    /// Applications (D): the check under way, or the last one.
+    check: check::Shared,
+    /// Applications (E): the render under way, or the last one.
+    launch: launch::Shared,
+    /// Applications: the sheet launched from the page, or the last one.
+    sheet_run: sheet_run::Shared,
+    /// The road of compilation units, for VS Code's check.
+    pub(crate) builds: std::sync::OnceLock<crate::build::BuildApi>,
 }
 
 /// How this Master was started, for the Settings screen.
@@ -85,6 +96,8 @@ pub struct Setup {
 
 /// Finished jobs listed on the Jobs screen.
 const JOB_HISTORY: u32 = 100;
+/// Queued jobs listed there; the rest are only counted.
+const JOB_QUEUE: u32 = 200;
 /// The Jobs screen's lanes and figures cover this long.
 const JOB_WINDOW_MS: i64 = 30 * 60_000;
 /// A job's output shown on its page: the end of it.
@@ -194,6 +207,8 @@ struct NodeView {
     state: &'static str,
     paused: bool,
     drained: bool,
+    /// Aplicaciones (C): an application its owner marked is open.
+    busy: bool,
     last_seen_ms: i64,
     protocol: String,
     /// The last telemetry (hardware and use), as `fusion nodes show` reads it.
@@ -256,8 +271,11 @@ impl Dashboard {
             started_ms: crate::now_unix_ms()?,
             history: Mutex::new(VecDeque::new()),
             cache_usage: Mutex::new(None),
-            checked: Mutex::new(None),
             setup,
+            check: check::Shared::default(),
+            launch: launch::Shared::default(),
+            sheet_run: sheet_run::Shared::default(),
+            builds: std::sync::OnceLock::new(),
         })
     }
 
@@ -268,7 +286,8 @@ impl Dashboard {
                     drained, paused, capabilities_json, capabilities_updated_ms,
                     (SELECT COUNT(*) FROM jobs WHERE jobs.node_id = nodes.node_id
                      AND jobs.state IN {}),
-                    (SELECT alias FROM node_notes WHERE node_notes.node_id = nodes.node_id)
+                    (SELECT alias FROM node_notes WHERE node_notes.node_id = nodes.node_id),
+                    busy
              FROM nodes ORDER BY node_name, node_id",
             crate::jobs::ACTIVE_STATES
         ))?;
@@ -287,6 +306,7 @@ impl Dashboard {
                 row.get::<_, Option<i64>>(8)?,
                 row.get::<_, i64>(9)?,
                 row.get::<_, Option<String>>(10)?,
+                row.get::<_, bool>(11)?,
             ))
         })?;
         let mut nodes = Vec::new();
@@ -303,6 +323,7 @@ impl Dashboard {
                 hardware_ms,
                 running,
                 alias,
+                busy,
             ) = row?;
             let online = !revoked && now.saturating_sub(last_seen_ms) <= crate::OFFLINE_AFTER_MS;
             let features = online.then(|| self.hub.features(&id)).flatten();
@@ -317,6 +338,7 @@ impl Dashboard {
                 },
                 paused: paused.unwrap_or(false),
                 drained: drained.unwrap_or(false),
+                busy,
                 last_seen_ms,
                 protocol,
                 hardware: hardware.and_then(|json| serde_json::from_str(&json).ok()),
@@ -497,8 +519,14 @@ impl Dashboard {
         // The order the Master takes them in (priority, then age).
         let queued = jobs_where(
             &connection,
-            "WHERE jobs.state = 'queued' ORDER BY COALESCE(jobs.priority, 0) DESC, jobs.created_ms",
+            "WHERE jobs.state = 'queued' ORDER BY COALESCE(jobs.priority, 0) DESC, jobs.created_ms
+             LIMIT ?1",
+            [JOB_QUEUE],
+        )?;
+        let queued_total: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM jobs WHERE state = 'queued'",
             [],
+            |row| row.get(0),
         )?;
         let history = jobs_where(
             &connection,
@@ -522,7 +550,7 @@ impl Dashboard {
             .query_map([since], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let mut waits: Vec<i64> = connection
-            .prepare("SELECT started_ms - created_ms FROM jobs WHERE started_ms >= ?1")?
+            .prepare(crate::jobs::WAITS)?
             .query_map([since], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         waits.sort_unstable();
@@ -566,6 +594,7 @@ impl Dashboard {
             "window_ms": JOB_WINDOW_MS,
             "running": running,
             "queued": queued,
+            "queued_total": queued_total,
             "history": history,
             "lanes": lanes,
             "stats": {
@@ -930,6 +959,7 @@ impl Dashboard {
         match request.uri().path() {
             "/" | "/index.html" => reply(StatusCode::OK, "text/html; charset=utf-8", INDEX),
             "/app.js" => reply(StatusCode::OK, "text/javascript; charset=utf-8", APP_JS),
+            "/motion.js" => reply(StatusCode::OK, "text/javascript; charset=utf-8", MOTION_JS),
             "/app.css" => reply(StatusCode::OK, "text/css; charset=utf-8", APP_CSS),
             "/tokens.css" => reply(StatusCode::OK, "text/css; charset=utf-8", TOKENS_CSS),
             "/base.css" => reply(StatusCode::OK, "text/css; charset=utf-8", BASE_CSS),
@@ -964,6 +994,71 @@ impl Dashboard {
                     ),
                 }
             }
+            // A frame: of the check by its job, of the render by its SHA-256.
+            path if path.starts_with("/api/v1/apps/check/")
+                || path.starts_with("/api/v1/apps/render/") =>
+            {
+                let (of, id) = path["/api/v1/apps/".len()..]
+                    .split_once('/')
+                    .unwrap_or_default();
+                let check = of == "check";
+                let good = is_id(id) || fusion_build::artifact::is_id(id);
+                let image = good.then(|| (Arc::clone(&self), id.to_owned()));
+                let image = match image {
+                    Some((dashboard, id)) => tokio::task::spawn_blocking(move || {
+                        if check {
+                            dashboard.check_image(&id)
+                        } else {
+                            dashboard.render_image(&id)
+                        }
+                    })
+                    .await
+                    .ok()
+                    .flatten(),
+                    None => None,
+                };
+                match image {
+                    Some(bytes) => reply(StatusCode::OK, "image/png", bytes),
+                    None => reply(
+                        StatusCode::NOT_FOUND,
+                        "text/plain; charset=utf-8",
+                        "not found\n",
+                    ),
+                }
+            }
+            "/api/v1/apps/render" => reply(
+                StatusCode::OK,
+                "application/json",
+                self.render_view().to_string(),
+            ),
+            "/api/v1/apps/sheet-run" => reply(
+                StatusCode::OK,
+                "application/json",
+                self.sheet_run_view().to_string(),
+            ),
+            path if path.starts_with("/api/v1/apps/sheet/") => {
+                let id = path["/api/v1/apps/sheet/".len()..].to_owned();
+                let dir = self.data_dir.clone();
+                match crate::blocking(|| sheet_run::sheet_file(&dir, &id)) {
+                    Some(bytes) => reply(StatusCode::OK, "application/json", bytes),
+                    None => reply(
+                        StatusCode::NOT_FOUND,
+                        "text/plain; charset=utf-8",
+                        "not found\n",
+                    ),
+                }
+            }
+            "/api/v1/apps/scenes" => reply(
+                StatusCode::OK,
+                "application/json",
+                crate::blocking(launch::scenes).to_string(),
+            ),
+            "/api/v1/apps/check" => reply(
+                StatusCode::OK,
+                "application/json",
+                // The lock is held while its jobs are queued.
+                crate::blocking(|| self.check_view()).to_string(),
+            ),
             "/api/v1/panels" => {
                 let address = SocketAddr::from(([127, 0, 0, 1], WORKER_PANEL_PORT));
                 let worker = matches!(
@@ -1008,6 +1103,8 @@ impl Dashboard {
             | "/api/v1/benchmarks"
             | "/api/v1/admin"
             | "/api/v1/admin/caches"
+            | "/api/v1/reuse"
+            | "/api/v1/usage"
             | "/api/v1/apps") => {
                 let dashboard = Arc::clone(&self);
                 let path = path.to_owned();
@@ -1018,6 +1115,8 @@ impl Dashboard {
                     "/api/v1/benchmarks" => dashboard.benchmarks(),
                     "/api/v1/admin" => dashboard.admin(),
                     "/api/v1/admin/caches" => dashboard.caches(),
+                    "/api/v1/reuse" => dashboard.reuse(),
+                    "/api/v1/usage" => dashboard.usage(),
                     "/api/v1/apps" => dashboard.apps(),
                     _ => dashboard.overview(),
                 })
@@ -1226,6 +1325,20 @@ const BENCHMARK_TYPE: &str = "benchmark";
 const BENCHMARK_PREFIX: &str = "FUSION_BENCHMARK ";
 
 impl Dashboard {
+    /// The resources page: what each job type uses.
+    fn usage(&self) -> Result<Value> {
+        let connection = crate::open_database(&self.data_dir)?;
+        let now = crate::now_unix_ms()?;
+        Ok(json!({ "types": crate::jobs::usage_by_type(&connection, now)? }))
+    }
+
+    /// The builds page: results reused and work done ahead.
+    fn reuse(&self) -> Result<Value> {
+        let connection = crate::open_database(&self.data_dir)?;
+        let now = crate::now_unix_ms()?;
+        Ok(json!({ "types": crate::jobs::reuse_overview(&connection, now)? }))
+    }
+
     /// The connected Workers that have the test, and whether one is waiting
     /// or running there now.
     fn benchmark_machines(&self, connection: &Connection, now: i64) -> Result<Vec<Value>> {
@@ -1345,6 +1458,7 @@ impl Dashboard {
                         type_version: None,
                         network: None,
                         useful_for_secs: None,
+                        not_before_ms: None,
                         node: Some(id),
                         job_type: BENCHMARK_TYPE.to_owned(),
                         args: Vec::new(),
@@ -1695,6 +1809,25 @@ mod tests {
         assert_eq!(jobs["queued"][0]["node_id"], "");
         assert_eq!(jobs["history"][0]["node_name"], "quiet");
         assert!(jobs["running"].as_array().expect("running").is_empty());
+        // A long queue: the first ones in order, and how many there are.
+        crate::open_database(dir.path())
+            .expect("open")
+            .execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+                 INSERT INTO jobs (job_id, node_id, job_type, args_json, timeout_secs, state, created_ms)
+                 SELECT 'q' || i, '', 'echo', '[]', 60, 'queued', 10 + i FROM n",
+                [JOB_QUEUE],
+            )
+            .expect("queue");
+        let answer = request(address, &format!("GET /api/v1/jobs HTTP/1.1\r\n{host}")).await;
+        let long: Value =
+            serde_json::from_str(answer.split("\r\n\r\n").nth(1).expect("body")).expect("json");
+        let shown = long["queued"].as_array().expect("queued");
+        assert_eq!(
+            (shown.len(), &shown[0]["id"]),
+            (JOB_QUEUE as usize, &json!("j1"))
+        );
+        assert_eq!(long["queued_total"], JOB_QUEUE + 1);
         let answer = request(address, &format!("GET /api/v1/jobs/j2 HTTP/1.1\r\n{host}")).await;
         let job: Value =
             serde_json::from_str(answer.split("\r\n\r\n").nth(1).expect("body")).expect("json");

@@ -237,6 +237,7 @@ pub fn start(
         template.name,
         &uuid::Uuid::new_v4().simple().to_string()[..8]
     );
+    let inputs = jobs::store_inputs(data_dir, files)?;
     let mut connection = open_database(data_dir)?;
     // All members at once: the dispatcher must never see one without its
     // name and waits, nor a member before the others' names exist.
@@ -269,17 +270,15 @@ pub fn start(
                 min_cpus: None,
                 min_memory_bytes: None,
                 architectures: Vec::new(),
-                files: if main || spec.files {
-                    files.to_vec()
-                } else {
-                    Vec::new()
-                },
+                files: Vec::new(),
                 type_version: spec.version.clone(),
                 network: Some(id.clone()),
                 useful_for_secs: None,
+                not_before_ms: None,
             };
+            let inputs = if main || spec.files { &inputs[..] } else { &[] };
             let queued =
-                jobs::queue_piece(data_dir, &connection, options, None).and_then(|(job_id, _)| {
+                jobs::queue_piece(&connection, options, inputs, None).and_then(|(job_id, _)| {
                     let (members, ports) = waits(&template, spec);
                     connection.execute(
                         "UPDATE jobs SET member_name = ?2, wait_members = ?3, wait_ports = ?4,

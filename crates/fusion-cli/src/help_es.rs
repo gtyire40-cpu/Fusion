@@ -295,6 +295,12 @@ fn es(en: &str) -> Option<&'static str> {
         "With --speculative: how long it may be useful (e.g. 90s, 10m, 1h). Default: 10m" => {
             "Con --speculative: cuánto tiempo puede ser útil (p. ej. 90s, 10m, 1h). Por defecto: 10m"
         }
+        "Not before this time: HH:MM (the next time the clock shows it) or \"YYYY-MM-DD HH:MM\". It waits in the queue without taking a Worker" => {
+            "No antes de esta hora: HH:MM (la próxima vez que la marque el reloj) o \"AAAA-MM-DD HH:MM\". Espera en la cola sin ocupar ningún Worker"
+        }
+        "Not before this time: HH:MM (the next time the clock shows it) or \"YYYY-MM-DD HH:MM\". It is queued and returns without waiting" => {
+            "No antes de esta hora: HH:MM (la próxima vez que la marque el reloj) o \"AAAA-MM-DD HH:MM\". Se pone en cola y vuelve sin esperar"
+        }
         "Queue priority: higher goes first, then older" => {
             "Prioridad en la cola: primero la más alta y, a igualdad, el más antiguo"
         }
@@ -310,6 +316,13 @@ fn es(en: &str) -> Option<&'static str> {
         "Requirement: the Worker must have this much memory available (e.g. 4G)" => {
             "Requisito: el Worker debe tener esta memoria disponible (por ejemplo 4G)"
         }
+        "This machine's applications (its menu, read without opening any): whether the Master may see them (off at first) and the ones that make room. Without an action, lists them" => {
+            "Las aplicaciones de este equipo (su menú, leído sin abrir ninguna): si el Master puede verlas (apagado al principio) y las que hacen sitio. Sin acción, las lista"
+        }
+        "off: the Master sees nothing; see: it sees their names; room or unroom ID: while that application is open, this machine takes no new jobs" => {
+            "off: el Master no ve nada; see: ve sus nombres; room o unroom ID: mientras esa aplicación está abierta, este equipo no recibe trabajos nuevos"
+        }
+        "The application, for room and unroom" => "La aplicación, para room y unroom",
         "Resume a paused Worker: its jobs go on and it takes new work again" => {
             "Reanudar un Worker en pausa: sus trabajos siguen y vuelve a aceptar trabajo nuevo"
         }
@@ -463,8 +476,77 @@ fn es(en: &str) -> Option<&'static str> {
         }
         "Service ID or a unique start of it" => "ID del servicio o un comienzo único de él",
         "Stop every member of a service" => "Parar todos los miembros de un servicio",
-        "Check this Worker's job types (job-types.json) as it would start them: whether each is ready or off and why, its sandbox, version and risks" => {
-            "Comprobar los tipos de trabajo de este Worker (job-types.json) como los arrancaría: si cada uno está listo o apagado y por qué, su caja, versión y riesgos"
+        "Check this Worker's job types (job-types.json and its sheets) as it would start them: whether each is ready or off and why, its sandbox, version and risks" => {
+            "Comprobar los tipos de trabajo de este Worker (job-types.json y sus fichas) como los arrancaría: si cada uno está listo o apagado y por qué, su caja, versión y riesgos"
+        }
+        "Add a job type from its sheet (a JSON file that describes a command): shows the whole command and what a job may choose, and asks before authorising it on this machine. Being tried out: the format may change" => {
+            "Añadir un tipo de trabajo con su ficha (un archivo JSON que describe una orden): enseña la orden entera y lo que un trabajo puede elegir, y pregunta antes de autorizarla en este equipo. En pruebas: el formato puede cambiar"
+        }
+        "The sheet" => "La ficha",
+        "Absolute path of the program it runs here" => {
+            "Ruta absoluta del programa que ejecuta en este equipo"
+        }
+        "Longest time a job of it may take, in seconds" => {
+            "Tiempo máximo que puede durar un trabajo suyo, en segundos"
+        }
+        "A folder it can read, besides the system's. Repeat it for more" => {
+            "Una carpeta que puede leer, además de las del sistema. Repítelo para más"
+        }
+        "Authorise it without asking" => "Autorizarla sin preguntar",
+        "Remove a sheet and its authorisation from this machine" => {
+            "Quitar una ficha y su autorización de este equipo"
+        }
+        "Its name, as fusion worker types shows it" => {
+            "Su nombre, como lo enseña fusion worker types"
+        }
+        "Job types described by a sheet: split a work, run it on the Workers and join its results (run on the Master). The format is on trial: it may still change" => {
+            "Tipos de trabajo descritos por una ficha: parte un trabajo, lo ejecuta en los Workers y une sus resultados (se ejecuta en el Master). El formato está en pruebas: aún puede cambiar"
+        }
+        "Keep a sheet on this Master, to run it by its name" => {
+            "Guarda una ficha en este Master, para usarla por su nombre"
+        }
+        "The .json sheet" => "La ficha .json",
+        "The sheets kept, with what each one asks for" => {
+            "Las fichas guardadas, con lo que pide cada una"
+        }
+        "Split a work, run it on the Workers that have that same sheet and join its results" => {
+            "Parte un trabajo, lo ejecuta en los Workers que tienen esa misma ficha y une sus resultados"
+        }
+        "The name of a sheet kept with import, or a .json sheet" => {
+            "El nombre de una ficha guardada con import, o una ficha .json"
+        }
+        "An input file (repeat it for more). A folder stands for the files right in it" => {
+            "Un archivo de entrada (repítelo para poner más). Una carpeta vale por los archivos que tiene justo dentro"
+        }
+        "A value the sheet asks for (repeat it for more)" => {
+            "Un valor que pide la ficha (repítelo para poner más)"
+        }
+        "Numbers in each piece, for a sheet that splits by range. Default: Fusion chooses" => {
+            "Cuántos números van en cada trozo, si la ficha parte por \"range\". Por defecto: lo elige Fusion"
+        }
+        "Where the joined result goes: a new file or folder, as the sheet says" => {
+            "Dónde va el resultado unido: un archivo o una carpeta nuevos, según la ficha"
+        }
+        "Queue it and return without waiting (join it later with fusion type collect)" => {
+            "Ponerlo en cola y volver sin esperar (se une luego con fusion type collect)"
+        }
+        "Not before this time: HH:MM (the next time the clock shows it) or \"YYYY-MM-DD HH:MM\"" => {
+            "No antes de esta hora: HH:MM (la próxima vez que la marque el reloj) o \"AAAA-MM-DD HH:MM\""
+        }
+        "Only on this Worker. Default: the Master chooses" => {
+            "Solo en este Worker. Por defecto: elige el Master"
+        }
+        "Memory limit of each piece (e.g. 512M, 2G). Default: the Worker budget" => {
+            "Límite de memoria de cada trozo (p. ej. 512M, 2G). Por defecto: lo que presta el Worker"
+        }
+        "CPU limit of each piece in cores (e.g. 1.5). Default: the Worker budget" => {
+            "Límite de CPU de cada trozo en núcleos (p. ej. 1.5). Por defecto: lo que presta el Worker"
+        }
+        "Join the results of a finished batch of a sheet" => {
+            "Une los resultados de un lote terminado de una ficha"
+        }
+        "The batch, or the start of its identifier" => {
+            "El lote, o el principio de su identificador"
         }
         "Render a Blender scene on the Workers (run on the Master): its resources must be packed in the .blend. Waits and copies the frames to a folder" => {
             "Renderizar una escena de Blender en los Workers (se ejecuta en el Master): sus recursos deben ir empaquetados en el .blend. Espera y copia los fotogramas a una carpeta"

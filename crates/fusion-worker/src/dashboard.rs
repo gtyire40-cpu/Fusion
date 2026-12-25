@@ -34,6 +34,7 @@ const MASTER_PANEL_PORT: u16 = 50055;
 
 const PAGE: &str = include_str!("dashboard/worker.html");
 const SCRIPT: &str = include_str!("dashboard/worker.js");
+const MOTION_JS: &str = include_str!("../../fusion-master/src/dashboard/motion.js");
 const APP_CSS: &str = include_str!("../../fusion-master/src/dashboard/app.css");
 const TOKENS_CSS: &str = include_str!("../../fusion-master/src/dashboard/tokens.css");
 const BASE_CSS: &str = include_str!("../../fusion-master/src/dashboard/base.css");
@@ -58,6 +59,8 @@ pub struct Panel {
     pub allow_master_budget: bool,
     pub compile_units: bool,
     pub journal: Journal,
+    /// Aplicaciones: its menu, what its owner shares and what is open.
+    pub apps: watch::Receiver<crate::apps::Local>,
 }
 
 /// The body of an action: only budget values.
@@ -67,6 +70,8 @@ struct Asked {
     cpus: String,
     memory: String,
     pids: String,
+    /// The application of `room` and `unroom`.
+    id: String,
 }
 
 /// The command line without a pairing code's value.
@@ -140,7 +145,32 @@ impl Panel {
             "machine": { "cpus": cpus, "memory_bytes": memory },
             "allow_master_budget": self.allow_master_budget,
             "compile_units": self.compile_units,
+            "apps": self.apps_json(),
             "jobs": jobs,
+        })
+    }
+
+    /// Its menu as its owner sees it: all of it, shared or not, with the
+    /// marks to make room.
+    fn apps_json(&self) -> Value {
+        let local = self.apps.borrow().clone();
+        let room = crate::apps::room(&self.data_dir);
+        let entries: Vec<Value> = local
+            .entries
+            .iter()
+            .map(|entry| {
+                json!({
+                    "id": entry.id,
+                    "name": entry.name,
+                    "category": entry.category,
+                    "room": room.contains(&entry.id),
+                })
+            })
+            .collect();
+        json!({
+            "shared": crate::apps::shared(&self.data_dir),
+            "open": local.open,
+            "entries": entries,
         })
     }
 
@@ -180,6 +210,20 @@ impl Panel {
             }
             // Where fusion-app opens: this machine's setting.
             "open-ask" | "open-window" | "open-browser" => fusion_i18n::set_open_in(&action[5..])?,
+            "apps-off" | "apps-see" => crate::apps::set_shared(&data_dir, action == "apps-see")?,
+            // Only an application of its menu.
+            "room" | "unroom" => {
+                if !self
+                    .apps
+                    .borrow()
+                    .entries
+                    .iter()
+                    .any(|entry| entry.id == asked.id)
+                {
+                    bail!("e_request");
+                }
+                crate::apps::set_room(&data_dir, &asked.id, action == "room")?
+            }
             "budget-reset" => crate::set_budget_file(&data_dir, None, None, None, true)?,
             "cache-clear" => {
                 fusion_build::cache::Cache::open(fusion_build::cache::Cache::default_root()?)
@@ -246,6 +290,7 @@ async fn respond(
     match path.as_str() {
         "/" | "/index.html" => reply(StatusCode::OK, "text/html; charset=utf-8", PAGE),
         "/worker.js" => reply(StatusCode::OK, "text/javascript; charset=utf-8", SCRIPT),
+        "/motion.js" => reply(StatusCode::OK, "text/javascript; charset=utf-8", MOTION_JS),
         "/app.css" => reply(StatusCode::OK, "text/css; charset=utf-8", APP_CSS),
         "/tokens.css" => reply(StatusCode::OK, "text/css; charset=utf-8", TOKENS_CSS),
         "/base.css" => reply(StatusCode::OK, "text/css; charset=utf-8", BASE_CSS),
@@ -460,6 +505,17 @@ mod tests {
             allow_master_budget: false,
             compile_units: false,
             journal: Journal::default(),
+            apps: watch::channel(crate::apps::Local {
+                shared: false,
+                entries: vec![crate::apps::Entry {
+                    id: "steam".into(),
+                    name: "Steam".into(),
+                    category: "game",
+                    program: Some("steam".into()),
+                }],
+                open: None,
+            })
+            .1,
         };
         let listener = bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let address = listener.local_addr().unwrap();
@@ -530,6 +586,28 @@ mod tests {
         );
         ask(address, &post("budget-reset"), "").await;
         assert_eq!(limits::read_budget_file(data_dir.path()), "");
+        // Aplicaciones: off by default, and only its own menu's ids marked.
+        assert!(!crate::apps::shared(data_dir.path()));
+        ask(address, &post("apps-see"), "").await;
+        assert!(crate::apps::shared(data_dir.path()));
+        ask(address, &post("apps-off"), "").await;
+        assert!(!crate::apps::shared(data_dir.path()));
+        for body in [r#"{"id":"brave"}"#, r#"{"id":"../x"}"#, r#"{}"#] {
+            let refused = ask(address, &post("room"), body).await;
+            assert!(refused.starts_with("HTTP/1.1 400"), "{body}: {refused}");
+        }
+        let marked = ask(address, &post("room"), r#"{"id":"steam"}"#).await;
+        assert!(marked.starts_with("HTTP/1.1 200"), "{marked}");
+        assert_eq!(crate::apps::room(data_dir.path()), ["steam"]);
+        let state = ask(
+            address,
+            &format!("GET /api/v1/worker HTTP/1.1\r\n{host}"),
+            "",
+        )
+        .await;
+        assert!(state.contains(r#""room":true"#), "{state}");
+        ask(address, &post("unroom"), r#"{"id":"steam"}"#).await;
+        assert!(crate::apps::room(data_dir.path()).is_empty());
         let unknown = ask(address, &post("shutdown"), "").await;
         assert!(unknown.starts_with("HTTP/1.1 400"), "{unknown}");
     }

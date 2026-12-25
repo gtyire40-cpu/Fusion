@@ -15,8 +15,8 @@ const T = {
     col_job: "Job", col_priority: "Priority", col_time: "Time / limit", col_asked: "CPU and memory", col_state: "State", col_type: "Type",
     col_ended: "Ended", col_duration: "Duration", col_attempts: "Attempts", col_exit: "Exit",
     prio_low: "low", prio_normal: "normal", prio_high: "high", frozen: "frozen (a higher-priority job took its place)",
-    cancel_asked: "cancel requested", none_running: "No job is running.", none_queued: "The queue is empty.",
-    queue_since: "waiting {ago}", queue_for: "for {node}", queue_next: "next attempt in {in}", queue_choosing: "the Master is choosing a Worker",
+    cancel_asked: "cancel requested", none_running: "No job is running.", none_queued: "The queue is empty.", queue_more: "And {n} more waiting.",
+    queue_since: "waiting {ago}", queue_for: "for {node}", queue_next: "not before {at}", queue_next_day: "not before {at}", queue_choosing: "the Master is choosing a Worker",
     queue_paused: "{node} is paused by its owner", queue_drained: "{node} is drained", unchosen: "not chosen yet",
     no_lanes: "No job ran in the last 30 minutes.", lanes_legend: "Each row is a machine; each block a job, from start to end. Hover a block to see which.",
     lane_label: "Jobs over the last 30 minutes, by machine",
@@ -96,7 +96,19 @@ const T = {
     r_gpu_title: "GPU", r_gpu_text: "Fusion does not measure the machines’ GPUs yet: the Workers do not report them. It comes with GPU jobs.",
     r_disk_title: "Disk", r_disk_text: "Fusion does not measure the machines’ disks yet: the Workers do not report them.",
     r_none: "No machine sends this.", r_fusion: "Fusion {v}", r_chart: "{what}, last {span}: {values}",
+    r_usage_title: "What each job type uses", col_measured: "Jobs measured", col_cores: "Cores", col_peak: "Most memory", col_advice: "Advice",
+    r_usage_note: "Last 30 days. A job sent without --memory holds a whole machine, however little it uses. The advice leaves room over the most memory seen; a job that goes over its limit is stopped.",
+    r_usage_none: "No job measured yet: Fusion measures the ones that last at least 0.2 s on machines that can limit them.",
+    r_adv_whole: "It uses the whole machine: leave it as it is", r_adv_ok: "It already asks for what it needs", r_adv_few: "Few jobs to tell yet: {n} of {of}", r_adv_free: "It leaves CPU free, but there is no CPU limit to compare with",
+    r_adv_fit: "{n} at once on your machines, instead of {now}", r_adv_try: "Send it with these limits so several fit at once", r_adv_same: "On the machines connected now, no more would fit at once",
     b_flow_title: "Where the units went", b_workers_title: "Each Worker", b_cache_title: "Shared cache",
+    b_reuse_title: "Work already done", col_results: "Results kept", col_reused: "Delivered without running", col_saved: "Time saved", col_hints: "Computed ahead",
+    b_reuse_note: "Only job types marked “cacheable”. A type is on trial until enough results are sure: two runs that gave the same. From then on, they are given to others. Those that do not match are not reused. Computed ahead: how many of the last guesses were asked for in time; it stops if few are.",
+    b_reuse_none: "No results kept yet. They appear when a job type marked “cacheable” runs.",
+    b_saved: "{n} jobs delivered without running them again: about {time} saved.", b_saved_unknown: "{n} jobs delivered without running them again.",
+    b_saved_none: "No job has reused a result yet.",
+    b_results: "{ok} sure, {one} to confirm", b_hints: "{hits} of {n} used", b_hints_none: "not used",
+    b_reuse_ok: "Reusing", b_reuse_wait: "On trial: {ok} of {n}", b_reuse_bad: "{n} do not match", b_reuse_brake: "Guessing stopped",
     b_flow_legend: "Left: the machines that launch builds, by the units they asked for. Right: where the Master sent them, by the units each one answered; its shared cache answers the ones compiled before. What is missing on the right was compiled on the machine that launched it.",
     b_calibration_note: "Calibration: seconds this machine took for the same test unit, per compiler (fastest seen). Lower is faster; the Master uses it to choose.",
     col_calibration: "Calibration", b_asked: "{n} asked", b_answered: "{ok} compiled, {bad} failed", b_master_machine: "{name} (Master)",
@@ -113,7 +125,7 @@ const T = {
     budget_drag: "Fusion’s budget on {name}: {v}. Drag the white mark (or use the arrows) to change it",
     budget_locked: "This Worker does not let the Master change its budget: start it with --allow-master-budget, or use “fusion worker budget” on that machine",
     budget_sent: "Sent; the Worker applies it within a few seconds", e_origin: "The Master refused a request from another page", e_not_found: "That machine does not exist",
-    e_budget: "That budget is not valid", e_offline: "That machine is not connected", e_not_allowed: "That Worker does not let the Master change its budget", budget_none: "Fusion: no budget announced", budget_short: "Fusion up to {v}", fusion_split: "Of that, Fusion {f}, your programs {o}", fusion_none: "Fusion’s own use: no data (older Worker)",
+    e_budget: "That budget is not valid", e_offline: "That machine is not connected", e_not_allowed: "That Worker does not let the Master change its budget", budget_none: "Fusion: no budget announced", budget_short: "Fusion up to {v}", fusion_split: "Of that, Fusion {f}, your programs {o}", fusion_none: "Fusion’s own use: not measured there",
     refresh: "Refresh now", fold: "Fold", unfold: "Unfold",
     map_title: "Cluster topology",
     map_legend: "Thick glowing line: units or jobs going through. Thin: connected, idle. Dashed: no connection.",
@@ -223,21 +235,66 @@ const T = {
     ad_log_job_submit: "Job {d} queued", ad_log_job_cancel: "Job {d} cancelled", ad_log_job_retry: "Job {d} queued again",
     ad_log_cache_clear: "Cache emptied ({d})", ad_log_toolchain_pack: "Compiler packaged ({d})", ad_log_toolchain_remove: "Compiler package removed ({d})",
     nav_apps: "Applications", nav_apps_library: "Application library", nav_apps_detected: "Detected applications",
-    app_library_intro: "What Fusion knows how to share out, and what the machines of your network offer.",
-    app_detected_intro: "Only what each owner lets their Worker offer. A machine that is off says nothing until it is back.",
-    app_col_app: "Application", app_name_blender: "Blender", app_name_mpi: "MPI", app_name_compile: "C/C++ compiling", app_name_generic: "Program as a job type",
-    app_announced: "announced", app_level_checked: "checked", app_checked: "checked on {date}", app_finished_unversioned: "finished well on {date} (no version declared)",
-    app_same_version: "same version", app_unchecked: "not checked",
-    app_available: "available", app_paused: "paused", app_drained: "draining", app_no_networks: "no private networks",
-    app_not_announced: "does not announce it", app_old_worker: "older Fusion: does not tell", app_offline: "offline: no data",
-    app_versions_differ: "Different versions of {apps}. Not an error: a job that asks for a given version only goes to the machines that have it.",
-    app_compile_cell: "{arch}, {slots} at once", app_generic: "job type", app_integration: "integration",
-    app_omitted: "There are {n} more types not shown: the table shows at most 100, with names of up to 128 characters.",
-    app_filter_node: "Machine", app_filter_level: "Level", app_filter_kind: "Kind",
-    card_what: "What it does", card_needs: "What it needs", card_limits: "What it does not do", card_validated: "Validation", card_open: "See card",
-    card_in_network: "In your network: {announced} announce it · {checked} checked · {available} available now",
-    card_in_network_compile: "In your network: {n} can compile · {m} available now",
-    card_generic_in_network: "In your network: {n} job types announced by the connected machines",
+    app_library_intro: "Only what passed a real check, with when, where and which version. Blender and MPI count the jobs that already ended well.",
+    app_detected_intro: "The applications in the menu of each machine whose owner shares them (off at first: fusion worker apps see, or the machine's own panel). Fusion reads the menu; it opens nothing.",
+    app_col_app: "Application", app_name_blender: "Blender", app_name_mpi: "MPI",
+    app_filter_node: "Machine", app_search: "Search", app_show_all: "Also settings and games",
+    app_col_does: "What Fusion does", app_col_where: "Machines", app_col_status: "State",
+    app_answer_splits: "Shares out", app_answer_helps: "Helps what it starts", app_answer_room: "Can make room", app_answer_nothing: "Nothing",
+    app_helps_vscode: "Compiling C/C++ from its terminal: fusion build -- make -j8",
+    app_room_where: "Marked in the panel of each machine: while it is open, that machine takes no new jobs.",
+    app_room_here: "Mark it in this machine's panel",
+    app_room_unknown: "Fusion cannot share it out yet.",
+    app_status_checked: "Checked", app_status_unchecked: "Not checked", app_check_note: "Tick an application and Fusion tries it for real: Blender draws a sample; those that make room, you open and close. For the others, «Not checked» says nothing against them.",
+    app_try: "Try it", app_try_again: "Try it again",
+    ck_title: "Trying {app}", ck_intro: "A small sample that comes with Fusion runs on each machine; none of your files are used.",
+    ck_found: "Installed on {names}", ck_skip_busy: "{name} is left out: busy for its owner", ck_skip_paused: "{name} is left out: paused by its owner", ck_skip_drained: "{name} is left out: drained",
+    ck_queued: "{name}: waiting its turn", ck_running: "{name}: drawing the frame…", ck_completed: "{name} drew it in {time}", ck_failed: "{name} could not: {reason}", ck_cancelled: "{name}: cancelled",
+    ck_late: "more than 2 minutes without starting", ck_no_reason: "it gave no reason: see its job",
+    ck_cmp_waiting: "Compare the frames", ck_cmp_same: "The frames match", ck_cmp_apart: "The frames match (they differ in {p} of the pixels: each processor rounds its own way)", ck_cmp_differ: "The frames do not match", ck_cmp_versions: "Not compared: each machine has another version. To share out an animation, use the same one", ck_cmp_alone: "Nobody to compare with: only one machine drew it", ck_cmp_none: "Nothing to compare",
+    ck_passed: "{app} works. It is in the library.", ck_alone: "{app} works, on one machine: there is nobody to share out with yet.", ck_bad: "{app} did not pass. What failed is marked above.", ck_stopped: "Stopped.",
+    ck_again: "Try again", ck_shot: "Frame drawn by {name}",
+    ck_intro_compile: "A small C file that comes with Fusion is compiled on each machine that compiles for you, with this Master's compiler; none of your files are used.",
+    ck_found_compile: "They compile for you: {names}", ck_cc_queued: "{name}: waiting for the Master's compiler (the first time it is packed)", ck_cc_running: "{name}: compiling…",
+    ck_cc_completed: "{name} compiled it in {time}: {version}, object of {size}",
+    ck_cc_cmp_waiting: "Compare the object files", ck_cc_cmp_same: "The object files are identical, byte by byte", ck_cc_cmp_differ: "The object files are not the same", ck_cc_cmp_versions: "Not compared: each machine used another compiler", ck_cc_cmp_alone: "Nobody to compare with: only one machine compiled it", ck_cc_cmp_none: "Nothing to compare",
+    ck_passed_compile: "Compiling works. It is in the library. In your project folder:",
+    ck_intro_room: "Fusion opens nothing: you open {app} there, and Fusion looks at whether that machine stops taking jobs.",
+    ck_choose: "On which machine will you open {app}?",
+    ck_room_menu: "It is in the menu of {name}", ck_room_open: "Mark it in the panel of {name}, open it there and wait here (2 minutes)", ck_room_opened: "{name} has seen it open",
+    ck_room_held: "While it is open, {name} takes no new jobs", ck_room_close: "Close it: {name} takes jobs again about 20 seconds later", ck_room_closed: "Closed: {name} takes jobs again",
+    "ck_room_not-open": "In 2 minutes {name} has not seen it open. Is it marked in its panel?", "ck_room_not-closed": "In 2 minutes {name} has not seen it closed: something of it may still be running", ck_room_gone: "{name} is no longer connected",
+    ck_room_busy: "in use", ck_room_free: "free", ck_passed_room: "{app} makes room. It is in the library.",
+    e_check_open: "That machine is already in use for its owner: close what makes room there, wait 20 seconds and try again",
+    app_lib_room: "makes room · checked on {date}", card_room_what: "While it is open, its machine takes no new jobs.",
+    rn_use: "Use it", rn_see: "See the render ({p})", rn_title: "Share out an animation", rn_go: "Launch",
+    rn_text: "Choose a project: the list has the .blend files of your home folder. Its images and textures must be packed inside it.", rn_text_none: "Write the path of the .blend. Its images and textures must be packed inside it.",
+    rn_scene: "Project (.blend)", rn_frames: "Frames, for example 1-250 (empty: those of the project)", rn_out: "Save the frames in",
+    nav_apps_sheets: "Data sheets", sh_intro: "The sheets kept in this Master (fusion type import): what each one asks for, and which machines have that same one, authorised by their owner.",
+    sh_empty: "No sheets kept. From a terminal: fusion type import FILE.json", sh_asks: "It asks for: {list}", sh_same: "With this same sheet: {names}", sh_other: "Another sheet with the same name (they do not work on this one): {names}",
+    sh_nobody: "No connected machine has this sheet. Its owner authorises it on each machine, with this same file:", sh_file: "Download {name}.json", sh_program: "PROGRAM",
+    sh_k_input: "a file or folder of this machine", sh_k_input_end: "a file or folder of this machine (*{end})", sh_k_integer: "a number from {min} to {max}", sh_k_choice: "one of: {of}", sh_k_text: "a text of up to {max}: letters, numbers and . _ -",
+    sh_launch: "Launch", sh_see: "See it ({p})", sh_title: "Launch {name}", sh_text: "Paths of this machine, whole or from ~/. A folder stands for the files right in it. Nothing is overwritten.", sh_per: "Numbers per piece (empty: automatic)",
+    sh_out_folder: "New folder for the results", sh_out_file: "New file for the result",
+    sh_doing: "Running {name}", sh_about: "Each machine does some of the pieces. You can close this window: the batch goes on.",
+    sh_copying: "Copying the files of {name}…", sh_queued: "{name}: {n} pieces queued", sh_machine: "{name} did {n}", sh_machine_now: "{name} has done {n} and works on another…",
+    sh_save: "Join them in {out}", sh_saved: "Joined in {out}", sh_count: "{done} of {n} pieces", sh_cancelled: "Batch cancelled.", sh_done: "Done: {n} pieces in {time}. The result is in {out}",
+    e_sheet_unknown: "That sheet is no longer kept in this Master", e_sheet_value: "Fill in every value the sheet asks for", e_sheet_busy: "A sheet is already running",
+    rn_doing: "Drawing the animation", rn_about: "Each machine draws some of the frames. You can close this window: the render goes on.",
+    rn_scene_now: "Checking {scene} with Blender…", rn_scene_ok: "{scene} is ready · frames: {n}", rn_machine_now: "{name} is drawing · done: {n}", rn_machine: "{name} · done: {n}",
+    rn_save: "Save them all in {out}", rn_saved: "Saved in {out}", rn_count: "{done} of {n} frames", rn_left: "about {time} left", rn_done: "Done: {n} frames in {time}.", rn_failed: "It could not be finished: {why}", rn_cancelled: "Render cancelled.", ck_lost: "This page can no longer follow it, but the batch goes on; {why}", rn_stop: "Cancel the job",
+    e_render_path: "Write the whole path, from / or from ~/", e_render_scene: "That .blend does not exist on this machine", e_render_frames: "Write the frames like this: 1-250", e_render_out: "That folder already exists: choose another, nothing is overwritten", e_render_write: "Nothing can be written in that folder: choose another",
+    e_render_busy: "A render is already under way", e_render_blender: "Checking the project needs Blender on this machine, and it was not found. From a terminal: fusion render --blender PATH",
+    e_check_app: "Fusion has no check for that application", e_check_busy: "A check is already under way", e_check_none: "No connected machine has it set up", e_check_held: "The machines that have it take no jobs now: busy, paused or drained", app_status_redo: "Check again: the version changed",
+    app_share_off: "{node}: does not share its applications", app_share_old: "{node}: update it to see its applications", app_share_waiting: "{node}: waiting for its list",
+    app_busy: "{node}: busy for its owner, it takes no new jobs",
+    app_manual: "Job types set up by hand ({n})", app_omitted: "There are {n} more types not shown: the list shows at most 100, with names of up to 128 characters.",
+    app_none_detected: "No application to show.",
+    app_lib_works: "Works", app_lib_checked: "{version} · checked on {date}", app_lib_failed: "failed on {date}: {reason}", app_lib_last_ok: "last good: {version} on {date}",
+    app_lib_redo: "check again: it has {now}, checked {version}", app_lib_missing: "does not have it", app_lib_unchecked: "{now} · not checked",
+    app_lib_empty: "Nothing has passed a check yet. An application enters when it does, on at least one machine.", app_lib_go: "Check one in Detected applications",
+    app_lib_how: "How it works",
+    card_what: "What it does", card_needs: "What it needs", card_limits: "What it does not do", card_validated: "Validation",
     card_blender_what: "Shares out the frames of an animation among Workers (fusion render).",
     card_blender_needs: "Blender on each Worker and a blender-render job type that uses the blender adapter. It runs in the sandbox, without network.",
     card_blender_limits: "It shares out by frames: one frame is never split among machines. The scene is checked, with Blender, on the machine that launches the command before it is sent.",
@@ -246,14 +303,10 @@ const T = {
     card_mpi_needs: "Open MPI on each Worker, a job type that uses the mpi adapter, and a Worker that can run private networks.",
     card_mpi_limits: "If a member falls, fusion mpi run stops the group but does not start it again (without checkpoints it would start from scratch). Starting again is for templates with \"restart\".",
     card_mpi_validated: "Tested between the ASUS and the X280 over Wi-Fi (Open MPI 4.1.6) and between the ASUS and the T410 (18-12-2026, unpublished program).",
-    card_compile_what: "Shares out compile commands (cc, c++, gcc, g++, clang, clang++) with fusion build.",
-    card_compile_needs: "A Worker started with --compile-units and a sandbox that works. The Master packages the compiler and sends it to the Worker.",
-    card_compile_limits: "It does not compile Rust (rustc). Linking and the other compiler calls run on the machine that launches the build. Launched from the fastest machine, sharing out does not help.",
-    card_compile_validated: "Tested with Git and AWS-LC on the ASUS, X280 and T410 (December 2026): Git launched from the T410 by cable takes 58.5 s shared out against 138.5 s without Fusion. Not tested between real machines: telling the Master when the sampled check of a unit differs.",
-    card_generic_what: "Nothing by itself: each job is one run of the program as its owner set it up. Sharing out means splitting the task into jobs yourself (for example fusion job submit --range … --per …).",
-    card_generic_needs: "A job type in the Worker's job-types.json.",
-    card_generic_limits: "Fusion does not know how to split the program. The cache only applies to types marked cacheable.",
-    card_generic_validated: "No validation of its own: each type is its owner's program. «Checked» in Detected applications says which machine ran it well.",
+    card_vscode_what: "Compiles a C or C++ project on several Workers at once (fusion build -- make -j8), each unit with this Master's compiler.",
+    card_vscode_needs: "GCC on this Master, and Workers started with --compile-units (they need bubblewrap). VS Code is only needed on your machine.",
+    card_vscode_limits: "Only GCC for now. Linking, and units with options that must stay here, are done locally.",
+    card_vscode_validated: "Tested on 25-12-2026 between the T410 and the IdeaPad with the ASUS's GCC 16.2.0: the same object file, byte by byte, on both.",
     e_args: "Too many arguments (64 at most)",
   },
   es: {
@@ -263,8 +316,8 @@ const T = {
     col_job: "Trabajo", col_priority: "Prioridad", col_time: "Tiempo / máximo", col_asked: "CPU y memoria", col_state: "Estado", col_type: "Tipo",
     col_ended: "Terminó", col_duration: "Duración", col_attempts: "Intentos", col_exit: "Salida",
     prio_low: "baja", prio_normal: "normal", prio_high: "alta", frozen: "congelado (le quitó el sitio uno de más prioridad)",
-    cancel_asked: "cancelación pedida", none_running: "No hay ningún trabajo en marcha.", none_queued: "La cola está vacía.",
-    queue_since: "esperando {ago}", queue_for: "para {node}", queue_next: "siguiente intento en {in}", queue_choosing: "el Master está eligiendo un Worker",
+    cancel_asked: "cancelación pedida", none_running: "No hay ningún trabajo en marcha.", none_queued: "La cola está vacía.", queue_more: "Y {n} más esperando.",
+    queue_since: "esperando {ago}", queue_for: "para {node}", queue_next: "no antes de las {at}", queue_next_day: "no antes del {at}", queue_choosing: "el Master está eligiendo un Worker",
     queue_paused: "{node} está en pausa por su dueño", queue_drained: "{node} está drenado", unchosen: "sin elegir todavía",
     no_lanes: "Ningún trabajo corrió en los últimos 30 minutos.", lanes_legend: "Cada fila es un equipo; cada bloque, un trabajo de principio a fin. Pasa el ratón por un bloque para ver cuál.",
     lane_label: "Trabajos de los últimos 30 minutos, por equipo",
@@ -344,7 +397,19 @@ const T = {
     r_gpu_title: "GPU", r_gpu_text: "Fusion aún no mide la GPU de los equipos: los Workers no la mandan. Llegará con los trabajos de GPU.",
     r_disk_title: "Disco", r_disk_text: "Fusion aún no mide el disco de los equipos: los Workers no lo mandan.",
     r_none: "Ningún equipo manda este dato.", r_fusion: "Fusion {v}", r_chart: "{what}, últimos {span}: {values}",
+    r_usage_title: "Lo que usa cada tipo de trabajo", col_measured: "Trabajos medidos", col_cores: "Núcleos", col_peak: "Más memoria", col_advice: "Consejo",
+    r_usage_note: "Últimos 30 días. Un trabajo enviado sin --memory ocupa un equipo entero, aunque use poco. El consejo deja margen sobre la mayor memoria vista; un trabajo que pasa de su límite se corta.",
+    r_usage_none: "Aún no hay trabajos medidos: Fusion mide los que duran al menos 0,2 s en equipos que pueden limitarlos.",
+    r_adv_whole: "Usa el equipo entero: déjalo como está", r_adv_ok: "Ya pide lo que necesita", r_adv_few: "Aún hay pocos para saberlo: {n} de {of}", r_adv_free: "Deja CPU libre, pero no hay límite de CPU con que comparar",
+    r_adv_fit: "{n} a la vez en tus equipos, en vez de {now}", r_adv_try: "Envíalo con estos límites para que quepan varios a la vez", r_adv_same: "En los equipos conectados ahora no cabrían más a la vez",
     b_flow_title: "A dónde fueron las unidades", b_workers_title: "Cada Worker", b_cache_title: "Caché compartida",
+    b_reuse_title: "Trabajo ya hecho", col_results: "Resultados guardados", col_reused: "Entregados sin ejecutar", col_saved: "Tiempo ahorrado", col_hints: "Adelantados",
+    b_reuse_note: "Solo los tipos de trabajo marcados como «cacheable». Un tipo está a prueba hasta tener bastantes resultados seguros: dos ejecuciones que han dado lo mismo. Desde entonces se entregan a otros. Los que no coinciden no se reutilizan. Adelantados: cuántos de los últimos cálculos hechos por adelantado se pidieron a tiempo; si son pocos, se para.",
+    b_reuse_none: "Aún no hay resultados guardados. Aparecen al ejecutar un tipo de trabajo marcado como «cacheable».",
+    b_saved: "{n} trabajos entregados sin volver a ejecutarlos: unos {time} ahorrados.", b_saved_unknown: "{n} trabajos entregados sin volver a ejecutarlos.",
+    b_saved_none: "Ningún trabajo ha reutilizado un resultado todavía.",
+    b_results: "{ok} seguros, {one} por confirmar", b_hints: "{hits} de {n} usados", b_hints_none: "sin usar",
+    b_reuse_ok: "Reutilizando", b_reuse_wait: "A prueba: {ok} de {n}", b_reuse_bad: "{n} no coinciden", b_reuse_brake: "Adelanto parado",
     b_flow_legend: "Izquierda: los equipos que lanzan builds, según las unidades que pidieron. Derecha: a dónde las mandó el Master, según las que contestó cada uno; su caché compartida contesta las que ya se compilaron antes. Lo que falta a la derecha se compiló en el equipo que lanzó la build.",
     b_calibration_note: "Calibración: segundos que tardó este equipo con la misma unidad de prueba, por compilador (el mejor visto). Menos es más rápido; el Master la usa para elegir.",
     col_calibration: "Calibración", b_asked: "{n} pedidas", b_answered: "{ok} compiladas, {bad} fallidas", b_master_machine: "{name} (Master)",
@@ -361,7 +426,7 @@ const T = {
     budget_drag: "Presupuesto de Fusion en {name}: {v}. Arrastra la marca blanca (o usa las flechas) para cambiarlo",
     budget_locked: "Este Worker no deja que el Master cambie su presupuesto: arráncalo con --allow-master-budget o usa «fusion worker budget» en ese equipo",
     budget_sent: "Enviado; el Worker lo aplica en unos segundos", e_origin: "El Master rechazó una petición de otra página", e_not_found: "Ese equipo no existe",
-    e_budget: "Ese presupuesto no vale", e_offline: "Ese equipo no está conectado", e_not_allowed: "Ese Worker no deja que el Master cambie su presupuesto", budget_none: "Fusion: sin presupuesto anunciado", budget_short: "Fusion hasta {v}", fusion_split: "De ello, Fusion {f}, tus programas {o}", fusion_none: "Uso propio de Fusion: sin dato (Worker antiguo)",
+    e_budget: "Ese presupuesto no vale", e_offline: "Ese equipo no está conectado", e_not_allowed: "Ese Worker no deja que el Master cambie su presupuesto", budget_none: "Fusion: sin presupuesto anunciado", budget_short: "Fusion hasta {v}", fusion_split: "De ello, Fusion {f}, tus programas {o}", fusion_none: "Uso propio de Fusion: allí no se mide",
     refresh: "Actualizar ahora", fold: "Plegar", unfold: "Desplegar",
     map_title: "Topología del clúster",
     map_legend: "Línea gruesa que brilla: hay unidades o trabajos pasando. Fina: conectado sin actividad. Discontinua: sin conexión.",
@@ -471,21 +536,66 @@ const T = {
     ad_log_job_submit: "Trabajo {d} en cola", ad_log_job_cancel: "Trabajo {d} cancelado", ad_log_job_retry: "Trabajo {d} otra vez en cola",
     ad_log_cache_clear: "Caché vaciada ({d})", ad_log_toolchain_pack: "Compilador empaquetado ({d})", ad_log_toolchain_remove: "Paquete de compilador quitado ({d})",
     nav_apps: "Aplicaciones", nav_apps_library: "Biblioteca de aplicaciones", nav_apps_detected: "Aplicaciones detectadas",
-    app_library_intro: "Qué sabe repartir Fusion y qué ofrecen los equipos de tu red.",
-    app_detected_intro: "Solo lo que cada dueño deja ofrecer a su Worker. Un equipo apagado no dice nada hasta que vuelve.",
-    app_col_app: "Aplicación", app_name_blender: "Blender", app_name_mpi: "MPI", app_name_compile: "Compilación de C/C++", app_name_generic: "Programa como tipo de trabajo",
-    app_announced: "anunciado", app_level_checked: "comprobado", app_checked: "comprobado el {date}", app_finished_unversioned: "terminó bien el {date} (versión sin declarar)",
-    app_same_version: "misma versión", app_unchecked: "sin comprobar",
-    app_available: "disponible", app_paused: "en pausa", app_drained: "vaciándose", app_no_networks: "sin redes privadas",
-    app_not_announced: "no lo anuncia", app_old_worker: "Fusion antiguo: no informa", app_offline: "desconectado: sin datos",
-    app_versions_differ: "Versiones distintas de {apps}. No es un error: un trabajo que pida una versión concreta solo irá a los equipos que la tengan.",
-    app_compile_cell: "{arch}, {slots} a la vez", app_generic: "tipo de trabajo", app_integration: "integración",
-    app_omitted: "Hay {n} tipos más que no se muestran: la tabla enseña como mucho 100, con nombres de hasta 128 caracteres.",
-    app_filter_node: "Equipo", app_filter_level: "Nivel", app_filter_kind: "Clase",
-    card_what: "Qué hace", card_needs: "Qué necesita", card_limits: "Qué no hace", card_validated: "Estado de validación", card_open: "Ver ficha",
-    card_in_network: "En tu red: {announced} lo anuncian · {checked} comprobados · {available} disponibles ahora",
-    card_in_network_compile: "En tu red: {n} pueden compilar · {m} disponibles ahora",
-    card_generic_in_network: "En tu red: {n} tipos de trabajo anunciados por los equipos conectados",
+    app_library_intro: "Solo lo que ha pasado una prueba de verdad, con fecha, equipo y versión. Blender y MPI cuentan los trabajos que ya terminaron bien.",
+    app_detected_intro: "Las aplicaciones del menú de cada equipo cuyo dueño las comparte (apagado al principio: fusion worker apps see, o el panel de ese equipo). Fusion lee el menú; no abre nada.",
+    app_col_app: "Aplicación", app_name_blender: "Blender", app_name_mpi: "MPI",
+    app_filter_node: "Equipo", app_search: "Buscar", app_show_all: "Ver también ajustes y juegos",
+    app_col_does: "Qué hace Fusion", app_col_where: "Equipos", app_col_status: "Estado",
+    app_answer_splits: "Reparte", app_answer_helps: "Ayuda a lo que lanza", app_answer_room: "Puede hacer sitio", app_answer_nothing: "Nada",
+    app_helps_vscode: "Compilar C/C++ desde su terminal: fusion build -- make -j8",
+    app_room_where: "Se marca en el panel de cada equipo: mientras está abierta, ese equipo no recibe trabajos nuevos.",
+    app_room_here: "Márcala en el panel de este equipo",
+    app_room_unknown: "Fusion todavía no sabe repartirla.",
+    app_status_checked: "Comprobada", app_status_unchecked: "Sin probar", app_check_note: "Marca una aplicación y Fusion la prueba de verdad: Blender dibuja una muestra; las que hacen sitio las abres y cierras tú. En las demás, «Sin probar» no dice nada en contra.",
+    app_try: "Probarla", app_try_again: "Probar otra vez",
+    ck_title: "Probando {app}", ck_intro: "En cada equipo se ejecuta una muestra pequeña que viene con Fusion; no se usa ningún archivo tuyo.",
+    ck_found: "Está instalada en {names}", ck_skip_busy: "{name} se queda fuera: lo está usando su dueño", ck_skip_paused: "{name} se queda fuera: su dueño lo ha pausado", ck_skip_drained: "{name} se queda fuera: está apartado",
+    ck_queued: "{name}: esperando su turno", ck_running: "{name}: dibujando el fotograma…", ck_completed: "{name} lo ha dibujado en {time}", ck_failed: "{name} no ha podido: {reason}", ck_cancelled: "{name}: cancelado",
+    ck_late: "más de 2 minutos sin empezar", ck_no_reason: "no ha dicho por qué: mira su trabajo",
+    ck_cmp_waiting: "Comparar los fotogramas", ck_cmp_same: "Los fotogramas coinciden", ck_cmp_apart: "Los fotogramas coinciden (cambian en {p} de los píxeles: cada procesador redondea a su manera)", ck_cmp_differ: "Los fotogramas no coinciden", ck_cmp_versions: "Sin comparar: cada equipo tiene otra versión. Para repartir una animación, usa la misma", ck_cmp_alone: "Sin nadie con quien comparar: solo lo ha dibujado un equipo", ck_cmp_none: "Nada que comparar",
+    ck_passed: "{app} funciona. Ya está en la Biblioteca.", ck_alone: "{app} funciona, en un equipo: todavía no hay nadie con quien repartir.", ck_bad: "{app} no ha pasado la prueba. Arriba está marcado lo que ha fallado.", ck_stopped: "Parada.",
+    ck_again: "Repetir la prueba", ck_shot: "Fotograma dibujado por {name}",
+    ck_intro_compile: "En cada equipo que compila para ti se compila un archivo C pequeño que viene con Fusion, con el compilador de este Master; no se usa ningún archivo tuyo.",
+    ck_found_compile: "Compilan para ti: {names}", ck_cc_queued: "{name}: esperando el compilador del Master (la primera vez se empaqueta)", ck_cc_running: "{name}: compilando…",
+    ck_cc_completed: "{name} lo ha compilado en {time}: {version}, objeto de {size}",
+    ck_cc_cmp_waiting: "Comparar los archivos objeto", ck_cc_cmp_same: "Los archivos objeto son idénticos, byte a byte", ck_cc_cmp_differ: "Los archivos objeto no son iguales", ck_cc_cmp_versions: "Sin comparar: cada equipo ha usado otro compilador", ck_cc_cmp_alone: "Sin nadie con quien comparar: solo lo ha compilado un equipo", ck_cc_cmp_none: "Nada que comparar",
+    ck_passed_compile: "Compilar funciona. Ya está en la Biblioteca. En la carpeta de tu proyecto:",
+    ck_intro_room: "Fusion no abre nada: abres tú {app} en ese equipo, y Fusion mira si deja de recibir trabajos.",
+    ck_choose: "¿En qué equipo vas a abrir {app}?",
+    ck_room_menu: "Está en el menú de {name}", ck_room_open: "Márcala en el panel de {name}, ábrela allí y espera aquí (2 minutos)", ck_room_opened: "{name} la ha visto abierta",
+    ck_room_held: "Mientras está abierta, {name} no recibe trabajos nuevos", ck_room_close: "Ciérrala: {name} vuelve a recibir trabajos unos 20 segundos después", ck_room_closed: "Cerrada: {name} vuelve a recibir trabajos",
+    "ck_room_not-open": "En 2 minutos {name} no la ha visto abierta. ¿Está marcada en su panel?", "ck_room_not-closed": "En 2 minutos {name} no la ha visto cerrada: puede que quede algo suyo en marcha", ck_room_gone: "{name} ya no está conectado",
+    ck_room_busy: "en uso", ck_room_free: "libre", ck_passed_room: "{app} hace sitio. Ya está en la Biblioteca.",
+    e_check_open: "Ese equipo ya está en uso por su dueño: cierra lo que hace sitio allí, espera 20 segundos y repite",
+    app_lib_room: "hace sitio · comprobada el {date}", card_room_what: "Mientras está abierta, su equipo no recibe trabajos nuevos.",
+    rn_use: "Usar", rn_see: "Ver el render ({p})", rn_title: "Repartir una animación", rn_go: "Lanzar",
+    rn_text: "Elige un proyecto: en la lista están los .blend de tu carpeta personal. Sus imágenes y texturas tienen que ir empaquetadas dentro.", rn_text_none: "Escribe la ruta del .blend. Sus imágenes y texturas tienen que ir empaquetadas dentro.",
+    rn_scene: "Proyecto (.blend)", rn_frames: "Fotogramas, por ejemplo 1-250 (vacío: los del proyecto)", rn_out: "Guardar los fotogramas en",
+    nav_apps_sheets: "Fichas", sh_intro: "Las fichas guardadas en este Master (fusion type import): qué pide cada una, y qué equipos tienen esa misma, autorizada por su dueño.",
+    sh_empty: "No hay fichas guardadas. Desde un terminal: fusion type import ARCHIVO.json", sh_asks: "Pide: {list}", sh_same: "Con esta misma ficha: {names}", sh_other: "Otra ficha con el mismo nombre (no trabajan en esta): {names}",
+    sh_nobody: "Ningún equipo conectado tiene esta ficha. Su dueño la autoriza en cada equipo, con este mismo archivo:", sh_file: "Descargar {name}.json", sh_program: "PROGRAMA",
+    sh_k_input: "un archivo o carpeta de este equipo", sh_k_input_end: "un archivo o carpeta de este equipo (*{end})", sh_k_integer: "un número de {min} a {max}", sh_k_choice: "uno de: {of}", sh_k_text: "un texto de hasta {max}: letras, números y . _ -",
+    sh_launch: "Lanzar", sh_see: "Verlo ({p})", sh_title: "Lanzar {name}", sh_text: "Rutas de este equipo, enteras o desde ~/. Una carpeta vale por los archivos que tiene justo dentro. No se pisa nada.", sh_per: "Números por trozo (vacío: automático)",
+    sh_out_folder: "Carpeta nueva para los resultados", sh_out_file: "Archivo nuevo para el resultado",
+    sh_doing: "Ejecutando {name}", sh_about: "Cada equipo hace una parte de los trozos. Puedes cerrar esta ventana: el lote sigue.",
+    sh_copying: "Copiando los archivos de {name}…", sh_queued: "{name}: {n} trozos en cola", sh_machine: "{name} ha hecho {n}", sh_machine_now: "{name} lleva {n} y trabaja en otro…",
+    sh_save: "Unirlos en {out}", sh_saved: "Unidos en {out}", sh_count: "{done} de {n} trozos", sh_cancelled: "Lote cancelado.", sh_done: "Listo: {n} trozos en {time}. El resultado está en {out}",
+    e_sheet_unknown: "Esa ficha ya no está guardada en este Master", e_sheet_value: "Rellena todos los valores que pide la ficha", e_sheet_busy: "Ya hay una ficha en marcha",
+    rn_doing: "Dibujando la animación", rn_about: "Cada equipo dibuja una parte de los fotogramas. Puedes cerrar esta ventana: el render sigue.",
+    rn_scene_now: "Revisando {scene} con Blender…", rn_scene_ok: "{scene} está lista · fotogramas: {n}", rn_machine_now: "{name} está dibujando · hechos: {n}", rn_machine: "{name} · hechos: {n}",
+    rn_save: "Guardarlos todos en {out}", rn_saved: "Guardados en {out}", rn_count: "{done} de {n} fotogramas", rn_left: "quedan unos {time}", rn_done: "Listo: {n} fotogramas en {time}.", rn_failed: "No se ha podido acabar: {why}", rn_cancelled: "Render cancelado.", ck_lost: "Ya no se puede seguir desde aquí, pero el lote sigue; {why}", rn_stop: "Cancelar el trabajo",
+    e_render_path: "Escribe la ruta entera, desde / o desde ~/", e_render_scene: "Ese .blend no existe en este equipo", e_render_frames: "Escribe los fotogramas así: 1-250", e_render_out: "Esa carpeta ya existe: elige otra, no se pisa nada", e_render_write: "No se puede escribir en esa carpeta: elige otra",
+    e_render_busy: "Ya hay un render en marcha", e_render_blender: "Revisar el proyecto necesita Blender en este equipo, y no lo he encontrado. Desde un terminal: fusion render --blender RUTA",
+    e_check_app: "Fusion no tiene prueba para esa aplicación", e_check_busy: "Ya hay una prueba en marcha", e_check_none: "Ningún equipo conectado la tiene preparada", e_check_held: "Los equipos que la tienen no aceptan trabajos ahora: en uso, pausados o apartados", app_status_redo: "Hay que repetirla: cambió la versión",
+    app_share_off: "{node}: no comparte sus aplicaciones", app_share_old: "{node}: actualízalo para ver sus aplicaciones", app_share_waiting: "{node}: esperando su lista",
+    app_busy: "{node}: ocupado por su dueño, no recibe trabajos nuevos",
+    app_manual: "Tipos de trabajo configurados a mano ({n})", app_omitted: "Hay {n} tipos más que no se muestran: la lista enseña como mucho 100, con nombres de hasta 128 caracteres.",
+    app_none_detected: "No hay ninguna aplicación que mostrar.",
+    app_lib_works: "Funciona", app_lib_checked: "{version} · comprobada el {date}", app_lib_failed: "falló el {date}: {reason}", app_lib_last_ok: "última vez bien: {version} el {date}",
+    app_lib_redo: "hay que repetirla: tiene {now}, se comprobó {version}", app_lib_missing: "no la tiene", app_lib_unchecked: "{now} · sin probar",
+    app_lib_empty: "Todavía no ha pasado ninguna prueba. Una aplicación entra al pasarla en al menos un equipo.", app_lib_go: "Probar una en Aplicaciones detectadas",
+    app_lib_how: "Cómo funciona",
+    card_what: "Qué hace", card_needs: "Qué necesita", card_limits: "Qué no hace", card_validated: "Estado de validación",
     card_blender_what: "Reparte los fotogramas de una animación entre Workers (fusion render).",
     card_blender_needs: "Blender en cada Worker y un tipo blender-render que use el adaptador blender. Se ejecuta en caja y sin red.",
     card_blender_limits: "Reparte por fotogramas: un fotograma nunca se divide entre equipos. La escena se revisa, con Blender, en el equipo que lanza la orden antes de enviarla.",
@@ -494,14 +604,10 @@ const T = {
     card_mpi_needs: "Open MPI en cada Worker, un tipo que use el adaptador mpi y un Worker que pueda usar redes privadas.",
     card_mpi_limits: "Si cae un miembro, fusion mpi run para el grupo pero no lo vuelve a lanzar (sin puntos de control, empezaría de cero). Volver a lanzarlo es de las plantillas con \"restart\".",
     card_mpi_validated: "Probado entre el ASUS y el X280 por Wi-Fi (Open MPI 4.1.6) y entre el ASUS y el T410 (18-12-2026, programa sin publicar).",
-    card_compile_what: "Reparte las órdenes de compilación (cc, c++, gcc, g++, clang, clang++) con fusion build.",
-    card_compile_needs: "Un Worker arrancado con --compile-units y una caja que funcione. El compilador lo empaqueta el Master y se lo manda al Worker.",
-    card_compile_limits: "No compila Rust (rustc). Enlazar y las demás llamadas al compilador se hacen en el equipo que lanza la compilación. Lanzado desde el equipo más rápido, repartir no ayuda.",
-    card_compile_validated: "Probado con Git y AWS-LC en el ASUS, el X280 y el T410 (diciembre de 2026): Git lanzado desde el T410 por cable tarda 58,5 s repartido frente a 138,5 s sin Fusion. Sin probar entre equipos reales: avisar al Master cuando la verificación por muestreo de una unidad difiere.",
-    card_generic_what: "Nada por sí solo: cada trabajo es una ejecución del programa tal como lo configuró su dueño. Repartir es dividir uno mismo la tarea en trabajos (por ejemplo fusion job submit --range … --per …).",
-    card_generic_needs: "Un tipo de trabajo en el job-types.json del Worker.",
-    card_generic_limits: "Fusion no sabe dividir el programa. La caché solo vale para tipos marcados cacheable.",
-    card_generic_validated: "Sin validación propia: cada tipo es un programa de su dueño. «Comprobado» en Aplicaciones detectadas dice qué equipo lo ejecutó bien.",
+    card_vscode_what: "Compila un proyecto C o C++ en varios Workers a la vez (fusion build -- make -j8), cada unidad con el compilador de este Master.",
+    card_vscode_needs: "GCC en este Master, y Workers arrancados con --compile-units (necesitan bubblewrap). VS Code solo hace falta en tu equipo.",
+    card_vscode_limits: "Por ahora solo GCC. El enlazado, y las unidades con opciones que tienen que quedarse aquí, se hacen en local.",
+    card_vscode_validated: "Probado el 25-12-2026 entre el T410 y el IdeaPad con el GCC 16.2.0 del ASUS: el mismo archivo objeto, byte a byte, en los dos.",
     e_args: "Demasiados argumentos (como mucho 64)",
   },
 };
@@ -518,6 +624,9 @@ let jobData = null; // last good /api/v1/jobs/<id>, or { missing: id }
 let settings = null; // last good /api/v1/settings
 let series = null; // last good /api/v1/history
 let logsData = null; // last good /api/v1/logs
+let usageData = null; // last good /api/v1/usage
+let usageMs = 0; // when it was asked for
+let reuseData = null; // last good /api/v1/reuse
 let benchData = null; // last good /api/v1/benchmarks
 let adminData = null; // last good /api/v1/admin
 let appsData = null; // last good /api/v1/apps
@@ -603,7 +712,7 @@ const ENDED_BAD = ["failed", "oom_killed", "timed_out", "rejected", "interrupted
 function listen(data) {
   const now = { jobs: new Map(data.events.map((e) => [e.job_id, e.state])), nodes: new Map(data.nodes.map((n) => [n.id, n.state])) };
   if (heard) {
-    let sound = null;
+    let sound = null, ended = null;
     for (const [id, state] of now.nodes) {
       const before = heard.nodes.get(id);
       if (state === "online" && before !== "online") sound = "join";
@@ -612,19 +721,19 @@ function listen(data) {
     // The events are the latest changes, so a state not heard before is new.
     for (const [id, state] of now.jobs) {
       if (heard.jobs.get(id) === state) continue;
-      if (state === "completed") sound ??= "ok";
-      if (ENDED_BAD.includes(state)) sound = "bad";
+      if (state === "completed") { sound ??= "ok"; ended ??= "ok"; }
+      if (ENDED_BAD.includes(state)) sound = ended = "bad";
     }
     if (sound) play(sound);
+    if (ended) penguin(ended === "ok");
   }
   heard = now;
 }
 
 const $ = (id) => document.getElementById(id);
 
-// The opening animation: once per window, not on every reload.
-if (sessionStorage.getItem("fusion-opened")) $("splash").remove();
-sessionStorage.setItem("fusion-opened", "1");
+// The opening animation: on opening and on coming from the other panel, not on a reload.
+if (performance.getEntriesByType("navigation")[0]?.type !== "navigate") $("splash").remove();
 
 function t(key, vars = {}) {
   let text = T[lang][key] ?? T.en[key] ?? key;
@@ -805,11 +914,13 @@ function bar(capacity, budget, use, label, kind = "cpu", fusion = null) {
   box.setAttribute("aria-label", label);
   const used = el("span", "bar-use");
   used.style.setProperty("--use", `${Math.min(100, (use / capacity) * 100)}%`);
+  slide(used, `use ${kind} ${label}`, Math.min(100, (use / capacity) * 100));
   box.append(used);
   if (fusion != null) {
     box.classList.add("split");
     const own = el("span", "bar-fusion");
     own.style.setProperty("--use", `${Math.min(100, (Math.min(fusion, use) / capacity) * 100)}%`);
+    slide(own, `own ${kind} ${label}`, Math.min(100, (Math.min(fusion, use) / capacity) * 100));
     box.append(own);
   }
   if (budget != null) {
@@ -976,6 +1087,36 @@ function drawResources(data, overview) {
   $("r-window").value = String(windowMin);
 }
 
+// FCM: what each job type used, and the limits that let several run at once.
+function drawUsage(data, types) {
+  const ready = workers(data).filter((node) => node.state === "online" && node.budget);
+  $("r-usage-rows").replaceChildren(...(types.length ? types.map((type) => {
+    const row = el("tr"), name = el("th", "", type.type), advice = el("td");
+    row.dataset.key = type.type;
+    name.scope = "row";
+    if (type.advice) {
+      const mib = type.advice.memory_bytes / 2 ** 20;
+      const fits = ready.reduce((sum, node) => sum + Math.floor(Math.min(
+        node.budget.cpu_millicores / 1000 / type.advice.cpus, node.budget.memory_bytes / type.advice.memory_bytes)), 0);
+      advice.append(el("code", "", `--cpus ${type.advice.cpus} --memory ${mib >= 1024 ? `${mib / 1024}G` : `${mib}M`}`),
+        el("div", "muted", ready.length === 0 ? t("r_adv_try") : fits > ready.length ? t("r_adv_fit", { n: num(fits), now: num(ready.length) }) : t("r_adv_same")));
+    } else {
+      advice.className = "muted";
+      advice.textContent = type.whole ? t("r_adv_whole") : type.unasked === 0 ? t("r_adv_ok")
+        : type.jobs < type.needed ? t("r_adv_few", { n: num(type.jobs), of: num(type.needed) }) : t("r_adv_free");
+    }
+    row.append(name, el("td", "num r", num(type.jobs)), el("td", "num r", type.mean_ms < 10000 ? `${num(type.mean_ms / 1000, 1)} s` : span(type.mean_ms)),
+      el("td", "num r", num(type.cores, 1)), el("td", "num r", bytes(type.peak_bytes)), advice);
+    return row;
+  }) : [(() => {
+    const row = el("tr"), cell = el("td", "muted", t("r_usage_none"));
+    cell.colSpan = 6;
+    row.append(cell);
+    return row;
+  })()]));
+  arrive($("r-usage-rows"), "r-usage-rows");
+}
+
 // ---- Builds and cache: where the units went since the Master started ----
 
 function drawBuildsPage(data) {
@@ -1036,6 +1177,40 @@ function drawBuildsPage(data) {
   fact(cache, "b_cache_hits", num(data.cache.hits));
   if (data.cache.measured_ms != null) fact(cache, "b_measured", t("ago", { ago: span(data.master.now_ms - data.cache.measured_ms) }));
   fact(cache, "b_launchers", num(data.launchers.reduce((sum, l) => sum + l.asked, 0)));
+  if (reuseData) drawReuse(reuseData.types);
+}
+
+// FCC and Predictive Compute, per job type.
+function drawReuse(types) {
+  const reused = types.reduce((sum, type) => sum + type.reused, 0);
+  const saved = types.reduce((sum, type) => sum + type.saved_ms, 0);
+  $("b-saved").hidden = types.length === 0;
+  const line = t(reused === 0 ? "b_saved_none" : saved > 0 ? "b_saved" : "b_saved_unknown", { n: num(reused), time: span(saved) });
+  if ($("b-saved").textContent !== line) $("b-saved").textContent = line; // a live region: only when it changes
+  $("b-reuse-rows").replaceChildren(...(types.length ? types.map((type) => {
+    const row = el("tr");
+    row.dataset.key = type.type;
+    const name = el("th", "", type.type);
+    name.scope = "row";
+    const [state, cls] = type.disputed > 0 ? [t("b_reuse_bad", { n: num(type.disputed) }), "bad"]
+      : type.braked ? [t("b_reuse_brake"), "warn"]
+      : type.confirmed >= type.needed ? [t("b_reuse_ok"), "ok"]
+      : [t("b_reuse_wait", { ok: num(type.confirmed), n: num(type.needed) }), "muted"];
+    row.append(name,
+      el("td", "num r", t("b_results", { ok: num(type.confirmed), one: num(type.unconfirmed) })),
+      el("td", "num r", num(type.reused)),
+      el("td", "num r", type.saved_ms > 0 ? span(type.saved_ms) : t("no_data")),
+      el("td", "num", type.hints > 0 ? t("b_hints", { hits: num(type.hits), n: num(type.hints) }) : t("b_hints_none")),
+      el("td"));
+    row.lastChild.append(el("span", `badge ${cls}`, state));
+    return row;
+  }) : [(() => {
+    const row = el("tr"), cell = el("td", "muted", t("b_reuse_none"));
+    cell.colSpan = 6;
+    row.append(cell);
+    return row;
+  })()]));
+  arrive($("b-reuse-rows"), "b-reuse-rows");
 }
 
 // ---- Logs: the newest output of all jobs ----
@@ -1184,7 +1359,7 @@ function drawBenchmarks(data) {
     th.scope = "col";
     head.append(th);
   }
-  $("bn-head").replaceChildren(head);
+  $("bn-head").replaceChildren(...(data.runs.length ? [head] : [])); // headings over nothing say nothing
   $("bn-rows").replaceChildren(...data.runs.map((run) => {
     const row = el("tr");
     const r = run.result;
@@ -1197,6 +1372,11 @@ function drawBenchmarks(data) {
       el("td", "r num", r?.threads == null ? "" : num(r.threads)), ...BENCH_METRICS.map(cell), job);
     return row;
   }));
+  if (!data.runs.length) {
+    const none = el("tr");
+    none.append(el("td", "muted", t("bn_none")));
+    $("bn-rows").append(none);
+  }
 }
 
 $("bn-run").addEventListener("click", async () => {
@@ -1270,7 +1450,16 @@ function ask({ title, text, ok, danger = false, typed = null, backup = false, fi
       parts.push(wrap);
       inputs[key] = input;
     };
-    for (const f of fields) field(f.key, f.label, f.value, f.max);
+    for (const f of fields) {
+      field(f.key, f.label, f.value, f.max);
+      if (f.attrs) Object.assign(inputs[f.key], f.attrs);
+      if (!f.list) continue;
+      const list = el("datalist");
+      list.id = `mg-d-${f.key}-list`;
+      list.append(...f.list.map((value) => { const option = el("option"); option.value = value; return option; }));
+      inputs[f.key].setAttribute("list", list.id);
+      parts.push(list);
+    }
     if (typed != null) field("confirm", t("ad_name_label", { name: typed }));
     let copy = null;
     if (backup) {
@@ -1757,8 +1946,16 @@ $("mg-drain-all").addEventListener("click", async () => {
 function figure(id, value, of, digits, good = false) {
   const box = $(id);
   box.classList.toggle("good", good);
-  box.replaceChildren(document.createTextNode(value == null ? "?" : num(value, digits)), el("span", "sep", " / "),
-    el("span", "of", of == null ? "?" : num(of, digits)));
+  const now = el("span");
+  now.append("");
+  box.replaceChildren(now, el("span", "sep", " / "), el("span", "of", of == null ? "?" : num(of, digits)));
+  count(now, id, value, digits);
+}
+
+// The number inside a figure, moving to its new value; whole things also light up.
+function count(box, key, value, digits = 0) {
+  if (!box.firstChild) box.append("");
+  tally(box.firstChild, key, value, (v) => num(v, digits), digits === 0);
 }
 
 function drawTiles(data) {
@@ -1795,14 +1992,14 @@ function drawTiles(data) {
   $("memory-budget").textContent = memBudget == null ? t("budget_none") : t("budget_upto", { v: `${num(memBudget, 1)} GiB` });
 
   const history = data.history;
-  $("running-figure").textContent = num(data.jobs.running);
+  count($("running-figure"), "running", data.jobs.running);
   $("running-note").textContent = history.length < 2 ? t("history_starts")
     : t("last_span", { span: span(history.at(-1).ms - history[0].ms) });
   $("running-spark").replaceChildren(spark(history.map((s) => s.jobs_running)));
-  $("queued-figure").textContent = num(data.jobs.queued);
+  count($("queued-figure"), "queued", data.jobs.queued);
   $("queued-note").textContent = data.jobs.queued ? t("waiting") : t("none_waiting");
   $("queued-spark").replaceChildren(spark(history.map((s) => s.jobs_queued)));
-  $("units-figure").textContent = num(data.units_in_flight);
+  count($("units-figure"), "units", data.units_in_flight);
   const busy = all.filter((node) => node.units_in_flight > 0).map((node) => node.name);
   $("units-note").textContent = busy.length === 0 ? t("units_none")
     : busy.length <= 2 ? t("units_on", { names: busy.join(", ") }) : t("units_machines", { n: busy.length });
@@ -1939,6 +2136,21 @@ function interactive(box, g, id, href, label) {
   });
 }
 
+// A machine has just been heard: its beat travels to the Master.
+function heartbeat(beat, g) {
+  const run = move(beat, [{ strokeDashoffset: -100 }, { strokeDashoffset: 4 }], { duration: 640, easing: "steps(20)" });
+  if (run) run.onfinish = () => beat.remove();
+  else beat.remove();
+  move(g.querySelector(".dot"), [{ r: "9px" }, { r: "6px" }], { duration: 480, easing: "steps(6)" });
+}
+
+// A machine came or went: its screen turns on, or shrinks to a line and stays dim.
+function powered(g, on) {
+  const screen = g.querySelector("use");
+  move(screen, on ? [{ transform: "scaleY(0.04)", opacity: 1 }, { transform: "scaleY(0.04)", offset: 0.3 }, { transform: "none" }]
+    : [{ transform: "none" }, { transform: "scaleY(0.04)", offset: 0.6 }, { transform: "scale(0, 0.04)", offset: 0.8 }, { transform: "none", opacity: 0 }, { opacity: 1 }], { duration: on ? 420 : 700 });
+}
+
 function drawTopology(data) {
   if (topoDrag) return; // the next poll after the drag redraws
   const all = sortedForMap(workers(data));
@@ -1948,6 +2160,7 @@ function drawTopology(data) {
   const described = [];
   const links = svg("g");
   const nodes = svg("g");
+  const news = []; // what happened since the last drawing, told once the map is in place
   // shortcut: one arc of up to about eight machines; a grid is needed past that.
   all.forEach((node, i) => {
     const angle = (Math.PI * (i + 1)) / (all.length + 1);
@@ -1956,7 +2169,17 @@ function drawTopology(data) {
     const active = node.state === "online" && (node.units_in_flight > 0 || node.jobs_running > 0);
     const kind = node.state !== "online" ? "down" : st.cls === "warn" ? "paused" : active ? "busy" : "idle";
     if (kind === "busy") links.append(svg("line", { class: "link link-busy-glow", "data-id": node.id, x1: mx, y1: my, x2: x, y2: y }));
+    const line = (cls) => svg("line", { class: `link ${cls}`, "data-id": node.id, x1: mx, y1: my, x2: x, y2: y, pathLength: 100 });
     links.append(svg("line", { class: `link link-${kind}`, "data-id": node.id, x1: mx, y1: my, x2: x, y2: y }));
+    if (kind === "busy") {
+      // Work going out and results coming back, faster the more it carries.
+      const pace = `${[2400, 1600, 1100, 800][Math.min(3, Math.floor(Math.log2(1 + node.units_in_flight + node.jobs_running) / 1.5))]}ms`;
+      for (const way of ["link-out", "link-back"]) {
+        const pulses = line(way);
+        pulses.style.setProperty("--pace", pace);
+        links.append(pulses);
+      }
+    }
     const g = machine("i-laptop", `node-${st.cls}`, 64);
     g.setAttribute("transform", `translate(${x.toFixed(1)} ${y.toFixed(1)})`);
     const cpu = cpuUsed(node);
@@ -1964,7 +2187,18 @@ function drawTopology(data) {
     g.append(svg("circle", { class: "dot", cx: -6 - node.short.length * 5, cy: 51, r: 6 }), svg("text", { y: 56 }, node.short));
     if (node.tag) g.append(svg("text", { class: "sub", y: 78 }, node.tag));
     g.append(svg("text", { class: "sub", y: 78 + extra }, cpu ? t("cpu_pct", { pct: num(cpu.pct) }) : t("cpu_unknown")));
-    if (active) g.append(svg("text", { class: "sub", y: 98 + extra }, t("busy", { units: node.units_in_flight, jobs: node.jobs_running })));
+    // Two lines: in one, it reaches the machine next to it.
+    if (active) t("busy", { units: node.units_in_flight, jobs: node.jobs_running }).split(", ")
+      .forEach((text, i) => g.append(svg("text", { class: "sub", y: 98 + extra + i * 20 }, text)));
+    const before = lit.get(`node ${node.id}`);
+    lit.set(`node ${node.id}`, { state: node.state, seen: node.last_seen_ms });
+    if (before && node.state === "online" && node.last_seen_ms !== before.seen) {
+      const beat = line("link-beat");
+      links.append(beat);
+      news.push(() => heartbeat(beat, g));
+    }
+    if (before && before.state !== node.state) news.push(() => powered(g, node.state === "online"));
+    if (active) g.classList.add("at-work");
     interactive(box, g, node.id, `#/nodes/${encodeURIComponent(node.id)}`, `${node.name}: ${t(st.key)}. ${t("open_node")}`);
     nodes.append(g);
     described.push(`${node.name}: ${t(st.key)}`);
@@ -1976,7 +2210,9 @@ function drawTopology(data) {
   interactive(box, master, "master", "", `Master ${data.master.name}`);
   box.append(svg("desc", {}, `Master ${data.master.name}. ${described.join(". ")}.`), links, nodes, master);
   const focused = document.activeElement?.closest?.("#topology g[data-id]")?.dataset.id;
+  if (nodes.querySelector(".at-work")) master.classList.add("at-work");
   $("topology").replaceChildren(box);
+  for (const tell of news) tell();
   if (focused) box.querySelector(`g[data-id="${CSS.escape(focused)}"]`)?.focus();
   // Fresh figures in the open details, or gone with the machine.
   if (tipId) showTip(tipId, box.querySelector(`g[data-id="${CSS.escape(tipId)}"]`));
@@ -2008,9 +2244,12 @@ function drawEvents(data) {
       : t("job", { id: "\u0000", type: event.job_type })).split("\u0000");
     text.append(document.createTextNode(before), el("span", "id", id), document.createTextNode(`${after} `),
       el("span", "muted", t(`ev_${event.state}`)));
+    if (event.state === "running") dot.classList.add("is-live");
     item.append(time, dot, text);
+    item.dataset.key = `${event.job_id} ${event.state}`;
     return item;
   }));
+  arrive(list, "events");
 }
 
 function drawShare(data) {
@@ -2133,12 +2372,18 @@ function drawRunning(data) {
     const state = job.frozen ? t("frozen") : job.cancel_requested ? `${stateName(job)}, ${t("cancel_asked")}` : stateName(job);
     row.append(name, el("td", "", machineName(job)), el("td", job.priority > 0 ? "yes" : "", prioName(job.priority)), time,
       el("td", "num", asked), el("td", job.frozen ? "c-queue-text" : "", state));
+    row.dataset.key = job.id;
     return row;
   }));
+  arrive($("j-running"), "j-running");
 }
 
 function whyWaiting(job, data) {
-  if (job.not_before_ms && job.not_before_ms > data.now_ms) return t("queue_next", { in: span(job.not_before_ms - data.now_ms) });
+  if (job.not_before_ms && job.not_before_ms > data.now_ms) {
+    const at = new Date(job.not_before_ms), today = at.toDateString() === new Date(data.now_ms).toDateString();
+    const time = { hour: "2-digit", minute: "2-digit", hour12, ...(job.not_before_ms - data.now_ms < 60000 ? { second: "2-digit" } : {}) };
+    return t(today ? "queue_next" : "queue_next_day", { at: at.toLocaleString(lang, today ? time : { day: "numeric", month: "short", ...time }) });
+  }
   if (job.node_id !== "") {
     const node = last?.nodes.find((n) => n.id === job.node_id);
     const name = machineName(job);
@@ -2158,22 +2403,33 @@ function drawQueue(data) {
     text.append(jobLink(job), document.createTextNode(` (${prioName(job.priority)}), ${t("queue_since", { ago: span(data.now_ms - job.created_ms) })}`));
     item.append(el("span", "num muted", `${i + 1}.`), el("span", "dot-ev tone-info"), text, el("p", "why muted", whyWaiting(job, data)));
     item.children[1].setAttribute("aria-hidden", "true");
+    item.dataset.key = job.id;
     return item;
   }));
+  const more = data.queued_total - data.queued.length;
+  if (more > 0) $("j-queue").append(el("li", "muted", t("queue_more", { n: more })));
+  arrive($("j-queue"), "j-queue");
 }
+
+// Drawn before its page was open it has no width yet; and a phone turns.
+let lanesDrawn = null;
+new ResizeObserver(() => lanesDrawn && lanesDrawn.wide !== $("j-lanes").clientWidth && drawLanes(lanesDrawn.data)).observe($("j-lanes"));
 
 function drawLanes(data) {
   const box = $("j-lanes");
+  lanesDrawn = { data, wide: box.clientWidth };
   $("j-lanes-legend").textContent = t("lanes_legend");
   if (data.lanes.length === 0) return box.replaceChildren(el("p", "muted pad", t("no_lanes")));
   const names = [...new Map(data.lanes.map((job) => [job.node_id, machineName(job)])).entries()];
-  const W = 700, label = 120, lane = 34, H = names.length * lane + 24, from = data.now_ms - data.window_ms;
+  // Drawn at its real width: on a phone all of it is seen, up to now.
+  const W = lanesDrawn.wide || 700, label = Math.min(120, W * 0.27), fits = Math.floor(label / 9);
+  const lane = 34, H = names.length * lane + 24, from = data.now_ms - data.window_ms;
   const x = (ms) => label + ((Math.max(ms, from) - from) / data.window_ms) * (W - label - 8);
   const chart = svg("svg", { class: "lanes", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": t("lane_label") });
   names.forEach(([id, name], i) => {
     const y = i * lane;
     chart.append(svg("line", { class: "lane-rule", x1: label, x2: W - 8, y1: y + lane, y2: y + lane }),
-      svg("text", { class: "lane-name", x: 4, y: y + lane / 2 + 6 }, name));
+      svg("text", { class: "lane-name", x: 4, y: y + lane / 2 + 6 }, name.length > fits ? `${name.slice(0, fits - 1)}…` : name));
     for (const job of data.lanes.filter((j) => j.node_id === id)) {
       const x1 = x(job.started_ms), x2 = Math.max(x1 + 3, x(job.finished_ms ?? data.now_ms));
       const cls = job.frozen ? "blk-frozen" : job.finished_ms == null ? "blk-run" : job.state === "completed" ? "blk-ok" : "blk-bad";
@@ -2187,10 +2443,6 @@ function drawLanes(data) {
     chart.append(svg("text", { class: "lane-axis", x: Math.min(x(ms), W - 40), y: axisY }, text));
   }
   box.replaceChildren(chart);
-  if (!box.dataset.atEnd && box.clientWidth > 0) { // narrow screens: start on "now", once
-    box.scrollLeft = box.scrollWidth;
-    box.dataset.atEnd = "1";
-  }
 }
 
 function drawJobStats(data) {
@@ -2260,8 +2512,10 @@ function drawHistory(data) {
     const ran = job.started_ms && job.finished_ms ? dur(job.finished_ms - job.started_ms) : "-";
     row.append(time, name, el("td", "", machineName(job)), el("td", stateTone[job.state] ?? "bad", stateName(job)),
       el("td", "num r", ran), el("td", "num r", `${job.attempts}/${job.max_attempts}`), el("td", "num r", job.exit_code ?? "-"));
+    row.dataset.key = `${job.id} ${job.state}`;
     return row;
   }));
+  arrive($("j-history"), `j-history ${filters.state} ${filters.type} ${filters.node}`);
 }
 
 function drawJobs(data) {
@@ -2331,6 +2585,8 @@ function drawJob(job) {
     lineOpen = !text.endsWith("\n");
     return parts;
   }));
+  // A terminal still writing shows its cursor.
+  if (job.state === "running") out.append(Object.assign(el("span", "cursor"), { ariaHidden: "true" }));
   out.hidden = job.logs.length === 0;
   if (stuck) out.scrollTop = out.scrollHeight;
 }
@@ -2528,133 +2784,615 @@ function drawPrefs() {
   $("pref-sound").value = soundPref;
 }
 
-// ---- Applications: the library of integrations and what each machine announces ----
+// ---- Applications: what passed a check, and what each machine's menu has ----
 
-const appsTab = () => routeArg === "detected" ? "detected" : "library";
-// The library's cards, with their texts card_<id>_*: adding an integration
-// adds one here and one in INTEGRATIONS (apps.rs).
-const APP_CARDS = [{ id: "blender" }, { id: "mpi" }, { id: "compile" }, { id: "generic" }];
-const appDate = (ms) => new Date(ms).toLocaleString(lang, { dateStyle: "short", timeStyle: "short", hour12 });
-const appName = (app) => app.kind === "generic" ? app.type : t(`app_name_${app.id}`);
-// «Checked» needs a version: a type without one only «finished well».
-const appChecked = (cell) => cell?.checked_ms != null && !!cell.version;
+const appsTab = () => ["detected", "sheets"].includes(routeArg) ? routeArg : "library";
+const appDate = (ms) => new Date(ms).toLocaleDateString(lang, { dateStyle: "short" });
 const appLabel = (node) => node.alias || node.name;
+// Hidden until asked: most of a menu, and nothing Fusion can share out.
+const APP_HIDDEN = ["game", "settings"];
 
-function appCell(app, node) {
-  const td = el("td", node.state === "online" ? "apps-cell" : "apps-cell apps-off");
-  const line = (text, cls) => {
-    const part = el("span", cls ? `apps-line ${cls}` : "apps-line", text);
-    part.title = text;
-    td.append(part);
-  };
-  if (node.state !== "online") {
-    line("—");
-    return td;
-  }
-  const cell = app.cells[node.id];
-  const compile = app.type == null;
-  if (!cell) {
-    line(t(compile || node.tells_jobs ? "app_not_announced" : "app_old_worker"), "muted");
-    if (compile && node.compile_reason) line(node.compile_reason, "muted");
-    return td;
-  }
-  if (compile) line(cell.slots ? t("app_compile_cell", { arch: cell.arch, slots: num(cell.slots) }) : cell.arch);
-  else {
-    if (cell.version) line(cell.version);
-    if (cell.checked_ms == null) line(t("app_unchecked"), "muted");
-    else if (!cell.version) line(t("app_finished_unversioned", { date: appDate(cell.checked_ms) }));
-    else line(t("app_checked", { date: appDate(cell.checked_ms) }) + (cell.hash_announced ? "" : ` · ${t("app_same_version")}`), "state-ok");
-  }
-  line(cell.no_networks ? t("app_no_networks") : node.paused ? t("app_paused") : node.drained ? t("app_drained") : t("app_available"), cell.available ? "" : "muted");
+function appDoes(app) {
+  const td = el("td");
+  td.append(el("span", "apps-line", t(`app_answer_${app.answer}`)));
+  const note = (text) => td.append(el("span", "apps-note muted", text));
+  if (app.id === "vscode") note(t("app_helps_vscode"));
+  if (app.answer === "room" && !app.known) note(t("app_room_unknown"));
   return td;
+}
+
+// The box is ticked by passing the check, not by the click: the click starts it.
+function tryBox(app) {
+  const wrap = el("span", "mg-check ck-try");
+  const box = el("input");
+  const passed = app.status === "checked";
+  Object.assign(box, { type: "checkbox", id: `ck-try-${app.id}`, checked: passed, disabled: passed });
+  const name = el("label", "", passed ? t("app_status_checked") : app.status === "redo" ? t("app_status_redo") : t("app_try"));
+  name.htmlFor = box.id;
+  box.addEventListener("click", (event) => { event.preventDefault(); startCheck(app.id, app.name); });
+  wrap.append(box, name);
+  return passed ? [wrap, tryAgain(app)] : [wrap];
+}
+
+function tryAgain(app) {
+  const button = el("button", "btn ck-more", t("app_try_again"));
+  button.type = "button";
+  button.addEventListener("click", () => startCheck(app.id, app.name));
+  return button;
+}
+
+// ---- The check of an application, step by step as its machines answer ----
+
+let check = null; // { app, name, seen, drawn }: what the window shows
+const CK_CELLS = (() => { // the three faces of Fusion's cube, 9 cells each, from the floor up
+  const from = [24, 25], up = { r: [19, -11], l: [-19, -11], d: [0, 20] }, cells = [];
+  for (const [face, a, b] of [["top", up.l, up.r], ["left", up.l, up.d], ["right", up.r, up.d]]) {
+    for (let i = 0; i < 9; i++) {
+      const at = (x, y) => [0, 1].map((k) => from[k] + a[k] * x / 3 + b[k] * y / 3);
+      const x = i % 3, y = Math.floor(i / 3);
+      const points = [at(x, y), at(x + 1, y), at(x + 1, y + 1), at(x, y + 1)];
+      cells.push({ face, y: points.reduce((sum, p) => sum + p[1], 0), d: `M${points.map((p) => p.map((n) => n.toFixed(2)).join(" ")).join("L")}Z` });
+    }
+  }
+  return cells.sort((one, other) => other.y - one.y);
+})();
+
+async function startCheck(app, name, node = "") {
+  let answer;
+  try {
+    answer = await act("app-check", { id: app, node });
+  } catch (error) {
+    // One started from another tab: this window shows that one.
+    const busy = error.message === t("e_check_busy") && (await checkState().catch(() => null))?.app === app;
+    if (!busy) { say(error.message, "bad"); play("bad"); return; }
+  }
+  openCheck({ app, name, node, load: checkState, view: (state) => state.kind === "room" ? roomView(state, name) : state.kind === "compile" ? compileView(state) : framesView(state) },
+    t("ck_title", { app: name }), t({ blender: "ck_intro", vscode: "ck_intro_compile" }[app] ?? "ck_intro_room", { app: name }));
+  if (answer?.choose) return chooseMachine(check, answer.choose);
+  followCheck(check);
+}
+
+// The window, with the cube still dark.
+function openCheck(mine, title, intro) {
+  const dialog = $("ck-dialog");
+  check = { ...mine, steps: new Map(), lit: 0, result: null };
+  $("ck-title").textContent = title;
+  $("ck-cube").replaceChildren(...CK_CELLS.map((cell) => svg("path", { class: `ck-${cell.face}`, d: cell.d })),
+    svg("path", { class: "ck-edge", pathLength: 1, d: "M24 3 43 14v20L24 45 5 34V14Z" }));
+  $("ck-cube").setAttribute("class", "ck-cube");
+  $("ck-shots").replaceChildren();
+  $("ck-steps").replaceChildren();
+  $("ck-intro").textContent = intro;
+  $("ck-command").replaceChildren();
+  $("ck-result").textContent = "";
+  $("ck-result").className = "ck-result";
+  $("ck-again").hidden = true;
+  $("ck-stop").hidden = !mine.keeps;
+  $("ck-close").textContent = t(mine.keeps ? "ad_close" : "ad_cancel");
+  if (!dialog.open) dialog.showModal();
+  $("ck-close").focus();
+}
+
+// It is on several machines: on which one it will be opened.
+function chooseMachine(mine, machines) {
+  mine.result = "choose"; // nothing runs yet: closing cancels nothing
+  $("ck-intro").textContent = t("ck_choose", { app: mine.name });
+  $("ck-steps").replaceChildren(...machines.map((machine) => {
+    const item = el("li", "ck-machine");
+    const button = el("button", "btn", machine.name);
+    button.type = "button";
+    button.addEventListener("click", () => startCheck(mine.app, mine.name, machine.id));
+    item.append(button);
+    return item;
+  }));
+  $("ck-steps").querySelector("button")?.focus();
+}
+
+async function checkState() {
+  const answer = await fetch("/api/v1/apps/check", { cache: "no-store" });
+  if (!answer.ok) throw new Error(String(answer.status));
+  return answer.json();
+}
+
+async function followCheck(mine) {
+  while (check === mine && !mine.result) {
+    try {
+      const state = await mine.load();
+      if (check !== mine) return;
+      if (!state) return endCheck(); // the Master has started again
+      $("ck-result").className = "ck-result"; // the Master answers again
+      $("ck-result").textContent = "";
+      drawCheck(mine, state);
+    } catch {
+      $("ck-result").textContent = t("master_down");
+      $("ck-result").classList.add("state-bad");
+    }
+    if (!mine.result) await new Promise((wake) => setTimeout(wake, 400));
+  }
+}
+
+// What each kind of check has to tell: its steps, how many are really over,
+// and the screen of each machine ({ key, name, look, fill }).
+function framesView(state) {
+  const steps = [{ key: "found", mark: "ok", text: t("ck_found", { names: state.runs.map((run) => run.name).join(" · ") }) }];
+  for (const one of state.skipped) steps.push({ key: `skip-${one.name}`, mark: "off", text: t(`ck_skip_${one.why}`, one) });
+  let done = 1;
+  const shots = state.runs.map((run) => {
+    const waits = run.state === "queued", works = run.state === "dispatched" || run.state === "running";
+    done += waits ? 0 : works ? 1 : 2;
+    const words = waits ? "queued" : works ? "running" : run.state === "completed" ? "completed"
+      : run.state === "cancelled" && run.reason !== "late" ? "cancelled" : "failed";
+    const reason = run.reason === "late" ? t("ck_late") : run.reason || t("ck_no_reason");
+    steps.push({ key: run.job, mark: waits || works ? "now" : words === "completed" ? "ok" : words === "failed" ? "bad" : "off",
+      text: t(`ck_${words}`, { name: run.name, reason, time: `${num((run.ms ?? 0) / 1000, 1)} s` }),
+      link: words === "failed" ? { href: `#/jobs/${run.job}`, text: t("col_job") } : null });
+    return { name: run.name, look: run.image ? "done" : works ? "work" : waits ? "wait" : "none", fill: () => {
+      const frame = el("img");
+      Object.assign(frame, { src: `/api/v1/apps/check/${run.job}`, alt: t("ck_shot", { name: run.name }), width: 256, height: 160 });
+      frame.addEventListener("load", () => move(frame, [{ clipPath: "inset(0 0 100% 0)" }, { clipPath: "inset(0)" }], { duration: 900, easing: "steps(16)" }));
+      return frame;
+    } };
+  });
+  const compared = state.compared;
+  if (compared !== "waiting") done += 1;
+  steps.push({ key: "compare", mark: compared === "waiting" ? "next" : compared === "same" ? "ok" : compared === "differ" ? "bad" : "off",
+    text: compared === "same" && state.apart > 0 ? t("ck_cmp_apart", { p: `${num(state.apart * 100, 3)} %` }) : t(`ck_cmp_${compared}`) });
+  return { steps, shots, done, total: 2 + 2 * state.runs.length };
+}
+
+// Whoever is there opens it and closes it; the machine tells whether it is in use.
+function roomView(state, app) {
+  const [run] = state.runs;
+  const words = { app, name: run.name };
+  const seen = run.state === "close" || run.state === "completed" || run.reason === "not-closed";
+  const over = run.state === "completed", bad = run.state === "failed", live = !state.result;
+  const steps = [
+    { key: "menu", mark: "ok", text: t("ck_room_menu", words) },
+    { key: "open", mark: seen ? "ok" : bad ? "bad" : live ? "now" : "off", text: t(seen ? "ck_room_opened" : bad ? `ck_room_${run.reason}` : "ck_room_open", words),
+      link: !seen && appsData?.nodes.some((node) => node.id === run.node && node.here) ? { href: "http://127.0.0.1:50056/", text: t("app_room_here"), away: true } : null },
+    { key: "held", mark: seen ? "ok" : "next", text: t("ck_room_held", words) },
+    { key: "close", mark: over ? "ok" : bad && seen ? "bad" : seen && live ? "now" : "next", text: t(over ? "ck_room_closed" : bad && seen ? `ck_room_${run.reason}` : "ck_room_close", words) },
+  ];
+  const shots = [{ name: `${run.name}: ${t(run.state === "close" ? "ck_room_busy" : "ck_room_free")}`, look: run.state === "close" ? "app" : over ? "free" : live ? "wait" : "none", fill: () => {
+    if (over) return el("span", "ck-free", "✓");
+    const win = el("div", "ck-app");
+    win.append(el("span", "", app));
+    move(win, [{ transform: "scale(0.2)", opacity: 0 }, { transform: "none", opacity: 1 }], { duration: 320, easing: "steps(8)" });
+    return win;
+  } }];
+  return { steps, shots, done: over ? 4 : seen ? 3 : 1, total: 4 };
+}
+
+// Each machine compiles the sample; what it shows is its own: compiler and object size.
+function compileView(state) {
+  const steps = [{ key: "found", mark: "ok", text: t("ck_found_compile", { names: state.runs.map((run) => run.name).join(" · ") }) }];
+  for (const one of state.skipped) steps.push({ key: `skip-${one.name}`, mark: "off", text: t(`ck_skip_${one.why}`, one) });
+  let done = 1;
+  const shots = state.runs.map((run) => {
+    const waits = run.state === "queued", works = run.state === "running";
+    done += waits ? 0 : works ? 1 : 2;
+    const words = run.state === "completed" ? "completed" : run.state === "cancelled" ? "cancelled" : run.state === "failed" ? "failed" : run.state;
+    const reason = run.reason || t("ck_no_reason");
+    const time = `${num((run.ms ?? 0) / 1000, 2)} s`, size = run.bytes == null ? "" : bytes(run.bytes);
+    steps.push({ key: run.node, mark: waits || works ? "now" : words === "completed" ? "ok" : words === "failed" ? "bad" : "off",
+      text: t(words === "failed" || words === "cancelled" ? `ck_${words}` : `ck_cc_${words}`, { name: run.name, reason, time, version: run.version, size }) });
+    return { name: run.name, look: run.bytes != null ? "done" : works ? "work" : waits ? "wait" : "none", fill: () => {
+        const card = el("div", "ck-cc");
+        card.append(el("span", "", run.version), el("span", "", size));
+        return card;
+      } };
+  });
+  const compared = state.compared;
+  if (compared !== "waiting") done += 1;
+  steps.push({ key: "compare", mark: compared === "waiting" ? "next" : compared === "same" ? "ok" : compared === "differ" ? "bad" : "off",
+    text: t(`ck_cc_cmp_${compared}`) });
+  return { steps, shots, done, total: 2 + 2 * state.runs.length };
+}
+
+function drawCheck(mine, state) {
+  const { steps, shots: screens, done, total, says } = mine.view(state);
+
+  // Only what changed is written again: the rest keeps still, also for a screen reader.
+  const list = $("ck-steps");
+  steps.forEach((step, i) => {
+    const shown = `${step.mark} ${step.text}`;
+    // Also written again when steps before it came or went.
+    if (mine.steps.get(step.key) === shown && list.children[i]?.dataset.key === step.key) return;
+    mine.steps.set(step.key, shown);
+    const item = el("li", `ck-${step.mark}`);
+    item.dataset.key = step.key;
+    const mark = el("span", "ck-mark", { ok: "✓", bad: "✗", now: "▸", next: "·", off: "–" }[step.mark]);
+    mark.setAttribute("aria-hidden", "true");
+    const text = el("span", "", step.text);
+    item.append(mark, text);
+    if (step.link) {
+      const link = el("a", "", step.link.text);
+      link.href = step.link.href;
+      if (step.link.away) Object.assign(link, { target: "_blank", rel: "noopener" });
+      else link.addEventListener("click", () => $("ck-dialog").close());
+      text.append(" ", link);
+    }
+    if (list.children[i]) list.children[i].replaceWith(item); else list.append(item);
+    move(text, [{ clipPath: "inset(0 100% 0 0)" }, { clipPath: "inset(0)" }], { duration: 360, easing: "steps(20)" });
+  });
+  while (list.children.length > steps.length) list.lastElementChild.remove();
+
+  // Each machine's screen: off, at work, and what it really gave.
+  const shots = $("ck-shots");
+  screens.forEach((one, i) => {
+    const old = shots.children[i];
+    const look = one.key ?? one.look;
+    if (old?.dataset.look === look) return;
+    const shot = el("li", `ck-shot ck-shot-${one.look}`);
+    shot.dataset.look = look;
+    const screen = el("div", "ck-screen");
+    if (!["wait", "work", "none"].includes(one.look)) screen.append(one.fill());
+    shot.append(screen, el("span", "", one.name));
+    if (old) old.replaceWith(shot); else shots.append(shot);
+  });
+  while (shots.children.length > screens.length) shots.lastElementChild.remove();
+
+  // The cube: its cells light up with the steps that are really over.
+  const cells = [...$("ck-cube").querySelectorAll("path:not(.ck-edge)")];
+  const on = Math.floor(cells.length * done / total);
+  for (let i = mine.lit; i < on; i++) {
+    cells[i].classList.add("on");
+    move(cells[i], [{ transform: "translateY(-14px)", opacity: 0 }, { transform: "none", opacity: 1 }], { duration: 300, delay: (i - mine.lit) * 45, easing: "steps(6)", fill: "backwards" });
+  }
+  mine.lit = Math.max(mine.lit, on);
+  cells.forEach((cell, i) => cell.classList.toggle("next", !state.result && i === mine.lit));
+
+  if (!state.result) {
+    if (says) $("ck-result").textContent = says;
+    return;
+  }
+  mine.result = state.result;
+  $("ck-stop").hidden = true;
+  const good = state.result === "passed" || state.result === "alone";
+  $("ck-cube").classList.add(good ? "ck-good" : "ck-wrong");
+  const cube = $("ck-cube");
+  if (good) {
+    move(cube, ["none", "translateY(-8px)", "none", "translateY(-3px)", "none"].map((transform) => ({ transform })), { duration: 620, delay: 500, easing: "ease-in-out" });
+    cells.forEach((cell, i) => move(cell, [{ fill: "var(--color-ink)" }, {}], { duration: 420, delay: 500 + i * 22, easing: "steps(5)" }));
+  } else if (state.result === "failed") {
+    move(cube, [0, -3, 3, -2, 2, 0].map((x) => ({ transform: `translateX(${x}px)` })), { duration: 380, easing: "steps(8)" });
+  }
+  const passed = { room: "ck_passed_room", compile: "ck_passed_compile" }[state.kind] ?? "ck_passed";
+  if (state.kind === "compile" && good) $("ck-command").replaceChildren(command("fusion build -- make -j8"));
+  $("ck-result").textContent = says ?? t({ passed, alone: "ck_alone", failed: "ck_bad", stopped: "ck_stopped" }[state.result], { app: mine.name });
+  $("ck-result").className = `ck-result ${good ? "state-ok" : state.result === "failed" ? "state-bad" : "muted"}`;
+  $("ck-close").textContent = t("ad_close");
+  $("ck-again").hidden = !!mine.keeps;
+  if (state.result !== "stopped") { penguin(good); play(good ? "ok" : "bad"); }
+  poll(); // the table and the library behind it
+}
+
+function endCheck() {
+  if (!check) return;
+  const mine = check, unfinished = !mine.result;
+  check = null;
+  if ($("ck-dialog").open) $("ck-dialog").close();
+  if (unfinished && !mine.keeps) act("app-check-stop").catch(() => {});
+}
+$("ck-dialog").addEventListener("close", endCheck); // also Esc
+$("ck-close").addEventListener("click", endCheck);
+$("ck-again").addEventListener("click", () => startCheck(check.app, check.name, check.node));
+
+// ---- A Blender animation from the page: choose it, launch it, see it done ----
+
+async function useBlender() {
+  const scenes = await fetch("/api/v1/apps/scenes", { cache: "no-store" }).then((answer) => answer.ok ? answer.json() : []).catch(() => []);
+  const now = new Date(), two = (n) => String(n).padStart(2, "0");
+  const day = `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}-${two(now.getHours())}${two(now.getMinutes())}`;
+  const folder = (scene) => `~/Fusion/${(scene.split("/").pop() || "render").replace(/\.blend$/, "")}-${day}`;
+  let given = { scene: "", frames: "", out: folder("") }, wrong = "";
+  for (;;) {
+    const answer = ask({
+      title: t("rn_title"), text: wrong || t(scenes.length ? "rn_text" : "rn_text_none"), ok: t("rn_go"),
+      fields: [
+        { key: "scene", label: t("rn_scene"), value: given.scene, list: scenes },
+        { key: "frames", label: t("rn_frames"), value: given.frames, max: 23 },
+        { key: "out", label: t("rn_out"), value: given.out },
+      ],
+    });
+    // The folder follows the scene until someone writes another.
+    const scene = $("mg-d-scene"), out = $("mg-d-out");
+    let last = given.out;
+    scene.addEventListener("input", () => { if (out.value === last) out.value = last = folder(scene.value); });
+    const values = await answer;
+    if (!values) return;
+    given = values;
+    try {
+      await act("app-render", { scene: values.scene, frames: values.frames, out: values.out });
+      return showRender();
+    } catch (error) {
+      if (error.message === t("e_render_busy")) return showRender();
+      wrong = error.message;
+      play("bad");
+    }
+  }
+}
+
+async function renderState() {
+  const answer = await fetch("/api/v1/apps/render", { cache: "no-store" });
+  if (!answer.ok) throw new Error(String(answer.status));
+  const state = await answer.json();
+  if (state) state.result = { done: "passed", failed: "failed", cancelled: "stopped", lost: "stopped" }[state.stage] ?? null;
+  return state;
+}
+
+function showRender() {
+  openCheck({ app: "blender", name: "Blender", keeps: true, load: renderState, view: renderView }, t("rn_doing"), t("rn_about"));
+  followCheck(check);
+}
+
+function renderView(state) {
+  const checked = state.batch !== "", bad = state.stage === "failed", live = !state.result, lost = state.stage === "lost";
+  const steps = [{ key: "scene", mark: checked ? "ok" : bad ? "bad" : live ? "now" : "off", text: t(checked ? "rn_scene_ok" : "rn_scene_now", { scene: state.scene, n: num(state.total) }) }];
+  for (const one of state.machines) {
+    // Lost from view, one that was working may still be: not marked done.
+    steps.push({ key: `m-${one.name}`, mark: one.works && live ? "now" : one.works && lost ? "off" : "ok", text: t(one.works && live ? "rn_machine_now" : "rn_machine", { name: one.name, n: num(one.frames) }) });
+  }
+  if (checked) {
+    steps.push({ key: "save", mark: state.stage === "done" ? "ok" : state.stage === "saving" ? "now" : bad && state.done === state.total ? "bad" : "next", text: t(state.stage === "done" ? "rn_saved" : "rn_save", { out: state.out }) });
+  }
+  const shots = state.machines.map((one) => ({
+    name: `${one.name} · ${num(one.frames)}`, look: one.image ? "done" : one.works ? "work" : "wait", key: one.image ?? (one.works ? "work" : "wait"),
+    fill: () => {
+      const frame = el("img");
+      Object.assign(frame, { src: `/api/v1/apps/render/${one.image}`, alt: t("ck_shot", { name: one.name }) });
+      frame.addEventListener("load", () => move(frame, [{ clipPath: "inset(0 0 100% 0)" }, { clipPath: "inset(0)" }], { duration: 700, easing: "steps(16)" }));
+      return frame;
+    },
+  }));
+  // How long is left, once there is something to go by.
+  const left = state.done > 1 && state.done < state.total ? state.secs / state.done * (state.total - state.done) : null;
+  const says = state.stage === "done" ? t("rn_done", { n: num(state.total), time: span(state.secs * 1000) })
+    : bad ? t("rn_failed", { why: state.message }) : lost ? t("ck_lost", { why: state.message }) : state.stage === "cancelled" ? t("rn_cancelled")
+      : state.message || (checked ? `${t("rn_count", { done: num(state.done), n: num(state.total) })}${left ? ` · ${t("rn_left", { time: span(left * 1000) })}` : ""}` : null);
+  return { steps, shots, says, done: state.total ? state.done : 0, total: Math.max(1, state.total) };
+}
+
+$("ck-stop").addEventListener("click", () => { $("ck-stop").disabled = true; act(check?.stopAction ?? "app-render-stop").catch(() => {}).finally(() => { $("ck-stop").disabled = false; }); });
+
+// ---- Data sheets: which machines have each one, and a launch from the page ----
+
+let sheetData = null; // the sheet launched from the page, as the last poll saw it
+const sheetRunning = () => sheetData != null && sheetData.result == null;
+
+function sheetKind(param) {
+  if (param.kind === "input") return param.ends_with ? t("sh_k_input_end", { end: param.ends_with }) : t("sh_k_input");
+  if (param.kind === "integer") return t("sh_k_integer", { min: param.min, max: param.max });
+  if (param.kind === "choice") return t("sh_k_choice", { of: param.of.join(", ") });
+  return t("sh_k_text", { max: param.max });
+}
+
+function drawAppsSheets(data) {
+  const box = $("apps-sheets");
+  const nodes = new Map(data.nodes.map((node) => [node.id, node]));
+  const names = (ids) => ids.map((id) => nodes.has(id) ? appLabel(nodes.get(id)) : id).join(" · ");
+  const shown = JSON.stringify([lang, data.sheets.map((one) => [one.sha256, one.same, one.other]), sheetRunning() && [sheetData.name, sheetData.done]]);
+  if (box.dataset.shown !== shown) {
+    box.dataset.shown = shown;
+    box.replaceChildren(...data.sheets.map((entry) => {
+      const card = el("article", "apps-card");
+      card.dataset.key = entry.sha256;
+      const head = el("header");
+      head.append(el("h3", "", entry.name), el("span", "muted", entry.short));
+      card.append(head, el("p", "", t("sh_asks", { list: entry.params.map((param) => `${param.name} (${sheetKind(param)})`).join(" · ") })));
+      if (entry.same.length) card.append(el("p", "state-ok", t("sh_same", { names: names(entry.same) })));
+      if (entry.other.length) card.append(el("p", "muted", t("sh_other", { names: names(entry.other) })));
+      if (!entry.same.length) {
+        const file = el("a", "", t("sh_file", { name: entry.name }));
+        Object.assign(file, { href: `/api/v1/apps/sheet/${entry.sha256}`, download: `${entry.name}.json` });
+        card.append(el("p", "", t("sh_nobody")), file, command(`fusion worker types add ${entry.name}.json --program ${t("sh_program")}`));
+      }
+      const buttons = el("div", "ck-buttons");
+      const mine = sheetRunning() && sheetData.name === entry.name;
+      if (entry.same.length || mine) {
+        const go = el("button", "btn", mine ? t("sh_see", { p: `${num(sheetData.total ? sheetData.done / sheetData.total * 100 : 0)} %` }) : t("sh_launch"));
+        go.type = "button";
+        go.dataset.focus = `sheet:${entry.sha256}`;
+        go.addEventListener("click", () => sheetRunning() ? showSheet(sheetData.name) : launchSheet(entry));
+        buttons.append(go);
+      }
+      card.append(buttons);
+      return card;
+    }));
+  }
+  arrive(box, "apps-sheets");
+  $("apps-sheets-empty").hidden = data.sheets.length > 0;
+}
+
+async function launchSheet(entry) {
+  const now = new Date(), two = (n) => String(n).padStart(2, "0");
+  const day = `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}-${two(now.getHours())}${two(now.getMinutes())}`;
+  const first = (param) => param.kind === "choice" ? param.of[0] : param.kind === "integer" ? String(param.min) : "";
+  let given = Object.fromEntries(entry.params.map((param) => [`p-${param.name}`, first(param)]));
+  given.per = "";
+  given.out = `~/Fusion/${entry.name}-${day}`;
+  let wrong = "";
+  for (;;) {
+    const fields = entry.params.map((param) => ({
+      key: `p-${param.name}`, label: `${param.name}: ${sheetKind(param)}`, value: given[`p-${param.name}`],
+      list: param.kind === "choice" ? param.of : null, max: param.kind === "text" ? param.max : 4096,
+      attrs: param.kind === "integer" ? { inputMode: "numeric" } : null,
+    }));
+    if (entry.split === "range") fields.push({ key: "per", label: t("sh_per"), value: given.per, max: 16, attrs: { inputMode: "numeric" } });
+    fields.push({ key: "out", label: t(entry.collect === "file" ? "sh_out_file" : "sh_out_folder"), value: given.out, max: 4096 });
+    const values = await ask({ title: t("sh_title", { name: entry.name }), text: wrong || t("sh_text"), ok: t("sh_launch"), fields });
+    if (!values) return;
+    given = values;
+    const asked = Object.fromEntries(entry.params.map((param) => [param.name, values[`p-${param.name}`]]));
+    try {
+      await act("app-sheet", { id: entry.sha256, values: asked, per: Number(values.per) || 0, out: values.out });
+      return showSheet(entry.name);
+    } catch (error) {
+      if (error.message === t("e_sheet_busy")) return showSheet(sheetData?.name ?? entry.name);
+      wrong = error.message;
+      play("bad");
+    }
+  }
+}
+
+async function sheetState() {
+  const answer = await fetch("/api/v1/apps/sheet-run", { cache: "no-store" });
+  if (!answer.ok) throw new Error(String(answer.status));
+  const state = await answer.json();
+  if (state) state.result = { done: "passed", failed: "failed", cancelled: "stopped", lost: "stopped" }[state.stage] ?? null;
+  return state;
+}
+
+function showSheet(name) {
+  openCheck({ app: "sheet", name, keeps: true, stopAction: "app-sheet-stop", load: sheetState, view: sheetView }, t("sh_doing", { name }), t("sh_about"));
+  followCheck(check);
+}
+
+// Pieces really done, by machine: nothing is counted before its machine says so.
+function sheetView(state) {
+  const queued = state.batch !== "", bad = state.stage === "failed", live = !state.result, lost = state.stage === "lost";
+  const steps = [{ key: "copy", mark: queued ? "ok" : bad ? "bad" : "now", text: t(queued ? "sh_queued" : "sh_copying", { name: state.name, n: num(state.total) }) }];
+  for (const one of state.machines) {
+    steps.push({ key: `m-${one.name}`, mark: one.works && live ? "now" : one.works && lost ? "off" : "ok", text: t(one.works && live ? "sh_machine_now" : "sh_machine", { name: one.name, n: num(one.pieces) }) });
+  }
+  if (queued) {
+    steps.push({ key: "save", mark: state.stage === "done" ? "ok" : state.stage === "saving" ? "now" : bad && state.done === state.total ? "bad" : "next", text: t(state.stage === "done" ? "sh_saved" : "sh_save", { out: state.out }) });
+  }
+  const shots = state.machines.map((one) => ({
+    name: `${one.name} · ${num(one.pieces)}`, look: one.works && (live || lost) ? "work" : "done", key: `${one.pieces}-${one.works && (live || lost)}`,
+    fill: () => el("div", "ck-cc", num(one.pieces)),
+  }));
+  const left = state.done > 1 && state.done < state.total ? state.secs / state.done * (state.total - state.done) : null;
+  const says = state.stage === "done" ? t("sh_done", { n: num(state.total), time: span(state.secs * 1000), out: state.out })
+    : bad ? t("rn_failed", { why: state.message }) : lost ? t("ck_lost", { why: state.message }) : state.stage === "cancelled" ? t("sh_cancelled")
+      : state.message || (queued ? `${t("sh_count", { done: num(state.done), n: num(state.total) })}${left ? ` · ${t("rn_left", { time: span(left * 1000) })}` : ""}` : null);
+  return { steps, shots, says, done: state.total ? state.done : 0, total: Math.max(1, state.total) };
 }
 
 // Returns the row asked for in the link, to be scrolled to once it shows.
 function drawAppsDetected(data) {
-  const nodes = [...data.nodes].sort((a, b) => (a.state === "online" ? 0 : 1) - (b.state === "online" ? 0 : 1));
-  fillSelect("apps-f-node", [["", t("ad_lf_any")], ...nodes.map((node) => [node.id, appLabel(node)])]);
-  fillSelect("apps-f-level", [["", t("ad_lf_all")], ["announced", t("app_announced")], ["checked", t("app_level_checked")], ["available", t("app_available")]]);
-  fillSelect("apps-f-kind", [["", t("ad_lf_all")], ["integration", t("app_integration")], ["generic", t("app_generic")]]);
+  const nodes = new Map(data.nodes.map((node) => [node.id, node]));
+  const label = (id) => nodes.has(id) ? appLabel(nodes.get(id)) : id;
+  const sorted = [...data.nodes].sort((a, b) => (a.state === "online" ? 0 : 1) - (b.state === "online" ? 0 : 1));
+  fillSelect("apps-f-node", [["", t("ad_lf_any")], ...sorted.map((node) => [node.id, appLabel(node)])]);
   const only = $("apps-f-node").value;
-  const level = $("apps-f-level").value;
-  const kind = $("apps-f-kind").value;
-  const shown = nodes.filter((node) => !only || node.id === only);
-  const meets = (cell) => !!cell && (level === "announced" || (level === "checked" ? appChecked(cell) : cell.available));
+  const all = $("apps-f-all").checked;
+  const search = $("apps-f-search").value.trim().toLowerCase();
+  const notes = [];
+  for (const node of sorted.filter((node) => node.state === "online")) {
+    if (node.busy) notes.push(t("app_busy", { node: appLabel(node) }));
+    if (node.apps !== "shared") notes.push(t(`app_share_${node.apps}`, { node: appLabel(node) }));
+  }
+  $("apps-share").replaceChildren(...notes.map((text) => el("li", "muted", text)));
 
-  const corner = el("th", "", t("app_col_app"));
-  corner.scope = "col";
-  $("apps-head").replaceChildren(corner, ...shown.map((node) => {
-    const th = el("th", node.state === "online" ? "" : "apps-off");
-    th.scope = "col";
-    const name = el("span", "apps-line", appLabel(node));
-    name.title = appLabel(node);
-    th.append(name);
-    if (node.state !== "online") th.append(el("span", "apps-line", t("app_offline")));
-    return th;
-  }));
-
-  const differ = [];
-  const rows = data.apps.map((app) => {
+  const rows = data.detected.map((app) => {
     const row = el("tr");
     row.dataset.app = app.id;
+    row.dataset.key = app.id;
     const head = el("th");
     head.scope = "row";
-    const name = el("span", "apps-line", appName(app));
-    name.title = appName(app);
-    head.append(name, el("span", "apps-line muted", t(app.kind === "generic" ? "app_generic" : "app_integration")));
-    row.append(head, ...shown.map((node) => appCell(app, node)));
-    if (new Set(shown.map((node) => app.cells[node.id]?.version).filter(Boolean)).size > 1) differ.push(appName(app));
-    row.hidden = (!!kind && app.kind !== kind) || (!!level && !shown.some((node) => meets(app.cells[node.id])));
+    const name = el("span", "apps-line", app.name);
+    name.title = app.name;
+    head.append(name);
+    const status = el("td", app.status === "checked" ? "state-ok" : "muted");
+    status.append(...(app.can_check ? tryBox(app) : [t(`app_status_${app.status}`)]));
+    row.append(head, appDoes(app), el("td", "", app.nodes.map(label).join(" · ")), status);
+    row.hidden = (!all && APP_HIDDEN.includes(app.category))
+      || (!!only && !app.nodes.includes(only))
+      || (!!search && !app.name.toLowerCase().includes(search));
     return row;
   });
   $("apps-rows").replaceChildren(...rows);
-  $("apps-differ").hidden = differ.length === 0;
-  $("apps-differ").textContent = differ.length ? t("app_versions_differ", { apps: differ.join(", ") }) : "";
+  // Filters in the key: filtering shows other rows, it does not animate them.
+  arrive($("apps-rows"), `apps-rows ${only} ${all} ${search}`);
+  $("apps-none").hidden = rows.some((row) => !row.hidden);
+  // Said once under the table, not on every row that can make room.
+  $("apps-room").hidden = !data.detected.some((app) => app.answer === "room");
+  $("apps-room-here").hidden = !data.nodes.some((node) => node.here);
+  const manual = data.manual.filter((entry) => !only || entry.nodes.includes(only));
+  $("apps-manual").hidden = data.manual.length + data.omitted_types === 0;
+  $("apps-manual-title").textContent = t("app_manual", { n: num(data.manual.length + data.omitted_types) });
+  $("apps-manual-list").replaceChildren(...manual.map((entry) => el("li", "", `${entry.type} · ${entry.nodes.map(label).join(", ")}`)));
   $("apps-omitted").hidden = !data.omitted_types;
   $("apps-omitted").textContent = data.omitted_types ? t("app_omitted", { n: num(data.omitted_types) }) : "";
 
   if (!appsRow) return null;
   const target = rows.find((row) => row.dataset.app === appsRow);
   if (target?.hidden) {
-    // A filter hides the row the link asks for: the filter goes.
-    $("apps-f-level").value = "";
-    $("apps-f-kind").value = "";
+    // A filter hides the row the link asks for: the filters go.
+    $("apps-f-search").value = "";
+    $("apps-f-node").value = "";
+    $("apps-f-all").checked = true;
     return drawAppsDetected(data);
   }
   appsRow = "";
   return target ?? null;
 }
 
+function appCellText(cell) {
+  const date = cell.at_ms == null ? "" : appDate(cell.at_ms);
+  switch (cell.state) {
+    case "checked": return cell.version ? t("app_lib_checked", { version: cell.version, date }) : t("app_lib_room", { date });
+    case "failed": return t("app_lib_failed", { date, reason: cell.reason })
+      + (cell.ok_ms == null ? "" : ` · ${t("app_lib_last_ok", { version: cell.version, date: appDate(cell.ok_ms) })}`);
+    case "redo": return t("app_lib_redo", { now: cell.now, version: cell.version });
+    case "unchecked": return t("app_lib_unchecked", { now: cell.now || "?" });
+    default: return t("app_lib_missing");
+  }
+}
+
+let renderData = null; // the render launched from the page, as the last poll saw it
+const rendering = () => renderData != null && renderData.result == null;
+
 function drawAppsLibrary(data) {
   const box = $("apps-cards");
-  // Built once per language: rebuilt on every refresh, an open card would close.
-  if (box.dataset.lang !== lang) {
+  const ids = data.library.map((entry) => `${entry.id}${entry.can_check ? "+" : ""}`).join(",");
+  // Built again only when what is in it changes: an open card stays open.
+  if (box.dataset.lang !== lang || box.dataset.ids !== ids) {
     box.dataset.lang = lang;
-    box.replaceChildren(...APP_CARDS.map(({ id }) => {
+    box.dataset.ids = ids;
+    box.replaceChildren(...data.library.map((entry) => {
       const card = el("article", "apps-card");
-      card.dataset.card = id;
+      card.dataset.card = entry.id;
+      card.dataset.key = entry.id;
       const head = el("header");
-      head.append(el("h3", "", t(`app_name_${id}`)), el("span", "muted", t(id === "generic" ? "app_generic" : "app_integration")));
-      const net = el("a", "apps-net");
-      net.href = id === "generic" ? "#/apps/detected" : `#/apps/detected/${encodeURIComponent(id)}`;
+      const works = el("span", "state-ok");
+      const mark = el("span", "", "✓ ");
+      mark.setAttribute("aria-hidden", "true");
+      works.append(mark, t("app_lib_works"));
+      head.append(el("h3", "", entry.name), works);
       const more = el("details");
       const facts = el("dl", "facts");
-      for (const part of ["needs", "limits", "validated"]) facts.append(el("dt", "", t(`card_${part}`)), el("dd", "", t(`card_${id}_${part}`)));
-      more.append(el("summary", "", t("card_open")), facts);
-      card.append(head, el("p", "", t(`card_${id}_what`)), net, more);
+      if (!entry.room) for (const part of ["what", "needs", "limits", "validated"]) facts.append(el("dt", "", t(`card_${part}`)), el("dd", "", t(`card_${entry.id}_${part}`)));
+      more.append(el("summary", "", t("app_lib_how")), facts);
+      card.append(head, el("p", "", t(`card_${entry.room ? "room" : entry.id}_what`)), el("ul", "apps-nodes"));
+      if (!entry.room) card.append(more);
+      const buttons = el("div", "ck-buttons");
+      if (entry.id === "blender" && entry.can_check) {
+        const use = el("button", "btn", t("rn_use"));
+        use.type = "button";
+        use.id = "ck-use-blender";
+        use.addEventListener("click", () => rendering() ? showRender() : useBlender());
+        buttons.append(use);
+      }
+      if (entry.can_check) buttons.append(tryAgain(entry));
+      card.append(buttons);
       return card;
     }));
   }
+  arrive(box, "apps-cards");
+  if ($("ck-use-blender")) {
+    $("ck-use-blender").textContent = rendering() ? t("rn_see", { p: `${num(renderData.total ? renderData.done / renderData.total * 100 : 0)} %` }) : t("rn_use");
+  }
+  $("apps-lib-empty").hidden = data.library.length > 0;
+  const nodes = new Map(data.nodes.map((node) => [node.id, node]));
   for (const card of box.children) {
-    const id = card.dataset.card;
-    const cells = Object.values(data.apps.find((app) => app.id === id)?.cells ?? {});
-    const available = cells.filter((cell) => cell.available).length;
-    const text = id === "generic"
-      ? t("card_generic_in_network", { n: num(data.apps.filter((app) => app.kind === "generic").length + data.omitted_types) })
-      : id === "compile" ? t("card_in_network_compile", { n: num(cells.length), m: num(available) })
-      : t("card_in_network", { announced: num(cells.length), checked: num(cells.filter(appChecked).length), available: num(available) });
-    const net = card.querySelector(".apps-net");
-    if (net.textContent !== text) net.textContent = text;
+    const entry = data.library.find((one) => one.id === card.dataset.card);
+    card.querySelector(".apps-nodes").replaceChildren(...Object.entries(entry.cells).map(([id, cell]) => {
+      const item = el("li", cell.state === "checked" ? "" : "muted");
+      item.append(el("strong", "", nodes.has(id) ? appLabel(nodes.get(id)) : id), ` ${appCellText(cell)}`);
+      return item;
+    }));
   }
 }
 
@@ -2678,8 +3416,15 @@ function drawChrome() {
   const current = [...document.querySelectorAll("[data-route]")]
     .find((link) => link.dataset.route === route && (!link.dataset.arg || link.dataset.arg === appsTab()));
   for (const link of document.querySelectorAll("[data-route]")) {
-    if (link === current) link.setAttribute("aria-current", "page");
-    else link.removeAttribute("aria-current");
+    if (link === current) {
+      // On a phone the menu scrolls sideways: bring a newly opened page's link into it.
+      const side = link.closest(".side");
+      if (!link.hasAttribute("aria-current") && side.scrollWidth > side.clientWidth) {
+        const box = link.getBoundingClientRect(), frame = side.getBoundingClientRect();
+        side.scrollLeft += box.left - frame.left - (frame.width - box.width) / 2;
+      }
+      link.setAttribute("aria-current", "page");
+    } else link.removeAttribute("aria-current");
   }
   const sheet = route === "nodes" && routeArg ? last?.nodes.find((node) => node.id === routeArg)?.name
     : route === "jobs" && routeArg && jobData?.id === routeArg ? `${jobData.id.slice(0, 8)} ${jobData.type}` : null;
@@ -2710,13 +3455,16 @@ for (const button of document.querySelectorAll(".fold")) {
   button.addEventListener("click", () => {
     const open = body.hidden;
     play(open ? "unfold" : "fold");
-    apply(open);
-    relayout();
+    refold(body, () => { apply(open); relayout(); });
     localStorage.setItem(key, open ? "0" : "1");
   });
 }
 
 function draw() {
+  keepFocus(drawNow);
+}
+
+function drawNow() {
   if (budgetEditing) return; // the next poll after the mark is let go draws
   drawChrome();
   if (route === "settings") {
@@ -2765,6 +3513,7 @@ function draw() {
     if (!last || !series) return setState(failing ? "error-sin-datos" : "cargando");
     if (failing) $("error-text").textContent = t("error_stale", { ago: span(Date.now() - lastOkMs) });
     drawResources(series, last);
+    if (usageData) drawUsage(last, usageData.types);
     return setState(failing ? "recursos-error" : "recursos");
   }
   if (route === "builds") {
@@ -2789,7 +3538,7 @@ function draw() {
     if (!appsData) return setState(failing ? "error-sin-datos" : "cargando");
     if (failing) $("error-text").textContent = t("error_stale", { ago: span(Date.now() - lastOkMs) });
     for (const win of document.querySelectorAll(".view-apps [data-tab]")) win.hidden = win.dataset.tab !== appsTab();
-    const target = appsTab() === "detected" ? drawAppsDetected(appsData) : drawAppsLibrary(appsData);
+    const target = { detected: drawAppsDetected, sheets: drawAppsSheets }[appsTab()]?.(appsData) ?? drawAppsLibrary(appsData);
     setState(failing ? "apps-error" : "apps");
     target?.scrollIntoView({ block: "center" });
     return;
@@ -2819,18 +3568,28 @@ function setState(state) {
   if (state === "error-sin-datos") $("error-text").textContent = t("error_never");
   document.body.dataset.estado = state;
   relayout();
+  together();
+  // A section opens once, when it has something to show.
+  const place = `${route}/${routeArg}`;
+  if (state === "cargando" || place === shownPlace) return;
+  enter(shownPlace === null && $("splash") ? 950 : 0); // behind the opening animation
+  shownPlace = place;
 }
+let shownPlace = null;
 
 // A folded window becomes a bar across the page, and the window that shared
 // its row takes the whole row, so folding leaves no hole.
 function relayout() {
   const wins = [...document.querySelectorAll(".grid > .win")].filter((win) => win.offsetParent);
+  // Shorter for a moment while it measures, the page would lose its place at the end.
+  document.body.style.minHeight = `${document.documentElement.scrollHeight}px`;
   for (const win of wins) win.classList.remove("wide");
   const rows = new Map();
   for (const win of wins) rows.set(win.offsetTop, [...(rows.get(win.offsetTop) ?? []), win]);
   for (const row of rows.values()) {
     if (row.some((win) => win.classList.contains("folded"))) for (const win of row) win.classList.add("wide");
   }
+  document.body.style.minHeight = "";
 }
 addEventListener("resize", relayout);
 
@@ -2865,6 +3624,15 @@ async function poll() {
       const answer = await fetch("/api/v1/history", { cache: "no-store" });
       if (!answer.ok) throw new Error(String(answer.status));
       series = await answer.json();
+      if (Date.now() - usageMs > 30000) { // a month of jobs: it hardly changes
+        const usage = await fetch("/api/v1/usage", { cache: "no-store" });
+        if (usage.ok) [usageData, usageMs] = [await usage.json(), Date.now()];
+      }
+    }
+    if (route === "builds") {
+      const answer = await fetch("/api/v1/reuse", { cache: "no-store" });
+      if (!answer.ok) throw new Error(String(answer.status));
+      reuseData = await answer.json();
     }
     if (route === "benchmarks") {
       const answer = await fetch("/api/v1/benchmarks", { cache: "no-store" });
@@ -2886,6 +3654,8 @@ async function poll() {
       const answer = await fetch("/api/v1/apps", { cache: "no-store" });
       if (!answer.ok) throw new Error(String(answer.status));
       appsData = await answer.json();
+      renderData = await renderState();
+      sheetData = await sheetState();
     }
     if (route === "logs") {
       const answer = await fetch("/api/v1/logs", { cache: "no-store" });
@@ -2900,6 +3670,7 @@ async function poll() {
     lastOkMs = Date.now();
     if (failing) play("up");
     failing = false;
+    move($("master-state"), [{ opacity: 0.45 }, { opacity: 1 }], { duration: 400, easing: "steps(4)" });
     listen(last);
     const wanted = prefLang === "auto" ? last.master.lang : prefLang;
     if (wanted !== lang) {
@@ -3013,7 +3784,8 @@ for (const key of ["state", "type", "node", "lnode", "ljob", "lstream"]) {
     draw();
   });
 }
-for (const id of ["apps-f-node", "apps-f-level", "apps-f-kind"]) $(id).addEventListener("change", () => draw());
+for (const id of ["apps-f-node", "apps-f-all"]) $(id).addEventListener("change", () => draw());
+$("apps-f-search").addEventListener("input", () => draw());
 // The Applications menu stays as it was left; entering #/apps/… opens it.
 $("nav-apps").open = localStorage.getItem("fusion-apps-open") === "1";
 $("nav-apps").addEventListener("toggle", () => localStorage.setItem("fusion-apps-open", $("nav-apps").open ? "1" : "0"));

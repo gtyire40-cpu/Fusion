@@ -9,7 +9,7 @@
 use std::{
     collections::BTreeSet,
     fs,
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
 };
 
@@ -85,8 +85,8 @@ pub fn check_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-/// Checks a whole manifest: paths, ids, sizes and that no path is both a
-/// file and a folder.
+/// Checks a job's whole manifest: [`check_paths`], how many files and their
+/// size together.
 pub fn check_manifest(entries: &[Entry]) -> Result<()> {
     ensure!(
         entries.len() <= MAX_FILES,
@@ -97,8 +97,25 @@ pub fn check_manifest(entries: &[Entry]) -> Result<()> {
             entries.len()
         )
     );
+    check_paths(entries)?;
+    let total = entries
+        .iter()
+        .fold(0u64, |total, entry| total.saturating_add(entry.size));
+    ensure!(
+        total <= MAX_JOB_BYTES,
+        "{}",
+        fusion_i18n::t!(
+            "the job's files are too large ({total} bytes, at most {MAX_JOB_BYTES})",
+            "los archivos del trabajo son demasiado grandes ({total} bytes, como mucho {MAX_JOB_BYTES})"
+        )
+    );
+    Ok(())
+}
+
+/// Checks each file of a list (path, id, size), and that no path is there
+/// twice or is both a file and a folder.
+pub fn check_paths(entries: &[Entry]) -> Result<()> {
     let mut paths = BTreeSet::new();
-    let mut total = 0u64;
     for entry in entries {
         check_path(&entry.path)?;
         ensure!(
@@ -120,7 +137,6 @@ pub fn check_manifest(entries: &[Entry]) -> Result<()> {
                 entry.size
             )
         );
-        total = total.saturating_add(entry.size);
         ensure!(
             paths.insert(entry.path.as_str()),
             "{}",
@@ -131,14 +147,6 @@ pub fn check_manifest(entries: &[Entry]) -> Result<()> {
             )
         );
     }
-    ensure!(
-        total <= MAX_JOB_BYTES,
-        "{}",
-        fusion_i18n::t!(
-            "the job's files are too large ({total} bytes, at most {MAX_JOB_BYTES})",
-            "los archivos del trabajo son demasiado grandes ({total} bytes, como mucho {MAX_JOB_BYTES})"
-        )
-    );
     for path in &paths {
         // "a" and "a/b": a file cannot also be a folder.
         if let Some(next) = paths
@@ -156,6 +164,17 @@ pub fn check_manifest(entries: &[Entry]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `dir`, or the closest folder above it that is there already.
+pub fn nearest(dir: &Path) -> &Path {
+    dir.ancestors()
+        .map(|one| match one.as_os_str().is_empty() {
+            true => Path::new("."),
+            false => one,
+        })
+        .find(|one| one.symlink_metadata().is_ok())
+        .unwrap_or(dir)
 }
 
 /// Free bytes for this user on the disk of `path`, and the disk's size
@@ -178,18 +197,17 @@ pub fn reserve(disk: u64) -> u64 {
 /// Fails unless `needed` more bytes fit on the disk of `dir` and still
 /// leave the owner's reserve. An unknown disk is not refused.
 pub fn ensure_room(dir: &Path, needed: u64) -> Result<()> {
-    let probe = dir
-        .ancestors()
-        .find(|ancestor| ancestor.exists())
-        .unwrap_or(dir);
-    let Some((free, disk)) = disk_space(probe) else {
+    let Some((free, disk)) = disk_space(nearest(dir)) else {
         return Ok(());
     };
     let keep = reserve(disk);
     ensure!(
         free >= needed.saturating_add(keep),
-        "not enough disk: {needed} bytes needed, {free} free, and {keep} are always left \
-         to the owner"
+        "{}",
+        fusion_i18n::t!(
+            "not enough disk: {needed} bytes needed, {free} free, and {keep} are always left to the owner",
+            "falta disco: hacen falta {needed} bytes, hay {free} libres y {keep} se dejan siempre al dueño"
+        )
     );
     Ok(())
 }
@@ -393,6 +411,16 @@ impl Store {
         self.add_from(source, || fs::File::open(source))
     }
 
+    /// Stores `len` bytes of a local file from `offset` on, as a file of
+    /// their own.
+    pub fn add_part(&self, source: &Path, offset: u64, len: u64) -> Result<(String, u64)> {
+        self.add_from(source, || {
+            let mut file = fs::File::open(source)?;
+            file.seek(io::SeekFrom::Start(offset))?;
+            Ok(file.take(len))
+        })
+    }
+
     fn add_from<R: Read>(
         &self,
         source: &Path,
@@ -406,7 +434,7 @@ impl Store {
             };
             copy_limited(&mut open().with_context(reading)?, &mut sink, source)?;
             let (id, size) = (hex(&sink.hasher.finalize()), sink.size);
-            if self.reuse_locked(&id)? {
+            if self.renew(&id)? {
                 return Ok((id, size));
             }
             // Second pass: the SHA-256 of exactly the bytes compressed.
@@ -430,6 +458,7 @@ impl Store {
             if !self.reuse(&id) {
                 temp.persist(self.dir.join(format!("{id}.zst")))?;
             }
+            self.sync_names()?;
             return Ok((id, size));
         }
         bail!(fusion_i18n::t!(
@@ -439,7 +468,14 @@ impl Store {
         ))
     }
 
-    fn reuse_locked(&self, id: &str) -> Result<bool> {
+    /// A file moved into the store is still there after a power cut: its name
+    /// is on disk too, not only its contents.
+    fn sync_names(&self) -> Result<()> {
+        Ok(fs::File::open(&self.dir)?.sync_all()?)
+    }
+
+    /// Whether `id` is stored, counting it as new for the cleanup.
+    pub fn renew(&self, id: &str) -> Result<bool> {
         let _lock = self.lock(false)?;
         Ok(self.reuse(id))
     }
@@ -475,7 +511,8 @@ impl Store {
     }
 
     /// Takes a received `<id>.zst` (moved into the store) after checking it
-    /// decompresses to `id` within `max` bytes. Returns the size.
+    /// decompresses to `id` within `max` bytes. Returns the size, with the
+    /// file on disk: whoever sent it deletes its own after this.
     pub fn add_compressed(&self, received: &Path, id: &str, max: u64) -> Result<u64> {
         ensure!(
             is_id(id),
@@ -483,24 +520,32 @@ impl Store {
             fusion_i18n::t!("invalid artifact id", "id de archivo no válido")
         );
         let size = decompress_checked(received, id, max, &mut io::sink())?;
+        fs::File::open(received)?.sync_all()?;
         let _lock = self.lock(false)?;
         if self.reuse(id) {
             let _ = fs::remove_file(received);
         } else {
             fs::rename(received, self.dir.join(format!("{id}.zst")))?;
         }
+        self.sync_names()?;
         Ok(size)
     }
 
     /// Reads artifact `id` whole and checks its contents, writing nothing.
     pub fn check(&self, id: &str) -> Result<u64> {
+        self.copy_to(id, &mut io::sink())
+    }
+
+    /// Writes the contents of artifact `id` into `out` and then checks them:
+    /// after an error, `out` has what must not be used.
+    pub fn copy_to(&self, id: &str, out: &mut dyn Write) -> Result<u64> {
         let Some(path) = self.path(id) else {
             bail!(fusion_i18n::t!(
                 "artifact {id} is not in the store",
                 "el archivo {id} no está en el almacén"
             ));
         };
-        decompress_checked(&path, id, MAX_FILE_BYTES, &mut io::sink())
+        decompress_checked(&path, id, MAX_FILE_BYTES, out)
     }
 
     /// Deletes artifact `id` if its contents are wrong: while it is there,
@@ -558,6 +603,29 @@ mod tests {
         assert!(ensure_room(dir.path(), u64::MAX / 2).is_err());
         // A folder not created yet is measured on its parent's disk.
         ensure_room(&dir.path().join("not/yet"), 0)?;
+        assert_eq!(nearest(&dir.path().join("not/yet")), dir.path());
+        assert_eq!(nearest(Path::new("not-there/yet")), Path::new("."));
+        Ok(())
+    }
+
+    #[test]
+    fn the_parts_of_a_file_joined_are_the_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().join("store"));
+        let source = dir.path().join("source");
+        let bytes: Vec<u8> = (0..2_500_000u32)
+            .map(|n| (n.wrapping_mul(n) >> 7) as u8)
+            .collect();
+        fs::write(&source, &bytes)?;
+        let mut joined = Vec::new();
+        for (at, len) in [(0, 1 << 20), (1 << 20, 1 << 20), (2 << 20, 402_848)] {
+            let (id, size) = store.add_part(&source, at, 1 << 20)?;
+            assert_eq!(size, len);
+            assert!(store.renew(&id)?);
+            assert_eq!(store.copy_to(&id, &mut joined)?, len);
+        }
+        assert!(joined == bytes);
+        assert!(!store.renew(&"0".repeat(64))?);
         Ok(())
     }
 

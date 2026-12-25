@@ -16,12 +16,14 @@ macro_rules! say_err {
     }};
 }
 
+pub mod apps;
 pub mod artifacts;
 pub mod benchmark;
 pub mod build_relay;
 pub mod compile;
 pub mod dashboard;
 pub mod executor;
+mod finished;
 pub mod isolation;
 pub mod job_types;
 pub mod limits;
@@ -29,9 +31,11 @@ pub mod mpi;
 pub mod net;
 pub mod owner;
 pub mod sandbox;
+pub mod types_d;
 pub mod upkeep;
 
 use std::{
+    convert::Infallible,
     fmt, fs,
     net::{IpAddr, SocketAddr},
     ops::RangeInclusive,
@@ -56,7 +60,7 @@ use fusion_network::{
 };
 use fusion_proto::v1::{
     CodePairingFinish, CodePairingStart, CompileSupport, ConnectionType as ProtoConnectionType,
-    CpuCapabilities as ProtoCpuCapabilities, HeartbeatRequest, JobBudget, JobResume, JobSupport,
+    CpuCapabilities as ProtoCpuCapabilities, HeartbeatRequest, JobBudget, JobSupport,
     MasterJobCommand, MemoryCapabilities as ProtoMemoryCapabilities,
     NetworkInterface as ProtoNetworkInterface, NodeCapabilities as ProtoNodeCapabilities,
     NodeRegister, PairingRequest, PairingState, PairingStatusRequest, ResourceUpdate,
@@ -170,6 +174,51 @@ const MAX_MISSED_HEARTBEATS: u32 = 3;
 /// How long running jobs are kept after losing the Master (protocol 4): if
 /// it comes back in time, they are handed back to it; otherwise they stop.
 const JOB_GRACE: Duration = Duration::from_secs(120);
+/// The least left after losing the Master or waking from a suspension (which
+/// counts in [`JOB_GRACE`]): time for the network and the Master to come back.
+const WAKE_GRACE: Duration = Duration::from_secs(30);
+
+/// How long this machine has been suspended since it started: the clock of
+/// `Instant` and of tokio's timers stops meanwhile.
+fn time_asleep() -> Duration {
+    use nix::time::{ClockId, clock_gettime};
+    let read = |clock| clock_gettime(clock).map_or(Duration::ZERO, Duration::from);
+    let awake = read(ClockId::CLOCK_MONOTONIC);
+    read(ClockId::CLOCK_BOOTTIME).saturating_sub(awake)
+}
+
+/// Whether the kept jobs stop, `waited` awake and `asleep` after the last
+/// answer of the Master, which gave them up meanwhile. `woke`: since the last
+/// suspension, if there was one meanwhile.
+fn grace_over(waited: Duration, asleep: Duration, woke: Duration) -> bool {
+    waited + asleep >= JOB_GRACE && waited.min(woke) >= WAKE_GRACE
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TypesCommand {
+    /// Add a job type from its sheet (a JSON file that describes a command): shows the whole command and what a job may choose, and asks before authorising it on this machine. Being tried out: the format may change.
+    Add {
+        /// The sheet.
+        sheet: PathBuf,
+        /// Absolute path of the program it runs here.
+        #[arg(long)]
+        program: PathBuf,
+        /// Longest time a job of it may take, in seconds.
+        #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
+        max_timeout: Option<u64>,
+        /// A folder it can read, besides the system's. Repeat it for more.
+        #[arg(long, value_name = "FOLDER")]
+        read_only: Vec<PathBuf>,
+        /// Authorise it without asking.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Remove a sheet and its authorisation from this machine.
+    Remove {
+        /// Its name, as fusion worker types shows it.
+        name: String,
+    },
+}
 
 // Parsed once at startup; the size of the variants does not matter.
 #[allow(clippy::large_enum_variant)]
@@ -260,8 +309,20 @@ pub enum WorkerCommand {
         #[arg(long)]
         notify: bool,
     },
-    /// Check this Worker's job types (job-types.json) as it would start them: whether each is ready or off and why, its sandbox, version and risks.
+    /// Check this Worker's job types (job-types.json and its sheets) as it would start them: whether each is ready or off and why, its sandbox, version and risks.
     Types {
+        #[command(subcommand)]
+        action: Option<TypesCommand>,
+        #[arg(long, global = true)]
+        data_dir: Option<PathBuf>,
+    },
+    /// This machine's applications (its menu, read without opening any): whether the Master may see them (off at first) and the ones that make room. Without an action, lists them.
+    Apps {
+        /// off: the Master sees nothing; see: it sees their names; room or unroom ID: while that application is open, this machine takes no new jobs.
+        #[arg(value_parser = ["off", "see", "room", "unroom"])]
+        action: Option<String>,
+        /// The application, for room and unroom.
+        id: Option<String>,
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
@@ -556,10 +617,35 @@ pub async fn run(command: WorkerCommand) -> Result<()> {
             })
             .await
         }
-        WorkerCommand::Types { data_dir } => job_types::print_report(&match data_dir {
-            Some(path) => path,
-            None => default_data_dir()?,
-        }),
+        WorkerCommand::Types { action, data_dir } => {
+            let data_dir = match data_dir {
+                Some(path) => path,
+                None => default_data_dir()?,
+            };
+            match action {
+                None => job_types::print_report(&data_dir),
+                Some(TypesCommand::Add {
+                    sheet,
+                    program,
+                    max_timeout,
+                    read_only,
+                    yes,
+                }) => types_d::add_command(&data_dir, &sheet, program, max_timeout, read_only, yes),
+                Some(TypesCommand::Remove { name }) => types_d::remove_command(&data_dir, &name),
+            }
+        }
+        WorkerCommand::Apps {
+            action,
+            id,
+            data_dir,
+        } => worker_apps(
+            &match data_dir {
+                Some(path) => path,
+                None => default_data_dir()?,
+            },
+            action.as_deref(),
+            id.as_deref(),
+        ),
         WorkerCommand::Pause { data_dir, notify } => set_pause_mark(data_dir, true, notify),
         WorkerCommand::Resume { data_dir, notify } => set_pause_mark(data_dir, false, notify),
         WorkerCommand::Budget {
@@ -1406,6 +1492,64 @@ fn set_pause_mark(data_dir: Option<PathBuf>, paused: bool, notify: bool) -> Resu
     Ok(())
 }
 
+/// `fusion worker apps`: changes what was asked, then lists the menu.
+fn worker_apps(data_dir: &Path, action: Option<&str>, id: Option<&str>) -> Result<()> {
+    let entries = apps::scan(&apps::dirs());
+    match (action, id) {
+        (Some("off" | "see"), None) => apps::set_shared(data_dir, action == Some("see"))?,
+        (Some(room @ ("room" | "unroom")), Some(id)) => {
+            if room == "room" && !entries.iter().any(|entry| entry.id == id) {
+                bail!(t!(
+                    "{id:?} is not in this machine's menu (see fusion worker apps)",
+                    "{id:?} no está en el menú de este equipo (mira fusion worker apps)"
+                ));
+            }
+            apps::set_room(data_dir, id, room == "room")?
+        }
+        (None, None) => {}
+        _ => bail!(t!(
+            "use: fusion worker apps [off | see | room ID | unroom ID]",
+            "uso: fusion worker apps [off | see | room ID | unroom ID]"
+        )),
+    }
+    say!(
+        "{}",
+        if apps::shared(data_dir) {
+            t!(
+                "The Master sees the names of these applications (fusion worker apps off to stop).",
+                "El Master ve los nombres de estas aplicaciones (fusion worker apps off para dejar de compartirlas)."
+            )
+        } else {
+            t!(
+                "This machine does not share its applications (fusion worker apps see to let the Master see their names).",
+                "Este equipo no comparte sus aplicaciones (fusion worker apps see para que el Master vea sus nombres)."
+            )
+        }
+    );
+    let room = apps::room(data_dir);
+    for entry in &entries {
+        let mark = if room.contains(&entry.id) {
+            "[x]"
+        } else {
+            "[ ]"
+        };
+        say!(
+            "  {mark} {}  ({}, {})",
+            entry.name,
+            entry.id,
+            entry.category
+        );
+    }
+    say!(
+        "{}",
+        t!(
+            "[x]: makes room. While it is open, this machine takes no new jobs; what runs stays. A running Worker follows changes within 2 seconds.",
+            "[x]: hace sitio. Mientras está abierta, este equipo no recibe trabajos nuevos; lo que está en marcha sigue. Un Worker en marcha sigue los cambios en 2 segundos."
+        )
+    );
+    Ok(())
+}
+
 /// Prints the message and, with `notify`, also shows it on the desktop
 /// (notify-send; nothing if it is missing).
 fn tell(message: &str, notify: bool) {
@@ -1579,12 +1723,73 @@ async fn follow_owner(
     data_dir: PathBuf,
     executor: Arc<tokio::sync::Mutex<Executor>>,
     base: fusion_resources::Budget,
+    apps: tokio::sync::watch::Sender<apps::Local>,
 ) {
     let mark = data_dir.join(PAUSE_MARK);
     let mut tick = tokio::time::interval(PAUSE_CHECK);
     let mut budget_file = limits::read_budget_file(&data_dir);
+    let dirs = apps::dirs();
+    let mut stamp = apps::stamp(&dirs);
+    let mut linger = apps::Linger::default();
+    // Its own processes and its jobs' never make it busy.
+    let own = apps::Own {
+        pid: std::process::id(),
+        cgroup: executor
+            .lock()
+            .await
+            .policy
+            .cgroups
+            .as_ref()
+            .and_then(|cgroups| {
+                let inside = cgroups.own_dir().strip_prefix("/sys/fs/cgroup").ok()?;
+                Some(format!("/{}", inside.display()))
+            }),
+    };
+    let mut ticks: u64 = 0;
     loop {
         tick.tick().await;
+        ticks += 1;
+        // Aplicaciones: the menu every 10 s if its folders changed, the
+        // marked ones every 2 s.
+        if ticks % 2 == 0 {
+            let fresh = if ticks % 10 == 0 {
+                apps::stamp(&dirs)
+            } else {
+                stamp.clone()
+            };
+            let rescan = fresh != stamp;
+            let (data_dir, dirs, old, own) = (
+                data_dir.clone(),
+                dirs.clone(),
+                apps.borrow().clone(),
+                own.clone(),
+            );
+            let read = tokio::task::spawn_blocking(move || {
+                let entries = if rescan {
+                    apps::scan(&dirs)
+                } else {
+                    old.entries
+                };
+                let marked = apps::marked_programs(&entries, &apps::room(&data_dir));
+                let open = apps::open_now(Path::new("/proc"), &marked, &own);
+                (apps::shared(&data_dir), entries, open)
+            })
+            .await;
+            if let Ok((shared, entries, open)) = read {
+                stamp = fresh;
+                let open = linger.update(open, std::time::Instant::now());
+                apps.send_if_modified(|local| {
+                    let new = apps::Local {
+                        shared,
+                        entries,
+                        open,
+                    };
+                    let changed = *local != new;
+                    *local = new;
+                    changed
+                });
+            }
+        }
         let paused = mark.exists();
         let told = executor.lock().await.set_paused(paused).await;
         if !told.is_empty() {
@@ -1719,8 +1924,18 @@ async fn join(options: JoinOptions) -> Result<()> {
         )
     })?;
     registry.check_isolation(&options.data_dir);
+    let cgroups = options.policy.cgroups.clone();
+    let looked = registry.check_limits(cgroups.as_ref(), &options.data_dir);
     let registry = Arc::new(registry);
-    let names = registry.names().collect::<Vec<_>>().join(", ");
+    let _looking = AbortOnDrop(tokio::spawn(isolation::keep_looking(
+        Arc::clone(&registry),
+        cgroups,
+        options.data_dir.clone(),
+        looked,
+    )));
+    let offered = registry.announced();
+    let names: Vec<_> = offered.iter().map(|kind| kind.name.as_str()).collect();
+    let names = names.join(", ");
     say!(
         "{}",
         t!(
@@ -1808,6 +2023,8 @@ async fn join(options: JoinOptions) -> Result<()> {
         networks: networks.is_ok(),
         networks_blocked: networks.err().unwrap_or_default(),
         jobs_memory_headroom_bytes: 0,
+        // Its limits: see where it registers.
+        ..JobSupport::default()
     };
     let policy = Arc::new(options.policy);
     let (event_tx, event_rx) = mpsc::channel(256);
@@ -1817,7 +2034,8 @@ async fn join(options: JoinOptions) -> Result<()> {
         event_tx,
         options.data_dir.join("jobs"),
         Arc::clone(&policy),
-    );
+    )
+    .with_finished(options.data_dir.join("finished"));
     let leftovers = executor.clear_leftovers();
     if leftovers > 0 {
         say!(
@@ -1839,10 +2057,16 @@ async fn join(options: JoinOptions) -> Result<()> {
         .as_ref()
         .is_some_and(|cgroups| cgroups.controllers().cpu);
     let executor = Arc::new(tokio::sync::Mutex::new(executor));
+    let (apps_sender, apps) = tokio::sync::watch::channel(apps::Local {
+        shared: apps::shared(&options.data_dir),
+        entries: apps::scan(&apps::dirs()),
+        open: None,
+    });
     let _owner = AbortOnDrop(tokio::spawn(follow_owner(
         options.data_dir.clone(),
         Arc::clone(&executor),
         options.base_budget,
+        apps_sender,
     )));
     let _yield = match &policy.cgroups {
         Some(cgroups) if options.yield_cpu => {
@@ -1879,6 +2103,7 @@ async fn join(options: JoinOptions) -> Result<()> {
                 allow_master_budget: options.allow_master_budget,
                 compile_units: session_compile_units,
                 journal: executor.lock().await.journal(),
+                apps: apps.clone(),
             };
             say!(
                 "{}",
@@ -1894,17 +2119,32 @@ async fn join(options: JoinOptions) -> Result<()> {
         }
         None => None,
     };
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .with_context(|| {
+        fusion_i18n::t!(
+            "waiting for shutdown signal",
+            "esperando la señal de apagado"
+        )
+    })?;
+    let (told, stop) = tokio::sync::watch::channel(None);
+    tokio::spawn(async move {
+        interrupt.recv().await;
+        told.send_replace(Some(Instant::now()));
+    });
     let mut session = Session {
+        stop,
         link,
         relay,
         executor,
         paused,
+        apps,
         budget,
         cpu_limited,
         unit_threads,
         events: Arc::new(tokio::sync::Mutex::new(event_rx)),
         answers,
         generation: Arc::new(AtomicU64::new(0)),
+        asleep_at_contact: time_asleep(),
         first_addresses,
         mdns: options.mdns,
         node_port: options.node_port,
@@ -1934,8 +2174,16 @@ async fn join(options: JoinOptions) -> Result<()> {
         // Jobs kept through a disconnection must stop in order (SIGTERM,
         // then SIGKILL) when the Worker leaves: Ctrl+C while reconnecting,
         // or a Master that now refuses it for good.
-        let error = match session.run(&mut connected_once).await {
-            Ok(()) => {
+        // Here and not inside: whatever it was waiting for (a Master that
+        // stopped answering), it stops at once.
+        let stop = told_to_stop(session.stop.clone());
+        let ended = tokio::select! {
+            ended = session.run(&mut connected_once) => Some(ended),
+            () = stop => None,
+        };
+        let error = match ended {
+            None => {
+                say!("{}", t!("Stopping Worker.", "Parando el Worker."));
                 session
                     .stop_jobs(&fusion_i18n::t!(
                         "Worker is shutting down",
@@ -1944,7 +2192,7 @@ async fn join(options: JoinOptions) -> Result<()> {
                     .await;
                 return Ok(());
             }
-            Err(error) => error,
+            Some(Err(error)) => error,
         };
         *session.link.lock().expect("link lock") = None;
         if (!connected_once && !previously_paired) || is_permanent_error(&error) {
@@ -1990,14 +2238,21 @@ async fn join(options: JoinOptions) -> Result<()> {
             );
         }
         tokio::select! {
-            result = tokio::signal::ctrl_c() => {
-                result.with_context(|| fusion_i18n::t!("waiting for shutdown signal", "esperando la señal de apagado"))?;
+            () = told_to_stop(session.stop.clone()) => {
                 say!("{}", t!("Stopping Worker.", "Parando el Worker."));
                 session.stop_jobs(&fusion_i18n::t!("Worker is shutting down", "el Worker se está apagando")).await;
                 return Ok(());
             }
             () = tokio::time::sleep(RECONNECT_DELAY) => {}
         }
+    }
+}
+
+/// Waits until the Worker is told to stop (at once if it already was).
+async fn told_to_stop(mut stop: tokio::sync::watch::Receiver<Option<Instant>>) {
+    if stop.wait_for(Option::is_some).await.is_err() {
+        // Nobody listens any more: never.
+        std::future::pending::<()>().await;
     }
 }
 
@@ -2011,6 +2266,9 @@ impl Drop for AbortOnDrop {
 }
 
 struct Session {
+    /// When Ctrl+C or systemd told it to stop. Listened to all the time: a
+    /// signal that arrives while something else is awaited is not lost.
+    stop: tokio::sync::watch::Receiver<Option<Instant>>,
     /// Whether it reaches its Master now, for its panel.
     link: dashboard::Link,
     /// Relays builds launched on this machine to the Master.
@@ -2020,6 +2278,9 @@ struct Session {
     executor: Arc<tokio::sync::Mutex<Executor>>,
     /// Whether its owner paused it, told to the Master in each heartbeat.
     paused: tokio::sync::watch::Receiver<bool>,
+    /// Aplicaciones: its menu and whether a marked one is open, told to the
+    /// Master in heartbeats (the list only when it changed).
+    apps: tokio::sync::watch::Receiver<apps::Local>,
     /// Its budget for jobs now, told to the Master in each heartbeat.
     budget: tokio::sync::watch::Receiver<fusion_resources::Budget>,
     /// Whether its CPU budget is enforced (then it compiles at most that
@@ -2033,6 +2294,8 @@ struct Session {
     answers: mpsc::Sender<WorkerJobEvent>,
     /// Counts job channels; a grace period ends only if no new one opened.
     generation: Arc<AtomicU64>,
+    /// [`time_asleep`] when the Master last answered.
+    asleep_at_contact: Duration,
     /// Addresses tried first on every attempt: the one given on the command
     /// line and the one used to pair. Remembered ones follow, then mDNS.
     first_addresses: Vec<(MasterAddress, u16)>,
@@ -2073,19 +2336,14 @@ impl Session {
         )
     }
 
-    /// Runs one connection to the Master. Returns `Ok` only on Ctrl+C; any
-    /// connection error stops every running job before returning.
-    async fn run(&mut self, connected_once: &mut bool) -> Result<()> {
-        // Looking for the Master (known addresses, then mDNS) can take a
-        // while: Ctrl+C must work here too, not only while connected.
-        let (master, master_addr, node_channel) = tokio::select! {
-            connected = self.connect() => connected?,
-            result = tokio::signal::ctrl_c() => {
-                result.with_context(|| fusion_i18n::t!("waiting for shutdown signal", "esperando la señal de apagado"))?;
-                say!("{}", t!("Stopping Worker.", "Parando el Worker."));
-                return Ok(());
-            }
-        };
+    /// When it was told to stop, or now.
+    fn told(&self) -> std::time::Instant {
+        self.stop.borrow().unwrap_or_else(Instant::now).into_std()
+    }
+
+    /// Runs one connection to the Master, until it fails.
+    async fn run(&mut self, connected_once: &mut bool) -> Result<Infallible> {
+        let (master, master_addr, node_channel) = self.connect().await?;
         let mut node_client = NodeServiceClient::new(node_channel.clone());
         let announced = self.protocol.range();
         let mut register = self
@@ -2103,6 +2361,11 @@ impl Session {
                 jobs.networks_blocked = why.clone();
             }
             jobs.types = self.registry.announced();
+            let limits = self.registry.enforceable();
+            jobs.limits_known = true;
+            jobs.limit_memory = limits.memory;
+            jobs.limit_cpu = limits.cpu;
+            jobs.limit_pids = limits.pids;
             register.jobs = Some(jobs);
         }
         let status = node_client
@@ -2280,15 +2543,10 @@ impl Session {
                 self.watch_grace();
             }
             _ => {
-                let reason = match &result {
-                    Ok(()) => {
-                        fusion_i18n::t!("Worker is shutting down", "el Worker se está apagando")
-                    }
-                    Err(_) => fusion_i18n::t!(
-                        "Worker lost the connection to the Master",
-                        "el Worker perdió la conexión con el Master"
-                    ),
-                };
+                let reason = fusion_i18n::t!(
+                    "Worker lost the connection to the Master",
+                    "el Worker perdió la conexión con el Master"
+                );
                 if executor.running_jobs() > 0 {
                     {
                         let running = executor.running_jobs();
@@ -2301,7 +2559,8 @@ impl Session {
                         );
                     }
                 }
-                executor.shutdown(&reason).await;
+                let told = self.told();
+                executor.shutdown(&reason, told).await;
             }
         }
         result
@@ -2317,24 +2576,24 @@ impl Session {
         resumable: bool,
         resend_output: bool,
         master_addr: SocketAddr,
-    ) -> Result<()> {
+    ) -> Result<Infallible> {
         // From here a grace period still running belongs to the past.
         self.generation.fetch_add(1, Ordering::SeqCst);
+        self.asleep_at_contact = time_asleep();
         let resume = {
             let mut executor = self.executor.lock().await;
             executor.set_compile(compile);
             if resumable {
                 executor.touch_finished();
-                let ids = executor.resumable();
+                let resume = executor.resumable();
                 // R6: what the Master may have missed of their output
                 // goes before their final events.
-                let mut events = if resend_output {
-                    executor.kept_output(&ids)
+                let output = if resend_output {
+                    executor.kept_output(&resume.job_ids)
                 } else {
                     Vec::new()
                 };
-                events.extend(executor.finished_events());
-                Some((ids, events))
+                Some((resume, output, executor.finished_events()))
             } else {
                 // An older Master interrupted them itself.
                 let left = executor.running_jobs();
@@ -2348,10 +2607,13 @@ impl Session {
                     );
                 }
                 executor
-                    .shutdown(&fusion_i18n::t!(
-                        "the Master cannot take back jobs of an earlier connection",
-                        "el Master no puede recuperar trabajos de una conexión anterior"
-                    ))
+                    .shutdown(
+                        &fusion_i18n::t!(
+                            "the Master cannot take back jobs of an earlier connection",
+                            "el Master no puede recuperar trabajos de una conexión anterior"
+                        ),
+                        std::time::Instant::now(),
+                    )
                     .await;
                 executor.forget_finished();
                 None
@@ -2361,18 +2623,37 @@ impl Session {
             let mut events = self.events.lock().await;
             while events.try_recv().is_ok() {}
         }
-        let kept = resume.as_ref().map_or(0, |(ids, _)| ids.len());
+        let kept = resume
+            .as_ref()
+            .map_or(0, |(resume, ..)| resume.job_ids.len());
         // The job channel carries the events of the persistent queue; with
         // protocol 4 it opens with JobResume and the final events kept.
         let (session_tx, session_rx) = mpsc::channel(256);
         let events = Arc::clone(&self.events);
         let _forwarder = AbortOnDrop(tokio::spawn(async move {
-            if let Some((job_ids, finals)) = resume {
+            if let Some((resume, output, finals)) = resume {
                 let resume = WorkerJobEvent {
-                    event: Some(JobEvent::Resume(JobResume { job_ids })),
+                    event: Some(JobEvent::Resume(resume)),
+                    ..WorkerJobEvent::default()
                 };
                 if session_tx.send(resume).await.is_err() {
                     return;
+                }
+                for event in output {
+                    if session_tx.send(event).await.is_err() {
+                        return;
+                    }
+                }
+                // Then what waited in the queue: the rest of the output of
+                // the jobs that ended, which the Master ignores after their
+                // final event.
+                let queued = events.lock().await.len();
+                for _ in 0..queued {
+                    let event = events.lock().await.recv().await;
+                    let Some(event) = event else { return };
+                    if session_tx.send(event).await.is_err() {
+                        return;
+                    }
                 }
                 for event in finals {
                     if session_tx.send(event).await.is_err() {
@@ -2430,8 +2711,25 @@ impl Session {
         let seen = generation.load(Ordering::SeqCst);
         let executor = Arc::clone(&self.executor);
         let events = Arc::clone(&self.events);
+        let asleep_before = self.asleep_at_contact;
         tokio::spawn(async move {
-            tokio::time::sleep(JOB_GRACE).await;
+            let lost = Instant::now();
+            let (mut woke, mut slept) = (lost, time_asleep());
+            // Second by second: the machine may be suspended meanwhile.
+            while !grace_over(
+                lost.elapsed(),
+                slept.saturating_sub(asleep_before),
+                woke.elapsed(),
+            ) {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let now = time_asleep();
+                if now.saturating_sub(slept) >= Duration::from_secs(1) {
+                    (woke, slept) = (Instant::now(), now);
+                }
+                if generation.load(Ordering::SeqCst) != seen {
+                    return;
+                }
+            }
             let mut executor = executor.lock().await;
             if generation.load(Ordering::SeqCst) != seen {
                 return;
@@ -2476,7 +2774,7 @@ impl Session {
                 );
             }
         }
-        executor.shutdown(reason).await;
+        executor.shutdown(reason, self.told()).await;
     }
 
     /// Tries the known addresses in order, then (with mDNS) the addresses
@@ -2549,7 +2847,7 @@ impl Session {
         commands: &mut tonic::Streaming<MasterJobCommand>,
         executor: &tokio::sync::Mutex<Executor>,
         master_addr: SocketAddr,
-    ) -> Result<()> {
+    ) -> Result<Infallible> {
         let mut missed_heartbeats = 0;
         let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2559,6 +2857,10 @@ impl Session {
         telemetry.tick().await;
         let mut master_latency_ms = None;
         let mut paused = self.paused.clone();
+        let mut apps = self.apps.clone();
+        // What this connection's Master has of the list: sent on the first
+        // heartbeat and when it changes.
+        let mut apps_sent: Option<fusion_proto::v1::AppList> = None;
         let mut budget = self.budget.clone();
         let mut lost = self.lost.clone();
         // Phase 6: what all of Fusion uses here, told with every heartbeat.
@@ -2572,18 +2874,14 @@ impl Session {
             tokio::select! {
                 // Told to the Master at once, not at the next heartbeat.
                 Ok(()) = paused.changed() => heartbeat.reset_immediately(),
+                Ok(()) = apps.changed() => heartbeat.reset_immediately(),
                 Ok(()) = budget.changed() => heartbeat.reset_immediately(),
                 // What it runs is only told when it registers; its jobs go
                 // on through a reconnection.
                 Ok(()) = lost.changed() => bail!("{}", fusion_i18n::t!(
-                    "a job type went off; reconnecting to tell the Master",
-                    "un tipo de trabajo se ha apagado; se reconecta para decírselo al Master"
+                    "a job type or a limit changed here; reconnecting to tell the Master",
+                    "aquí ha cambiado un tipo de trabajo o un límite; se reconecta para decírselo al Master"
                 )),
-                result = tokio::signal::ctrl_c() => {
-                    result.with_context(|| fusion_i18n::t!("waiting for shutdown signal", "esperando la señal de apagado"))?;
-                    say!("{}", t!("Stopping Worker.", "Parando el Worker."));
-                    return Ok(());
-                }
                 command = commands.message() => {
                     match command.with_context(|| fusion_i18n::t!("receiving commands from the Master", "recibiendo órdenes del Master"))? {
                         Some(MasterJobCommand { command: Some(Command::Budget(budget)) }) => {
@@ -2600,7 +2898,7 @@ impl Session {
                                     Ok(sha256) => {
                                         say!("{}", t!("Kept a copy of the Master (encrypted).", "Guardada una copia del Master (cifrada)."));
                                         let event = JobEvent::BackupKept(fusion_proto::v1::BackupKept { sha256 });
-                                        let _ = answers.send(WorkerJobEvent { event: Some(event) }).await;
+                                        let _ = answers.send(WorkerJobEvent { event: Some(event), ..WorkerJobEvent::default() }).await;
                                     }
                                     Err(error) => say_err!("{}", t!("Could not keep the Master's copy: {error:#}", "No se pudo guardar la copia del Master: {error:#}")),
                                 }
@@ -2619,7 +2917,7 @@ impl Session {
                                     sha256: entry.sha256,
                                     reason: format!("{error:#}"),
                                 });
-                                let _ = answers.send(WorkerJobEvent { event: Some(event) }).await;
+                                let _ = answers.send(WorkerJobEvent { event: Some(event), ..WorkerJobEvent::default() }).await;
                             });
                         }
                         Some(command) => {
@@ -2658,6 +2956,11 @@ impl Session {
                     // blocks the owner watcher's send_replace, which blocks
                     // a runtime thread, and the Worker hung (21-12-2026).
                     let paused_now = *paused.borrow();
+                    let (app_list, busy) = {
+                        let local = apps.borrow();
+                        (local.list(), local.open.is_some())
+                    };
+                    let apps_new = (apps_sent.as_ref() != Some(&app_list)).then(|| app_list.clone());
                     let answer = tokio::time::timeout(
                         HEARTBEAT_TIMEOUT,
                         node_client.heartbeat(HeartbeatRequest {
@@ -2679,6 +2982,8 @@ impl Session {
                                 .cgroups
                                 .as_ref()
                                 .map(fusion_resources::CgroupManager::memory_headroom),
+                            apps: apps_new,
+                            busy,
                         }),
                     )
                     .await
@@ -2686,7 +2991,9 @@ impl Session {
                     .and_then(|answer| answer.with_context(|| fusion_i18n::t!("sending heartbeat to the Master", "enviando el latido al Master")));
                     match answer {
                         Ok(_) => {
+                            apps_sent = Some(app_list);
                             missed_heartbeats = 0;
+                            self.asleep_at_contact = time_asleep();
                             master_latency_ms =
                                 Some(started.elapsed().as_secs_f64() * 1000.0);
                         }
@@ -2694,9 +3001,12 @@ impl Session {
                         Err(error) if is_permanent_error(&error) => return Err(error),
                         Err(error) => {
                             missed_heartbeats += 1;
-                            if missed_heartbeats >= MAX_MISSED_HEARTBEATS {
+                            // After a long sleep the Master gave this
+                            // connection up: one is enough.
+                            let asleep = time_asleep().saturating_sub(self.asleep_at_contact);
+                            if missed_heartbeats >= MAX_MISSED_HEARTBEATS || asleep >= JOB_GRACE {
                                 return Err(error.context(format!(
-                                    "{MAX_MISSED_HEARTBEATS} heartbeats in a row failed"
+                                    "{missed_heartbeats} heartbeats in a row failed"
                                 )));
                             }
                             say_err!(
@@ -3179,6 +3489,34 @@ fn default_node_name() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_suspension_counts_in_the_grace_but_leaves_time_to_come_back() {
+        use std::time::Duration;
+        let after = |waited, asleep, woke| {
+            let secs = Duration::from_secs;
+            super::grace_over(secs(waited), secs(asleep), secs(woke))
+        };
+        let over = |waited, asleep| after(waited, asleep, waited);
+        // Awake all along: as always.
+        assert!(!over(119, 0));
+        assert!(over(120, 0));
+        // Ten minutes asleep: the Master gave the jobs up, but it may have
+        // slept too, so there is time to ask it.
+        assert!(!over(29, 600));
+        assert!(over(30, 600));
+        // Also if it was suspended a while after losing the Master.
+        assert!(!after(40, 600, 0));
+        assert!(!after(69, 600, 29));
+        assert!(after(70, 600, 30));
+        // A nap only shortens it.
+        assert!(!over(59, 60));
+        assert!(over(60, 60));
+        // Reading both clocks one after the other is not a suspension.
+        let before = super::time_asleep();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(super::time_asleep().abs_diff(before) < Duration::from_millis(5));
+    }
+
     #[test]
     fn the_default_name_is_the_machine_name() {
         let name = super::default_node_name();

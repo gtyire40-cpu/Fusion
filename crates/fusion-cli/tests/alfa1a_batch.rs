@@ -235,3 +235,62 @@ fn a_worker_that_goes_away_mid_batch_leaves_no_hole() {
     );
     assert!(message.contains("6 result file(s)"), "{message}");
 }
+
+#[test]
+fn a_batch_with_a_time_starts_then_and_not_before() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let one = tempfile::tempdir().expect("tempdir");
+    let ports = common::free_ports();
+    std::fs::write(one.path().join("job-types.json"), TYPES).expect("job types");
+    let (_master, _master_out, fingerprint) = start_master(data_dir.path(), ports);
+    let _worker = start_named_worker(
+        data_dir.path(),
+        one.path(),
+        ports,
+        &fingerprint,
+        "w-one",
+        &["--allow-unlimited", "--no-systemd-scope"],
+    );
+    // The next minute this machine's clock shows, at least 3 s away.
+    let clock = |format: &str, date: &str| {
+        let output = Command::new("date")
+            .args(["-d", date, format])
+            .output()
+            .expect("date");
+        String::from_utf8(output.stdout)
+            .expect("UTF-8")
+            .trim()
+            .to_owned()
+    };
+    let at = clock("+%Y-%m-%d %H:%M", "63 seconds");
+    let start: u64 = clock("+%s", &at).parse().expect("seconds");
+    let batch = submit_batch(
+        data_dir.path(),
+        &["--range", "1-2", "--at", &at, "piece", "{first}", "{last}"],
+    );
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs()
+    };
+    while now() < start {
+        let show = fusion(data_dir.path(), &["batch", "show", &batch]);
+        assert!(
+            now() >= start || (show.contains("Done: 0/2") && show.contains("queued")),
+            "{show}"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    wait_for_batch(data_dir.path(), &batch, "2/2");
+    assert!(now() <= start + 8, "it started late");
+    // The wait for its time is not time in the queue.
+    let stats = fusion(data_dir.path(), &["job", "stats"]);
+    let longest = stats
+        .split("longest ")
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|seconds| seconds.parse::<f64>().ok())
+        .expect("longest wait");
+    assert!(longest < 8.0, "{stats}");
+}

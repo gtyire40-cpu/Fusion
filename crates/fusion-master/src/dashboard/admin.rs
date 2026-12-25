@@ -97,6 +97,14 @@ pub(super) struct Asked {
     /// A compiler to package, and a package to remove.
     compiler: String,
     id: String,
+    // A render: its .blend, its frames (empty: the scene's) and its folder.
+    scene: String,
+    frames: String,
+    out: String,
+    // A sheet launched (id: its SHA-256): its values by name, and numbers
+    // per piece (0: as --per auto).
+    values: std::collections::BTreeMap<String, String>,
+    per: u64,
 }
 
 const MIB: u64 = 1024 * 1024;
@@ -555,6 +563,7 @@ impl Dashboard {
                         type_version: None,
                         network: None,
                         useful_for_secs: None,
+                        not_before_ms: None,
                         node: chosen,
                         job_type: asked.job_type.trim().to_owned(),
                         args: asked.args.clone(),
@@ -593,6 +602,24 @@ impl Dashboard {
                 )?;
                 json!({ "ok": true, "job": id })
             }
+            "app-check" => {
+                let answer = self.start_check(&asked.id, &asked.node)?;
+                log(&connection, "app-check", None, &asked.id)?;
+                answer
+            }
+            "app-check-stop" => self.stop_check(),
+            "app-render" => {
+                let answer = self.start_render(&asked.scene, &asked.frames, &asked.out)?;
+                log(&connection, "app-render", None, &asked.scene)?;
+                answer
+            }
+            "app-render-stop" => self.stop_render(),
+            "app-sheet" => {
+                let answer = self.start_sheet(&asked.id, &asked.values, asked.per, &asked.out)?;
+                log(&connection, "app-sheet", None, &asked.id)?;
+                answer
+            }
+            "app-sheet-stop" => self.stop_sheet(),
             "cache-clear" => {
                 match asked.which.as_str() {
                     "shared" => self.cache.clear().map_err(anyhow::Error::msg)?,

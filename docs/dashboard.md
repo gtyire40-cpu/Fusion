@@ -78,6 +78,8 @@ Barra lateral con el nombre del Master y su estado, y nueve secciones. Cada vist
 
 Ventana de 15 min, 1 h o 2 h. Gráficas de CPU y memoria (una línea por equipo: continua el equipo entero, punteada lo que usa Fusion, discontinua el presupuesto), temperatura y carga. Un equipo que no mandó nada deja un hueco, nunca un cero. GPU y Disco: «Fusion aún no mide esto».
 
+**Lo que usa cada tipo de trabajo:** núcleos y memoria que usaron de verdad los trabajos de los últimos 30 días, y un consejo. Un trabajo enviado sin `--memory` ocupa un equipo entero aunque use poco; si el tipo deja libre más de la mitad de la CPU, el panel propone `--cpus` y `--memory` y cuántos cabrían a la vez. Es solo un consejo: Fusion no cambia nada por su cuenta. Los trabajos de menos de 0,2 s y los de equipos sin límites no se miden.
+
 ### 4.4 Trabajos
 
 - **En marcha:** tipo, equipo, prioridad, tiempo frente al máximo, CPU y memoria aplicadas, y si está congelado.
@@ -90,6 +92,8 @@ Ventana de 15 min, 1 h o 2 h. Gráficas de CPU y memoria (una línea por equipo:
 ### 4.5 Builds y caché
 
 Desde que arrancó el Master: qué equipos lanzaron unidades y qué Worker o la caché compartida las contestó (bandas más gruesas cuantas más unidades); por Worker, compiladas, errores, fallidas, tiempo medio, en vuelo y su calibración; y la caché compartida (entradas, tamaño, respuestas). La caché local de cada equipo no la ve el Master.
+
+**Trabajo ya hecho:** por tipo de trabajo `cacheable`, los resultados guardados, los trabajos entregados sin volver a ejecutarlos, el tiempo que eso ahorró (la media de lo que tardaron las ejecuciones que dieron ese resultado) y cuántos de los últimos cálculos hechos por adelantado se usaron. Avisa si dos ejecuciones no coinciden o si el adelanto se ha parado porque se usaba poco.
 
 ### 4.6 Pruebas de rendimiento
 
@@ -164,8 +168,18 @@ Devuelve JSON. Un dato que no existe va como `null`, nunca como `0`.
 | `POST /api/v1/benchmarks` | Lanza la prueba en los Workers libres |
 | `GET /api/v1/admin` | Datos de Administrar equipos |
 | `GET /api/v1/admin/caches` | Qué guardan la caché compartida y la local |
-| `POST /api/v1/admin/{acción}` | `code`, `code-cancel`, `approve`, `reject`, `drain`, `build`, `drain-all`, `revoke`, `forget`, `note`, `backup`, `benchmark`, `job-submit`, `job-cancel`, `job-retry`, `cache-clear`, `toolchain-pack`, `toolchain-remove`, `discover` |
+| `POST /api/v1/admin/{acción}` | `code`, `code-cancel`, `approve`, `reject`, `drain`, `build`, `drain-all`, `revoke`, `forget`, `note`, `backup`, `benchmark`, `job-submit`, `job-cancel`, `job-retry`, `cache-clear`, `toolchain-pack`, `toolchain-remove`, `discover`, `app-check`, `app-check-stop`, `app-render`, `app-render-stop`, `app-sheet`, `app-sheet-stop` |
 | `POST /api/v1/nodes/{id}/budget` | Nuevo presupuesto para un Worker que lo permite |
+| `GET /api/v1/apps` | Biblioteca de aplicaciones, aplicaciones detectadas y fichas |
+| `GET /api/v1/apps/check` | La prueba de una aplicación en marcha, o la última: cada equipo, cómo va y si los fotogramas coinciden |
+| `GET /api/v1/apps/check/{id de trabajo}` | El fotograma (PNG) que dibujó ese equipo |
+| `GET /api/v1/apps/render` | La animación lanzada desde el panel, en marcha o la última: fotogramas hechos, qué hace cada equipo y dónde se guardan |
+| `GET /api/v1/apps/render/{SHA-256}` | El último fotograma de un equipo, solo los que enseña la página |
+| `GET /api/v1/apps/scenes` | Los `.blend` de la carpeta personal (sin carpetas ocultas), para elegir uno |
+| `GET /api/v1/apps/sheet-run` | La ficha lanzada desde el panel, en marcha o la última: trozos hechos, qué equipo ha hecho cada uno y dónde se guarda |
+| `GET /api/v1/apps/sheet/{SHA-256}` | El archivo de una ficha guardada, para que un dueño la autorice en su equipo |
+| `GET /api/v1/usage` | CPU y memoria usadas por tipo de trabajo (30 días) y límites aconsejados |
+| `GET /api/v1/reuse` | Resultados reutilizados y cálculos adelantados, por tipo de trabajo |
 | `GET /api/v1/panels` | Si el panel del Worker de este equipo está en marcha |
 
 El panel del Worker sirve `GET /api/v1/worker`, `GET /api/v1/worker/cache`, `GET /api/v1/panels` y `POST /api/v1/worker/{acción}` (`pause`, `resume`, `budget`, `budget-reset`, `cache-clear`).
@@ -178,7 +192,7 @@ El panel del Worker sirve `GET /api/v1/worker`, `GET /api/v1/worker/cache`, `GET
 - **Cabeceras:** `Content-Security-Policy: default-src 'self'`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store` en la API.
 - **`POST`** solo en las rutas de acciones, con cuerpo pequeño (16 KiB en el Master, 4 KiB en el Worker). Contra CSRF: solo `Content-Type: application/json`, y `Origin` / `Sec-Fetch-Site` tienen que ser esta misma página.
 - **Sin secretos en la API:** ni claves, ni certificados. La excepción es el código de emparejamiento activo, que se enseña a propósito (dura minutos y se usa una vez).
-- **Ojo en un equipo con varios usuarios:** sin token, cualquier usuario del equipo puede abrir `127.0.0.1:50055` y crear códigos, aprobar, drenar o revocar, o pausar el Worker desde su panel. En un equipo compartido, no enciendas `--dashboard`.
+- **Ojo en un equipo con varios usuarios:** sin token, cualquier usuario del equipo puede abrir `127.0.0.1:50055` y crear códigos, aprobar, drenar o revocar, o pausar el Worker desde su panel. También puede ver los nombres de tus `.blend`, mandar a repartir uno, y lanzar una ficha guardada con cualquier archivo tuyo y guardar el resultado en tus carpetas. En un equipo compartido, no enciendas `--dashboard`.
 
 ## 8. Móvil
 

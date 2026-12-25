@@ -24,7 +24,7 @@ use crate::{
 };
 
 /// Most pieces in one batch.
-const MAX_PIECES: u64 = 10_000;
+pub(crate) const MAX_PIECES: u64 = 10_000;
 /// `--per auto` aims at pieces this long: with the worst cost per job
 /// measured (X9: 137 ms) about 5 % goes to handing them out.
 const PIECE_TARGET_MS: f64 = 3000.0;
@@ -131,17 +131,18 @@ fn auto_per(data_dir: &Path, job_type: &str, numbers: u64) -> Result<(u64, Strin
     Ok((per, why))
 }
 
-/// Queues a batch; returns its ID. `per` None: `--per auto`.
-pub fn submit_batch(
+/// The pieces of `first..=last`, and how many numbers each has: `per`, or
+/// `--per auto`.
+pub(crate) fn split_range(
     data_dir: &Path,
-    options: SubmitOptions,
+    job_type: &str,
     (first, last): (u64, u64),
     per: Option<u64>,
-) -> Result<String> {
+) -> Result<(u64, Vec<(u64, u64)>)> {
     let per = match per {
         Some(per) => per,
         None => {
-            let (per, why) = auto_per(data_dir, &options.job_type, last - first + 1)?;
+            let (per, why) = auto_per(data_dir, job_type, last - first + 1)?;
             println!("{why}");
             per
         }
@@ -159,6 +160,18 @@ pub fn submit_batch(
             "--range {first}-{last} --per {per} da {count} trozos (como mucho {MAX_PIECES}); usa un --per mayor"
         ));
     }
+    Ok((per, pieces(first, last, per)))
+}
+
+/// Queues a batch; returns its ID. `per` None: `--per auto`.
+pub fn submit_batch(
+    data_dir: &Path,
+    options: SubmitOptions,
+    (first, last): (u64, u64),
+    per: Option<u64>,
+) -> Result<String> {
+    let (per, pieces) = split_range(data_dir, &options.job_type, (first, last), per)?;
+    let count = pieces.len() as u64;
     // Without them every piece would do the same work.
     if !options
         .args
@@ -177,8 +190,9 @@ pub fn submit_batch(
     let batch_id = uuid::Uuid::new_v4().to_string();
     // All the pieces or none: a batch is never left half queued.
     let mut connection = open_database(data_dir)?;
-    let transaction = connection.transaction()?;
-    for (start, end) in pieces(first, last, per) {
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    for (start, end) in pieces {
         let mut piece_options = options.clone();
         piece_options.args = options
             .args
@@ -189,15 +203,14 @@ pub fn submit_batch(
             })
             .collect();
         jobs::queue_piece(
-            data_dir,
             &transaction,
             piece_options,
+            &inputs,
             Some(Piece {
                 batch_id: &batch_id,
                 first: start,
                 last: end,
                 pieces: count,
-                inputs: &inputs,
             }),
         )?;
     }
@@ -209,6 +222,7 @@ pub fn submit_batch(
             "Lote {batch_id} en cola: {count} trabajo(s) para {first}-{last}, de {per} en {per}."
         )
     );
+    jobs::say_at(options.not_before_ms, !options.files.is_empty())?;
     println!(
         "{}",
         t!(
@@ -220,7 +234,7 @@ pub fn submit_batch(
 }
 
 /// A batch ID, or a unique prefix of one.
-fn resolve_batch(connection: &rusqlite::Connection, batch: &str) -> Result<String> {
+pub(crate) fn resolve_batch(connection: &rusqlite::Connection, batch: &str) -> Result<String> {
     if batch.len() < 4 || !batch.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
         bail!(fusion_i18n::t!(
             "{batch:?} is not a batch ID (or the start of one, at least 4 characters)",
@@ -339,6 +353,10 @@ pub(crate) fn piece_rows(
 impl PieceRow {
     pub(crate) fn job_id(&self) -> &str {
         &self.job_id
+    }
+
+    pub(crate) fn range(&self) -> (u64, u64) {
+        (self.first, self.last)
     }
 
     /// Its result files in the store, and the paths of those that are not
@@ -461,22 +479,31 @@ fn list_gaps<'a>(gaps: impl ExactSizeIterator<Item = &'a Gap>) -> String {
 }
 
 /// What [`judge`] found.
-struct Judgement {
-    pieces: Vec<PieceRow>,
+pub(crate) struct Judgement {
+    pub(crate) pieces: Vec<PieceRow>,
     /// Their files in the store, in the same order.
-    files: Vec<Vec<artifact::Entry>>,
+    pub(crate) files: Vec<Vec<artifact::Entry>>,
     expected: Option<u64>,
     gaps: Vec<Gap>,
 }
 
 impl Judgement {
-    fn complete(&self) -> bool {
-        self.gaps.is_empty() && self.expected.is_some()
+    /// What it lacks to be complete, one per line (`None`: nothing).
+    pub(crate) fn lacks(&self) -> Option<String> {
+        let mut why = Vec::new();
+        if self.expected.is_none() {
+            why.push(unknown_size());
+        }
+        if !self.gaps.is_empty() {
+            why.push(t!("Missing:", "Falta:"));
+            why.push(list_gaps(self.gaps.iter()));
+        }
+        (!why.is_empty()).then(|| why.join("\n"))
     }
 
     /// It ended so long ago that its files were deleted, all of them:
     /// nothing else is missing.
-    fn expired(&self) -> bool {
+    pub(crate) fn expired(&self) -> bool {
         let keep = i64::try_from(jobs::KEEP_FILES.as_millis()).unwrap_or(i64::MAX);
         let ended = self.pieces.iter().filter_map(|row| row.finished_ms).max();
         !self.gaps.is_empty()
@@ -494,7 +521,7 @@ impl Judgement {
 /// The one place that says whether a batch is complete: all the pieces it
 /// was made of, one after another, completed, with every file in the store
 /// (their contents are checked when they are copied out).
-fn judge(connection: &Connection, data_dir: &Path, batch_id: &str) -> Result<Judgement> {
+pub(crate) fn judge(connection: &Connection, data_dir: &Path, batch_id: &str) -> Result<Judgement> {
     // One query for states and files: read apart, a piece queued again in
     // between would count as completed without files.
     let mut pieces = piece_rows(connection, batch_id)?;
@@ -674,22 +701,27 @@ pub fn show_batch(data_dir: &Path, batch: &str) -> Result<()> {
 /// `fusion batch cancel`: the pieces still waiting are cancelled now, the
 /// running ones are stopped on their Workers. Returns how many of each.
 pub fn cancel_batch(data_dir: &Path, batch: &str) -> Result<(usize, usize)> {
-    let connection = open_database(data_dir)?;
+    let mut connection = open_database(data_dir)?;
     let batch_id = resolve_batch(&connection, batch)?;
     let now = crate::now_unix_ms()?;
-    let waiting = connection.execute(
+    // Both at once: a piece that goes back to the queue in between would
+    // escape both.
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let waiting = transaction.execute(
         "UPDATE jobs SET state = 'cancelled', cancel_requested = 1, finished_ms = ?2,
                 message = 'cancelled before it started'
          WHERE batch_id = ?1 AND state = 'queued'",
         rusqlite::params![batch_id, now],
     )?;
-    let running = connection.execute(
+    let running = transaction.execute(
         &format!(
             "UPDATE jobs SET cancel_requested = 1, preempted = 0 WHERE batch_id = ?1 AND state IN {}",
             jobs::ACTIVE_STATES
         ),
         [&batch_id],
     )?;
+    transaction.commit()?;
     println!(
         "{}",
         t!(
@@ -723,16 +755,7 @@ pub fn fetch_batch(
     if judged.expired() {
         bail!("{}", jobs::results_deleted());
     }
-    if !judged.complete() {
-        let mut why = Vec::new();
-        if judged.expected.is_none() {
-            why.push(unknown_size());
-        }
-        if !judged.gaps.is_empty() {
-            why.push(t!("Missing:", "Falta:"));
-            why.push(list_gaps(judged.gaps.iter()));
-        }
-        let why = why.join("\n");
+    if let Some(why) = judged.lacks() {
         if !partial {
             bail!(
                 "{}",
@@ -753,6 +776,8 @@ pub fn fetch_batch(
     let store = jobs::artifact_store(data_dir);
     let mut merged: BTreeMap<String, artifact::Entry> = BTreeMap::new();
     for (row, entries) in judged.pieces.iter().zip(judged.files) {
+        // The limits are for each piece: all of them together may be larger.
+        artifact::check_manifest(&entries)?;
         for entry in entries {
             if partial {
                 if let Err(error) = store.check(&entry.sha256) {
@@ -865,6 +890,17 @@ pub fn retry_batch(data_dir: &Path, batch: &str, check: bool) -> Result<usize> {
             queued += 1;
         }
     }
+    // Phase 7b: with nothing done or running, there is nothing to mix: the
+    // Master chooses its data sheet again (it may have been mended). Not
+    // one split with its sheet (7c): its values and how it is joined are of
+    // that one.
+    transaction.execute(
+        "UPDATE jobs SET req_sheet = NULL WHERE batch_id = ?1
+         AND req_sheet NOT IN (SELECT sha256 FROM sheets) AND NOT EXISTS (
+             SELECT 1 FROM jobs WHERE batch_id = ?1
+             AND state IN ('completed', 'dispatched', 'running'))",
+        [&batch_id],
+    )?;
     transaction.commit()?;
     println!(
         "{}",

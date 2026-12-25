@@ -28,6 +28,13 @@ const T = {
     updated: "Updated {time}", error_stale: "The Worker has not answered for {ago}: this is its last known state.", error_never: "The Worker does not answer. Is it still running?",
     done_pause: "Paused: its jobs are frozen within a second.", done_resume: "Resumed: it takes work again within a second.",
     done_budget: "Budget changed: it applies within a second. Running jobs go on.", done_reset: "Budget back to its options within a second.",
+    apps_title: "Applications", apps_share: "The Master may", apps_off: "Off: see nothing", apps_see: "See their names",
+    apps_about: "Fusion reads this machine's menu and opens nothing. With «See», the Master gets the name and kind of each application, never paths, commands or what is open. «See and activate» comes with the application check.",
+    apps_room_about: "Mark the ones that make room: while one is open, this machine takes no new jobs (what runs stays) and the Master is only told «busy». Marking a browser you keep open all day leaves this machine without work for Fusion; it makes sense for games or video editing. It is recognised by how the desktop opened it or by its program: one started from another (Steam, launchers) or through an interpreter (Python, Java…) may not be. Fusion's own jobs never count.",
+    apps_search: "Search", apps_none: "No application in this machine's menu.", apps_free: "None of the marked ones is open.",
+    apps_busy: "Busy: {name} is open; it takes no new jobs.", apps_room: "Makes room", f_busy: "Busy for you",
+    done_apps_see: "The Master sees the names of this machine's applications within 2 seconds.", done_apps_off: "This machine no longer shares its applications.",
+    done_room: "Marked: while it is open, this machine takes no new jobs.", done_unroom: "Unmarked.",
     done_cache: "Local build cache emptied.", e_request: "That request is not valid.", e_origin: "Refused: the request did not come from this page.",
     e_budget_empty: "Write at least one value.",
     settings_title: "Settings", pref_open: "Open Fusion from the menu", open_ask: "Ask each time", open_window: "In its window (~500 MB)",
@@ -59,6 +66,13 @@ const T = {
     updated: "Actualizado {time}", error_stale: "El Worker no responde desde hace {ago}: esto es lo último que se supo.", error_never: "El Worker no responde. ¿Sigue en marcha?",
     done_pause: "En pausa: sus trabajos se congelan en un segundo.", done_resume: "Reanudado: vuelve a aceptar trabajo en un segundo.",
     done_budget: "Presupuesto cambiado: se aplica en un segundo. Los trabajos en marcha siguen.", done_reset: "El presupuesto vuelve a sus opciones en un segundo.",
+    apps_title: "Aplicaciones", apps_share: "El Master puede", apps_off: "Apagado: no ver nada", apps_see: "Ver sus nombres",
+    apps_about: "Fusion lee el menú de este equipo y no abre nada. Con «Ver», el Master recibe el nombre y la clase de cada aplicación, nunca rutas, órdenes ni qué está abierto. «Ver y activar» llegará con la prueba de aplicaciones.",
+    apps_room_about: "Marca las que hacen sitio: mientras una está abierta, este equipo no recibe trabajos nuevos (lo que está en marcha sigue) y al Master solo le llega «ocupado». Marcar un navegador que tienes abierto todo el día deja este equipo sin trabajar para Fusion; tiene sentido para juegos o edición de vídeo. Se reconoce por cómo la abrió el escritorio o por su programa: las que arrancan desde otra (Steam, lanzadores) o con un intérprete (Python, Java…) pueden no reconocerse. Los trabajos del propio Fusion nunca cuentan.",
+    apps_search: "Buscar", apps_none: "No hay aplicaciones en el menú de este equipo.", apps_free: "Ninguna de las marcadas está abierta.",
+    apps_busy: "Ocupado: {name} está abierta; no recibe trabajos nuevos.", apps_room: "Hace sitio", f_busy: "Ocupado para ti",
+    done_apps_see: "El Master verá los nombres de las aplicaciones de este equipo en 2 segundos.", done_apps_off: "Este equipo ya no comparte sus aplicaciones.",
+    done_room: "Marcada: mientras esté abierta, este equipo no recibe trabajos nuevos.", done_unroom: "Desmarcada.",
     done_cache: "Caché local de compilación vaciada.", e_request: "Esa petición no es válida.", e_origin: "Rechazado: la petición no venía de esta página.",
     e_budget_empty: "Escribe al menos un valor.",
     settings_title: "Ajustes", pref_open: "Abrir Fusion desde el menú", open_ask: "Preguntar cada vez", open_window: "En su ventana (~500 MB)",
@@ -69,9 +83,8 @@ const T = {
 
 const $ = (id) => document.getElementById(id);
 
-// The opening animation: once per window, not on every reload.
-if (sessionStorage.getItem("fusion-opened")) $("splash").remove();
-sessionStorage.setItem("fusion-opened", "1");
+// The opening animation: on opening and on coming from the other panel, not on a reload.
+if (performance.getEntriesByType("navigation")[0]?.type !== "navigate") $("splash").remove();
 
 const stored = localStorage.getItem("fusion-lang");
 let prefLang = ["es", "en"].includes(stored) ? stored : "auto";
@@ -107,7 +120,7 @@ function bytes(value) {
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
   let n = value, i = 0;
   while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
-  return `${n.toFixed(i ? 1 : 0)} ${units[i]}`;
+  return `${n.toLocaleString(lang, { minimumFractionDigits: i && 1, maximumFractionDigits: i && 1 })} ${units[i]}`;
 }
 function facts(list, rows) {
   list.replaceChildren(...rows.flatMap(([key, value, cls]) => [el("dt", "", t(key)), el("dd", cls ?? "", value)]));
@@ -194,6 +207,7 @@ function drawJobs(jobs) {
     });
     const output = el("td");
     output.append(button);
+    row.dataset.key = `${job.id} ${outcome}`;
     row.append(
       el("td", "id", job.id.slice(0, 8)),
       el("td", "", job.type),
@@ -216,9 +230,49 @@ function drawJobs(jobs) {
     }
   }
   body.replaceChildren(...rows);
+  arrive(body, "jobs");
+}
+
+// Built again only when the menu changes: a checkbox keeps its focus.
+function drawApps(apps) {
+  if (document.activeElement !== $("wk-apps-share")) $("wk-apps-share").value = apps.shared ? "see" : "off";
+  const open = apps.entries.find((entry) => entry.id === apps.open);
+  $("wk-apps-open").textContent = apps.open ? t("apps_busy", { name: open?.name ?? apps.open }) : t("apps_free");
+  $("wk-apps-open").className = apps.open ? "state-bad" : "muted";
+  const list = $("wk-apps-list");
+  const ids = apps.entries.map((entry) => entry.id).join("\n");
+  if (list.dataset.ids !== ids || list.dataset.lang !== lang) {
+    list.dataset.ids = ids;
+    list.dataset.lang = lang;
+    list.replaceChildren(...apps.entries.map((entry, n) => {
+      const item = el("li", "field mg-check");
+      item.dataset.id = entry.id;
+      item.dataset.name = entry.name.toLowerCase();
+      const box = el("input");
+      box.type = "checkbox";
+      box.id = `wk-room-${n}`;
+      box.addEventListener("change", () => act(box, box.checked ? "room" : "unroom", { id: entry.id }, box.checked ? "done_room" : "done_unroom"));
+      const label = el("label", "", entry.name);
+      label.htmlFor = box.id;
+      item.append(box, label);
+      return item;
+    }));
+  }
+  const room = new Set(apps.entries.filter((entry) => entry.room).map((entry) => entry.id));
+  const search = $("wk-apps-search").value.trim().toLowerCase();
+  for (const item of list.children) {
+    const box = item.querySelector("input");
+    if (document.activeElement !== box && !box.disabled) box.checked = room.has(item.dataset.id);
+    item.hidden = !!search && !item.dataset.name.includes(search);
+  }
+  $("wk-apps-none").hidden = apps.entries.length > 0;
 }
 
 function draw() {
+  keepFocus(drawNow);
+}
+
+function drawNow() {
   $("wk-clock").textContent = clock(Date.now());
   $("wk-error").hidden = !failing;
   if (failing) $("wk-error").textContent = data ? t("error_stale", { ago: span(Date.now() - lastOkMs) }) : t("error_never");
@@ -236,6 +290,7 @@ function draw() {
     ["f_master", data.master?.address ?? t("none_master"), data.master ? "" : "state-bad"],
     ...(data.master ? [["f_since", `${clock(data.master.since_ms)} (${span(data.now_ms - data.master.since_ms)})`]] : []),
     ["f_paused", t(data.paused ? "yes" : "no"), data.paused ? "state-bad" : ""],
+    ["f_busy", t(data.apps.open ? "yes" : "no"), data.apps.open ? "state-bad" : ""],
     ["f_version", data.version],
   ]);
   $("wk-pause").disabled = data.paused;
@@ -251,6 +306,7 @@ function draw() {
   $("wk-budget-reset").disabled = data.set.length === 0;
   $("wk-budget-about").textContent = t(data.allow_master_budget ? "budget_about_master" : "budget_about_local");
   drawJobs(data.jobs);
+  drawApps(data.apps);
   facts($("wk-cache"), cache ? [
     ["cache_path", cache.path],
     ["cache_holds", cache.entries == null ? t("cache_none") : t("cache_items", { n: cache.entries, size: bytes(cache.bytes) })],
@@ -287,6 +343,7 @@ async function poll() {
     }
     lastOkMs = Date.now();
     failing = false;
+    move($("wk-link"), [{ opacity: 0.45 }, { opacity: 1 }], { duration: 400, easing: "steps(4)" });
     const wanted = prefLang === "auto" ? data.lang : prefLang;
     if (wanted !== lang) {
       lang = wanted;
@@ -296,7 +353,13 @@ async function poll() {
     failing = true;
   }
   draw();
+  together();
+  if (data && !entered) {
+    entered = true;
+    enter($("splash") ? 950 : 0); // behind the opening animation
+  }
 }
+let entered = false;
 
 // A window's title-bar button folds it, and the page remembers it.
 for (const button of document.querySelectorAll(".fold")) {
@@ -312,11 +375,13 @@ for (const button of document.querySelectorAll(".fold")) {
   apply(localStorage.getItem(key) !== "1");
   button.addEventListener("click", () => {
     const show = body.hidden;
-    apply(show);
+    refold(body, () => apply(show));
     localStorage.setItem(key, show ? "0" : "1");
   });
 }
 
+$("wk-apps-share").addEventListener("change", (event) => act(event.target, `apps-${event.target.value}`, {}, `done_apps_${event.target.value}`));
+$("wk-apps-search").addEventListener("input", () => draw());
 $("wk-pause").addEventListener("click", (event) => act(event.currentTarget, "pause", {}, "done_pause"));
 $("wk-resume").addEventListener("click", (event) => act(event.currentTarget, "resume", {}, "done_resume"));
 $("wk-budget-set").addEventListener("click", async (event) => {

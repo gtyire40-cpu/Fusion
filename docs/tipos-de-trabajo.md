@@ -45,7 +45,7 @@ El Worker lee el archivo al arrancar: tras cambiarlo, hay que reiniciarlo. Antes
 | `version` | Versión del programa, que se guarda con cada trabajo y que un trabajo puede exigir. |
 | `idempotent` | `false` si repetirlo tras un fallo no es seguro: el Master no lo reintenta solo. |
 | `files` | `true`: recibe archivos en `in/` (solo lectura) y devuelve lo que deje en `out/`. |
-| `sandbox` | `true`: corre en una caja de bubblewrap (sección 5). |
+| `sandbox` | `true`: corre en una caja de bubblewrap (sección 5). `false`: sin caja, con acceso a todo lo de tu usuario. Dilo siempre: ver el aviso de la sección 5. |
 | `read_only` | Con `sandbox`: carpetas que se ven dentro de la caja, en solo lectura y en la misma ruta (por ejemplo un entorno de Python en tu carpeta personal). Hasta 16; nunca una que contenga los datos del Worker. |
 | `cacheable` | `true`: el Master puede reutilizar su resultado para la misma petición en un Worker con el mismo entorno, una vez que dos ejecuciones dieron la misma salida (ver [Cálculo anticipado](computo-predictivo.md)). Solo para un programa ELF con `sandbox` y `files` a `true`, sin adaptador ni `read_only`. Se reutilizan los archivos de `out/`, no la salida de la consola. |
 | `hardware_sensitive` | Con `cacheable`: su resultado depende de la CPU; solo comparten resultado Workers con el mismo modelo y flags de CPU. |
@@ -72,7 +72,20 @@ El programa corre con bubblewrap:
 
 Su carpeta de instalación se ve en solo lectura (si el programa está suelto en una carpeta personal, en `~/.config`, en `~/.local` o en `~/.local/share`, donde están tus datos y las claves de Fusion, solo el archivo). Pon cada programa en una carpeta para él solo: el trabajo puede leer todo lo que haya en ella. Los límites de CPU, memoria y procesos del Worker siguen aplicándose dentro. Si el equipo no tiene bubblewrap, el tipo queda apagado y el Worker avisa al arrancar.
 
-**Fusion comprueba la caja, no se fía de que arranque.** Al arrancar, y antes de cada trabajo con caja, el Worker mira desde dentro los espacios de nombres, los permisos, los montajes, los archivos abiertos y la red; al arrancar, además, intenta salir. Si algo la abre, no ejecuta el trabajo sin protección: el tipo queda apagado y dice por qué, y el trabajo espera a otro Worker sin gastar intentos. Si solo no se pudo mirar (un equipo muy cargado), el trabajo espera igual, y a la tercera vez seguida el tipo se apaga durante 10 minutos. Los tipos sin caja siguen. `fusion doctor` y `fusion worker types` lo enseñan. Pasar la comprobación quiere decir que la caja está puesta como se diseñó, no que sea imposible de romper.
+**Fusion comprueba la caja, no se fía de que arranque.** Al arrancar, y antes de cada trabajo con caja, el Worker mira desde dentro los espacios de nombres, los permisos, los montajes, los archivos abiertos y la red; al arrancar, además, intenta salir. Si algo la abre, no ejecuta el trabajo sin protección: el tipo queda apagado y dice por qué, y el trabajo espera a otro Worker sin gastar intentos. Si solo no se pudo mirar (un equipo muy cargado), el trabajo espera igual, y a la tercera vez seguida el tipo se apaga durante 10 minutos. Los tipos sin caja siguen. `fusion doctor` y `fusion worker types` lo enseñan. Pasar la comprobación quiere decir que la caja está puesta como se diseñó, no que sea imposible de romper. Con el Worker en marcha se repite, con los intentos de salir, si cambia `bubblewrap`, al volver de una suspensión y una vez al día (se mira cada 10 minutos si toca).
+
+**Un tipo que no dice `"sandbox"`** funciona como siempre, sin caja, pero el Worker avisa al arrancar, y también `fusion worker types` y `fusion doctor`. Añade una de estas dos líneas:
+
+- `"sandbox": true`: aislado, sin red y sin tus archivos. Pruébalo antes con `fusion worker types` y un trabajo.
+- `"sandbox": false`: con acceso a todo lo de tu usuario, como hasta ahora.
+
+**La versión siguiente apagará los tipos que no lo digan** (el Worker arrancará y los demás tipos seguirán). Fusion nunca cambia tu `job-types.json`. Los tipos con `adapter` ya usan la caja: no hay que añadir nada.
+
+**Los límites también se prueban.** Al arrancar, y cuando se repite la comprobación de la caja, el Worker pasa a propósito los límites de memoria, procesos y CPU en un cgroup de prueba, y mira si el núcleo lo para. Un límite cuenta como aplicado solo si se escribió, se leyó con el mismo valor y su prueba pasó. Mientras corre un trabajo, comprueba además que está dentro de su cgroup.
+
+- Un trabajo que pide `--memory`, `--cpus` o `--pids` va solo a los Workers que aplican ese límite. Los demás lo devuelven a la cola sin gastar intentos, **también con `--allow-unlimited`** (antes lo ejecutaban sin límite).
+- Un trabajo que no pide límites corre donde siempre.
+- `fusion job show` dice por qué espera, y `fusion doctor`, qué límites se aplican en ese equipo.
 
 Úsala siempre que el programa reciba archivos de otros o no sea del todo de confianza. No la uses si el programa necesita red. Si necesita archivos de fuera de su carpeta de instalación, enséñaselos con `read_only`.
 
@@ -110,7 +123,7 @@ Cada Worker libre coge el siguiente trozo, y un trozo cuyo Worker se cae se rein
 
 **Varios trozos a la vez en un Worker:**
 - Un trozo sin `--cpus` ni `--memory` ocupa todo el presupuesto del Worker, así que cada Worker hace uno cada vez.
-- Con lo que necesita un trozo (por ejemplo `--cpus 1 --memory 256M`), cada Worker hace a la vez tantos como le quepan.
+- Con lo que necesita un trozo (por ejemplo `--cpus 1 --memory 256M`), cada Worker hace a la vez tantos como le quepan. Un Worker sin cgroups (`--allow-unlimited`) no los acepta, porque no puede aplicar esos límites.
 - Con `"sandbox": true`, los archivos de entrada no se copian para cada trozo: el trozo ve el de la caché, en solo lectura. Sin caja se copian, y con muchos trozos y archivos grandes las copias pueden frenar el disco durante segundos.
 
 Declara `"version"` en el tipo: se guarda con cada trabajo (`fusion job show` dice con qué versión se hizo). `fusion render` ya exige la misma versión de Blender a todos los trozos; para otros programas, `fusion job submit` aún no tiene esa opción, así que asegúrate de que todos los Workers tienen la misma versión.
@@ -143,10 +156,83 @@ ffmpeg -f concat -safe 0 -i lista.txt -c copy junto.mp4
 
 **Memoria:** sin `--memory`, cada trabajo reserva toda la memoria del presupuesto del Worker, así que un Worker solo hace un trozo a la vez. Para trozos pequeños de un solo hilo, pide `--cpus 1 --memory 256M` (o lo que necesite el programa): así caben varios a la vez en cada Worker.
 
-## 8. Límites que hay que saber
+## 8. Fichas: partir y unir sin scripts (formato en pruebas)
+
+El formato de las fichas **está en pruebas**: puede cambiar en la próxima versión, y entonces habrá que volver a autorizarlas. Para algo que tenga que durar, usar `job-types.json`.
+
+Con `job-types.json`, partir el trabajo y juntar los resultados lo haces tú. Una **ficha** es un archivo `.json` que además dice eso. Fusion parte el trabajo, manda a cada trozo solo sus archivos y te deja el resultado ya unido. Una ficha no lleva scripts ni usa una shell: es una orden con huecos.
+
+Esta reduce vídeos, uno por trozo. Guárdala como `video-achica.json`:
+
+```json
+{
+  "format": 1,
+  "name": "video-achica",
+  "idempotent": true,
+  "version": { "args": ["-version"], "line_starts": "ffmpeg version " },
+  "params": [
+    { "name": "video", "kind": "input", "ends_with": ".mp4" },
+    { "name": "height", "kind": "choice", "of": ["480", "720", "1080"] }
+  ],
+  "command": [
+    "-loglevel", "error", "-i", "{in}/{video}", "-vf", "scale=-2:{height}",
+    "-c:v", "libx264", "-threads", "{threads}", "{out}/{video}"
+  ],
+  "outputs": { "files": 1 },
+  "split": { "by": "files", "input": "video" },
+  "collect": { "as": "folder" }
+}
+```
+
+**En cada Worker**, su dueño la autoriza y reinicia el Worker:
+
+```bash
+fusion worker types add video-achica.json --program /usr/bin/ffmpeg
+```
+
+Enseña la orden exacta y pregunta antes de instalar. No admite shells ni intérpretes (`sh`, `python`, `awk`…): ejecutarían lo que mandase el Master. El programa corre siempre en la caja. Si alguien cambia luego un solo byte de la ficha, ese tipo queda apagado la próxima vez que arranque el Worker. `fusion worker types remove video-achica` la quita, también al reiniciarlo.
+
+**En el Master**, con ese mismo archivo:
+
+```bash
+fusion type import video-achica.json
+fusion type list
+fusion type run video-achica --input "video=mis vídeos/" --set height=720 --out pequeños
+```
+
+También desde el panel, en **Aplicaciones → Fichas**: enseña qué equipos tienen cada ficha, pide los valores, cuenta los trozos de cada equipo y guarda el resultado. Las rutas son las del equipo del Master y se escriben a mano. Va una ficha a la vez, sin límites de CPU ni memoria; para lo demás, el terminal. Si el Master se reinicia a mitad, el lote sigue y se recoge con `fusion type collect`.
+
+- `--input NOMBRE=ARCHIVO` se puede repetir. Una carpeta vale por los archivos que tiene justo dentro: no cuentan los ocultos, ni las subcarpetas, ni los que no acaben como pide la ficha. Los nombres pueden llevar letras, números, espacios y `. _ - ( ) & +`; con otro signo (una coma, por ejemplo), hay que cambiarles el nombre.
+- Un nombre es siempre la última ficha importada con él. También se puede dar el archivo (`fusion type run video-achica.json …`): se usa ese, sin cambiar lo que significa el nombre.
+- Si la ficha pide dos archivos, el que no se parte llega entero a cada trozo. Solo cuenta lo que el programa deja en `{out}`: lo que escribe en pantalla queda en el registro. En la caja, todos los equipos usan `LANG=C.UTF-8`, así que los decimales y el orden no cambian de uno a otro.
+- `--set NOMBRE=VALOR` da los demás valores. `fusion type list` dice cuáles pide cada ficha.
+- `--out` tiene que ser un nombre nuevo: Fusion no escribe encima de nada.
+- `--per N`, solo si la ficha parte por números (`range`): cuántos van en cada trozo. Sin él, lo elige Fusion. `--cpus`, `--memory`, `--node`, `--at`, `--timeout` y `--retries` son como en `fusion job submit`.
+- Ctrl+C deja de esperar, pero el lote sigue. Con `--no-wait`, en lugar de `--out`, ni siquiera espera. Luego se recoge con `fusion type collect <lote> pequeños`.
+- **Muchos archivos pequeños:** añade `--cpus 1 --memory 512M` (o lo que gaste el programa), si tus equipos aplican límites (sección 5): si ninguno lo hace, el lote se queda esperando. Sin límites, cada equipo hace un solo trozo a la vez (con `--node` se le mandan todos). Con 48 textos de 3 MB comprimidos entre dos equipos, 37 s en vez de 59–77 s.
+- Solo se une un lote completo. Si falta un trozo, dice cuál, y no escribe nada.
+
+**Las claves de la ficha:**
+
+| Clave | Qué dice |
+|---|---|
+| `format`, `name` | `1`, y el nombre del tipo. |
+| `idempotent` | `true` si repetir un trozo no es un problema. Con `false`, no se reintenta solo. |
+| `version` | Con qué argumentos dice el programa su versión, y cómo empieza la línea que la lleva. Todos los trozos salen de la misma versión del programa solo si la tienes igual en todos los equipos: Fusion la guarda, no la iguala. |
+| `params` | Los valores que se dan al lanzarla. `kind`: `input` (un archivo; `ends_with` opcional), `integer` (`min`, `max`, y `not_below` con el nombre de otro), `choice` (`of`: la lista) o `text` (`max` letras; solo letras, números y `. _ -`). |
+| `command` | Los argumentos del programa. Huecos: `{in}`, `{out}`, `{threads}`, `{param}`, `{param+1}`, `{param:06}` (con ceros delante) y `{param:stem}` (sin la extensión). También dentro de un argumento: `-o={out}/{csv:stem}.txt`. Una llave que no sea un hueco no se puede escribir. |
+| `outputs` | `{"files": 1}`: cuántos archivos deja cada trozo, o `{"files": "range"}`: uno por número. Si deja otra cantidad, el trozo falla. |
+| `split` | `by`: `files` (un archivo por trozo, con `input`), `blocks` (un archivo en bloques de `mib` MiB, con `input`), `range` (números, con `first` y `last`) o `none`. |
+| `collect` | `as`: `folder` (todos los resultados en una carpeta) o `concat` (uno detrás de otro en un archivo). `concat` solo vale si el formato lo aguanta: `zstd` y `gzip` sí, un `.mp4` no. |
+| `requires_limits` | Opcional: `cpu`, `memory`, `processes`. El Worker solo la ofrece si aplica de verdad esos límites. |
+| `cacheable` | Opcional: `true` si el programa da siempre los mismos bytes con lo mismo. Los trozos que un equipo ya hizo dos veces igual se entregan sin repetirlos (y hace falta que ese tipo tenga ya 3 resultados confirmados). Así, al añadir un vídeo a la carpeta solo se calcula ese. Cambiar la ficha, el programa o sus bibliotecas empieza de cero. |
+
+Un lote usa una sola ficha. `fusion type run` usa siempre la del Master: un equipo con otra del mismo nombre no trabaja, y `fusion job show` dice por qué. Con `fusion job submit --range`, trabaja la que tengan más equipos.
+
+## 9. Límites que hay que saber
 
 - `--file` y los lotes se lanzan en el equipo del Master: los archivos se leen allí.
-- **Todos los trozos de un lote reciben todos sus archivos.** Para muchos archivos grandes, cada Worker se baja todos (una vez: luego los tiene en su caché). Repartir archivos distintos a cada trozo, más adelante.
+- **Todos los trozos de un lote reciben todos sus archivos.** Para muchos archivos grandes, cada Worker se baja todos (una vez: luego los tiene en su caché). Para dar a cada trozo solo los suyos, usa una ficha (sección 8).
 - 2 GiB por archivo y 4 GiB por trabajo; el Master guarda los archivos 7 días después de que acabe el trabajo.
 - Solo CPU; la GPU llega en la Fase 8.
 

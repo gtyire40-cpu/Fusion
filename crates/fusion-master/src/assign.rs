@@ -4,7 +4,7 @@
 //! database. See docs/planificador.md.
 
 use fusion_discovery::HardwareSnapshot;
-use fusion_proto::v1::JobSupport;
+use fusion_proto::v1::{JobSupport, JobTypeInfo};
 use fusion_resources::format_bytes;
 
 /// What a waiting job asks for.
@@ -15,6 +15,7 @@ pub(crate) struct Wanted {
     pub timeout_secs: Option<u64>,
     pub cpu_millicores: Option<u32>,
     pub memory_max_bytes: Option<u64>,
+    pub pids_max: Option<u64>,
     pub min_cpus: Option<u32>,
     pub min_memory_bytes: Option<u64>,
     /// Normalized names; empty accepts any.
@@ -25,6 +26,9 @@ pub(crate) struct Wanted {
     /// The version its type must declare (Alfa 1a), e.g. one Blender for
     /// all the pieces of a render.
     pub type_version: Option<String>,
+    /// The data sheet its batch uses (Phase 7b; empty: none, its type is set
+    /// by hand). `None`: not a piece, or its batch has not chosen yet.
+    pub sheet: Option<String>,
     /// The size of its input files, to send to its Worker.
     pub input_bytes: u64,
     /// Its input files: SHA-256 and size.
@@ -372,6 +376,57 @@ pub(crate) fn slots(job: &Wanted, worker: &Candidate) -> f64 {
     })
 }
 
+/// Why pieces of a batch that uses `sheet` must not go to a Worker with
+/// `kind`: its type is not the same one, though its name is. The Blender
+/// adapter and a sheet of it do the same render (H2).
+pub(crate) fn other_sheet(sheet: &str, kind: &JobTypeInfo) -> Option<String> {
+    let adapter = kind.name == fusion_build::blender::RENDER_TYPE
+        && (sheet.is_empty() || kind.sheet.is_empty());
+    if kind.sheet == sheet || adapter {
+        return None;
+    }
+    let named = |sheet: &str| {
+        if sheet.is_empty() {
+            return fusion_i18n::t!("none (set by hand)", "ninguna (puesto a mano)");
+        }
+        sheet_name(sheet)
+    };
+    Some(format!(
+        "F14: {}",
+        fusion_i18n::t!(
+            "the sheet of its {:?} is {}, and this batch uses {}",
+            "la ficha de su {:?} es {}, y este lote usa {}",
+            kind.name,
+            named(&kind.sheet),
+            named(sheet)
+        )
+    ))
+}
+
+/// The start of a sheet's fingerprint, enough to tell it from another.
+pub(crate) fn sheet_name(sheet: &str) -> String {
+    sheet.chars().take(12).collect()
+}
+
+/// The sheet a batch uses from its first piece on: the one most Workers
+/// that can take it have (empty: their type is set by hand), so that one
+/// odd Worker does not get it all. A sheet wins a tie. `None`: no Worker
+/// can take it, or only the Blender adapter, which does not tie a render.
+pub(crate) fn batch_sheet(job: &Wanted, workers: &[Candidate]) -> Option<String> {
+    let mut count = std::collections::BTreeMap::new();
+    for worker in workers.iter().filter(|worker| able(job, worker)) {
+        let types = worker.jobs.iter().flat_map(|jobs| &jobs.types);
+        for kind in types.filter(|kind| kind.name == job.job_type) {
+            *count.entry(kind.sheet.as_str()).or_insert(0) += 1;
+        }
+    }
+    if job.job_type == fusion_build::blender::RENDER_TYPE {
+        count.remove("");
+    }
+    let most = count.into_iter().max_by_key(|(_, workers)| *workers)?;
+    Some(most.0.to_owned())
+}
+
 /// `Err`: it can never take the job as things are. `Ok(None)`: not now,
 /// its budget is taken. `Ok(Some(free))`: its free share of CPU.
 pub(crate) fn check(job: &Wanted, worker: &Candidate) -> Result<Option<f64>, String> {
@@ -391,7 +446,18 @@ pub(crate) fn check(job: &Wanted, worker: &Candidate) -> Result<Option<f64>, Str
         .types
         .iter()
         .find(|kind| kind.name == job.job_type)
-        .ok_or_else(|| fusion_i18n::t!("does not run {:?}", "no ejecuta {:?}", job.job_type))?;
+        .ok_or_else(|| {
+            // Empty: that batch uses a type set by hand.
+            if job.sheet.as_deref().unwrap_or_default().is_empty() {
+                fusion_i18n::t!("does not run {:?}", "no ejecuta {:?}", job.job_type)
+            } else {
+                fusion_i18n::t!(
+                    "does not offer the sheet {:?} (its owner adds it with fusion worker types add; if it is there, fusion worker types says why not)",
+                    "no ofrece la ficha {:?} (su dueño la añade con fusion worker types add; si ya está, fusion worker types dice por qué no)",
+                    job.job_type
+                )
+            }
+        })?;
     if job.files && !kind.files {
         return Err(fusion_i18n::t!(
             "its {:?} does not take files",
@@ -424,6 +490,13 @@ pub(crate) fn check(job: &Wanted, worker: &Candidate) -> Result<Option<f64>, Str
             ));
         }
     }
+    if let Some(why) = job
+        .sheet
+        .as_ref()
+        .and_then(|sheet| other_sheet(sheet, kind))
+    {
+        return Err(why);
+    }
     if let Some(timeout) = job.timeout_secs {
         if kind.max_timeout_secs > 0 && timeout > kind.max_timeout_secs {
             return Err(fusion_i18n::t!(
@@ -454,6 +527,30 @@ pub(crate) fn check(job: &Wanted, worker: &Candidate) -> Result<Option<f64>, Str
             "its budget is {} of memory",
             "su presupuesto es de {} de memoria",
             format_bytes(budget_memory)
+        ));
+    }
+    // Phase 7.0: it would send it back.
+    let cannot = [
+        (
+            job.memory_max_bytes.is_some() && !support.limit_memory,
+            fusion_i18n::t!("cannot limit memory", "no puede limitar la memoria"),
+        ),
+        (
+            job.cpu_millicores.is_some() && !support.limit_cpu,
+            fusion_i18n::t!("cannot limit the CPU", "no puede limitar la CPU"),
+        ),
+        (
+            job.pids_max.is_some() && !support.limit_pids,
+            fusion_i18n::t!("cannot limit processes", "no puede limitar los procesos"),
+        ),
+    ];
+    if let Some((_, why)) = cannot
+        .into_iter()
+        .find(|(cannot, _)| support.limits_known && *cannot)
+    {
+        return Err(fusion_i18n::t!(
+            "{why} (fusion doctor there says why)",
+            "{why} (fusion doctor dice allí por qué)"
         ));
     }
     let wants_hardware =
@@ -589,7 +686,6 @@ fn cores(millicores: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fusion_proto::v1::JobTypeInfo;
 
     const GIB: u64 = 1 << 30;
 
@@ -869,6 +965,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_job_with_a_limit_goes_only_where_the_worker_applies_it() {
+        type Set = fn(&mut JobSupport);
+        for (limited, set, says) in [
+            (
+                Wanted {
+                    memory_max_bytes: Some(GIB),
+                    ..job("echo")
+                },
+                (|support| support.limit_memory = true) as Set,
+                "memory",
+            ),
+            (
+                Wanted {
+                    cpu_millicores: Some(1000),
+                    ..job("echo")
+                },
+                |support| support.limit_cpu = true,
+                "CPU",
+            ),
+            (
+                Wanted {
+                    pids_max: Some(50),
+                    ..job("echo")
+                },
+                |support| support.limit_pids = true,
+                "processes",
+            ),
+        ] {
+            let mut one = worker("one", &[("echo", 0)], 4, 8, (0, 0));
+            // From before: it says nothing of its limits.
+            assert!(check(&limited, &one).is_ok(), "{says}");
+            one.jobs.as_mut().unwrap().limits_known = true;
+            let why = check(&limited, &one).unwrap_err();
+            assert!(why.contains(says), "{why}");
+            assert!(check(&job("echo"), &one).is_ok(), "{says}");
+            set(one.jobs.as_mut().unwrap());
+            assert!(check(&limited, &one).is_ok(), "{says}");
+        }
+    }
+
     fn chosen(choice: &Choice) -> &str {
         match choice {
             Choice::Chosen(node, _) => node,
@@ -1065,6 +1202,41 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_uses_the_sheet_most_workers_have() {
+        let with = |name: &str, kind: &str, sheet: &str| {
+            let mut one = worker(name, &[(kind, 0)], 4, 8, (0, 0));
+            one.jobs.as_mut().unwrap().types[0].sheet = sheet.to_owned();
+            one
+        };
+        let chosen = |workers: &[Candidate]| batch_sheet(&job("x"), workers);
+        assert_eq!(chosen(&[]), None);
+        assert_eq!(chosen(&[with("a", "other", "s1")]), None);
+        assert_eq!(chosen(&[with("a", "x", "")]).as_deref(), Some(""));
+        // The odd one does not decide, whatever its name.
+        let mut most = vec![
+            with("a", "x", "s9"),
+            with("b", "x", "s1"),
+            with("c", "x", "s1"),
+        ];
+        assert_eq!(chosen(&most).as_deref(), Some("s1"));
+        // One that takes no work does not count; a tie goes to a sheet.
+        most[2].held = Some("paused".to_owned());
+        assert_eq!(chosen(&most).as_deref(), Some("s9"));
+        let tie = [with("a", "x", ""), with("b", "x", "s1")];
+        assert_eq!(chosen(&tie).as_deref(), Some("s1"));
+        // The Blender adapter ties nothing, however many there are.
+        let kind = fusion_build::blender::RENDER_TYPE;
+        let render = |workers: &[Candidate]| batch_sheet(&job(kind), workers);
+        let adapters = [with("a", kind, ""), with("b", kind, "")];
+        assert_eq!(render(&adapters), None);
+        let [a, b] = adapters;
+        assert_eq!(
+            render(&[a, b, with("c", kind, "s1")]).as_deref(),
+            Some("s1")
+        );
+    }
+
+    #[test]
     fn a_job_that_needs_a_version_goes_only_where_the_type_has_it() {
         let mut new = worker("new", &[("blender-render", 0)], 2, 2, (0, 0));
         new.jobs.as_mut().unwrap().types[0].version = "4.2.3 LTS".to_owned();
@@ -1098,6 +1270,15 @@ mod tests {
         };
         assert!(why.contains("primes with 2 of 2 CPUs"), "{why}");
         assert!(why.contains("echoes: does not run \"primes\""), "{why}");
+        // A sheet nobody has: how to add it.
+        let split = Wanted {
+            sheet: Some("abc".to_owned()),
+            ..job("videos")
+        };
+        let Choice::Wait(why) = choose(&split, &workers) else {
+            panic!("a Worker without the sheet was chosen")
+        };
+        assert!(why.contains("fusion worker types add"), "{why}");
         // The old Worker said nothing: never chosen, and told why.
         let mut older = workers[0].clone();
         older.jobs = None;

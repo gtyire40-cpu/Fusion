@@ -32,21 +32,17 @@ fn expected_output() -> String {
         + "\n"
 }
 
-fn submit_anywhere(data_dir: &Path) -> String {
-    let output = fusion(
-        data_dir,
-        &[
-            "job",
-            "submit",
-            "--retries",
-            "6",
-            "--cpus",
-            "0.25",
-            "--memory",
-            "64M",
-            "count",
-        ],
-    );
+/// One of every two for a Worker by name: those run beside its other jobs.
+/// (Without cgroups, one sent anywhere takes a whole Worker.)
+fn submit_some(data_dir: &Path, number: usize) -> String {
+    let mut args = vec!["job", "submit", "--retries", "6"];
+    match number % 4 {
+        0 => args.extend(["--node", "chaos-one"]),
+        2 => args.extend(["--node", "chaos-two"]),
+        _ => {}
+    }
+    args.push("count");
+    let output = fusion(data_dir, &args);
     output
         .split_whitespace()
         .nth(1)
@@ -166,7 +162,7 @@ fn kills_and_cuts_lose_no_job() {
     );
     let one_machine = format!("e2e-chaos-one-{}", ports[1]);
 
-    let mut jobs: Vec<String> = (0..12).map(|_| submit_anywhere(data_dir.path())).collect();
+    let mut jobs: Vec<String> = (0..12).map(|n| submit_some(data_dir.path(), n)).collect();
 
     // 1. A Worker dies with its jobs running and comes back.
     std::thread::sleep(Duration::from_secs(1));
@@ -181,14 +177,14 @@ fn kills_and_cuts_lose_no_job() {
         &flags,
         &one_machine,
     );
-    jobs.extend((0..6).map(|_| submit_anywhere(data_dir.path())));
+    jobs.extend((0..6).map(|n| submit_some(data_dir.path(), n)));
 
     // 2. The Master dies and comes back: the Workers keep their jobs.
     std::thread::sleep(Duration::from_secs(1));
     drop(master);
     std::thread::sleep(Duration::from_secs(1));
     let (master, _master_out, _) = start_master(data_dir.path(), ports);
-    jobs.extend((0..6).map(|_| submit_anywhere(data_dir.path())));
+    jobs.extend((0..6).map(|n| submit_some(data_dir.path(), n)));
 
     // 3. The link of the second Worker is cut; while cut, it dies, and it
     //    comes back: the jobs it had are lost and run again elsewhere.

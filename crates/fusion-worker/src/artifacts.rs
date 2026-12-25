@@ -433,14 +433,26 @@ pub async fn stage(
 }
 
 /// The files a job left in `work_dir/out`, uploaded to the Master.
+/// `expected`: how many they must be, checked before sending any.
 pub async fn collect(
     transfer: &Transfer,
     job_id: &str,
     work_dir: &Path,
     sent: &Sent,
+    expected: Option<u64>,
 ) -> Result<Vec<ArtifactEntry>> {
     let out = work_dir.join("out");
     let found = tokio::task::spawn_blocking(move || list_results(&out)).await??;
+    if let Some(expected) = expected.filter(|expected| *expected != found.len() as u64) {
+        bail!(fusion_build::sheet::Refused::new(
+            "F13",
+            fusion_i18n::t!(
+                "it left {} file(s) and its sheet says {expected}",
+                "ha dejado {} archivo(s), y su ficha dice {expected}",
+                found.len()
+            )
+        ));
+    }
     let mut entries = Vec::new();
     for (name, path) in found {
         let early = sent.lock().expect("sent results").remove(&name);
@@ -619,12 +631,39 @@ mod tests {
         );
         // No Master at all: only the entry sent before can make this pass.
         let transfer = Transfer::new(dir.path().join("cache"), None);
-        let entries = collect(&transfer, "job", dir.path(), &sent).await?;
+        let entries = collect(&transfer, "job", dir.path(), &sent, Some(1)).await?;
         assert_eq!(entries, [entry]);
         // Written again after it was sent: its stamp no longer matches.
         std::thread::sleep(Duration::from_millis(10));
         std::fs::write(&frame, b"png2")?;
         assert_ne!(stamp(&frame), Some(was));
+        Ok(())
+    }
+
+    /// F13: said before anything is sent (there is no Master here).
+    #[tokio::test]
+    async fn missing_or_extra_files_fail_a_sheet_s_job() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out)?;
+        let transfer = Transfer::new(dir.path().join("cache"), None);
+        let sent = Sent::default();
+        let refused = |result: Result<Vec<ArtifactEntry>>| {
+            let error = result.expect_err("refused");
+            let refused = error.downcast_ref::<fusion_build::sheet::Refused>();
+            refused.map(|refused| refused.code)
+        };
+        // A type without a sheet may leave nothing.
+        assert_eq!(
+            collect(&transfer, "job", dir.path(), &sent, None).await?,
+            []
+        );
+        let none = collect(&transfer, "job", dir.path(), &sent, Some(1)).await;
+        assert_eq!(refused(none), Some("F13"));
+        std::fs::write(out.join("a"), b"a")?;
+        std::fs::write(out.join("b"), b"b")?;
+        let two = collect(&transfer, "job", dir.path(), &sent, Some(1)).await;
+        assert_eq!(refused(two), Some("F13"));
         Ok(())
     }
 

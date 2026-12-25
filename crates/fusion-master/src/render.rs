@@ -29,12 +29,20 @@ pub struct RenderOptions {
     pub blender_version: Option<String>,
     /// `None`: `<scene name>-frames` here.
     pub out: Option<PathBuf>,
+    /// Not before this instant (`--at`): it is only queued, without waiting for it.
+    pub not_before_ms: Option<i64>,
     pub wait: bool,
     pub timeout_secs: Option<u64>,
     pub retries: u32,
 }
 
-pub fn render(data_dir: &Path, options: RenderOptions) -> Result<()> {
+/// Checks the scene and queues its batch: its ID and its frames. `None`,
+/// with nothing queued: `stopped` meanwhile.
+pub(crate) fn queue(
+    data_dir: &Path,
+    options: &RenderOptions,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Option<(String, (u64, u64))>> {
     let scene = &options.scene;
     if !scene.is_file() {
         bail!("{}: no such file", scene.display());
@@ -76,6 +84,9 @@ pub fn render(data_dir: &Path, options: RenderOptions) -> Result<()> {
             )
         );
     }
+    if stopped() {
+        return Ok(None);
+    }
     let (first, last) = options.frames.unwrap_or(checked.frames);
     if last > blender::MAX_FRAME {
         bail!(fusion_i18n::t!(
@@ -84,7 +95,7 @@ pub fn render(data_dir: &Path, options: RenderOptions) -> Result<()> {
             blender::MAX_FRAME
         ));
     }
-    let version = options.blender_version.unwrap_or(checked.version);
+    let version = options.blender_version.clone().unwrap_or(checked.version);
     println!(
         "{}",
         t!(
@@ -110,6 +121,7 @@ pub fn render(data_dir: &Path, options: RenderOptions) -> Result<()> {
         type_version: Some(version),
         network: None,
         useful_for_secs: None,
+        not_before_ms: options.not_before_ms,
     };
     let mut submit = submit;
     let per = match options.per {
@@ -139,31 +151,47 @@ pub fn render(data_dir: &Path, options: RenderOptions) -> Result<()> {
             // shortcut: with one helper among several Workers the piece is pinned to it (a
             // --node piece is not copied and waits if it goes away); with several helpers the
             // slow ones are only left out of the count. Add a per-batch exclusion if that misleads.
-            if helpers.len() == 1 && workers.len() > 1 {
+            // With --at, who is here now says nothing of who will be then.
+            if options.not_before_ms.is_none() && helpers.len() == 1 && workers.len() > 1 {
                 submit.node = Some(helpers[0].clone());
             }
             per_for(last - first + 1, helpers.len() as u64)
         }
     };
     let batch_id = batch::submit_batch(data_dir, submit, (first, last), Some(per))?;
-    if !options.wait {
+    Ok(Some((batch_id, (first, last))))
+}
+
+pub fn render(data_dir: &Path, options: RenderOptions) -> Result<()> {
+    let Some((batch_id, _)) = queue(data_dir, &options, &|| false)? else {
+        return Ok(());
+    };
+    if !options.wait || options.not_before_ms.is_some() {
         return Ok(());
     }
-    let out = options
-        .out
-        .unwrap_or_else(|| PathBuf::from(format!("{}-frames", name.trim_end_matches(".blend"))));
+    let out = options.out.unwrap_or_else(|| {
+        let name = options.scene.file_stem().unwrap_or_default();
+        PathBuf::from(format!("{}-frames", name.to_string_lossy()))
+    });
     println!(
         "{}",
         t!(
-            "Waiting for it (Ctrl+C stops waiting, not the render; then: fusion batch fetch {batch_id} {})",
-            "Esperando (Ctrl+C deja de esperar, el render sigue; luego: fusion batch fetch {batch_id} {})",
-            out.display()
+            "Waiting for it (Ctrl+C stops waiting, not the render; then: {})",
+            "Esperando (Ctrl+C deja de esperar, el render sigue; luego: {})",
+            batch_command(data_dir, "batch fetch", &batch_id, Some(&out))
         )
     );
+    wait(data_dir, &batch_id)?;
+    batch::fetch_batch(data_dir, &batch_id, Some(out), false)
+}
+
+/// Waits for a batch, telling how far it gets; an error if a piece did not
+/// finish.
+pub(crate) fn wait(data_dir: &Path, batch_id: &str) -> Result<()> {
     let mut said = None;
     let mut waiting_said = None;
     loop {
-        let (done, left, failed, total) = progress(data_dir, &batch_id)?;
+        let (done, left, failed, total) = progress(data_dir, batch_id)?;
         if said != Some(done) {
             println!("{}", t!("Done: {done}/{total}", "Hechos: {done}/{total}"));
             said = Some(done);
@@ -171,7 +199,7 @@ pub fn render(data_dir: &Path, options: RenderOptions) -> Result<()> {
         // Nothing runs: why the pieces wait (no Worker with that Blender,
         // none connected…), once each time it changes.
         let waiting = if crate::master_running(data_dir) {
-            waiting_reason(data_dir, &batch_id)?
+            waiting_reason(data_dir, batch_id)?
         } else {
             Some(t!(
                 "the Master is not running here: the pieces wait until it starts (fusion master start)",
@@ -184,7 +212,7 @@ pub fn render(data_dir: &Path, options: RenderOptions) -> Result<()> {
         waiting_said = waiting;
         if left == 0 {
             if failed > 0 {
-                let why = first_failure(data_dir, &batch_id)?;
+                let why = first_failure(data_dir, batch_id)?;
                 bail!(
                     "{}",
                     t!(
@@ -193,7 +221,7 @@ pub fn render(data_dir: &Path, options: RenderOptions) -> Result<()> {
                     )
                 );
             }
-            return batch::fetch_batch(data_dir, &batch_id, Some(out), false);
+            return Ok(());
         }
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -273,38 +301,68 @@ fn helpers(workers: &[Worker]) -> Vec<String> {
     chosen.into_iter().map(|w| w.id.clone()).collect()
 }
 
+/// `fusion <what> <id> [out]`, with `what` like `batch fetch`, for someone to copy and run as it is: with
+/// this Master's data folder when it is not the usual one.
+pub(crate) fn batch_command(
+    data_dir: &Path,
+    what: &str,
+    batch_id: &str,
+    out: Option<&Path>,
+) -> String {
+    let mut command = format!("fusion {what}");
+    if fusion_network::default_data_dir().ok().as_deref() != Some(data_dir) {
+        command += &format!(" --data-dir {}", shell_word(data_dir));
+    }
+    command += &format!(" {batch_id}");
+    if let Some(out) = out {
+        command += &format!(" {}", shell_word(out));
+    }
+    command
+}
+
+/// `path` as one word of a shell, whatever it has in it.
+fn shell_word(path: &Path) -> String {
+    let text = path.display().to_string();
+    let plain = |one: char| one.is_alphanumeric() || "/._-+,@%=:".contains(one);
+    if !text.is_empty() && text.chars().all(plain) {
+        return text;
+    }
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
 /// The state and message of the first piece that ended without completing.
-fn first_failure(data_dir: &Path, batch_id: &str) -> Result<String> {
+pub(crate) fn first_failure(data_dir: &Path, batch_id: &str) -> Result<String> {
     let connection = open_database(data_dir)?;
     let pieces = batch::piece_rows(&connection, batch_id)?;
     let failed = pieces
         .iter()
         .find(|piece| batch::ended_otherwise(piece))
         .context("no failed piece")?;
-    Ok(connection.query_row(
-        "SELECT state || ': ' || COALESCE(message, '') FROM jobs WHERE job_id = ?1",
+    let (state, message): (String, String) = connection.query_row(
+        "SELECT state, COALESCE(message, '') FROM jobs WHERE job_id = ?1",
         [failed.job_id()],
-        |row| row.get(0),
-    )?)
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(format!("{}: {message}", crate::jobs::state_name(&state)))
 }
 
 /// Why the pieces wait, if none of them runs.
-fn waiting_reason(data_dir: &Path, batch_id: &str) -> Result<Option<String>> {
+pub(crate) fn waiting_reason(data_dir: &Path, batch_id: &str) -> Result<Option<String>> {
     let connection = open_database(data_dir)?;
     Ok(connection.query_row(
         "SELECT CASE WHEN COUNT(*) FILTER (WHERE state IN ('dispatched', 'running')) = 0
-                     THEN MIN(placement) FILTER (WHERE state = 'queued'
-                                                 AND (placement LIKE 'waiting%' OR placement LIKE 'esperando%')
-                                                 AND placement <> ?2)
+                     THEN MIN(why) FILTER (WHERE state = 'queued'
+                                           AND (why LIKE 'waiting%' OR why LIKE 'esperando%')
+                                           AND why <> ?2)
                 END
-         FROM jobs WHERE batch_id = ?1",
+         FROM (SELECT state, COALESCE(placement, message) AS why FROM jobs WHERE batch_id = ?1)",
         [batch_id, crate::jobs::CHOOSING],
         |row| row.get(0),
     )?)
 }
 
 /// Pieces completed, still waiting or running, ended otherwise, and all.
-fn progress(data_dir: &Path, batch_id: &str) -> Result<(u64, u64, u64, u64)> {
+pub(crate) fn progress(data_dir: &Path, batch_id: &str) -> Result<(u64, u64, u64, u64)> {
     let connection = open_database(data_dir)?;
     let pieces = batch::piece_rows(&connection, batch_id)?;
     let count = |test: &dyn Fn(&batch::PieceRow) -> bool| {
@@ -316,6 +374,54 @@ fn progress(data_dir: &Path, batch_id: &str) -> Result<(u64, u64, u64, u64)> {
         count(&batch::ended_otherwise),
         batch::expected(&pieces).unwrap_or(pieces.len() as u64),
     ))
+}
+
+/// What the page says while it cannot see how a batch goes.
+pub(crate) fn looking_again(error: &anyhow::Error) -> String {
+    t!(
+        "The queue could not be read; trying again ({error:#})",
+        "No se ha podido leer la cola; se vuelve a intentar ({error:#})"
+    )
+}
+
+#[cfg(test)]
+mod command_tests {
+    use std::path::Path;
+
+    use super::batch_command;
+
+    #[test]
+    fn a_command_shown_works_as_it_is_copied() {
+        // What the shell passes on, one argument per line.
+        let words = |command: &str| {
+            let script = format!("fusion() {{ printf '%s\\n' \"$@\"; }}\n{command}\n");
+            let output = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .output()
+                .expect("sh");
+            assert!(output.status.success(), "{command}");
+            String::from_utf8(output.stdout).expect("text")
+        };
+        for out in [
+            "/home/ana/Fusion/render",
+            "/home/ana/mis fotos",
+            "/a/$HOME `id` & 'b' \"c\" (1); #d\\n*",
+            "~/x",
+            "/ñandú/日本",
+        ] {
+            let command =
+                batch_command(Path::new("/x y"), "batch fetch", "id", Some(Path::new(out)));
+            assert_eq!(
+                words(&command),
+                format!("batch\nfetch\n--data-dir\n/x y\nid\n{out}\n")
+            );
+        }
+        let usual = fusion_network::default_data_dir().expect("folder");
+        assert_eq!(
+            batch_command(&usual, "batch retry", "id", None),
+            "fusion batch retry id"
+        );
+    }
 }
 
 #[cfg(test)]

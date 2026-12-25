@@ -26,6 +26,36 @@ fn bwrap() -> Option<std::path::PathBuf> {
     }
 }
 
+/// The limits, gone over in a real cgroup: each one holds, and the same test
+/// with no limit set notices that none does.
+#[test]
+fn the_real_limits_are_enforced() {
+    let look = |broken| fusion_worker::limits::look(Path::new(BINARY), broken);
+    let (works, found) = match look(false) {
+        Ok(seen) => seen,
+        Err(reason) => {
+            assert!(
+                std::env::var_os("FUSION_REQUIRE_CGROUPS").is_none(),
+                "FUSION_REQUIRE_CGROUPS is set but: {reason}"
+            );
+            eprintln!("skipped: {reason}");
+            return;
+        }
+    };
+    println!("{works:?} {found:?}");
+    assert_eq!(found, Vec::new());
+    assert!(works.memory && works.pids, "{works:?}");
+    // The cpu controller is the only one a machine may not delegate.
+    if !works.cpu {
+        eprintln!("the cpu controller is not delegated here");
+    }
+    let (works, found) = look(true).expect("tried");
+    println!("{works:?} {found:?}");
+    assert_eq!(works, Default::default());
+    let codes: Vec<&str> = found.iter().map(|one| one.code.as_str()).collect();
+    assert!(codes.starts_with(&["L1", "L2"]), "{codes:?}");
+}
+
 #[test]
 fn the_real_sandboxes_isolate() {
     let Some(bwrap) = bwrap() else { return };

@@ -6,6 +6,7 @@
 <title>Fusion Worker</title>
 <meta name="description" content="This machine's Fusion Worker: its state, pause, budget, jobs and cache.">
 <link rel="stylesheet" href="app.css">
+<script src="motion.js" defer></script>
 <script src="worker.js" defer></script>
 </head>
 <body data-estado="worker">
@@ -140,6 +141,24 @@
             <pre id="wk-args"></pre>
             <dl class="facts" id="wk-options"></dl>
             <p class="legend muted" data-i18n="start_about">Start options change only with a restart, which is done in its terminal.</p>
+          </div>
+        </section>
+        <section class="win wk-apps" aria-labelledby="t-wk-apps">
+          <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-check"/></svg><h2 id="t-wk-apps" data-i18n="apps_title">Applications</h2><button type="button" class="fold" aria-controls="b-wk-apps" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-wk-apps">
+            <div class="field">
+              <label for="wk-apps-share" data-i18n="apps_share">The Master may</label>
+              <select id="wk-apps-share">
+                <option value="off" data-i18n="apps_off">Off: see nothing</option>
+                <option value="see" data-i18n="apps_see">See their names</option>
+              </select>
+            </div>
+            <p class="legend muted" data-i18n="apps_about">Fusion reads this machine's menu and opens nothing.</p>
+            <p id="wk-apps-open" role="status"></p>
+            <p class="legend muted" data-i18n="apps_room_about">Mark the ones that make room.</p>
+            <div class="field"><label for="wk-apps-search" data-i18n="apps_search">Search</label><input type="search" id="wk-apps-search" autocomplete="off"></div>
+            <ul class="wk-apps-list" id="wk-apps-list" aria-labelledby="t-wk-apps"></ul>
+            <p class="legend muted" id="wk-apps-none" data-i18n="apps_none" hidden>No application in this machine's menu.</p>
           </div>
         </section>
         <section class="win wk-settings" aria-labelledby="t-wk-settings">

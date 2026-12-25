@@ -1,148 +1,402 @@
-//! The dashboard's «Applications» section: what each connected machine
-//! announces and whether it really ran it. Read only.
+//! The dashboard's «Applications» section (Aplicaciones A and B): what the
+//! menu of each machine has, only where its owner shares it; the job types
+//! set by hand; and the library of what passed a real check (`app_checks`).
+//! Read only.
 
-use std::{
-    collections::{BTreeSet, HashMap},
-    time::{Duration, Instant},
-};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::Result;
+use fusion_proto::v1::{AppList, DetectedApp};
 use serde_json::{Map, Value, json};
 
 use super::{BENCHMARK_TYPE, Dashboard};
 use crate::jobs::{RAN, truncate};
 
-// REHACER EN 7b: la integración se deduce por el nombre del tipo. Con las
-// fichas de 7b, el Master sabrá qué ficha usa cada tipo.
-pub(super) enum Recognised {
-    Type(&'static str),
-    Compile,
+/// An application Fusion knows: its key, its name, what Fusion does for it
+/// (splits its work or helps what it starts), its desktop ids and its job
+/// type. Kept here, not taken from the data sheets (7b): a sheet names no
+/// application and no desktop id, none comes with Fusion, and the Master only
+/// gets its SHA-256. A type is the application its owner set it up as.
+struct Known {
+    key: &'static str,
+    name: &'static str,
+    answer: &'static str,
+    desktop: &'static [&'static str],
+    job_type: Option<&'static str>,
 }
-pub(super) const INTEGRATIONS: &[(&str, Recognised)] = &[
-    (
-        "blender",
-        Recognised::Type(fusion_build::blender::RENDER_TYPE),
-    ),
-    ("mpi", Recognised::Type("mpi")),
-    ("compile", Recognised::Compile),
+
+const KNOWN: &[Known] = &[
+    Known {
+        key: "blender",
+        name: "Blender",
+        answer: "splits",
+        desktop: &["blender", "org.blender.Blender"],
+        job_type: Some(fusion_build::blender::RENDER_TYPE),
+    },
+    Known {
+        key: "mpi",
+        name: "MPI",
+        answer: "splits",
+        desktop: &[],
+        job_type: Some("mpi"),
+    },
+    Known {
+        key: "vscode",
+        name: "VS Code",
+        answer: "helps",
+        desktop: &[
+            "code",
+            "code-oss",
+            "codium",
+            "visual-studio-code",
+            "com.visualstudio.code",
+            "com.vscodium.codium",
+        ],
+        job_type: None,
+    },
 ];
 
-/// The query over all jobs is slow with a big table: its answer is kept
-/// this long.
-pub(super) const CHECKED_EVERY: Duration = Duration::from_secs(30);
+/// Whether `id` is one of the library's own, by its key or in a menu.
+pub(super) fn is_known(id: &str) -> bool {
+    KNOWN
+        .iter()
+        .any(|known| known.key == id || known.desktop.contains(&id))
+}
+
 /// What a paired Worker announces is not limited when it registers.
 const MAX_GENERIC: usize = 100;
 const MAX_NAME: usize = 128;
+/// Per machine, as the Worker keeps them.
+const MAX_APPS: usize = 500;
+const MAX_APP_ID: usize = 128;
+const MAX_APP_NAME: usize = 80;
+const CATEGORIES: [&str; 9] = [
+    "game",
+    "settings",
+    "development",
+    "graphics",
+    "media",
+    "network",
+    "office",
+    "science",
+    "other",
+];
 
-/// The last good run of each (node, type, version), with its hash.
-pub(super) type Checked = HashMap<(String, String, String), Vec<(String, i64)>>;
+/// A heartbeat's list as the Master keeps it: nothing unless shared, ids
+/// of the Worker's own rules, names without control characters, at most
+/// [`MAX_APPS`]. The page writes them as text.
+pub(crate) fn checked_apps(list: AppList) -> AppList {
+    if !list.shared {
+        return AppList::default();
+    }
+    let mut seen = HashSet::new();
+    let apps = list
+        .apps
+        .into_iter()
+        .filter_map(|app| {
+            let id_ok = !app.id.is_empty()
+                && app.id.len() <= MAX_APP_ID
+                && app
+                    .id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+            let name: String = app
+                .name
+                .chars()
+                .filter(|c| {
+                    !c.is_control()
+                        && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+                })
+                .take(MAX_APP_NAME)
+                .collect();
+            let name = name.trim().to_owned();
+            if !id_ok || name.is_empty() || !seen.insert(app.id.clone()) {
+                return None;
+            }
+            let category = if CATEGORIES.contains(&app.category.as_str()) {
+                app.category
+            } else {
+                "other".to_owned()
+            };
+            Some(DetectedApp {
+                id: app.id,
+                name,
+                category,
+            })
+        })
+        .take(MAX_APPS)
+        .collect();
+    AppList { shared: true, apps }
+}
 
-impl Dashboard {
-    fn checked(&self, connection: &rusqlite::Connection) -> Result<Checked> {
-        // Held during the query: two open pages never run it at once.
-        let mut kept = self.checked.lock().expect("checked lock");
-        if let Some((at, checked)) = kept.as_ref() {
-            if at.elapsed() < CHECKED_EVERY {
-                return Ok(checked.clone());
+/// Schema 9: what passed a check, per application and machine: the last
+/// good run (its version and when) and the last failure (when and why),
+/// apart, so a failure never hides the last good run. Made once, with the
+/// good runs of Blender and MPI already stored (RAN: run, not served from a
+/// stored result); then [`note_app_check`] adds each one that ends.
+/// Compiling waits for the check (part D): the Master never stored which
+/// machine compiled what.
+pub(crate) fn ensure_schema(connection: &rusqlite::Connection) -> Result<()> {
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'app_checks')",
+        [],
+        |row| row.get(0),
+    )?;
+    if exists {
+        return Ok(());
+    }
+    connection.execute_batch(
+        "CREATE TABLE app_checks (
+             app TEXT NOT NULL,
+             node_id TEXT NOT NULL,
+             version TEXT NOT NULL DEFAULT '',
+             ok_ms INTEGER,
+             failed_ms INTEGER,
+             reason TEXT NOT NULL DEFAULT '',
+             PRIMARY KEY (app, node_id)
+         );",
+    )?;
+    // SQLite takes the version of the row with MAX(finished_ms).
+    connection.execute(
+        &format!(
+            "INSERT INTO app_checks (app, node_id, version, ok_ms)
+             SELECT CASE job_type WHEN 'mpi' THEN 'mpi' ELSE 'blender' END,
+                    node_id, job_type_version, MAX(finished_ms)
+             FROM (SELECT node_id, job_type, job_type_version, finished_ms FROM jobs
+                   WHERE job_type IN (?1, 'mpi') AND state = 'completed'
+                     AND finished_ms IS NOT NULL AND {RAN}
+                   UNION ALL
+                   -- When an MPI group's mpirun ends well, Fusion stops the
+                   -- other members: cancelled, but each did its part.
+                   SELECT node_id, job_type, job_type_version, finished_ms FROM jobs
+                   WHERE run_id IS NOT NULL AND state = 'cancelled' AND job_type = 'mpi'
+                     AND started_ms IS NOT NULL AND finished_ms IS NOT NULL
+                     AND EXISTS (SELECT 1 FROM jobs AS main WHERE main.run_id = jobs.run_id
+                                 AND main.member_name = 'main-0' AND main.state = 'completed'))
+             WHERE COALESCE(job_type_version, '') <> ''
+               AND node_id IN (SELECT node_id FROM nodes)
+             GROUP BY 1, 2"
+        ),
+        [fusion_build::blender::RENDER_TYPE],
+    )?;
+    Ok(())
+}
+
+/// A job of Blender or MPI has just ended (in the transaction that closes
+/// it): a good run that really ran is its machine's last good one, with its
+/// version; a failure is its last failure, with its message. When an MPI
+/// group's main-0 ends well, every member that started did its part.
+pub(crate) fn note_app_check(
+    connection: &rusqlite::Connection,
+    job_id: &str,
+    now: i64,
+) -> Result<()> {
+    use rusqlite::OptionalExtension;
+    type Row = (
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        bool,
+        String,
+    );
+    let row: Option<Row> = connection
+        .query_row(
+            &format!(
+                "SELECT node_id, job_type, state, COALESCE(job_type_version, ''), run_id,
+                        member_name, {RAN}, COALESCE(message, '')
+                 FROM jobs WHERE job_id = ?1"
+            ),
+            [job_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((node, job_type, state, version, run, member, ran, message)) = row else {
+        return Ok(());
+    };
+    let app = match job_type.as_str() {
+        fusion_build::blender::RENDER_TYPE => "blender",
+        "mpi" => "mpi",
+        _ => return Ok(()),
+    };
+    if !ran {
+        return Ok(());
+    }
+    match state.as_str() {
+        "completed" => {
+            let mut good = vec![(node, version)];
+            if let (Some(run), Some("main-0")) = (&run, member.as_deref()) {
+                good = connection
+                    .prepare_cached(
+                        "SELECT node_id, COALESCE(job_type_version, '') FROM jobs
+                         WHERE run_id = ?1 AND job_type = 'mpi'
+                           AND (started_ms IS NOT NULL OR job_id = ?2)",
+                    )?
+                    .query_map([run, job_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+            }
+            // «Checked» needs a version.
+            for (node, version) in good.into_iter().filter(|(_, version)| !version.is_empty()) {
+                connection.execute(
+                    "INSERT INTO app_checks (app, node_id, version, ok_ms) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (app, node_id) DO UPDATE
+                     SET version = excluded.version, ok_ms = excluded.ok_ms",
+                    rusqlite::params![app, node, version, now],
+                )?;
             }
         }
-        let mut statement = connection.prepare(&format!(
-            "SELECT node_id, job_type, COALESCE(job_type_version, ''),
-                    COALESCE(program_sha256, ''), MAX(finished_ms)
-             FROM jobs WHERE state = 'completed' AND finished_ms IS NOT NULL AND {RAN}
-             GROUP BY 1, 2, 3, 4
-             UNION ALL
-             -- When an MPI group's mpirun ends well, Fusion stops the other
-             -- members: cancelled, but each did its part.
-             SELECT node_id, job_type, COALESCE(job_type_version, ''),
-                    COALESCE(program_sha256, ''), MAX(finished_ms)
-             FROM jobs WHERE run_id IS NOT NULL AND state = 'cancelled' AND job_type = 'mpi'
-               AND started_ms IS NOT NULL AND finished_ms IS NOT NULL
-               AND EXISTS (SELECT 1 FROM jobs AS main WHERE main.run_id = jobs.run_id
-                           AND main.member_name = 'main-0' AND main.state = 'completed')
-             GROUP BY 1, 2, 3, 4"
-        ))?;
-        let mut checked = Checked::new();
-        let rows = statement.query_map([], |row| {
-            Ok((
-                (row.get(0)?, row.get(1)?, row.get(2)?),
-                (row.get(3)?, row.get(4)?),
-            ))
-        })?;
-        for row in rows {
-            let (key, run) = row?;
-            checked.entry(key).or_default().push(run);
+        "failed" | "timed_out" | "oom_killed" => {
+            connection.execute(
+                "INSERT INTO app_checks (app, node_id, failed_ms, reason) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (app, node_id) DO UPDATE
+                 SET failed_ms = excluded.failed_ms, reason = excluded.reason",
+                rusqlite::params![app, node, now, truncate(&message, 256)],
+            )?;
         }
-        *kept = Some((Instant::now(), checked.clone()));
-        Ok(checked)
+        _ => {}
     }
+    Ok(())
+}
 
+/// One row of «Detected».
+struct Detected {
+    name: String,
+    category: String,
+    answer: &'static str,
+    known: bool,
+    nodes: Vec<String>,
+}
+
+impl Detected {
+    fn add(&mut self, node: &str) {
+        if !self.nodes.iter().any(|id| id == node) {
+            self.nodes.push(node.to_owned());
+        }
+    }
+}
+
+fn known_row(known: &Known) -> Detected {
+    Detected {
+        name: known.name.to_owned(),
+        category: "other".to_owned(),
+        answer: known.answer,
+        known: true,
+        nodes: Vec::new(),
+    }
+}
+
+/// Fusion can only make room for it, and its owner's check is to open it.
+fn makes_room(row: &Detected) -> bool {
+    row.answer == "room" && !row.known
+}
+
+impl Dashboard {
     pub(super) fn apps(&self) -> Result<Value> {
         let connection = crate::open_database(&self.data_dir)?;
         let now = crate::now_unix_ms()?;
-        let checked = self.checked(&connection)?;
+        // (app, node) → (version, last good, last failure, its reason).
+        type Check = (String, Option<i64>, Option<i64>, String);
+        let mut checks: HashMap<(String, String), Check> = HashMap::new();
+        let mut statement = connection
+            .prepare("SELECT app, node_id, version, ok_ms, failed_ms, reason FROM app_checks")?;
+        for row in statement.query_map([], |row| {
+            Ok((
+                (row.get(0)?, row.get(1)?),
+                (row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?),
+            ))
+        })? {
+            let (key, check) = row?;
+            checks.insert(key, check);
+        }
 
         let mut nodes = Vec::new();
-        // Per type name: node id → its cell.
-        let mut cells: HashMap<String, Map<String, Value>> = HashMap::new();
-        let mut compile = Map::new();
-        let mut long_names = BTreeSet::new();
+        let mut detected: BTreeMap<String, Detected> = BTreeMap::new();
+        let mut manual: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut long_names = HashSet::new();
+        // (app, node) → the version its type announces, while online.
+        let mut announced: HashMap<(String, String), String> = HashMap::new();
+        let mut online_ids = Vec::new();
         for node in self.nodes(&connection, now)? {
             if node.state == "revoked" {
                 continue;
             }
             let online = node.state == "online";
             let features = online.then(|| self.hub.features(&node.id)).flatten();
-            let available = online && !node.paused && !node.drained;
-            let mut compile_reason = String::new();
+            let sharing = match &features {
+                None => "offline",
+                Some(features) => match &features.apps {
+                    Some(list) if list.shared => "shared",
+                    Some(_) => "off",
+                    None if features.protocol < fusion_network::protocol::ATTEMPTS => "old",
+                    None => "waiting",
+                },
+            };
             if let Some(features) = &features {
-                if features.compile.available {
-                    compile.insert(
-                        node.id.clone(),
-                        json!({
-                            "arch": truncate(&features.compile.arch, 128),
-                            "slots": features.compile.slots,
-                            "available": available,
+                online_ids.push(node.id.clone());
+                for app in features.apps.iter().flat_map(|list| &list.apps) {
+                    match KNOWN
+                        .iter()
+                        .find(|known| known.desktop.contains(&app.id.as_str()))
+                    {
+                        Some(known) => detected
+                            .entry(known.key.to_owned())
+                            .or_insert_with(|| known_row(known)),
+                        None => detected.entry(app.id.clone()).or_insert_with(|| Detected {
+                            name: app.name.clone(),
+                            category: app.category.clone(),
+                            answer: if app.category == "settings" {
+                                "nothing"
+                            } else {
+                                "room"
+                            },
+                            known: false,
+                            nodes: Vec::new(),
                         }),
-                    );
-                } else {
-                    compile_reason = truncate(&features.compile.unavailable_reason, 256);
+                    }
+                    .add(&node.id);
+                }
+                // VS Code compiles there with this Master's GCC.
+                if features.compile.available {
+                    let gcc = super::check::master_compiler().unwrap_or("gcc");
+                    announced.insert(("vscode".to_owned(), node.id.clone()), gcc.to_owned());
                 }
                 for info in features.jobs.iter().flat_map(|jobs| &jobs.types) {
                     if info.name == BENCHMARK_TYPE {
                         continue;
                     }
-                    if info.name.chars().count() > MAX_NAME {
+                    if let Some(known) = KNOWN
+                        .iter()
+                        .find(|known| known.job_type == Some(info.name.as_str()))
+                    {
+                        announced.insert(
+                            (known.key.to_owned(), node.id.clone()),
+                            truncate(&info.version, 128),
+                        );
+                        detected
+                            .entry(known.key.to_owned())
+                            .or_insert_with(|| known_row(known))
+                            .add(&node.id);
+                    } else if info.name.chars().count() > MAX_NAME {
                         long_names.insert(info.name.clone());
-                        continue;
+                    } else {
+                        let on = manual.entry(info.name.clone()).or_default();
+                        if !on.contains(&node.id) {
+                            on.push(node.id.clone());
+                        }
                     }
-                    let row = cells.entry(info.name.clone()).or_default();
-                    if row.contains_key(&node.id) {
-                        continue;
-                    }
-                    let runs =
-                        checked.get(&(node.id.clone(), info.name.clone(), info.version.clone()));
-                    let checked_ms = runs.and_then(|runs| {
-                        runs.iter()
-                            .filter(|(hash, _)| {
-                                info.program_sha256.is_empty() || *hash == info.program_sha256
-                            })
-                            .map(|(_, ms)| *ms)
-                            .max()
-                    });
-                    // Without private networks the Master gives it no MPI jobs.
-                    let no_networks = info.name == "mpi"
-                        && !features.jobs.as_ref().is_some_and(|jobs| jobs.networks);
-                    let mut cell = json!({
-                        "version": truncate(&info.version, 128),
-                        "hash_announced": !info.program_sha256.is_empty(),
-                        "checked_ms": checked_ms,
-                        "available": available && !no_networks,
-                    });
-                    if no_networks {
-                        cell["no_networks"] = json!(true);
-                    }
-                    row.insert(node.id.clone(), cell);
                 }
             }
             nodes.push(json!({
@@ -152,41 +406,136 @@ impl Dashboard {
                 "state": node.state,
                 "paused": node.paused,
                 "drained": node.drained,
-                "tells_jobs": features.as_ref().is_some_and(|features| features.jobs.is_some()),
-                "compile_reason": compile_reason,
+                "busy": node.busy,
+                "apps": sharing,
+                "here": features.as_ref().is_some_and(|features| crate::placement::same_machine(&features.compile.machine)),
             }));
         }
 
-        let mut apps: Vec<Value> = INTEGRATIONS
+        // The library: what passed a check on at least one machine.
+        let mut library = Vec::new();
+        let mut status: HashMap<&str, &str> = HashMap::new();
+        for known in KNOWN
             .iter()
-            .map(|(id, recognised)| match recognised {
-                Recognised::Type(name) => json!({
+            .filter(|known| known.job_type.is_some() || known.key == "vscode")
+        {
+            if !checks
+                .iter()
+                .any(|((app, _), check)| app == known.key && check.1.is_some())
+            {
+                continue;
+            }
+            let mut cells = Map::new();
+            let mut ids: Vec<&String> = online_ids.iter().collect();
+            ids.extend(
+                checks
+                    .keys()
+                    .filter(|(app, node)| app == known.key && !online_ids.contains(node))
+                    .map(|(_, node)| node),
+            );
+            for node in ids {
+                let key = (known.key.to_owned(), node.clone());
+                let has = announced.get(&key);
+                let online = online_ids.contains(node);
+                let cell = match (checks.get(&key), has) {
+                    // The last failure is newer: it shows, with the last good run kept.
+                    (Some((version, ok, Some(failed), reason)), _)
+                        if ok.is_none_or(|ok| *failed > ok) =>
+                    {
+                        json!({
+                            "state": "failed",
+                            "at_ms": failed,
+                            "reason": truncate(reason, 256),
+                            "ok_ms": ok,
+                            "version": truncate(version, 128),
+                        })
+                    }
+                    (Some((_, Some(_), _, _)), None) if online => json!({ "state": "missing" }),
+                    (Some((version, Some(ok), _, _)), has) => {
+                        let redo = has.is_some_and(|has| has != version);
+                        json!({
+                            "state": if redo { "redo" } else { "checked" },
+                            "version": truncate(version, 128),
+                            "now": has,
+                            "at_ms": ok,
+                        })
+                    }
+                    (_, None) => json!({ "state": "missing" }),
+                    (_, Some(version)) => json!({ "state": "unchecked", "now": version }),
+                };
+                cells.insert(node.clone(), cell);
+            }
+            let states: Vec<&str> = cells
+                .values()
+                .filter_map(|cell| cell["state"].as_str())
+                .collect();
+            status.insert(
+                known.key,
+                if states.contains(&"checked") {
+                    "checked"
+                } else if states.contains(&"redo") {
+                    "redo"
+                } else {
+                    "unchecked"
+                },
+            );
+            library.push(json!({ "id": known.key, "name": known.name, "cells": cells }));
+        }
+
+        let mut rows: Vec<(String, Detected)> = detected.into_iter().collect();
+        rows.sort_by_key(|(_, row)| (!row.known, row.name.to_lowercase()));
+        let can_check = |id: &str| {
+            matches!(id, "blender" | "vscode") && announced.keys().any(|(app, _)| app == id)
+        };
+        for entry in &mut library {
+            entry["can_check"] = json!(entry["id"].as_str().is_some_and(can_check));
+        }
+        // Those that make room, where they passed and while their owner
+        // shares them.
+        for (id, row) in rows.iter().filter(|(_, row)| makes_room(row)) {
+            let mut cells = Map::new();
+            for node in &row.nodes {
+                if let Some((_, Some(ok), ..)) = checks.get(&(id.clone(), node.clone())) {
+                    let cell = json!({ "state": "checked", "version": "", "at_ms": ok });
+                    cells.insert(node.clone(), cell);
+                }
+            }
+            if !cells.is_empty() {
+                status.insert(id, "checked");
+                library.push(json!({
+                    "id": id, "name": row.name, "cells": cells, "room": true, "can_check": true,
+                }));
+            }
+        }
+        let detected: Vec<Value> = rows
+            .iter()
+            .map(|(id, row)| {
+                json!({
                     "id": id,
-                    "kind": "integration",
-                    "type": name,
-                    "cells": cells.remove(*name).unwrap_or_default(),
-                }),
-                Recognised::Compile => json!({
-                    "id": id,
-                    "kind": "integration",
-                    "type": null,
-                    "cells": std::mem::take(&mut compile),
-                }),
+                    "name": row.name,
+                    "category": row.category,
+                    "answer": row.answer,
+                    "known": row.known,
+                    "nodes": row.nodes,
+                    "can_check": can_check(id) || makes_room(row),
+                    "status": status.get(id.as_str()).copied().unwrap_or("unchecked"),
+                })
             })
             .collect();
-        // The integrations' types were taken out of `cells` above.
-        let mut generic: Vec<(String, Map<String, Value>)> = cells.into_iter().collect();
-        generic.sort_by(|a, b| a.0.cmp(&b.0));
-        let omitted = long_names.len() + generic.len().saturating_sub(MAX_GENERIC);
-        apps.extend(generic.into_iter().take(MAX_GENERIC).map(|(name, cells)| {
-            json!({
-                "id": format!("type:{name}"),
-                "kind": "generic",
-                "type": name,
-                "cells": cells,
-            })
-        }));
-        Ok(json!({ "nodes": nodes, "omitted_types": omitted, "apps": apps }))
+        let omitted = long_names.len() + manual.len().saturating_sub(MAX_GENERIC);
+        let manual: Vec<Value> = manual
+            .into_iter()
+            .take(MAX_GENERIC)
+            .map(|(name, nodes)| json!({ "type": name, "nodes": nodes }))
+            .collect();
+        Ok(json!({
+            "nodes": nodes,
+            "detected": detected,
+            "manual": manual,
+            "omitted_types": omitted,
+            "library": library,
+            "sheets": self.sheets_view(&connection, now)?,
+        }))
     }
 }
 
@@ -196,6 +545,7 @@ mod tests {
 
     use fusion_proto::v1::{CompileSupport, JobSupport, JobTypeInfo};
     use rusqlite::params;
+    use serde_json::json;
 
     use super::*;
     use crate::{build::UnitHub, dashboard::Setup, shared_cache::SharedCache};
@@ -295,24 +645,6 @@ mod tests {
         );
     }
 
-    fn fresh(page: &Dashboard) -> Value {
-        page.checked.lock().expect("checked").take();
-        page.apps().expect("apps")
-    }
-
-    fn row<'a>(answer: &'a Value, id: &str) -> &'a Value {
-        answer["apps"]
-            .as_array()
-            .expect("apps")
-            .iter()
-            .find(|app| app["id"] == id)
-            .unwrap_or_else(|| panic!("no row {id}: {answer}"))
-    }
-
-    fn cell<'a>(answer: &'a Value, id: &str, node: &str) -> &'a Value {
-        &row(answer, id)["cells"][node]
-    }
-
     fn now() -> i64 {
         crate::now_unix_ms().expect("now")
     }
@@ -324,422 +656,335 @@ mod tests {
             .expect("update");
     }
 
-    #[test]
-    fn the_four_levels_are_separate() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let hub = Arc::new(UnitHub::default());
-        let page = page(dir.path(), &hub);
-        node(dir.path(), "w1", now());
-        hub.set_node("w1", 7, no_compile(), jobs(vec![info("zst", "1", "")]));
-
-        let answer = fresh(&page);
-        assert_eq!(cell(&answer, "type:zst", "w1")["checked_ms"], Value::Null);
-        assert_eq!(cell(&answer, "type:zst", "w1")["available"], true);
-
-        done(dir.path(), "j1", "w1", "zst", 100, "1");
-        done(dir.path(), "j2", "w1", "zst", 200, "1");
-        let answer = fresh(&page);
-        assert_eq!(cell(&answer, "type:zst", "w1")["checked_ms"], 200);
-
-        for column in ["paused", "drained"] {
-            set(dir.path(), &format!("UPDATE nodes SET {column} = 1"));
-            let answer = fresh(&page);
-            assert_eq!(
-                cell(&answer, "type:zst", "w1")["available"],
-                false,
-                "{column}"
-            );
-            assert_eq!(
-                cell(&answer, "type:zst", "w1")["checked_ms"],
-                200,
-                "{column}"
-            );
-            set(dir.path(), &format!("UPDATE nodes SET {column} = 0"));
+    fn app(id: &str, name: &str, category: &str) -> DetectedApp {
+        DetectedApp {
+            id: id.into(),
+            name: name.into(),
+            category: category.into(),
         }
     }
 
+    fn shared(apps: Vec<DetectedApp>) -> AppList {
+        checked_apps(AppList { shared: true, apps })
+    }
+
+    fn row<'a>(answer: &'a Value, id: &str) -> Option<&'a Value> {
+        answer["detected"]
+            .as_array()
+            .expect("detected")
+            .iter()
+            .find(|row| row["id"] == id)
+    }
+
+    fn node_json<'a>(answer: &'a Value, id: &str) -> &'a Value {
+        answer["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .find(|node| node["id"] == id)
+            .expect("node")
+    }
+
+    fn library_cell<'a>(answer: &'a Value, app: &str, node: &str) -> &'a Value {
+        &answer["library"]
+            .as_array()
+            .expect("library")
+            .iter()
+            .find(|entry| entry["id"] == app)
+            .unwrap_or_else(|| panic!("{app} not in the library: {answer}"))["cells"][node]
+    }
+
     #[test]
-    fn only_its_own_good_runs_count() {
+    fn off_and_older_workers_show_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");
         let hub = Arc::new(UnitHub::default());
         let page = page(dir.path(), &hub);
-        node(dir.path(), "w1", now());
-        hub.set_node("w1", 7, no_compile(), jobs(vec![info("zst", "1", "")]));
-        for (id, state) in [("f", "failed"), ("c", "cancelled")] {
-            job(
-                dir.path(),
-                id,
-                "w1",
-                "zst",
-                state,
-                1,
-                100,
-                Some("1"),
-                None,
-                None,
-            );
+        for (id, protocol) in [("old", 8), ("new", 9)] {
+            node(dir.path(), id, now());
+            hub.set_node(id, protocol, no_compile(), jobs(Vec::new()));
         }
-        done(dir.path(), "other", "w1", "gzip", 100, "1");
-        done(dir.path(), "elsewhere", "w2", "zst", 100, "1");
-        let answer = fresh(&page);
-        assert_eq!(cell(&answer, "type:zst", "w1")["checked_ms"], Value::Null);
+        node(dir.path(), "gone", now() - 60_000);
+        let answer = page.apps().expect("apps");
+        assert_eq!(node_json(&answer, "old")["apps"], "old");
+        assert_eq!(node_json(&answer, "new")["apps"], "waiting");
+        assert_eq!(node_json(&answer, "gone")["apps"], "offline");
+        // Off: the Master keeps nothing, even if a Worker sent names.
+        hub.set_apps(
+            "new",
+            checked_apps(AppList {
+                shared: false,
+                apps: vec![app("brave", "Brave", "network")],
+            }),
+        );
+        let answer = page.apps().expect("apps");
+        assert_eq!(node_json(&answer, "new")["apps"], "off");
+        assert_eq!(answer["detected"], json!([]));
+        hub.set_apps("new", shared(vec![app("brave", "Brave", "network")]));
+        let answer = page.apps().expect("apps");
+        assert_eq!(node_json(&answer, "new")["apps"], "shared");
+        assert_eq!(
+            row(&answer, "brave").expect("brave")["nodes"],
+            json!(["new"])
+        );
+        // Off again (H2): gone from the page.
+        hub.set_apps("new", checked_apps(AppList::default()));
+        assert!(row(&page.apps().expect("apps"), "brave").is_none());
     }
 
-    /// When rank 0 (`mpirun`) ends, Fusion stops the other members: they end
-    /// `cancelled` with their part done.
     #[test]
-    fn every_member_of_a_finished_mpi_group_is_checked() {
+    fn known_applications_merge_and_the_others_only_make_room() {
         let dir = tempfile::tempdir().expect("tempdir");
         let hub = Arc::new(UnitHub::default());
         let page = page(dir.path(), &hub);
         for id in ["w1", "w2"] {
             node(dir.path(), id, now());
-            hub.set_node(
-                id,
-                7,
-                no_compile(),
-                jobs(vec![info("mpi", "1", ""), info("ray", "1", "")]),
-            );
         }
-        for (job_type, id) in [("mpi", "m"), ("ray", "r")] {
-            for (member, node, state) in [("main-0", "w1", "failed"), ("rank-0", "w2", "cancelled")]
-            {
-                let job_id = format!("{id}-{member}");
-                job(
-                    dir.path(),
-                    &job_id,
-                    node,
-                    job_type,
-                    state,
-                    50,
-                    100,
-                    Some("1"),
-                    None,
-                    None,
-                );
-                set(
-                    dir.path(),
-                    &format!(
-                        "UPDATE jobs SET run_id = '{id}', member_name = '{member}'
-                         WHERE job_id = '{job_id}'"
-                    ),
-                );
-            }
-        }
-        let answer = fresh(&page);
-        for node in ["w1", "w2"] {
-            assert_eq!(cell(&answer, "mpi", node)["checked_ms"], Value::Null);
-        }
-        set(
-            dir.path(),
-            "UPDATE jobs SET state = 'completed' WHERE member_name = 'main-0'",
+        hub.set_node("w1", 9, no_compile(), jobs(Vec::new()));
+        hub.set_node(
+            "w2",
+            9,
+            no_compile(),
+            jobs(vec![info("blender-render", "4.5.1", "")]),
         );
-        let answer = fresh(&page);
-        for node in ["w1", "w2"] {
-            assert_eq!(cell(&answer, "mpi", node)["checked_ms"], 100, "{node}");
-        }
-        // Only MPI needs every member for its main to end well.
-        assert_eq!(cell(&answer, "type:ray", "w2")["checked_ms"], Value::Null);
-        // One that never started did nothing.
-        set(
-            dir.path(),
-            "UPDATE jobs SET started_ms = NULL WHERE member_name = 'rank-0'",
+        hub.set_apps(
+            "w1",
+            shared(vec![
+                app("org.blender.Blender", "Blender (flatpak)", "graphics"),
+                app("code", "Visual Studio Code", "development"),
+                app("brave-browser", "<img src=x onerror=alert(1)>", "network"),
+                app("gnome-control-center", "Ajustes", "settings"),
+                app("steam", "Steam", "game"),
+            ]),
         );
-        let answer = fresh(&page);
-        assert_eq!(cell(&answer, "mpi", "w2")["checked_ms"], Value::Null);
+        let answer = page.apps().expect("apps");
+        let blender = row(&answer, "blender").expect("blender");
+        assert_eq!(blender["nodes"], json!(["w1", "w2"]));
+        assert_eq!(
+            (blender["answer"].as_str(), blender["known"].as_bool()),
+            (Some("splits"), Some(true))
+        );
+        assert_eq!(blender["status"], "unchecked");
+        assert_eq!(row(&answer, "vscode").expect("vscode")["answer"], "helps");
+        let brave = row(&answer, "brave-browser").expect("brave");
+        assert_eq!(brave["answer"], "room");
+        // Sent as it came: the page writes it as text.
+        assert_eq!(brave["name"], "<img src=x onerror=alert(1)>");
+        assert_eq!(
+            row(&answer, "gnome-control-center").expect("settings")["answer"],
+            "nothing"
+        );
+        assert_eq!(row(&answer, "steam").expect("steam")["category"], "game");
+        // Known ones first.
+        assert_eq!(answer["detected"][0]["id"], "blender");
     }
 
     #[test]
-    fn a_reused_result_checks_nobody() {
+    fn what_a_worker_sends_is_checked() {
+        let mut apps = vec![
+            app("../etc", "Bad id", "other"),
+            app("ok", "a\u{202e}b\x07c", "nonsense"),
+            app("ok", "Twice", "other"),
+            app("blank", " \t ", "other"),
+            app(&"x".repeat(MAX_APP_ID + 1), "Long id", "other"),
+            app("long", &"é".repeat(300), "game"),
+        ];
+        apps.extend((0..600).map(|n| app(&format!("a{n}"), "A", "other")));
+        let list = shared(apps);
+        assert_eq!(list.apps.len(), MAX_APPS);
+        assert_eq!(list.apps[0].id, "ok");
+        assert_eq!(list.apps[0].name, "abc");
+        assert_eq!(list.apps[0].category, "other");
+        assert_eq!(list.apps[1].name.chars().count(), MAX_APP_NAME);
+        assert_eq!(list.apps[1].category, "game");
+    }
+
+    #[test]
+    fn busy_says_only_busy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hub = Arc::new(UnitHub::default());
+        let page = page(dir.path(), &hub);
+        node(dir.path(), "w1", now());
+        hub.set_node("w1", 9, no_compile(), jobs(Vec::new()));
+        set(dir.path(), "UPDATE nodes SET busy = 1");
+        let answer = page.apps().expect("apps");
+        assert_eq!(node_json(&answer, "w1")["busy"], true);
+    }
+
+    #[test]
+    fn the_library_starts_with_the_good_runs_already_stored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hub = Arc::new(UnitHub::default());
+        let page = page(dir.path(), &hub);
+        for id in ["w1", "w2", "w3", "w4"] {
+            node(dir.path(), id, now());
+        }
+        done(dir.path(), "b1", "w1", "blender-render", 100, "4.5.1");
+        done(dir.path(), "b2", "w1", "blender-render", 300, "4.5.2");
+        // A result served from another run checks nobody (RAN).
+        job(
+            dir.path(),
+            "b3",
+            "w2",
+            "blender-render",
+            "completed",
+            200,
+            200,
+            Some("4.5.1"),
+            None,
+            Some("key"),
+        );
+        // Failed, unversioned and other types count for nothing.
+        job(
+            dir.path(),
+            "b4",
+            "w3",
+            "blender-render",
+            "failed",
+            10,
+            20,
+            Some("4.5.1"),
+            None,
+            None,
+        );
+        done(dir.path(), "b5", "w3", "blender-render", 100, "");
+        done(dir.path(), "z1", "w3", "zst", 100, "1");
+        // Every member of an MPI group whose mpirun ended well.
+        for (member, node, state) in [("main-0", "w3", "completed"), ("rank-0", "w4", "cancelled")]
+        {
+            let id = format!("m-{member}");
+            job(
+                dir.path(),
+                &id,
+                node,
+                "mpi",
+                state,
+                50,
+                150,
+                Some("5.0"),
+                None,
+                None,
+            );
+            set(
+                dir.path(),
+                &format!(
+                    "UPDATE jobs SET run_id = 'm', member_name = '{member}' WHERE job_id = '{id}'"
+                ),
+            );
+        }
+        let connection = crate::open_database(dir.path()).expect("open");
+        connection
+            .execute("DROP TABLE app_checks", [])
+            .expect("drop");
+        ensure_schema(&connection).expect("schema");
+        // Only once: a second call keeps what is there.
+        connection
+            .execute("DELETE FROM app_checks WHERE node_id = 'w4'", [])
+            .expect("delete");
+        ensure_schema(&connection).expect("schema");
+        let rows: Vec<(String, String, String, i64)> = connection
+            .prepare("SELECT app, node_id, version, ok_ms FROM app_checks ORDER BY 1, 2")
+            .expect("prepare")
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .expect("query")
+            .collect::<rusqlite::Result<_>>()
+            .expect("rows");
+        assert_eq!(
+            rows,
+            [
+                (
+                    "blender".to_owned(),
+                    "w1".to_owned(),
+                    "4.5.2".to_owned(),
+                    300
+                ),
+                ("mpi".to_owned(), "w3".to_owned(), "5.0".to_owned(), 150),
+            ]
+        );
+        drop(page);
+    }
+
+    #[test]
+    fn a_new_version_means_check_again() {
         let dir = tempfile::tempdir().expect("tempdir");
         let hub = Arc::new(UnitHub::default());
         let page = page(dir.path(), &hub);
         for id in ["w1", "w2", "w3"] {
             node(dir.path(), id, now());
-            hub.set_node(id, 7, no_compile(), jobs(vec![info("zst", "1", "aa")]));
         }
-        job(
+        node(dir.path(), "off", now() - 60_000);
+        let answer = page.apps().expect("apps");
+        assert_eq!(answer["library"], json!([]), "nothing checked yet");
+        set(
             dir.path(),
-            "ran",
-            "w1",
-            "zst",
-            "completed",
-            50,
-            100,
-            Some("1"),
-            Some("aa"),
-            Some("k"),
+            "INSERT INTO app_checks (app, node_id, version, ok_ms, failed_ms, reason) VALUES
+             ('blender', 'w1', '4.5.1', 100, NULL, ''),
+             ('blender', 'w3', '4.5.1', 50, 90, 'different pixels'),
+             ('blender', 'off', '4.5.1', 80, NULL, '')",
         );
-        job(
-            dir.path(),
-            "reused",
-            "w2",
-            "zst",
-            "completed",
-            150,
-            150,
-            Some("1"),
-            Some("aa"),
-            Some("k"),
-        );
-        // Ran in 0 ms, but ran: it has its execution.
-        job(
-            dir.path(),
-            "quick",
-            "w3",
-            "zst",
-            "completed",
-            170,
-            170,
-            Some("1"),
-            Some("aa"),
-            Some("k"),
-        );
-        let connection = crate::open_database(dir.path()).expect("open");
-        for (id, node) in [("ran", "w1"), ("quick", "w3")] {
-            connection
-                .execute(
-                    "INSERT INTO executions (job_id, key, node_id, output_sha256, finished_ms)
-                     VALUES (?1, 'k', ?2, 'out', 1)",
-                    params![id, node],
-                )
-                .expect("execution");
-        }
-        let answer = fresh(&page);
-        assert_eq!(cell(&answer, "type:zst", "w1")["checked_ms"], 100);
-        assert_eq!(cell(&answer, "type:zst", "w2")["checked_ms"], Value::Null);
-        assert_eq!(cell(&answer, "type:zst", "w3")["checked_ms"], 170);
-    }
-
-    #[test]
-    fn another_version_is_not_checked() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let hub = Arc::new(UnitHub::default());
-        let page = page(dir.path(), &hub);
-        node(dir.path(), "w1", now());
-        hub.set_node("w1", 7, no_compile(), jobs(vec![info("zst", "2", "")]));
-        done(dir.path(), "j1", "w1", "zst", 100, "1");
-        let answer = fresh(&page);
-        assert_eq!(cell(&answer, "type:zst", "w1")["checked_ms"], Value::Null);
-    }
-
-    #[test]
-    fn an_announced_hash_must_match() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let hub = Arc::new(UnitHub::default());
-        let page = page(dir.path(), &hub);
-        node(dir.path(), "w1", now());
-        hub.set_node("w1", 7, no_compile(), jobs(vec![info("zst", "1", "aa")]));
-        for (id, hash) in [("bb", Some("bb")), ("none", None)] {
-            job(
-                dir.path(),
-                id,
-                "w1",
-                "zst",
-                "completed",
-                1,
-                100,
-                Some("1"),
-                hash,
-                None,
-            );
-        }
-        let answer = fresh(&page);
-        assert_eq!(cell(&answer, "type:zst", "w1")["checked_ms"], Value::Null);
-        assert_eq!(cell(&answer, "type:zst", "w1")["hash_announced"], true);
-        job(
-            dir.path(),
-            "aa",
-            "w1",
-            "zst",
-            "completed",
-            1,
-            90,
-            Some("1"),
-            Some("aa"),
-            None,
-        );
-        let answer = fresh(&page);
-        assert_eq!(cell(&answer, "type:zst", "w1")["checked_ms"], 90);
-        assert!(
-            !answer.to_string().contains("\"aa\""),
-            "the hash is not sent: {answer}"
-        );
-    }
-
-    #[test]
-    fn an_empty_announced_hash_is_not_compared() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let hub = Arc::new(UnitHub::default());
-        let page = page(dir.path(), &hub);
-        node(dir.path(), "w1", now());
         hub.set_node(
             "w1",
-            7,
+            9,
+            no_compile(),
+            jobs(vec![info("blender-render", "4.5.2", "")]),
+        );
+        hub.set_node("w2", 9, no_compile(), jobs(Vec::new()));
+        hub.set_node(
+            "w3",
+            9,
             no_compile(),
             jobs(vec![info("blender-render", "4.5.1", "")]),
         );
-        job(
-            dir.path(),
-            "j",
-            "w1",
-            "blender-render",
-            "completed",
-            1,
-            100,
-            Some("4.5.1"),
-            Some("bb"),
-            None,
+        let answer = page.apps().expect("apps");
+        assert_eq!(library_cell(&answer, "blender", "w1")["state"], "redo");
+        assert_eq!(library_cell(&answer, "blender", "w2")["state"], "missing");
+        let failed = library_cell(&answer, "blender", "w3");
+        assert_eq!(
+            (failed["state"].as_str(), failed["reason"].as_str()),
+            (Some("failed"), Some("different pixels"))
         );
-        let answer = fresh(&page);
-        assert_eq!(cell(&answer, "blender", "w1")["checked_ms"], 100);
-        assert_eq!(cell(&answer, "blender", "w1")["hash_announced"], false);
-        assert_eq!(cell(&answer, "blender", "w1")["version"], "4.5.1");
-    }
-
-    #[test]
-    fn an_unversioned_type_is_not_checked() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let hub = Arc::new(UnitHub::default());
-        let page = page(dir.path(), &hub);
-        node(dir.path(), "w1", now());
-        hub.set_node("w1", 7, no_compile(), jobs(vec![info("zst", "", "")]));
-        done(dir.path(), "v1", "w1", "zst", 100, "1");
-        let answer = fresh(&page);
-        assert_eq!(cell(&answer, "type:zst", "w1")["checked_ms"], Value::Null);
-        job(
-            dir.path(),
-            "none",
-            "w1",
-            "zst",
-            "completed",
-            1,
-            80,
-            None,
-            None,
-            None,
+        assert_eq!(
+            (failed["ok_ms"].as_i64(), failed["version"].as_str()),
+            (Some(50), Some("4.5.1"))
         );
-        let answer = fresh(&page);
-        assert_eq!(cell(&answer, "type:zst", "w1")["checked_ms"], 80);
-        assert_eq!(cell(&answer, "type:zst", "w1")["version"], "");
-    }
-
-    #[test]
-    fn an_offline_node_has_no_cells() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let hub = Arc::new(UnitHub::default());
-        let page = page(dir.path(), &hub);
-        let compile = || {
-            Some(CompileSupport {
-                available: true,
-                arch: "x86_64".into(),
-                slots: 4,
-                ..CompileSupport::default()
-            })
-        };
-        node(dir.path(), "w1", now() - crate::OFFLINE_AFTER_MS - 1000);
-        hub.set_node("w1", 7, compile(), jobs(vec![info("zst", "1", "")]));
-        node(dir.path(), "gone", now());
-        hub.set_node("gone", 7, compile(), jobs(vec![info("zst", "1", "")]));
-        crate::open_database(dir.path())
-            .expect("open")
-            .execute(
-                "INSERT INTO revoked_nodes (node_id, node_name, revoked_ms) VALUES ('gone', 'gone', 1)",
-                [],
-            )
-            .expect("revoke");
-
-        let answer = fresh(&page);
-        let nodes = answer["nodes"].as_array().expect("nodes");
-        assert_eq!(nodes.len(), 1, "{answer}");
-        assert_eq!(nodes[0]["id"], "w1");
-        assert_eq!(nodes[0]["state"], "offline");
-        for app in answer["apps"].as_array().expect("apps") {
-            assert_eq!(app["cells"], json!({}), "{app}");
-        }
-
-        set(
-            dir.path(),
-            &format!("UPDATE nodes SET last_seen_ms = {}", now()),
+        assert_eq!(library_cell(&answer, "blender", "off")["state"], "checked");
+        // An offline machine keeps what it passed; it says nothing new.
+        assert_eq!(
+            row(&answer, "blender").expect("blender")["status"],
+            "checked"
         );
-        let answer = fresh(&page);
-        assert_eq!(cell(&answer, "type:zst", "w1")["available"], true);
-        assert_eq!(cell(&answer, "compile", "w1")["slots"], 4);
-    }
-
-    #[test]
-    fn mpi_needs_private_networks() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let hub = Arc::new(UnitHub::default());
-        let page = page(dir.path(), &hub);
-        node(dir.path(), "w1", now());
-        let types = vec![info("mpi", "Open MPI 4.1.6", ""), info("zst", "1", "")];
-        hub.set_node("w1", 7, no_compile(), jobs(types.clone()));
-        let answer = fresh(&page);
-        assert_eq!(cell(&answer, "mpi", "w1")["available"], true);
-        assert_eq!(cell(&answer, "mpi", "w1").get("no_networks"), None);
-
         hub.set_node(
             "w1",
-            7,
+            9,
             no_compile(),
-            Some(JobSupport {
-                types,
-                networks: false,
-                ..JobSupport::default()
-            }),
+            jobs(vec![info("blender-render", "4.5.1", "")]),
         );
-        let answer = fresh(&page);
-        assert_eq!(cell(&answer, "mpi", "w1")["available"], false);
-        assert_eq!(cell(&answer, "mpi", "w1")["no_networks"], true);
-        assert_eq!(cell(&answer, "type:zst", "w1")["available"], true);
-    }
-
-    #[test]
-    fn an_old_worker_says_nothing_about_its_jobs() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let hub = Arc::new(UnitHub::default());
-        let page = page(dir.path(), &hub);
-        node(dir.path(), "w1", now());
-        hub.set_node("w1", 5, None, None);
-        let answer = fresh(&page);
-        assert_eq!(answer["nodes"][0]["tells_jobs"], false);
-        assert_ne!(answer["nodes"][0]["compile_reason"], "");
-        for app in answer["apps"].as_array().expect("apps") {
-            assert_eq!(app["cells"], json!({}), "{app}");
-        }
-    }
-
-    #[test]
-    fn integrations_come_first_and_benchmark_is_hidden() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let hub = Arc::new(UnitHub::default());
-        let page = page(dir.path(), &hub);
-        node(dir.path(), "w1", now());
+        let answer = page.apps().expect("apps");
+        assert_eq!(library_cell(&answer, "blender", "w1")["state"], "checked");
+        assert_eq!(library_cell(&answer, "blender", "w1")["version"], "4.5.1");
+        // Without the offline one, a changed version is all there is.
+        set(dir.path(), "DELETE FROM app_checks WHERE node_id = 'off'");
         hub.set_node(
             "w1",
-            7,
+            9,
             no_compile(),
-            jobs(vec![
-                info("zst", "1", ""),
-                info("blender-render", "4.5.1", ""),
-                info("abc", "", ""),
-                info("benchmark", "", ""),
-            ]),
+            jobs(vec![info("blender-render", "4.6", "")]),
         );
-        let answer = fresh(&page);
-        let ids: Vec<&str> = answer["apps"]
-            .as_array()
-            .expect("apps")
-            .iter()
-            .map(|app| app["id"].as_str().expect("id"))
-            .collect();
-        assert_eq!(ids, ["blender", "mpi", "compile", "type:abc", "type:zst"]);
-        assert_eq!(answer["omitted_types"], 0);
+        let answer = page.apps().expect("apps");
+        assert_eq!(row(&answer, "blender").expect("blender")["status"], "redo");
+        // Compiling never enters before its check (part D).
+        assert!(
+            answer["library"]
+                .as_array()
+                .expect("library")
+                .iter()
+                .all(|entry| entry["id"] != "compile")
+        );
     }
 
     #[test]
-    fn a_worker_cannot_flood_the_page() {
+    fn a_worker_cannot_flood_the_hand_made_list() {
         let dir = tempfile::tempdir().expect("tempdir");
         let hub = Arc::new(UnitHub::default());
         let page = page(dir.path(), &hub);
@@ -748,56 +993,151 @@ mod tests {
             .map(|n| info(&format!("t{n:03}"), "1", ""))
             .collect();
         types.push(info(&"x".repeat(129), "1", ""));
-        // Sorts first, so it is shown.
-        types.push(info(
-            &format!("a{}", "y".repeat(127)),
-            &"v".repeat(1000),
-            "",
-        ));
+        types.push(info(&format!("a{}", "y".repeat(127)), "1", ""));
         types.push(info("blender-render", "4.5.1", ""));
-        hub.set_node("w1", 7, no_compile(), jobs(types));
-        let answer = fresh(&page);
-        let apps = answer["apps"].as_array().expect("apps");
-        assert_eq!(apps.len(), 3 + 100);
-        // 151 short generic names, 100 shown; and the long one.
+        types.push(info(BENCHMARK_TYPE, "1", ""));
+        hub.set_node("w1", 9, no_compile(), jobs(types));
+        let answer = page.apps().expect("apps");
+        let manual = answer["manual"].as_array().expect("manual");
+        assert_eq!(manual.len(), 100);
         assert_eq!(answer["omitted_types"], 52);
-        let long = cell(&answer, &format!("type:a{}", "y".repeat(127)), "w1");
-        assert_eq!(
-            long["version"].as_str().expect("version").chars().count(),
-            128
+        assert_eq!(manual[0]["type"], format!("a{}", "y".repeat(127)));
+        assert!(
+            manual
+                .iter()
+                .all(|entry| entry["type"] != "blender-render" && entry["type"] != BENCHMARK_TYPE)
         );
-        assert!(long["version"].as_str().expect("version").ends_with('…'));
-        assert_eq!(cell(&answer, "blender", "w1")["version"], "4.5.1");
+    }
+
+    fn check_row(
+        dir: &Path,
+        app: &str,
+        node: &str,
+    ) -> Option<(String, Option<i64>, Option<i64>, String)> {
+        use rusqlite::OptionalExtension;
+        crate::open_database(dir)
+            .expect("open")
+            .query_row(
+                "SELECT version, ok_ms, failed_ms, reason FROM app_checks WHERE app = ?1 AND node_id = ?2",
+                [app, node],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .expect("query")
     }
 
     #[test]
-    fn compile_has_no_checked() {
+    fn each_ended_job_is_noted_and_a_failure_keeps_the_last_good_run() {
         let dir = tempfile::tempdir().expect("tempdir");
         let hub = Arc::new(UnitHub::default());
-        let page = page(dir.path(), &hub);
-        node(dir.path(), "w1", now());
-        hub.set_node(
-            "w1",
-            7,
-            Some(CompileSupport {
-                available: true,
-                arch: "x86_64".into(),
-                slots: 4,
-                ..CompileSupport::default()
-            }),
-            jobs(Vec::new()),
+        let _page = page(dir.path(), &hub);
+        for id in ["w1", "w2", "w3"] {
+            node(dir.path(), id, now());
+        }
+        let connection = crate::open_database(dir.path()).expect("open");
+        let note = |id: &str, at: i64| note_app_check(&connection, id, at).expect("note");
+        done(dir.path(), "b1", "w1", "blender-render", 100, "4.5.1");
+        note("b1", 100);
+        assert_eq!(
+            check_row(dir.path(), "blender", "w1"),
+            Some(("4.5.1".into(), Some(100), None, String::new()))
         );
-        let answer = fresh(&page);
-        let compile = cell(&answer, "compile", "w1");
-        assert_eq!(compile["arch"], "x86_64");
-        assert_eq!(compile["slots"], 4);
-        assert_eq!(compile.get("checked_ms"), None);
-        assert_eq!(answer["nodes"][0]["compile_reason"], "");
-
-        hub.set_node("w1", 7, no_compile(), jobs(Vec::new()));
-        let answer = fresh(&page);
-        assert_eq!(cell(&answer, "compile", "w1"), &Value::Null);
-        assert_eq!(answer["nodes"][0]["compile_reason"], "not allowed");
+        job(
+            dir.path(),
+            "b2",
+            "w1",
+            "blender-render",
+            "failed",
+            150,
+            200,
+            Some("4.5.1"),
+            None,
+            None,
+        );
+        set(
+            dir.path(),
+            "UPDATE jobs SET message = 'exit status 1' WHERE job_id = 'b2'",
+        );
+        note("b2", 200);
+        assert_eq!(
+            check_row(dir.path(), "blender", "w1"),
+            Some(("4.5.1".into(), Some(100), Some(200), "exit status 1".into()))
+        );
+        done(dir.path(), "b3", "w1", "blender-render", 300, "4.6");
+        note("b3", 300);
+        assert_eq!(
+            check_row(dir.path(), "blender", "w1").map(|row| (row.0, row.1)),
+            Some(("4.6".into(), Some(300)))
+        );
+        // A served result, an unversioned run, a cancelled one and other types note nothing.
+        job(
+            dir.path(),
+            "r1",
+            "w2",
+            "blender-render",
+            "completed",
+            200,
+            200,
+            Some("4.5.1"),
+            None,
+            Some("key"),
+        );
+        done(dir.path(), "u1", "w2", "blender-render", 200, "");
+        job(
+            dir.path(),
+            "c1",
+            "w2",
+            "blender-render",
+            "cancelled",
+            10,
+            20,
+            Some("4.5.1"),
+            None,
+            None,
+        );
+        done(dir.path(), "z1", "w2", "zst", 200, "1");
+        for id in ["r1", "u1", "c1", "z1"] {
+            note(id, 200);
+        }
+        assert_eq!(check_row(dir.path(), "blender", "w2"), None);
+        assert_eq!(check_row(dir.path(), "zst", "w2"), None);
+        // MPI: when main-0 ends well, every member that started is noted.
+        for (member, node, state, started) in [
+            ("main-0", "w2", "completed", Some(50)),
+            ("rank-0", "w3", "running", Some(60)),
+            ("rank-1", "w1", "queued", None),
+        ] {
+            let id = format!("m-{member}");
+            job(
+                dir.path(),
+                &id,
+                node,
+                "mpi",
+                state,
+                0,
+                150,
+                Some("5.0"),
+                None,
+                None,
+            );
+            let started = started.map_or("NULL".to_owned(), |ms: i64| ms.to_string());
+            set(
+                dir.path(),
+                &format!(
+                    "UPDATE jobs SET run_id = 'm', member_name = '{member}', started_ms = {started} WHERE job_id = '{id}'"
+                ),
+            );
+        }
+        note("m-main-0", 400);
+        assert_eq!(
+            check_row(dir.path(), "mpi", "w2").and_then(|row| row.1),
+            Some(400)
+        );
+        assert_eq!(
+            check_row(dir.path(), "mpi", "w3").and_then(|row| row.1),
+            Some(400)
+        );
+        assert_eq!(check_row(dir.path(), "mpi", "w1"), None, "never started");
     }
 
     #[tokio::test]
@@ -829,7 +1169,7 @@ mod tests {
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
         let body: Value =
             serde_json::from_str(answer.split("\r\n\r\n").nth(1).expect("body")).expect("json");
-        assert_eq!(body["apps"][0]["id"], "blender");
+        assert_eq!(body["library"], json!([]));
         let answer = ask("POST", here).await;
         assert!(answer.starts_with("HTTP/1.1 405"), "{answer}");
         let answer = ask("GET", format!("evil.example:{}", address.port())).await;
@@ -871,12 +1211,13 @@ mod tests {
         use crate::dashboard::{APP_CSS, INDEX};
         assert!(INDEX.contains(r##"href="#/apps/library""##));
         assert!(INDEX.contains(r##"href="#/apps/detected""##));
+        assert!(INDEX.contains(r##"href="#/apps/sheets""##));
         // drawChrome reads each link's icon every second.
         let links: Vec<&str> = INDEX
             .split("<a ")
             .filter(|link| link.contains(r#"data-route="apps""#))
             .collect();
-        assert_eq!(links.len(), 2);
+        assert_eq!(links.len(), 3);
         for link in links {
             let link = &link[..link.find("</a>").expect("closed")];
             assert!(link.contains(r##"<use href="#i-"##), "{link}");
@@ -884,51 +1225,68 @@ mod tests {
         assert!(APP_CSS.contains(r#"[data-estado="apps-error"] .view-error"#));
 
         let same = ["app_name_blender", "app_name_mpi"];
-        let mut keys = vec![
+        let mut keys: Vec<String> = [
             "nav_apps",
             "nav_apps_library",
             "nav_apps_detected",
+            "nav_apps_sheets",
+            "sh_intro",
+            "sh_empty",
+            "sh_nobody",
+            "sh_launch",
+            "sh_doing",
+            "sh_done",
+            "sh_cancelled",
+            "e_sheet_unknown",
+            "e_sheet_value",
+            "e_sheet_busy",
             "app_library_intro",
             "app_detected_intro",
             "app_col_app",
             "app_name_blender",
             "app_name_mpi",
-            "app_name_compile",
-            "app_name_generic",
-            "app_announced",
-            "app_level_checked",
-            "app_checked",
-            "app_finished_unversioned",
-            "app_same_version",
-            "app_unchecked",
-            "app_available",
-            "app_paused",
-            "app_drained",
-            "app_no_networks",
-            "app_not_announced",
-            "app_old_worker",
-            "app_offline",
-            "app_versions_differ",
-            "app_compile_cell",
-            "app_generic",
-            "app_integration",
-            "app_omitted",
             "app_filter_node",
-            "app_filter_level",
-            "app_filter_kind",
+            "app_search",
+            "app_show_all",
+            "app_col_does",
+            "app_col_where",
+            "app_col_status",
+            "app_answer_splits",
+            "app_answer_helps",
+            "app_answer_room",
+            "app_answer_nothing",
+            "app_room_where",
+            "app_room_here",
+            "app_room_unknown",
+            "app_status_checked",
+            "app_status_unchecked",
+            "app_check_note",
+            "app_status_redo",
+            "app_share_off",
+            "app_share_old",
+            "app_share_waiting",
+            "app_busy",
+            "app_manual",
+            "app_omitted",
+            "app_none_detected",
+            "app_lib_works",
+            "app_lib_checked",
+            "app_lib_failed",
+            "app_lib_last_ok",
+            "app_lib_redo",
+            "app_lib_missing",
+            "app_lib_unchecked",
+            "app_lib_empty",
+            "app_lib_how",
             "card_what",
             "card_needs",
             "card_limits",
             "card_validated",
-            "card_open",
-            "card_in_network",
-            "card_in_network_compile",
-            "card_generic_in_network",
         ]
         .into_iter()
         .map(String::from)
-        .collect::<Vec<_>>();
-        for card in ["blender", "mpi", "compile", "generic"] {
+        .collect();
+        for card in ["blender", "mpi"] {
             for part in ["what", "needs", "limits", "validated"] {
                 keys.push(format!("card_{card}_{part}"));
             }
@@ -940,30 +1298,5 @@ mod tests {
                 assert_ne!(found[0], found[1], "{key} is not translated");
             }
         }
-    }
-
-    #[test]
-    fn checked_is_read_every_30_seconds() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let hub = Arc::new(UnitHub::default());
-        let page = page(dir.path(), &hub);
-        node(dir.path(), "w1", now());
-        hub.set_node("w1", 7, no_compile(), jobs(vec![info("zst", "1", "")]));
-        let answer = page.apps().expect("apps");
-        assert_eq!(cell(&answer, "type:zst", "w1")["checked_ms"], Value::Null);
-
-        done(dir.path(), "j1", "w1", "zst", 100, "1");
-        set(dir.path(), "UPDATE nodes SET paused = 1");
-        let answer = page.apps().expect("apps");
-        assert_eq!(cell(&answer, "type:zst", "w1")["checked_ms"], Value::Null);
-        assert_eq!(cell(&answer, "type:zst", "w1")["available"], false);
-
-        if let Some((at, _)) = page.checked.lock().expect("checked").as_mut() {
-            *at = Instant::now()
-                .checked_sub(CHECKED_EVERY + Duration::from_secs(1))
-                .expect("past");
-        }
-        let answer = page.apps().expect("apps");
-        assert_eq!(cell(&answer, "type:zst", "w1")["checked_ms"], 100);
     }
 }

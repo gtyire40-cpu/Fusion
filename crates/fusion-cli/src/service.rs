@@ -207,8 +207,10 @@ fn unit_text(role: Role, exe: &Path, args: &[String], cpu_weight: u16) -> String
             "Fusion Worker",
             "network-online.target fusion-master.service",
             // Its jobs' limits need the cgroup delegated; the owner's
-            // programs come first (`--cpu-weight`).
-            format!("Delegate=yes\nCPUWeight={cpu_weight}\n"),
+            // programs come first (`--cpu-weight`). Mixed: only the Worker
+            // gets the signal, and stops its jobs itself; those that got it
+            // too seemed to have ended on their own.
+            format!("KillMode=mixed\nDelegate=yes\nCPUWeight={cpu_weight}\n"),
         ),
     };
     let mut command = vec![quote(&exe.to_string_lossy())];
@@ -268,7 +270,7 @@ pub(crate) fn default_worker_dir(command: &mut fusion_worker::WorkerCommand) {
     use fusion_worker::WorkerCommand::{Budget, Pause, Resume, Types};
     if let Pause { data_dir, .. }
     | Resume { data_dir, .. }
-    | Types { data_dir }
+    | Types { data_dir, .. }
     | Budget { data_dir, .. } = command
     {
         if data_dir.is_none() {
@@ -354,7 +356,7 @@ mod tests {
             )
         );
         assert!(text.contains("\"/tmp/w 1\""));
-        assert!(text.contains("Delegate=yes\nCPUWeight=50\n"));
+        assert!(text.contains("KillMode=mixed\nDelegate=yes\nCPUWeight=50\n"));
         assert!(text.contains("WantedBy=default.target"));
     }
 

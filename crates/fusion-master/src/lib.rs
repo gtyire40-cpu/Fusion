@@ -12,6 +12,7 @@ mod relay;
 pub mod render;
 pub mod service;
 pub mod shared_cache;
+pub mod sheets;
 pub mod upkeep;
 
 use std::{
@@ -910,6 +911,7 @@ pub(crate) fn forget(data_dir: &Path, node: &str) -> Result<Forgotten> {
         [&node_id],
     )?;
     transaction.execute("DELETE FROM node_notes WHERE node_id = ?1", [&node_id])?;
+    transaction.execute("DELETE FROM app_checks WHERE node_id = ?1", [&node_id])?;
     let pairing_request = transaction.execute(
         "DELETE FROM pairing_requests WHERE node_id = ?1",
         [&node_id],
@@ -1241,10 +1243,12 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
     };
     relay::follow_runs(data_dir.clone(), Arc::clone(&nodes.relay));
     let workers = jobs::ConnectedWorkers::default();
+    let channels = Arc::new(Mutex::new(Some(tokio::task::JoinSet::new())));
     let job_api = jobs::JobApi {
         data_dir: data_dir.clone(),
         workers: workers.clone(),
         hub: Arc::clone(&hub),
+        channels: Arc::clone(&channels),
     };
     let build_api = build::BuildApi {
         data_dir: data_dir.clone(),
@@ -1262,11 +1266,12 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
             announcing: announcement.is_some(),
         };
         let shared = planner.shared_cache();
-        let (data_dir, hub) = (data_dir.clone(), Arc::clone(&hub));
+        let (data_dir, hub, builds) = (data_dir.clone(), Arc::clone(&hub), build_api.clone());
         async move {
             match dashboard_listener {
                 Some(listener) => {
                     let page = dashboard::Dashboard::new(data_dir, hub, shared, setup)?;
+                    let _ = page.builds.set(builds);
                     dashboard::serve(listener, Arc::new(page)).await
                 }
                 None => std::future::pending().await,
@@ -1311,7 +1316,12 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
         ))
         .serve_with_incoming(TcpListenerStream::new(pairing_code_listener));
     let ca_server = serve_ca(ca_listener, Arc::new(identity.ca_pem));
-    let dispatcher = jobs::run_dispatcher(data_dir.clone(), workers, Arc::clone(&hub));
+    // Its own task: its SQLite work hands its thread over (`blocking`).
+    let dispatcher = tokio::spawn(jobs::run_dispatcher(
+        data_dir.clone(),
+        workers,
+        Arc::clone(&hub),
+    ));
     tokio::pin!(
         pair_server,
         node_server,
@@ -1327,7 +1337,7 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
         result = &mut node_server => result.with_context(|| fusion_i18n::t!("node service stopped", "el servicio de nodos se paró")),
         result = &mut code_server => result.with_context(|| fusion_i18n::t!("code pairing service stopped", "el servicio de emparejamiento con código se paró")),
         result = &mut ca_server => result.with_context(|| fusion_i18n::t!("CA download service stopped", "el servicio de descarga de la CA se paró")),
-        result = &mut dispatcher => result.with_context(|| fusion_i18n::t!("job dispatcher stopped", "el repartidor de trabajos se paró")),
+        result = &mut dispatcher => result.map_err(anyhow::Error::from).and_then(|result| result).with_context(|| fusion_i18n::t!("job dispatcher stopped", "el repartidor de trabajos se paró")),
         result = &mut build_server => result.with_context(|| fusion_i18n::t!("compilation request service stopped", "el servicio de peticiones de compilación se paró")),
         result = &mut dashboard_server => result.context("dashboard stopped"),
         result = tokio::signal::ctrl_c() => {
@@ -1337,7 +1347,30 @@ async fn start(advertise_host: Option<&str>, binds: Binds, data_dir: PathBuf) ->
             Ok(())
         }
     };
+    // Whatever still waits for a database that another program holds: the
+    // queue is on disk, as if the power went off.
+    std::thread::spawn(|| {
+        std::thread::sleep(STOP_WITHIN);
+        eprintln!(
+            "{}",
+            t!(
+                "WARNING: the database is still busy; closing without waiting for it.",
+                "AVISO: la base de datos sigue ocupada; se cierra sin esperarla."
+            )
+        );
+        std::process::exit(1);
+    });
+    // Ended before the runtime: one coming back from the database to a
+    // runtime that is closing panics.
+    let open = channels.lock().expect("channels lock").take();
+    if let Some(mut open) = open {
+        open.shutdown().await;
+    }
     daily_backups.abort();
+    dispatcher.abort();
+    if !dispatcher.is_finished() {
+        let _ = (&mut dispatcher).await;
+    }
     // Withdrawing waits for the goodbye packet: keep it off the async threads.
     if let Some(announcement) = announcement {
         let _ = tokio::task::spawn_blocking(move || announcement.withdraw()).await;
@@ -1906,79 +1939,81 @@ impl NodeService for NodeApi {
             return Err(Status::invalid_argument("invalid node name"));
         }
 
-        let connection = open_database(&self.data_dir)
-            .map_err(|error| Status::internal(format!("opening node database: {error}")))?;
-        // Authorization first: a revoked Worker is told it is revoked, whatever
-        // its version.
-        reject_revoked(&connection, &cert_node_id)?;
-        let paired_name = connection
-            .query_row(
-                "SELECT node_name FROM pairing_requests WHERE node_id = ?1 AND state = 2",
-                [&register.node_id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(|error| Status::internal(format!("checking worker pairing: {error}")))?
-            .ok_or_else(|| {
-                Status::permission_denied(fusion_i18n::t!(
-                    "worker has not been approved",
-                    "el Worker no ha sido aprobado"
-                ))
-            })?;
-        if paired_name != register.node_name {
-            return Err(Status::permission_denied(fusion_i18n::t!(
-                "node name does not match the approved pairing request",
-                "el nombre del nodo no corresponde a la petición de emparejamiento aprobada"
-            )));
-        }
-
-        let Some(worker_protocols) = protocol::worker_range(
-            &register.protocol_version,
-            register.min_protocol,
-            register.max_protocol,
-        ) else {
-            return Err(Status::invalid_argument(format!(
-                "invalid protocol versions: {:?} ({}-{})",
-                register.protocol_version, register.min_protocol, register.max_protocol
-            )));
-        };
-        let Some(negotiated) = protocol::negotiate(&worker_protocols, &protocol::supported())
-        else {
-            let mismatch = protocol::Mismatch {
-                worker: worker_protocols,
-                master: protocol::supported(),
-                worker_software: Some(register.software_version.clone()),
-                master_software: Some(protocol::SOFTWARE_VERSION.to_owned()),
-            };
-            eprintln!(
-                "{}",
-                fusion_i18n::t!(
-                    "Refused {} ({}): {mismatch}",
-                    "Rechazado {} ({}): {mismatch}",
-                    register.node_name,
-                    register.node_id
+        blocking(|| {
+            let connection = open_database(&self.data_dir)
+                .map_err(|error| Status::internal(format!("opening node database: {error}")))?;
+            // Authorization first: a revoked Worker is told it is revoked, whatever
+            // its version.
+            reject_revoked(&connection, &cert_node_id)?;
+            let paired_name = connection
+                .query_row(
+                    "SELECT node_name FROM pairing_requests WHERE node_id = ?1 AND state = 2",
+                    [&register.node_id],
+                    |row| row.get::<_, String>(0),
                 )
-            );
-            return Err(Status::failed_precondition(mismatch.to_string()));
-        };
-        let last_seen = now_unix_ms()
-            .map_err(|error| Status::internal(format!("reading system clock: {error}")))?;
-        connection
-            .execute(
-                "INSERT INTO nodes (node_id, node_name, protocol_version, last_seen_ms, software_version) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(node_id) DO UPDATE SET node_name = excluded.node_name, protocol_version = excluded.protocol_version, last_seen_ms = excluded.last_seen_ms, software_version = excluded.software_version",
-                params![register.node_id, register.node_name, negotiated.to_string(), last_seen, register.software_version],
-            )
-            .map_err(|error| Status::internal(format!("registering worker: {error}")))?;
+                .optional()
+                .map_err(|error| Status::internal(format!("checking worker pairing: {error}")))?
+                .ok_or_else(|| {
+                    Status::permission_denied(fusion_i18n::t!(
+                        "worker has not been approved",
+                        "el Worker no ha sido aprobado"
+                    ))
+                })?;
+            if paired_name != register.node_name {
+                return Err(Status::permission_denied(fusion_i18n::t!(
+                    "node name does not match the approved pairing request",
+                    "el nombre del nodo no corresponde a la petición de emparejamiento aprobada"
+                )));
+            }
 
-        self.hub.set_node(
-            &register.node_id,
-            negotiated,
-            register.compile.clone(),
-            register.jobs.clone(),
-        );
-        let mut status = node_status(register.node_id, register.node_name, last_seen);
-        status.protocol = negotiated;
-        Ok(Response::new(status))
+            let Some(worker_protocols) = protocol::worker_range(
+                &register.protocol_version,
+                register.min_protocol,
+                register.max_protocol,
+            ) else {
+                return Err(Status::invalid_argument(format!(
+                    "invalid protocol versions: {:?} ({}-{})",
+                    register.protocol_version, register.min_protocol, register.max_protocol
+                )));
+            };
+            let Some(negotiated) = protocol::negotiate(&worker_protocols, &protocol::supported())
+            else {
+                let mismatch = protocol::Mismatch {
+                    worker: worker_protocols,
+                    master: protocol::supported(),
+                    worker_software: Some(register.software_version.clone()),
+                    master_software: Some(protocol::SOFTWARE_VERSION.to_owned()),
+                };
+                eprintln!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "Refused {} ({}): {mismatch}",
+                        "Rechazado {} ({}): {mismatch}",
+                        register.node_name,
+                        register.node_id
+                    )
+                );
+                return Err(Status::failed_precondition(mismatch.to_string()));
+            };
+            let last_seen = now_unix_ms()
+                .map_err(|error| Status::internal(format!("reading system clock: {error}")))?;
+            connection
+                .execute(
+                    "INSERT INTO nodes (node_id, node_name, protocol_version, last_seen_ms, software_version) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(node_id) DO UPDATE SET node_name = excluded.node_name, protocol_version = excluded.protocol_version, last_seen_ms = excluded.last_seen_ms, software_version = excluded.software_version, busy = 0",
+                    params![register.node_id, register.node_name, negotiated.to_string(), last_seen, register.software_version],
+                )
+                .map_err(|error| Status::internal(format!("registering worker: {error}")))?;
+
+            self.hub.set_node(
+                &register.node_id,
+                negotiated,
+                register.compile.clone(),
+                register.jobs.clone(),
+            );
+            let mut status = node_status(register.node_id, register.node_name, last_seen);
+            status.protocol = negotiated;
+            Ok(Response::new(status))
+        })
     }
 
     async fn heartbeat(
@@ -1993,31 +2028,44 @@ impl NodeService for NodeApi {
                 "node_id no corresponde al certificado del cliente"
             )));
         }
-        let connection = open_database(&self.data_dir)
-            .map_err(|error| Status::internal(format!("opening node database: {error}")))?;
-        reject_revoked(&connection, &cert_node_id)?;
-        let node_name = connection
-            .query_row(
-                "SELECT node_name FROM nodes WHERE node_id = ?1",
-                [&heartbeat.node_id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(|error| Status::internal(format!("checking registered worker: {error}")))?
-            .ok_or_else(|| {
-                Status::permission_denied(fusion_i18n::t!(
-                    "worker is not registered",
-                    "el Worker no está registrado"
-                ))
-            })?;
-        let last_seen = now_unix_ms()
-            .map_err(|error| Status::internal(format!("reading system clock: {error}")))?;
-        connection
-            .execute(
-                "UPDATE nodes SET last_seen_ms = ?2, paused = ?3 WHERE node_id = ?1",
-                params![heartbeat.node_id, last_seen, heartbeat.paused],
-            )
-            .map_err(|error| Status::internal(format!("updating heartbeat: {error}")))?;
+        let (node_name, last_seen) = blocking(|| -> Result<(String, i64), Status> {
+            let connection = open_database(&self.data_dir)
+                .map_err(|error| Status::internal(format!("opening node database: {error}")))?;
+            reject_revoked(&connection, &cert_node_id)?;
+            let node_name = connection
+                .query_row(
+                    "SELECT node_name FROM nodes WHERE node_id = ?1",
+                    [&heartbeat.node_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|error| Status::internal(format!("checking registered worker: {error}")))?
+                .ok_or_else(|| {
+                    Status::permission_denied(fusion_i18n::t!(
+                        "worker is not registered",
+                        "el Worker no está registrado"
+                    ))
+                })?;
+            let last_seen = now_unix_ms()
+                .map_err(|error| Status::internal(format!("reading system clock: {error}")))?;
+            connection
+                .execute(
+                    "UPDATE nodes SET last_seen_ms = ?2, paused = ?3, busy = ?4 WHERE node_id = ?1",
+                    params![
+                        heartbeat.node_id,
+                        last_seen,
+                        heartbeat.paused,
+                        heartbeat.busy
+                    ],
+                )
+                .map_err(|error| Status::internal(format!("updating heartbeat: {error}")))?;
+            Ok((node_name, last_seen))
+        })?;
+        // Aplicaciones: only when it changed or the connection is new.
+        if let Some(apps) = heartbeat.apps {
+            self.hub
+                .set_apps(&cert_node_id, dashboard::checked_apps(apps));
+        }
         if let Some(budget) = heartbeat.budget {
             self.hub.set_job_budget(
                 &cert_node_id,
@@ -2067,39 +2115,43 @@ impl NodeService for NodeApi {
             )));
         }
         validate_capabilities(&capabilities)?;
-        let connection = open_database(&self.data_dir)
-            .map_err(|error| Status::internal(format!("opening node database: {error}")))?;
-        reject_revoked(&connection, &cert_node_id)?;
-        let node_name = connection
-            .query_row(
-                "SELECT node_name FROM nodes WHERE node_id = ?1",
-                [&capabilities.node_id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(|error| Status::internal(format!("checking registered worker: {error}")))?
-            .ok_or_else(|| {
-                Status::permission_denied(fusion_i18n::t!(
-                    "worker is not registered",
-                    "el Worker no está registrado"
-                ))
+        blocking(|| {
+            let connection = open_database(&self.data_dir)
+                .map_err(|error| Status::internal(format!("opening node database: {error}")))?;
+            reject_revoked(&connection, &cert_node_id)?;
+            let node_name = connection
+                .query_row(
+                    "SELECT node_name FROM nodes WHERE node_id = ?1",
+                    [&capabilities.node_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|error| Status::internal(format!("checking registered worker: {error}")))?
+                .ok_or_else(|| {
+                    Status::permission_denied(fusion_i18n::t!(
+                        "worker is not registered",
+                        "el Worker no está registrado"
+                    ))
+                })?;
+
+            let received_at = now_unix_ms()
+                .map_err(|error| Status::internal(format!("reading system clock: {error}")))?;
+            let node_id = capabilities.node_id.clone();
+            let snapshot = snapshot_from_proto(capabilities).map_err(|error| {
+                Status::invalid_argument(format!("invalid capabilities: {error}"))
             })?;
+            let serialized = serde_json::to_string(&snapshot).map_err(|error| {
+                Status::internal(format!("serializing node capabilities: {error}"))
+            })?;
+            connection
+                .execute(
+                    "UPDATE nodes SET capabilities_json = ?2, capabilities_updated_ms = ?3, last_seen_ms = ?3 WHERE node_id = ?1",
+                    params![node_id, serialized, received_at],
+                )
+                .map_err(|error| Status::internal(format!("storing node capabilities: {error}")))?;
 
-        let received_at = now_unix_ms()
-            .map_err(|error| Status::internal(format!("reading system clock: {error}")))?;
-        let node_id = capabilities.node_id.clone();
-        let snapshot = snapshot_from_proto(capabilities)
-            .map_err(|error| Status::invalid_argument(format!("invalid capabilities: {error}")))?;
-        let serialized = serde_json::to_string(&snapshot)
-            .map_err(|error| Status::internal(format!("serializing node capabilities: {error}")))?;
-        connection
-            .execute(
-                "UPDATE nodes SET capabilities_json = ?2, capabilities_updated_ms = ?3, last_seen_ms = ?3 WHERE node_id = ?1",
-                params![node_id, serialized, received_at],
-            )
-            .map_err(|error| Status::internal(format!("storing node capabilities: {error}")))?;
-
-        Ok(Response::new(node_status(node_id, node_name, received_at)))
+            Ok(Response::new(node_status(node_id, node_name, received_at)))
+        })
     }
 }
 
@@ -2316,7 +2368,10 @@ fn node_status(node_id: String, node_name: String, last_seen: i64) -> NodeStatus
 /// 6: the job column `useful_until_ms` (Predictive Compute 1b).
 /// 7: the job column `result_comparator` (FCC).
 /// 8: the job column `batch_pieces` (how many pieces its batch has).
-const SCHEMA_VERSION: i64 = 8;
+/// 9: the job columns `attempt_id` (which sending of it is the current one)
+/// and `req_sheet` (Phase 7b: the data sheet its batch uses), and the table
+/// `sheets` (Phase 7c: those that batches were split with).
+const SCHEMA_VERSION: i64 = 9;
 
 fn schema_version(connection: &Connection) -> Result<i64> {
     Ok(connection.query_row("PRAGMA user_version", [], |row| row.get(0))?)
@@ -2444,8 +2499,16 @@ pub(crate) fn master_running(data_dir: &Path) -> bool {
 /// exclusive transaction, so a cut leaves the database as it was.
 fn initialize_database(data_dir: &Path) -> Result<()> {
     std::fs::create_dir_all(data_dir)?;
+    // Else it would start with an empty database, and no word about it.
+    if !backup::database_path(data_dir).exists() && data_dir.join(backup::RESTORING).exists() {
+        bail!(t!(
+            "a restore was cut short and {} has no database: run fusion master restore again (what it replaced is there as fusion.sqlite3.before-restore-…)",
+            "una restauración se cortó a medias y {} no tiene base de datos: repite fusion master restore (lo que había está ahí como fusion.sqlite3.before-restore-…)",
+            data_dir.display()
+        ));
+    }
     let mut connection = Connection::open(data_dir.join("fusion.sqlite3"))?;
-    connection.busy_timeout(Duration::from_secs(5))?;
+    connection.busy_timeout(BUSY)?;
     let version = schema_version(&connection)?;
     if version > SCHEMA_VERSION {
         bail!(t!(
@@ -2501,6 +2564,7 @@ fn initialize_database(data_dir: &Path) -> Result<()> {
     build::ensure_schema(&migration)?;
     code_pairing::ensure_schema(&migration)?;
     dashboard::admin::ensure_schema(&migration)?;
+    dashboard::ensure_apps_schema(&migration)?;
     if version < 8 {
         batch::size_old_batches(&migration)?;
     }
@@ -2508,6 +2572,26 @@ fn initialize_database(data_dir: &Path) -> Result<()> {
     migration.commit()?;
     Ok(())
 }
+
+/// Runs SQLite work from async code. A write waits up to [`BUSY`] for its
+/// turn; on an async thread that stops every task of that thread, the
+/// network ones included, for as long (measured: a 35 s lock froze the
+/// dashboard and cut every Worker's connection). Outside a multi-thread
+/// runtime (tests) it just runs.
+pub(crate) fn blocking<T>(work: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|handle| handle.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        _ => work(),
+    }
+}
+
+/// How long the Master may take to stop: less than the 30 s of its unit.
+const STOP_WITHIN: Duration = Duration::from_secs(20);
+
+/// How long a write waits its turn. Each one is brief, but on a computer
+/// that is writing hard to its disk even a brief one can take seconds.
+const BUSY: Duration = Duration::from_secs(30);
 
 /// Opens the database of a Master's data directory for clients and for the
 /// running Master. Never creates it nor changes its schema: only
@@ -2529,7 +2613,7 @@ fn open_database(data_dir: &Path) -> Result<Connection> {
             | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .with_context(|| format!("opening database in {}", data_dir.display()))?;
-    connection.busy_timeout(Duration::from_secs(5))?;
+    connection.busy_timeout(BUSY)?;
     let version = schema_version(&connection)?;
     if version < SCHEMA_VERSION {
         bail!(t!(
@@ -2572,7 +2656,8 @@ fn ensure_node_capability_columns(connection: &Connection) -> Result<()> {
     }
     // Phase 5c: drained by the Master (`fusion nodes drain`) and paused by
     // its owner (`fusion worker pause`, told in each heartbeat).
-    for column in ["drained", "paused"] {
+    // Aplicaciones (C): an application its owner marked is open.
+    for column in ["drained", "paused", "busy"] {
         if !columns.iter().any(|existing| existing == column) {
             connection.execute(
                 &format!("ALTER TABLE nodes ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"),
@@ -2613,17 +2698,22 @@ pub(crate) fn drain_node(
 }
 
 /// Phase 5c: why a node takes no new jobs or units, if it does not.
-pub(crate) fn hold_reason(drained: bool, paused: bool) -> Option<String> {
-    match (drained, paused) {
-        (true, _) => Some(fusion_i18n::t!(
+/// Aplicaciones (C): `busy` never says which application.
+pub(crate) fn hold_reason(drained: bool, paused: bool, busy: bool) -> Option<String> {
+    match (drained, paused, busy) {
+        (true, _, _) => Some(fusion_i18n::t!(
             "drained (fusion nodes undrain to use it again)",
             "drenado (fusion nodes undrain para volver a usarlo)"
         )),
-        (false, true) => Some(fusion_i18n::t!(
+        (false, true, _) => Some(fusion_i18n::t!(
             "paused by its owner",
             "pausado por su dueño"
         )),
-        (false, false) => None,
+        (false, false, true) => Some(fusion_i18n::t!(
+            "busy: its owner is using it",
+            "ocupado por su dueño"
+        )),
+        (false, false, false) => None,
     }
 }
 
@@ -2804,6 +2894,7 @@ mod tests {
                     type_version: None,
                     network: None,
                     useful_for_secs: None,
+                    not_before_ms: None,
                     node: Some(node.to_owned()),
                     job_type: "echo".to_owned(),
                     args: Vec::new(),
@@ -2952,6 +3043,7 @@ mod tests {
                     type_version: None,
                     network: None,
                     useful_for_secs: None,
+                    not_before_ms: None,
                     node: Some(node.to_owned()),
                     job_type: "echo".to_owned(),
                     args: Vec::new(),

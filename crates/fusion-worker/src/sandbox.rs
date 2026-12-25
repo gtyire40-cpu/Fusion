@@ -176,6 +176,48 @@ pub fn sandbox_args(
     args
 }
 
+/// [`sandbox_args`] for `program` as it was given, which may be a link, and
+/// the path to run after them.
+pub fn wrap(
+    program: &Path,
+    work_dir: &Path,
+    job_id: &str,
+    threads: &str,
+    library_threads: &str,
+    read_only: &[PathBuf],
+) -> (Vec<OsString>, PathBuf) {
+    let real = std::fs::canonicalize(program).unwrap_or_else(|_| program.into());
+    // Fusion's own binary is mounted by join_network: no folder of
+    // this machine to show for it ("/" has none).
+    let ours = program == Path::new(crate::net::SHIM);
+    let shown_program = if ours { Path::new("/") } else { real.as_path() };
+    let mut wrapped = sandbox_args(
+        shown_program,
+        work_dir,
+        job_id,
+        threads,
+        library_threads,
+        read_only,
+    );
+    // Called by its own name: a multi-call program (busybox as
+    // /bin/sh) acts on it. In a hidden folder the real file is
+    // mounted there (bubblewrap cannot mount on a visible link).
+    let called = called_as(program, &real);
+    // A link inside a read_only folder (a venv's python) already
+    // shows, and bubblewrap cannot mount through it.
+    let shown = read_only.iter().any(|folder| called.starts_with(folder));
+    if called != real && hidden(&called, work_dir.parent().and_then(Path::parent)) && !shown {
+        let end = wrapped.pop();
+        wrapped.extend([
+            "--ro-bind".into(),
+            real.into_os_string(),
+            called.clone().into_os_string(),
+        ]);
+        wrapped.extend(end);
+    }
+    (wrapped, called)
+}
+
 fn real(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.into())
 }

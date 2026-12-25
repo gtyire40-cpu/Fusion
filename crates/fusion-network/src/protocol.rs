@@ -42,7 +42,7 @@ pub const LEGACY_PROTOCOL: u32 = 2;
 /// Lowest version this build speaks.
 pub const MIN_PROTOCOL: u32 = 2;
 /// Highest version this build speaks.
-pub const MAX_PROTOCOL: u32 = 8;
+pub const MAX_PROTOCOL: u32 = 9;
 /// First version with compilation units.
 pub const COMPILE_UNITS: u32 = 3;
 /// First version where jobs survive a short disconnection.
@@ -57,6 +57,9 @@ pub const OUTPUT_OFFSETS: u32 = 6;
 pub const ARTIFACTS: u32 = 7;
 /// First version with private networks between the jobs of a run.
 pub const NETWORKS: u32 = 8;
+/// First version where each sending of a job has an id of its own (S3-0),
+/// so that what a Worker says of an earlier one is not taken for this one's.
+pub const ATTEMPTS: u32 = 9;
 /// Largest gRPC message: compilation units and objects can be large.
 pub const MAX_MESSAGE_BYTES: usize = 256 << 20;
 /// Fusion version of this build, shown when versions do not match.

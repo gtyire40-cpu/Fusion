@@ -127,12 +127,14 @@ fn a_build_is_shared_between_this_machine_and_a_worker() {
                 "{object} differs from the build without Fusion ({when})"
             );
             let deps = format!("{name}.d");
+            // gcc breaks long lines, and the reference's path is longer.
+            let one_line = |text: String| text.replace(" \\\n", "");
             let expected = fs::read_to_string(reference.join(&deps))
                 .expect("reference deps")
                 .replace(&format!("{}/", reference.display()), "");
             assert_eq!(
-                fs::read_to_string(project.path().join(&deps)).expect("deps"),
-                expected,
+                one_line(fs::read_to_string(project.path().join(&deps)).expect("deps")),
+                one_line(expected),
                 "{deps} differs from the build without Fusion ({when})"
             );
         }

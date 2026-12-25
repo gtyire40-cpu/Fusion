@@ -183,11 +183,8 @@ impl CgroupManager {
                 cgroup_root.display()
             ));
         }
-        let relative = proc_self_cgroup
-            .lines()
-            .find_map(|line| line.strip_prefix("0::"))
+        let relative = cgroup_of(proc_self_cgroup)
             .context("this process has no cgroups v2 membership")?
-            .trim()
             .trim_start_matches('/');
         let own = cgroup_root.join(relative);
         if relative.is_empty() {
@@ -331,7 +328,18 @@ impl CgroupManager {
                 "nombre de cgroup de trabajo no válido"
             ));
         }
-        let path = self.jobs_dir.join(job_id);
+        self.create(self.jobs_dir.join(job_id), limits)
+    }
+
+    /// A cgroup like a job's, but beside theirs, to try the limits in: a
+    /// pause does not freeze it, and what it uses is not taken from the
+    /// jobs' budget (at its limit, the kernel would kill one of them).
+    pub fn create_trial(&self, limits: &Limits) -> Result<JobCgroup> {
+        let name = format!("limits-check-{}", std::process::id());
+        self.create(self.own_dir().join(name), limits)
+    }
+
+    fn create(&self, path: PathBuf, limits: &Limits) -> Result<JobCgroup> {
         create_dir(&path)?;
         let cgroup = JobCgroup { path };
         apply_limits(&cgroup.path, self.controllers, limits)?;
@@ -451,15 +459,21 @@ impl JobCgroup {
     /// Whether the kernel killed a process of this job for exceeding
     /// `memory.max`.
     pub fn oom_killed(&self) -> bool {
-        fs::read_to_string(self.path.join("memory.events"))
+        self.count("memory.events", "oom_kill") > 0
+    }
+
+    /// A counter of one of its files, such as `nr_throttled` of `cpu.stat`
+    /// (0 where it is not there).
+    pub fn count(&self, file: &str, name: &str) -> u64 {
+        fs::read_to_string(self.path.join(file))
             .ok()
-            .and_then(|events| {
-                events.lines().find_map(|line| {
-                    line.strip_prefix("oom_kill ")
-                        .and_then(|count| count.trim().parse::<u64>().ok())
+            .and_then(|text| {
+                text.lines().find_map(|line| {
+                    let (key, value) = line.split_once(' ')?;
+                    (key == name).then(|| value.trim().parse().ok())?
                 })
             })
-            .is_some_and(|count| count > 0)
+            .unwrap_or(0)
     }
 
     /// CPU time its processes used (`usage_usec` of `cpu.stat`).
@@ -529,6 +543,22 @@ pub fn busy_threads(
         .filter(|(thread, ns)| **ns - before.get(thread).copied().unwrap_or(0).min(**ns) >= enough)
         .count();
     u32::try_from(busy).unwrap_or(u32::MAX)
+}
+
+/// The path of the `0::` line of a `/proc/<pid>/cgroup`.
+pub fn cgroup_of(proc_cgroup: &str) -> Option<&str> {
+    proc_cgroup
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .map(str::trim)
+}
+
+/// Whether process `pid` is in the cgroup at `cgroup`. None: it could not
+/// be looked at (it has ended).
+pub fn in_cgroup(pid: u32, cgroup: &Path) -> Option<bool> {
+    let text = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    let path = cgroup_of(&text)?.trim_start_matches('/');
+    Some(!path.is_empty() && cgroup.ends_with(path))
 }
 
 fn apply_limits(path: &Path, controllers: Controllers, limits: &Limits) -> Result<()> {
@@ -738,6 +768,9 @@ pub fn format_bytes(bytes: u64) -> String {
         value /= 1024.0;
         unit += 1;
     }
+    if unit == 0 {
+        return format!("{bytes} B");
+    }
     format!("{value:.1} {}", UNITS[unit])
 }
 
@@ -940,6 +973,45 @@ mod tests {
             "max 9\noom 1\noom_kill 1\n",
         )?;
         assert!(job.oom_killed());
+        Ok(())
+    }
+
+    #[test]
+    fn swap_limit_is_set_and_read_back_when_the_kernel_has_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let limits = Limits {
+            memory_max_bytes: Some(1 << 20),
+            ..Limits::default()
+        };
+        let swap = dir.path().join("memory.swap.max");
+        fs::write(&swap, "")?;
+        apply_limits(dir.path(), Controllers::default(), &limits)?;
+        assert_eq!(fs::read_to_string(&swap)?, "0");
+        // One that does not keep what is written to it is not applied.
+        fs::remove_file(&swap)?;
+        std::os::unix::fs::symlink("/dev/null", &swap)?;
+        assert!(apply_limits(dir.path(), Controllers::default(), &limits).is_err());
+        // The kernel lets nobody make it where there is no swap accounting.
+        fs::remove_file(&swap)?;
+        std::os::unix::fs::symlink("/no/such/file", &swap)?;
+        apply_limits(dir.path(), Controllers::default(), &limits)
+    }
+
+    #[test]
+    fn a_process_is_found_in_its_own_cgroup() -> Result<()> {
+        assert_eq!(
+            cgroup_of("0::/user.slice/a/jobs/x\n"),
+            Some("/user.slice/a/jobs/x")
+        );
+        assert_eq!(cgroup_of("1:name=systemd:/x\n"), None);
+        let own = fs::read_to_string("/proc/self/cgroup")?;
+        if let Some(own) = cgroup_of(&own).filter(|own| own.len() > 1) {
+            let here = Path::new(DEFAULT_CGROUP_ROOT).join(own.trim_start_matches('/'));
+            assert_eq!(in_cgroup(std::process::id(), &here), Some(true));
+            let other = here.join("jobs/other");
+            assert_eq!(in_cgroup(std::process::id(), &other), Some(false));
+        }
+        assert_eq!(in_cgroup(u32::MAX, Path::new("/x")), None);
         Ok(())
     }
 

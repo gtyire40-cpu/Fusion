@@ -64,7 +64,7 @@ Without restarting anything:
 | `--approval-timeout-secs` | 300 | How long it waits for the Master's manual approval when pairing with `--fingerprint`. |
 | `--pairing-port`, `--node-port`, `--ca-port`, `--code-port` | 50051, 50052, 50053, 50054 | The Master's ports. Only if the Master uses others. |
 | `--no-systemd-scope` | goes into its own scope | Does not restart inside a systemd scope (no `--cpu-weight` without one). |
-| `--allow-unlimited` | no | Runs jobs without limits when there are no cgroups v2. Not recommended. |
+| `--allow-unlimited` | no | Runs jobs without limits when there are no cgroups v2. Not recommended. A job that asks for `--memory`, `--cpus` or `--pids` does not run there: it waits for a Worker that applies that limit. |
 | `--allow-root` | no | Lets the Worker run as root. Not recommended: jobs would run as root. |
 | `--recover-node-id` | — | Picks an identity when several are saved (very old Workers). |
 

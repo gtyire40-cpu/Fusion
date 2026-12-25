@@ -27,6 +27,9 @@ pub const KEEP: usize = 7;
 /// How old the newest daily copy may get.
 const EVERY: Duration = Duration::from_secs(24 * 3600);
 const DAILY_PREFIX: &str = "fusion-";
+/// The copy a restore is about to put back. While it exists and the database
+/// does not, a restore was cut short.
+pub const RESTORING: &str = ".fusion.sqlite3.restoring";
 
 pub fn database_path(data_dir: &Path) -> PathBuf {
     data_dir.join("fusion.sqlite3")
@@ -63,7 +66,10 @@ fn timestamp(moment: SystemTime) -> String {
 /// Copies the database to `target` (which must not exist), checks the
 /// copy and makes it private to the user.
 pub fn copy_to(data_dir: &Path, target: &Path) -> Result<()> {
-    let source = database_path(data_dir);
+    copy_database(&database_path(data_dir), target)
+}
+
+fn copy_database(source: &Path, target: &Path) -> Result<()> {
     if !source.is_file() {
         bail!(
             "{}",
@@ -91,7 +97,7 @@ pub fn copy_to(data_dir: &Path, target: &Path) -> Result<()> {
     let partial = target.with_extension("partial");
     let _ = fs::remove_file(&partial);
     let result = (|| -> Result<()> {
-        let from = Connection::open_with_flags(&source, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        let from = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .with_context(|| format!("opening {}", source.display()))?;
         from.busy_timeout(Duration::from_secs(5))?;
         let mut to = Connection::open(&partial)?;
@@ -335,26 +341,53 @@ pub fn restore(data_dir: &Path, copy: &Path) -> Result<PathBuf> {
             );
         }
     }
+    // Ready before the current one is moved aside. Copied by SQLite, not as
+    // a file: one that a killed Master left has changes only in its `-wal`.
+    let temporary = data_dir.join(RESTORING);
+    let _ = fs::remove_file(&temporary);
+    let _ = fs::remove_file(data_dir.join(format!("{RESTORING}-journal")));
+    copy_database(copy, &temporary)?;
+    mark_waiting_jobs(&temporary).context("marking its waiting jobs")?;
     let database = database_path(data_dir);
     let stamp = timestamp(SystemTime::now());
-    let kept = data_dir.join(format!("fusion.sqlite3.before-restore-{stamp}"));
-    if database.exists() {
-        // With its journal: changes not yet in the main file live there.
-        for suffix in ["", "-wal", "-shm"] {
-            let from = PathBuf::from(format!("{}{suffix}", database.display()));
-            if from.exists() {
-                let to = PathBuf::from(format!("{}{suffix}", kept.display()));
-                fs::rename(&from, &to)
-                    .with_context(|| format!("moving {} aside", from.display()))?;
-            }
+    let mut kept = data_dir.join(format!("fusion.sqlite3.before-restore-{stamp}"));
+    // Two in the same second: another name, never over the first one's.
+    let mut count = 1;
+    while kept.exists() {
+        count += 1;
+        kept = data_dir.join(format!("fusion.sqlite3.before-restore-{stamp}-{count}"));
+    }
+    // With its journal: changes not yet in the main file live there. Also
+    // without a main file: a restore cut short here may have left only it.
+    for suffix in ["", "-wal", "-shm"] {
+        let from = PathBuf::from(format!("{}{suffix}", database.display()));
+        if from.exists() {
+            let to = PathBuf::from(format!("{}{suffix}", kept.display()));
+            fs::rename(&from, &to).with_context(|| format!("moving {} aside", from.display()))?;
         }
     }
-    let temporary = data_dir.join(".fusion.sqlite3.restoring");
-    let _ = fs::remove_file(&temporary);
-    fs::copy(copy, &temporary).with_context(|| format!("copying {}", copy.display()))?;
-    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
     fs::rename(&temporary, &database)?;
+    fs::File::open(data_dir)?.sync_all()?;
     Ok(kept)
+}
+
+/// S3-0: what waits in the copy may have been sent after it was made; those
+/// not safe to run twice then need a person (`jobs::mark_not_idempotent`).
+fn mark_waiting_jobs(database: &Path) -> Result<()> {
+    let connection = Connection::open(database)?;
+    let columns = connection
+        .prepare("SELECT name FROM pragma_table_info('jobs')")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    if columns.is_empty() {
+        return Ok(());
+    }
+    // A copy from an earlier version: the rest is added when it starts.
+    if !columns.iter().any(|name| name == "maybe_sent") {
+        connection.execute("ALTER TABLE jobs ADD COLUMN maybe_sent INTEGER", [])?;
+    }
+    connection.execute("UPDATE jobs SET maybe_sent = 1 WHERE state = 'queued'", [])?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -498,6 +531,10 @@ mod tests {
         let kept = restore(dir.path(), &copy).expect("restore");
         assert_eq!(nodes(&database_path(dir.path())), ["a"]);
         assert_eq!(nodes(&kept), ["a", "after-the-copy"]);
+        // Another one at once does not take the place of what it kept.
+        let again = restore(dir.path(), &copy).expect("restore again");
+        assert_ne!(again, kept);
+        assert_eq!(nodes(&kept), ["a", "after-the-copy"]);
         // Not a Fusion database, or damaged: refused, nothing touched.
         let other = dir.path().join("other.sqlite3");
         Connection::open(&other)
@@ -515,6 +552,52 @@ mod tests {
                 .expect("socket");
         let error = restore(dir.path(), &copy).expect_err("Master running");
         assert!(error.to_string().contains("stop it first"), "{error}");
+    }
+
+    #[test]
+    fn undoing_a_restore_keeps_what_was_only_in_the_wal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        add_node(dir.path(), "a");
+        let copy = make(dir.path(), "manual-").expect("backup");
+        // As a killed Master leaves it: the last changes only in the -wal.
+        let database = database_path(dir.path());
+        let killed = dir.path().join("killed");
+        fs::create_dir(&killed).expect("dir");
+        let writer = Connection::open(&database).expect("open");
+        writer
+            .execute_batch(
+                "PRAGMA wal_autocheckpoint = 0;
+                 INSERT INTO nodes (node_id, node_name, protocol_version, last_seen_ms)
+                     VALUES ('late', 'late', '4', 0);",
+            )
+            .expect("late change");
+        for suffix in ["", "-wal"] {
+            let name = format!("fusion.sqlite3{suffix}");
+            fs::copy(dir.path().join(&name), killed.join(&name)).expect("copy");
+        }
+        let kept = restore(&killed, &copy).expect("restore");
+        restore(&killed, &kept).expect("undo it");
+        assert_eq!(nodes(&database_path(&killed)), ["a", "late"]);
+    }
+
+    #[test]
+    fn a_restore_cut_short_never_starts_an_empty_database() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        add_node(dir.path(), "a");
+        let copy = make(dir.path(), "manual-").expect("backup");
+        // Cut once the database was moved aside, before its -wal was.
+        let database = database_path(dir.path());
+        fs::copy(&copy, dir.path().join(RESTORING)).expect("ready");
+        fs::rename(&database, dir.path().join("aside")).expect("moved");
+        let wal = dir.path().join("fusion.sqlite3-wal");
+        fs::write(&wal, b"of the one moved aside").expect("wal");
+        let error = crate::initialize_database(dir.path()).expect_err("cut short");
+        assert!(error.to_string().contains("restore again"), "{error}");
+        assert!(!database.exists());
+        restore(dir.path(), &copy).expect("again");
+        assert!(!wal.exists(), "not the journal of the copy");
+        crate::initialize_database(dir.path()).expect("start");
+        assert_eq!(nodes(&database), ["a"]);
     }
 
     #[test]

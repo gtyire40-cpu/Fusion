@@ -12,12 +12,13 @@ use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
     io::Read as _,
-    os::unix::fs::MetadataExt as _,
+    os::unix::{fs::MetadataExt as _, process::ExitStatusExt as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
+use fusion_resources::{CgroupManager, Controllers, Limits};
 use nix::{
     errno::Errno,
     libc,
@@ -30,6 +31,8 @@ use serde::{Deserialize, Serialize};
 
 /// Hidden first argument that turns the binary into the check.
 const CHECK_ARG: &str = "__fusion-box";
+/// The same, for what goes over a limit on purpose (see [`load`]).
+pub(crate) const LIMITS_ARG: &str = "__fusion-limits";
 /// Where this binary is seen inside the sandbox while it checks it.
 const SHIM: &str = "/run/fusion/check";
 /// The namespaces without which a job would be outside. bubblewrap creates
@@ -46,7 +49,7 @@ pub struct Finding {
 }
 
 impl Finding {
-    fn new(code: &str, seen: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &str, seen: impl Into<String>) -> Self {
         Self {
             code: code.to_owned(),
             seen: seen.into(),
@@ -102,6 +105,22 @@ impl Finding {
             "C6" => fusion_i18n::t!(
                 "it sees the Worker's variables",
                 "ve las variables del Worker"
+            ),
+            "L1" => fusion_i18n::t!(
+                "memory is not held back: it went over its limit and the kernel did not stop it",
+                "la memoria no se frena: pasó de su límite sin que el núcleo lo parara"
+            ),
+            "L2" => fusion_i18n::t!(
+                "it can start more processes than its limit",
+                "puede abrir más procesos que su límite"
+            ),
+            "L3" => fusion_i18n::t!(
+                "the CPU is not held back over its quota",
+                "la CPU no se frena por encima de su cuota"
+            ),
+            "L4" => fusion_i18n::t!(
+                "the job was not inside its cgroup, where its limits are",
+                "el trabajo no quedó dentro de su cgroup, donde están sus límites"
             ),
             "N1" => fusion_i18n::t!(
                 "bubblewrap did not create its own {seen} namespace (the rest is isolated)",
@@ -503,7 +522,12 @@ fn attempt(attempts: &Attempts) -> Vec<Finding> {
 /// ends; otherwise returns at once.
 pub fn maybe_run_isolation_check() {
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() != Some(OsStr::new(CHECK_ARG)) {
+    let first = args.next();
+    if first.as_deref() == Some(OsStr::new(LIMITS_ARG)) {
+        let what = args.next().unwrap_or_default();
+        std::process::exit(load(&what.to_string_lossy()));
+    }
+    if first.as_deref() != Some(OsStr::new(CHECK_ARG)) {
         return;
     }
     let mut run = || -> anyhow::Result<Vec<Finding>> {
@@ -626,10 +650,33 @@ fn run(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("running bubblewrap: {error}"))?;
+    let status = wait(&mut child, || false)?;
+    let (mut out, mut err) = (String::new(), String::new());
+    if let Some(mut pipe) = child.stdout.take() {
+        let _ = pipe.read_to_string(&mut out);
+    }
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = pipe.read_to_string(&mut err);
+    }
+    if !status.success() {
+        return Err(format!("{status}: {}", err.trim()));
+    }
+    serde_json::from_str(&out).map_err(|error| format!("{error}: {}", err.trim()))
+}
+
+/// Waits for `child` to end, or stops it once `enough`.
+fn wait(
+    child: &mut std::process::Child,
+    enough: impl Fn() -> bool,
+) -> Result<std::process::ExitStatus, String> {
     let started = Instant::now();
-    let status = loop {
+    loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status,
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if enough() => {
+                let _ = child.kill();
+                return child.wait().map_err(|error| error.to_string());
+            }
             Ok(None) if started.elapsed() < LIMIT => std::thread::sleep(Duration::from_millis(1)),
             Ok(None) => {
                 let _ = child.kill();
@@ -642,18 +689,294 @@ fn run(
             }
             Err(error) => return Err(error.to_string()),
         }
+    }
+}
+
+/// The limits this machine really applies to a job: their controller is
+/// delegated, and going over them on purpose was stopped.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Enforceable {
+    pub memory: bool,
+    pub cpu: bool,
+    pub pids: bool,
+}
+
+/// What happened when each limit was gone over.
+#[derive(Debug, Default)]
+pub(crate) struct LimitOutcome {
+    pub memory_killed: bool,
+    pub oom_kills: u64,
+    /// Without swap accounting it goes to swap instead of being killed: it
+    /// reached its limit, and was held there.
+    pub memory_held: bool,
+    pub pids_refused: bool,
+    pub throttled: u64,
+}
+
+pub(crate) fn judge_limits(
+    controllers: Controllers,
+    outcome: &LimitOutcome,
+) -> (Enforceable, Vec<Finding>) {
+    let mut found = Vec::new();
+    // One that is not delegated has not failed: it is just not there.
+    let mut works = |delegated: bool, worked: bool, code: &str| {
+        if delegated && !worked {
+            found.push(Finding::new(code, ""));
+        }
+        delegated && worked
     };
-    let (mut out, mut err) = (String::new(), String::new());
-    if let Some(mut pipe) = child.stdout.take() {
-        let _ = pipe.read_to_string(&mut out);
+    let memory = (outcome.memory_killed && outcome.oom_kills > 0) || outcome.memory_held;
+    let enforceable = Enforceable {
+        memory: works(controllers.memory, memory, "L1"),
+        pids: works(controllers.pids, outcome.pids_refused, "L2"),
+        cpu: works(controllers.cpu, outcome.throttled > 0, "L3"),
+    };
+    (enforceable, found)
+}
+
+/// Goes over a limit on purpose (this binary, inside a trial cgroup).
+fn load(what: &str) -> i32 {
+    match what {
+        "memory" => {
+            let mut block = vec![0_u8; 128 << 20];
+            for page in block.chunks_mut(4096) {
+                page[0] = 1;
+            }
+            std::hint::black_box(&block);
+            0
+        }
+        // 0: one was refused.
+        "pids" => {
+            for _ in 0..16 {
+                let child = Command::new("/proc/self/exe")
+                    .args([LIMITS_ARG, "sleep"])
+                    .spawn();
+                match child {
+                    Ok(_) => {}
+                    Err(error) if error.raw_os_error() == Some(libc::EAGAIN) => return 0,
+                    Err(_) => return 2,
+                }
+            }
+            1
+        }
+        "spin" => {
+            let started = Instant::now();
+            while started.elapsed() < LIMIT {
+                std::hint::spin_loop();
+            }
+            0
+        }
+        "sleep" => {
+            std::thread::sleep(Duration::from_secs(2));
+            0
+        }
+        "look" => crate::limits::answer_look(std::env::args_os().nth(3).is_some()),
+        _ => 126,
     }
-    if let Some(mut pipe) = child.stderr.take() {
-        let _ = pipe.read_to_string(&mut err);
+}
+
+/// L1-L3: goes over each limit in a cgroup of its own, started like a job,
+/// and looks at whether the kernel stopped it. `broken`: with no limit set,
+/// to see it fail. An error is why it could not be tried, which says nothing
+/// of the limits.
+pub(crate) fn force_limits(
+    manager: &CgroupManager,
+    binary: &Path,
+    broken: bool,
+) -> Result<(Enforceable, Vec<Finding>), String> {
+    let set = |limits: Limits| {
+        manager
+            .create_trial(&if broken { Limits::default() } else { limits })
+            .map_err(|error| format!("{error:#}"))
+    };
+    let cgroup = set(Limits {
+        memory_max_bytes: Some(32 << 20),
+        pids_max: Some(8),
+        cpu_millicores: None,
+    })?;
+    let cgroup = crate::executor::CgroupGuard(Some(cgroup));
+    let trial = cgroup.0.as_ref().expect("just made");
+    let run = |what: &str, enough: &dyn Fn() -> bool| {
+        let mut child = Command::new(binary)
+            .arg(crate::JOB_EXEC_SHIM_ARG)
+            .arg(trial.procs_file())
+            .arg(binary)
+            .args([LIMITS_ARG, what])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        wait(&mut child, enough)
+    };
+    let controllers = manager.controllers();
+    let mut outcome = LimitOutcome::default();
+    let odd = |what: &str, status: std::process::ExitStatus| Err(format!("{what}: {status}"));
+    if controllers.memory {
+        let status = run("memory", &|| false)?;
+        outcome.memory_killed = status.signal() == Some(libc::SIGKILL);
+        if !outcome.memory_killed && !status.success() {
+            return odd("memory", status);
+        }
+        outcome.oom_kills = trial.count("memory.events", "oom_kill");
+        // Someone else's kill (the whole machine without memory).
+        if outcome.memory_killed && outcome.oom_kills == 0 {
+            return odd("memory", status);
+        }
+        outcome.memory_held = !trial.path().join("memory.swap.max").exists()
+            && trial.count("memory.events", "max") > 0;
     }
-    if !status.success() {
-        return Err(format!("{status}: {}", err.trim()));
+    if controllers.pids {
+        let status = run("pids", &|| false)?;
+        outcome.pids_refused = trial.count("pids.events", "max") > 0;
+        // Refused by another limit (`ulimit -u`): this one was not reached.
+        if !outcome.pids_refused && status.code() != Some(1) {
+            return odd("pids", status);
+        }
     }
-    serde_json::from_str(&out).map_err(|error| format!("{error}: {}", err.trim()))
+    if controllers.cpu {
+        // Only now: the others would take long with so little. It is the
+        // least there is, so that a very busy machine gives it more.
+        set(Limits {
+            cpu_millicores: Some(10),
+            ..Limits::default()
+        })?;
+        let throttled = || trial.count("cpu.stat", "nr_throttled");
+        let used = || trial.cpu_usec().unwrap_or(0);
+        let before = used();
+        // In 20 s it may use 0.2 s. Less than one says nothing: a machine so
+        // busy that it got none.
+        let status = run("spin", &|| throttled() > 0 || used() - before > 1_000_000)?;
+        outcome.throttled = throttled();
+        if outcome.throttled == 0 && used() - before <= 1_000_000 {
+            return odd("cpu", status);
+        }
+    }
+    Ok(judge_limits(controllers, &outcome))
+}
+
+/// How things were when the sandbox and the limits were last looked at.
+#[derive(Clone, Debug)]
+pub(crate) struct Snapshot {
+    /// The bubblewrap file: its inode and when it last changed.
+    pub bwrap: Option<(u64, i64, i64)>,
+    /// How long this machine has been suspended since it started.
+    pub asleep: Duration,
+    pub at: Instant,
+}
+
+impl Snapshot {
+    fn now(bwrap: Option<&Path>) -> Self {
+        Self {
+            bwrap: bwrap
+                .and_then(|path| std::fs::metadata(path).ok())
+                .map(|seen| (seen.ino(), seen.ctime(), seen.ctime_nsec())),
+            asleep: crate::time_asleep(),
+            at: Instant::now(),
+        }
+    }
+}
+
+/// Why to look again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Due {
+    /// It could not be looked at last time.
+    Pending,
+    /// bubblewrap is another one. Not the kernel: a new one starts the
+    /// Worker again, which looks when it starts.
+    Changed,
+    Resumed,
+    Daily,
+}
+
+impl Due {
+    fn explain(self) -> String {
+        match self {
+            Self::Pending => {
+                fusion_i18n::t!("last time it could not be done", "la última vez no se pudo")
+            }
+            Self::Changed => {
+                fusion_i18n::t!("bubblewrap has changed", "bubblewrap ha cambiado")
+            }
+            Self::Resumed => {
+                fusion_i18n::t!("back from a suspension", "al volver de una suspensión")
+            }
+            Self::Daily => fusion_i18n::t!("once a day", "una vez al día"),
+        }
+    }
+}
+
+pub(crate) fn due(last: Option<&Snapshot>, now: &Snapshot) -> Option<Due> {
+    let Some(last) = last else {
+        return Some(Due::Pending);
+    };
+    if now.bwrap != last.bwrap {
+        Some(Due::Changed)
+    } else if now.asleep.saturating_sub(last.asleep) >= Duration::from_secs(30) {
+        Some(Due::Resumed)
+    } else if now.at.duration_since(last.at) >= Duration::from_secs(24 * 3600) {
+        Some(Due::Daily)
+    } else {
+        None
+    }
+}
+
+/// Looks again at the sandbox and the limits while the Worker runs, when
+/// [`due`]. `looked`: whether the limits could be tried when it started.
+pub(crate) async fn keep_looking(
+    registry: std::sync::Arc<crate::job_types::JobRegistry>,
+    cgroups: Option<CgroupManager>,
+    data_dir: PathBuf,
+    looked: bool,
+) {
+    let bwrap = registry.sandbox_program().map(Path::to_owned);
+    if bwrap.is_none() && cgroups.is_none() {
+        return;
+    }
+    let mut last = looked.then(|| Snapshot::now(bwrap.as_deref()));
+    let mut failed = 0;
+    let mut wait = Duration::from_secs(if looked { 600 } else { 60 });
+    loop {
+        tokio::time::sleep(wait).await;
+        wait = Duration::from_secs(600);
+        let now = Snapshot::now(bwrap.as_deref());
+        let Some(why) = due(last.as_ref(), &now) else {
+            continue;
+        };
+        let (with, manager, dir) = (bwrap.clone(), cgroups.clone(), data_dir.clone());
+        let seen = tokio::task::spawn_blocking(move || {
+            let binary = crate::net::shim_binary(&dir).map_err(|error| error.to_string());
+            let sandbox = with.map(|bwrap| {
+                let binary = binary.clone()?;
+                check(&binary, &bwrap, &dir, false)
+            });
+            let limits = manager.map(|manager| force_limits(&manager, &binary?, false));
+            (sandbox, limits)
+        })
+        .await;
+        let Ok((sandbox, limits)) = seen else {
+            continue;
+        };
+        let why = why.explain();
+        say!(
+            "{}",
+            fusion_i18n::t!(
+                "Sandbox and limits looked at again: {why}.",
+                "Caja y límites comprobados otra vez: {why}."
+            )
+        );
+        let mut looked = true;
+        if let Some(result) = sandbox {
+            looked &= result.is_ok();
+            registry.all_checked(result.is_ok(), &verdict(result).map(drop));
+        }
+        if let Some(result) = limits {
+            looked &= result.is_ok();
+            failed = if result.is_ok() { 0 } else { failed + 1 };
+            registry.limits_checked(result, failed);
+        }
+        last = looked.then_some(now);
+    }
 }
 
 /// The start-up check: the jobs' sandbox, or the compiler's (`units`), with
@@ -879,6 +1202,108 @@ mod tests {
             );
             assert!(verdict(Ok(found)).is_err());
         }
+    }
+
+    #[test]
+    fn limits_count_only_when_their_test_passed() {
+        let all = Controllers {
+            cpu: true,
+            memory: true,
+            pids: true,
+        };
+        let good = || LimitOutcome {
+            memory_killed: true,
+            oom_kills: 1,
+            pids_refused: true,
+            throttled: 3,
+            ..LimitOutcome::default()
+        };
+        let works = Enforceable {
+            memory: true,
+            cpu: true,
+            pids: true,
+        };
+        assert_eq!(judge_limits(all, &good()), (works, Vec::new()));
+        type Break = fn(&mut LimitOutcome);
+        let broken: [(&str, Break, Enforceable); 4] = [
+            (
+                "L1",
+                |seen| seen.memory_killed = false,
+                Enforceable {
+                    memory: false,
+                    ..works
+                },
+            ),
+            // Killed by something else.
+            (
+                "L1",
+                |seen| seen.oom_kills = 0,
+                Enforceable {
+                    memory: false,
+                    ..works
+                },
+            ),
+            (
+                "L2",
+                |seen| seen.pids_refused = false,
+                Enforceable {
+                    pids: false,
+                    ..works
+                },
+            ),
+            (
+                "L3",
+                |seen| seen.throttled = 0,
+                Enforceable {
+                    cpu: false,
+                    ..works
+                },
+            ),
+        ];
+        for (code, change, left) in broken {
+            let mut seen = good();
+            change(&mut seen);
+            let (now, found) = judge_limits(all, &seen);
+            assert_eq!(now, left, "{code}");
+            assert_eq!(found.len(), 1, "{code}: {found:?}");
+            assert!(found[0].is_problem() && found[0].code == code, "{found:?}");
+            let text = found[0].explain();
+            assert!(text.ends_with(&format!(" ({code})")), "{text}");
+        }
+        // Without swap accounting it is not killed, but it is held.
+        let mut swapped = good();
+        (swapped.memory_killed, swapped.oom_kills) = (false, 0);
+        swapped.memory_held = true;
+        assert_eq!(judge_limits(all, &swapped), (works, Vec::new()));
+        // A controller that is not there is not a failure of the test.
+        let none = judge_limits(Controllers::default(), &LimitOutcome::default());
+        assert_eq!(none, (Enforceable::default(), Vec::new()));
+    }
+
+    #[test]
+    fn the_sandbox_is_checked_again_when_something_changed() {
+        let last = Snapshot {
+            bwrap: Some((1, 2, 3)),
+            asleep: Duration::from_secs(100),
+            at: Instant::now(),
+        };
+        let after = |change: fn(&mut Snapshot)| {
+            let mut now = last.clone();
+            now.at += Duration::from_secs(3600);
+            change(&mut now);
+            due(Some(&last), &now)
+        };
+        assert_eq!(after(|_| {}), None);
+        assert_eq!(after(|now| now.bwrap = Some((9, 2, 3))), Some(Due::Changed));
+        assert_eq!(
+            after(|now| now.asleep += Duration::from_secs(60)),
+            Some(Due::Resumed)
+        );
+        assert_eq!(
+            after(|now| now.at += Duration::from_secs(23 * 3600)),
+            Some(Due::Daily)
+        );
+        assert_eq!(due(None, &last), Some(Due::Pending));
     }
 
     #[test]

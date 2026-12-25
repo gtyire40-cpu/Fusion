@@ -19,8 +19,8 @@ use fusion_discovery::HostFacts;
 use fusion_i18n::t;
 use fusion_proto::v1::{
     ArtifactEntry, CompileUnit, JobAccept, JobCancel, JobComplete, JobFailed, JobFailureKind,
-    JobLimits, JobProgress, JobRequirements, JobStart, JobSubmit, MasterJobCommand, OutputStream,
-    WorkerJobEvent, master_job_command::Command, worker_job_event::Event,
+    JobLimits, JobProgress, JobRequirements, JobResume, JobStart, JobSubmit, MasterJobCommand,
+    OutputStream, WorkerJobEvent, master_job_command::Command, worker_job_event::Event,
 };
 use fusion_resources::{Budget, CgroupManager, Controllers, JobCgroup, Limits, format_bytes};
 use nix::{
@@ -37,6 +37,8 @@ use crate::{
     JOB_EXEC_SHIM_ARG,
     artifacts::{self, Transfer},
     compile::{self, CompileContext},
+    finished::{self, Finished, final_job},
+    isolation::{Enforceable, Finding},
     job_types::{JobRegistry, ResolvedJob},
 };
 
@@ -52,11 +54,6 @@ const MAX_UNIT_TIMEOUT_SECS: u64 = 3600;
 const STAGE_TIMEOUT: Duration = Duration::from_secs(110);
 /// Most time to download a job's input files (Alfa 1a).
 const FILES_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-/// How long the final event of a job is kept to send it again after a
-/// reconnection (it may have been lost with the connection): the Worker's
-/// grace period plus the time it takes to notice a dead connection.
-const KEEP_FINISHED: Duration = Duration::from_secs(180);
-const MAX_KEPT_FINISHED: usize = 1024;
 /// Output of each stream of a job kept to send again after a reconnection.
 // shortcut: output past this is not kept, so a cut then can still lose
 // some of it; keep more (or spill to disk) if long outputs need it.
@@ -71,6 +68,36 @@ struct JobOutput {
     kept: [Vec<u8>; 2],
     /// All bytes sent of each, kept or not.
     sent: [u64; 2],
+}
+
+impl JobOutput {
+    /// What it kept, as it is sent again.
+    fn events(&self, job_id: &str, attempt_id: &str) -> Vec<WorkerJobEvent> {
+        let mut events = Vec::new();
+        for (stream, kept) in [OutputStream::Stdout, OutputStream::Stderr]
+            .into_iter()
+            .zip(&self.kept)
+        {
+            for (index, chunk) in kept.chunks(MAX_PROGRESS_CHUNK).enumerate() {
+                events.push(WorkerJobEvent {
+                    event: Some(Event::Progress(JobProgress {
+                        job_id: job_id.to_owned(),
+                        stream: stream as i32,
+                        data: chunk.to_vec(),
+                        offset: Some((index * MAX_PROGRESS_CHUNK) as u64),
+                    })),
+                    attempt_id: attempt_id.to_owned(),
+                    ..WorkerJobEvent::default()
+                });
+            }
+        }
+        events
+    }
+
+    /// Whether it kept all it sent.
+    fn whole(&self) -> bool {
+        (0..2).all(|stream| self.kept[stream].len() as u64 == self.sent[stream])
+    }
 }
 
 type SharedOutput = Arc<Mutex<JobOutput>>;
@@ -156,7 +183,7 @@ pub struct Executor {
     /// speaks them.
     net: Option<Arc<crate::net::Net>>,
     /// Final events of recent jobs (not units), by job ID.
-    finished: Arc<Mutex<HashMap<String, (Instant, WorkerJobEvent)>>>,
+    finished: Arc<Mutex<Finished>>,
     /// Held: paused by its owner (Phase 5c) or yielding to the owner's
     /// programs (`owner.rs`): jobs frozen, their timeouts stopped, nothing
     /// new from the Master.
@@ -166,7 +193,8 @@ pub struct Executor {
     /// The owner's programs use the CPU (`owner.rs`).
     busy: bool,
     /// Output of running and recently finished jobs (R6).
-    outputs: HashMap<String, SharedOutput>,
+    /// With the attempt it is of.
+    outputs: HashMap<String, (String, SharedOutput)>,
     /// Its budget for jobs now (`fusion worker budget` changes it).
     budget: watch::Sender<Budget>,
     /// Recent jobs, for the Worker's panel.
@@ -176,6 +204,7 @@ pub struct Executor {
 struct RunningJob {
     cancel: Option<oneshot::Sender<String>>,
     handle: JoinHandle<()>,
+    attempt_id: String,
     /// A compilation unit: its result is only useful to whoever waits for
     /// it now, so it is never kept through a disconnection.
     unit: bool,
@@ -211,6 +240,8 @@ struct PreparedJob {
     files: Option<(Arc<Transfer>, Vec<ArtifactEntry>)>,
     /// Run inside this bubblewrap (`"sandbox": true` or an adapter).
     sandbox: Option<PathBuf>,
+    /// The files it must leave (a sheet's type).
+    outputs: Option<u64>,
     /// Folders shown read-only in the sandbox.
     read_only: Vec<PathBuf>,
     /// Alfa 1b: its private network.
@@ -416,6 +447,27 @@ impl Executor {
             .count()
     }
 
+    /// S3-0: keep how the jobs ended in this folder too, starting with
+    /// those of an earlier run that the Master may not have.
+    pub fn with_finished(mut self, dir: PathBuf) -> Self {
+        let (finished, outputs) = Finished::open(dir);
+        for event in outputs {
+            let Some(Event::Progress(progress)) = event.event else {
+                continue;
+            };
+            let (_, output) = self
+                .outputs
+                .entry(progress.job_id)
+                .or_insert_with(|| (event.attempt_id, SharedOutput::default()));
+            let mut output = output.lock().expect("output lock");
+            let stream = usize::from(progress.stream == OutputStream::Stderr as i32);
+            output.kept[stream].extend_from_slice(&progress.data);
+            output.sent[stream] += progress.data.len() as u64;
+        }
+        self.finished = Arc::new(Mutex::new(finished));
+        self
+    }
+
     /// Accept compilation units, run with this context.
     pub fn with_compile(mut self, context: Option<Arc<CompileContext>>) -> Self {
         self.compile = context;
@@ -440,29 +492,27 @@ impl Executor {
     /// The jobs a reconnecting Worker tells the Master it still has: the
     /// running ones and those that finished recently (see
     /// [`Self::finished_events`]). Units are not included.
-    pub fn resumable(&mut self) -> Vec<String> {
+    pub fn resumable(&mut self) -> JobResume {
         self.running.retain(|_, job| !job.handle.is_finished());
-        let mut ids: Vec<String> = self
+        let (mut job_ids, mut attempt_ids): (Vec<_>, Vec<_>) = self
             .running
             .iter()
             .filter(|(_, job)| !job.unit)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in self
-            .finished_events()
-            .into_iter()
-            .filter_map(|event| match event.event? {
-                Event::Complete(complete) => Some(complete.job_id),
-                Event::Failed(failed) => Some(failed.job_id),
-                Event::Accept(accept) if !accept.accepted => Some(accept.job_id),
-                _ => None,
-            })
-        {
-            if !ids.contains(&id) {
-                ids.push(id);
+            .map(|(id, job)| (id.clone(), job.attempt_id.clone()))
+            .unzip();
+        for event in self.finished_events() {
+            let Some(id) = final_job(&event) else {
+                continue;
+            };
+            if !job_ids.iter().any(|known| known == id) {
+                job_ids.push(id.to_owned());
+                attempt_ids.push(event.attempt_id);
             }
         }
-        ids
+        JobResume {
+            job_ids,
+            attempt_ids,
+        }
     }
 
     /// Final events of jobs that finished recently, to send again after a
@@ -473,25 +523,11 @@ impl Executor {
         self.forget_old_output();
         let mut events = Vec::new();
         for job_id in job_ids {
-            let Some(output) = self.outputs.get(job_id) else {
+            let Some((attempt_id, output)) = self.outputs.get(job_id) else {
                 continue;
             };
             let output = output.lock().expect("output lock");
-            for (stream, kept) in [OutputStream::Stdout, OutputStream::Stderr]
-                .into_iter()
-                .zip(&output.kept)
-            {
-                for (index, chunk) in kept.chunks(MAX_PROGRESS_CHUNK).enumerate() {
-                    events.push(WorkerJobEvent {
-                        event: Some(Event::Progress(JobProgress {
-                            job_id: job_id.clone(),
-                            stream: stream as i32,
-                            data: chunk.to_vec(),
-                            offset: Some((index * MAX_PROGRESS_CHUNK) as u64),
-                        })),
-                    });
-                }
-            }
+            events.extend(output.events(job_id, attempt_id));
         }
         events
     }
@@ -517,9 +553,7 @@ impl Executor {
     }
 
     pub fn finished_events(&self) -> Vec<WorkerJobEvent> {
-        let mut finished = self.finished.lock().expect("finished lock");
-        finished.retain(|_, (when, _)| when.elapsed() < KEEP_FINISHED);
-        finished.values().map(|(_, event)| event.clone()).collect()
+        self.finished.lock().expect("finished lock").events()
     }
 
     /// Stops the running compilation units (the connection they came over
@@ -543,20 +577,13 @@ impl Executor {
         self.running.retain(|_, job| !job.handle.is_finished());
         let ids: Vec<String> = self.running.keys().cloned().collect();
         self.stop(&ids, reason).await;
-        let mut finished = self.finished.lock().expect("finished lock");
-        for id in &ids {
-            finished.remove(id);
-        }
     }
 
     /// Restarts the time the final events are kept: it counts only while
     /// connected (after a long outage they had expired before they could be
     /// sent again, and the Master lost finished jobs).
     pub fn touch_finished(&self) {
-        let now = Instant::now();
-        for (when, _) in self.finished.lock().expect("finished lock").values_mut() {
-            *when = now;
-        }
+        self.finished.lock().expect("finished lock").touch();
     }
 
     /// Forgets the final events kept (a Master that cannot take them).
@@ -566,7 +593,9 @@ impl Executor {
 
     async fn stop(&mut self, ids: &[String], reason: &str) {
         for id in ids {
-            let Some(mut job) = self.running.remove(id) else {
+            // Out of `running` only once stopped: if this wait is cut (the
+            // Worker is told to stop), whoever stops the rest stops it too.
+            let Some(job) = self.running.get_mut(id) else {
                 continue;
             };
             if let Some(sender) = job.cancel.take() {
@@ -579,6 +608,13 @@ impl Executor {
             {
                 abort.abort();
             }
+            self.running.remove(id);
+            // Stopped here, it did not fail: the Master interrupts it itself
+            // and may retry it. One that ended by itself meanwhile counts.
+            self.finished
+                .lock()
+                .expect("finished lock")
+                .forget_cancelled(id);
         }
     }
 
@@ -598,6 +634,11 @@ impl Executor {
             }
             Some(Command::Cancel(cancel)) => self.cancel(cancel),
             Some(Command::Freeze(freeze)) => self.freeze(&freeze.job_id, freeze.frozen),
+            Some(Command::Stored(stored)) => self
+                .finished
+                .lock()
+                .expect("finished lock")
+                .stored(&stored.job_id, &stored.attempt_id),
             // The Session writes it to the budget file (it needs the data directory).
             // The Session handles these (they need the data directory).
             Some(Command::Budget(_) | Command::KeepBackup(_) | Command::SelfUpdate(_)) | None => {}
@@ -671,7 +712,8 @@ impl Executor {
                 version: None,
                 files: false,
                 sandbox: None,
-                required_input: None,
+                required_inputs: Vec::new(),
+                outputs: None,
                 read_only: Vec::new(),
                 threads_arg: None,
                 inner_threads: None,
@@ -696,12 +738,17 @@ impl Executor {
                 )
             })?;
             artifacts::check_inputs(&submit.inputs)?;
-            // An input it cannot run without (the Blender adapter's scene).
-            if let Some(required) = &resolved.required_input {
+            // The inputs it cannot run without (the Blender adapter's scene).
+            for required in &resolved.required_inputs {
                 if !submit.inputs.iter().any(|entry| &entry.path == required) {
+                    let code = if resolved.outputs.is_some() {
+                        "F11: "
+                    } else {
+                        ""
+                    };
                     return Err(fusion_i18n::t!(
-                        "{required:?} is not among the job's files",
-                        "{required:?} no está entre los archivos del trabajo"
+                        "{code}{required:?} is not among the job's files",
+                        "{code}{required:?} no está entre los archivos del trabajo"
                     ));
                 }
             }
@@ -717,6 +764,13 @@ impl Executor {
         };
         let network = if submit.run_id.is_empty() {
             None
+        } else if resolved.outputs.is_some() {
+            // Its owner authorised it without any network.
+            return Err(fusion_i18n::t!(
+                "F12: job type {:?} comes from a sheet, which runs without a network: it cannot join a private one",
+                "F12: el tipo de trabajo {:?} viene de una ficha, que corre sin red: no puede entrar en una red privada",
+                submit.job_type
+            ));
         } else {
             let net = self.net.as_ref().ok_or_else(|| {
                 fusion_i18n::t!(
@@ -764,11 +818,7 @@ impl Executor {
                 .map_err(|error| format!("cannot check the job's requirements: {error:#}"))?;
             check_requirements(requirements, &host)?;
         }
-        let requested = submit.limits.map_or_else(Limits::default, |limits| Limits {
-            memory_max_bytes: limits.memory_max_bytes,
-            cpu_millicores: limits.cpu_millicores,
-            pids_max: limits.pids_max,
-        });
+        let requested = requested_limits(submit);
         let mut limits = self
             .budget
             .borrow()
@@ -780,25 +830,13 @@ impl Executor {
         if let Some(room) = room.filter(|_| requested.memory_max_bytes.is_none()) {
             limits.memory_max_bytes = limits.memory_max_bytes.map(|memory| memory.min(room));
         }
-        if requested.cpu_millicores.is_some()
-            && self
-                .policy
-                .cgroups
-                .as_ref()
-                .is_some_and(|manager| !manager.controllers().cpu)
-        {
-            return Err(
-                "job asks for a CPU limit, but the cpu controller is not delegated on this \
-                 Worker (see the cgroup delegation section of the README)"
-                    .to_owned(),
-            );
-        }
-        let controllers = self
-            .policy
-            .cgroups
-            .as_ref()
-            .map(CgroupManager::controllers)
-            .unwrap_or_default();
+        // One that failed its test is not told as applied either.
+        let applied = self.registry.enforceable();
+        let controllers = Controllers {
+            cpu: applied.cpu,
+            memory: applied.memory,
+            pids: applied.pids,
+        };
         let cgroup = match &self.policy.cgroups {
             Some(manager) => {
                 let cgroup = manager
@@ -848,6 +886,7 @@ impl Executor {
             compile,
             files,
             sandbox: resolved.sandbox,
+            outputs: resolved.outputs,
             read_only: resolved.read_only,
             network,
             timeout: Duration::from_secs(resolved.timeout_secs),
@@ -862,8 +901,25 @@ impl Executor {
         })
     }
 
+    /// Why a job that asks for a limit goes elsewhere, with
+    /// `--allow-unlimited` too. One over the budget fits in no way:
+    /// `prepare` says so.
+    fn refused_limit(&self, submit: &JobSubmit) -> Option<String> {
+        let requested = requested_limits(submit);
+        self.budget.borrow().effective(requested).ok()?;
+        refused_limit(
+            &requested,
+            self.registry.enforceable(),
+            self.policy.cgroups_unavailable_reason.as_deref(),
+        )
+    }
+
     async fn submit(&mut self, submit: JobSubmit) {
         let job_id = submit.job_id.clone();
+        let events = Events {
+            queue: self.events.clone(),
+            attempt_id: submit.attempt_id.clone(),
+        };
         // Sent again: the Master settled its earlier attempt here, whose
         // final event must not be taken for this one's after a reconnection.
         self.finished.lock().expect("finished lock").remove(&job_id);
@@ -882,8 +938,23 @@ impl Executor {
                 "the Worker is already running {MAX_CONCURRENT_JOBS} jobs",
                 "el Worker ya tiene {MAX_CONCURRENT_JOBS} trabajos en marcha"
             ))
+        } else if self
+            .running
+            .get(&job_id)
+            .is_some_and(|job| job.attempt_id != submit.attempt_id)
+        {
+            Some(fusion_i18n::t!(
+                "an earlier attempt of it is still stopping here",
+                "un intento anterior suyo todavía se está parando aquí"
+            ))
         } else if let Some(why) = self.registry.off_now(&submit.job_type) {
             // Sent before the Master knew: not the job's failure.
+            Some(why)
+        } else if let Some(why) = self.refused_limit(&submit) {
+            Some(why)
+        } else if let Some(why) = self.registry.missing_limit(&submit.job_type) {
+            Some(why)
+        } else if let Some(why) = self.registry.other_sheet(&submit) {
             Some(why)
         } else {
             // Asked for more than its budget: never fits, however long it
@@ -915,7 +986,7 @@ impl Executor {
                 reason,
                 retry_later: true,
             });
-            send(&self.events, event).await;
+            events.send(event).await;
             return;
         }
         let mut prepared = match self.prepare(&submit, room) {
@@ -950,29 +1021,21 @@ impl Executor {
                             tail: Default::default(),
                         },
                     );
-                    let mut finished = self.finished.lock().expect("finished lock");
-                    finished.retain(|_, (when, _)| when.elapsed() < KEEP_FINISHED);
-                    if finished.len() < MAX_KEPT_FINISHED {
-                        let event = WorkerJobEvent {
-                            event: Some(rejected.clone()),
-                        };
-                        finished.insert(job_id, (Instant::now(), event));
-                    }
+                    let event = events.message(rejected.clone());
+                    finished::keep(&self.finished, event, Some(Vec::new())).await;
                 }
-                send(&self.events, rejected).await;
+                events.send(rejected).await;
                 return;
             }
         };
-        send(
-            &self.events,
-            Event::Accept(JobAccept {
+        events
+            .send(Event::Accept(JobAccept {
                 job_id: job_id.clone(),
                 accepted: true,
                 reason: String::new(),
                 retry_later: false,
-            }),
-        )
-        .await;
+            }))
+            .await;
         match &prepared.compile {
             Some((_, unit)) => say!(
                 "{}",
@@ -999,7 +1062,10 @@ impl Executor {
         prepared.paused = receiver;
         if prepared.compile.is_none() {
             let output = SharedOutput::default();
-            self.outputs.insert(job_id.clone(), Arc::clone(&output));
+            self.outputs.insert(
+                job_id.clone(),
+                (submit.attempt_id.clone(), Arc::clone(&output)),
+            );
             note(
                 &self.journal,
                 JournalEntry {
@@ -1015,9 +1081,9 @@ impl Executor {
             );
             prepared.output = Some(output);
         }
+        let output = prepared.output.clone();
         let journal = Arc::clone(&self.journal);
         let (cancel_tx, cancel_rx) = oneshot::channel();
-        let events = self.events.clone();
         let work_dir = self.work_root.join(&job_id);
         let task_job_id = job_id.clone();
         let unit = prepared.compile.is_some();
@@ -1069,22 +1135,26 @@ impl Executor {
                     entry.tail = tails(&output.lock().expect("output lock"));
                 }
             }
-            let event = WorkerJobEvent { event: Some(event) };
+            let mut event = events.message(event);
             if !unit {
+                let output = output.and_then(|output| {
+                    let output = output.lock().expect("output lock");
+                    event.output_bytes = Some(output.sent.iter().sum());
+                    output
+                        .whole()
+                        .then(|| output.events(&task_job_id, &event.attempt_id))
+                });
                 // Kept before sending: the connection may be gone already.
-                let mut finished = finished.lock().expect("finished lock");
-                finished.retain(|_, (when, _)| when.elapsed() < KEEP_FINISHED);
-                if finished.len() < MAX_KEPT_FINISHED {
-                    finished.insert(task_job_id.clone(), (Instant::now(), event.clone()));
-                }
+                finished::keep(&finished, event.clone(), output).await;
             }
-            let _ = events.send(event).await;
+            let _ = events.queue.send(event).await;
         });
         self.running.insert(
             job_id,
             RunningJob {
                 cancel: Some(cancel_tx),
                 handle,
+                attempt_id: submit.attempt_id,
                 unit,
                 frozen: false,
                 held,
@@ -1134,6 +1204,14 @@ impl Executor {
     }
 
     fn cancel(&mut self, cancel: JobCancel) {
+        // Meant for an earlier attempt, which this Worker told it still had.
+        if self
+            .running
+            .get(&cancel.job_id)
+            .is_some_and(|job| !cancel.attempt_id.is_empty() && cancel.attempt_id != job.attempt_id)
+        {
+            return;
+        }
         if self
             .running
             .get(&cancel.job_id)
@@ -1164,9 +1242,14 @@ impl Executor {
 
     /// Cancels every running job and waits for them to stop. Used when the
     /// Worker shuts down or loses the Master, so no process is orphaned.
-    pub async fn shutdown(&mut self, reason: &str) {
+    /// `told`: when it was told to stop.
+    pub async fn shutdown(&mut self, reason: &str, told: Instant) {
         let ids: Vec<String> = self.running.keys().cloned().collect();
         self.stop(&ids, reason).await;
+        self.finished
+            .lock()
+            .expect("finished lock")
+            .forget_just_ended(told);
     }
 }
 
@@ -1198,7 +1281,7 @@ impl Drop for ProcessGroupGuard {
 
 /// Kills everything in the job cgroup and removes it when dropped, including
 /// on task abort. Runs after the process group guard.
-struct CgroupGuard(Option<JobCgroup>);
+pub(crate) struct CgroupGuard(pub(crate) Option<JobCgroup>);
 
 impl CgroupGuard {
     fn kill_all(&self) {
@@ -1271,6 +1354,44 @@ fn check_requirements(requirements: &JobRequirements, host: &HostFacts) -> Resul
         }
     }
     Ok(())
+}
+
+fn requested_limits(submit: &JobSubmit) -> Limits {
+    submit.limits.map_or_else(Limits::default, |limits| Limits {
+        memory_max_bytes: limits.memory_max_bytes,
+        cpu_millicores: limits.cpu_millicores,
+        pids_max: limits.pids_max,
+    })
+}
+
+/// The first limit asked for that this Worker does not apply, and why.
+fn refused_limit(
+    requested: &Limits,
+    applied: Enforceable,
+    why_none: Option<&str>,
+) -> Option<String> {
+    let what = if requested.memory_max_bytes.is_some() && !applied.memory {
+        fusion_i18n::t!("memory", "memoria")
+    } else if requested.cpu_millicores.is_some() && !applied.cpu {
+        "CPU".to_owned()
+    } else if requested.pids_max.is_some() && !applied.pids {
+        fusion_i18n::t!("process", "procesos")
+    } else {
+        return None;
+    };
+    let why = why_none.map_or_else(
+        || {
+            fusion_i18n::t!(
+                "its controller is not delegated, or its test did not pass (see fusion doctor)",
+                "su controlador no está delegado o su prueba no pasó (mira fusion doctor)"
+            )
+        },
+        str::to_owned,
+    );
+    Some(fusion_i18n::t!(
+        "the job asks for a {what} limit and this Worker cannot apply it: {why}",
+        "el trabajo pide límite de {what} y este Worker no puede aplicarlo: {why}"
+    ))
 }
 
 fn enforced_limits(limits: &Limits, controllers: Controllers) -> Limits {
@@ -1395,7 +1516,7 @@ async fn run_job(
     prepared: PreparedJob,
     work_dir: &Path,
     mut cancel: oneshot::Receiver<String>,
-    events: &mpsc::Sender<WorkerJobEvent>,
+    events: &Events,
 ) -> Event {
     let PreparedJob {
         registry,
@@ -1416,6 +1537,7 @@ async fn run_job(
         output,
         threads,
         library_threads,
+        outputs,
     } = prepared;
     // Alfa 1b: its place in its private network, while it runs.
     let mut _member = None;
@@ -1518,38 +1640,14 @@ async fn run_job(
                     );
                 }
             }
-            let real = std::fs::canonicalize(&program).unwrap_or_else(|_| program.clone());
-            // Fusion's own binary is mounted by join_network: no folder of
-            // this machine to show for it ("/" has none).
-            let ours = program == Path::new(crate::net::SHIM);
-            let shown_program = if ours { Path::new("/") } else { real.as_path() };
-            let mut wrapped = crate::sandbox::sandbox_args(
-                shown_program,
+            let (mut wrapped, called) = crate::sandbox::wrap(
+                &program,
                 work_dir,
                 job_id,
                 &threads,
                 &library_threads,
                 &read_only,
             );
-            // Called by its own name: a multi-call program (busybox as
-            // /bin/sh) acts on it. In a hidden folder the real file is
-            // mounted there (bubblewrap cannot mount on a visible link).
-            let called = crate::sandbox::called_as(&program, &real);
-            // A link inside a read_only folder (a venv's python) already
-            // shows, and bubblewrap cannot mount through it.
-            let shown = read_only.iter().any(|folder| called.starts_with(folder));
-            if called != real
-                && crate::sandbox::hidden(&called, work_dir.parent().and_then(Path::parent))
-                && !shown
-            {
-                let end = wrapped.pop();
-                wrapped.extend([
-                    "--ro-bind".into(),
-                    real.into_os_string(),
-                    called.clone().into_os_string(),
-                ]);
-                wrapped.extend(end);
-            }
             if let Some(network) = &network {
                 match join_network(network, work_dir, &mut wrapped) {
                     Ok(member) => _member = Some(member),
@@ -1588,7 +1686,7 @@ async fn run_job(
                 return Event::Accept(JobAccept {
                     job_id: job_id.to_owned(),
                     accepted: false,
-                    reason: why,
+                    reason: registry.coded(&job_type, why),
                     retry_later: true,
                 });
             }
@@ -1658,9 +1756,8 @@ async fn run_job(
             .and_then(|pid| i32::try_from(pid).ok())
             .map(Pid::from_raw),
     );
-    send(
-        events,
-        Event::Start(JobStart {
+    events
+        .send(Event::Start(JobStart {
             job_id: job_id.to_owned(),
             started_unix_ms: now_unix_ms(),
             effective_limits: Some(JobLimits {
@@ -1672,9 +1769,8 @@ async fn run_job(
             worker_version: fusion_network::protocol::SOFTWARE_VERSION.to_owned(),
             job_type_version: version.unwrap_or_default(),
             program_sha256,
-        }),
-    )
-    .await;
+        }))
+        .await;
 
     // Jobs stream their output; a compiler's messages come with the result.
     let mut readers = Vec::new();
@@ -1712,6 +1808,7 @@ async fn run_job(
     }
 
     enum Ending {
+        Outside,
         Exited(std::io::Result<std::process::ExitStatus>),
         TimedOut,
         Cancelled(String),
@@ -1735,6 +1832,7 @@ async fn run_job(
         .map(|job_cgroup| tokio::spawn(busy_threads(job_cgroup.path().to_owned(), ended.clone())));
     let ending = tokio::select! {
         status = child.wait() => Ending::Exited(status),
+        () = outside(group.0, cgroup.0.as_ref()) => Ending::Outside,
         () = active_sleep(timeout, paused) => Ending::TimedOut,
         reason = &mut cancel => Ending::Cancelled(
             reason.unwrap_or_else(|_| fusion_i18n::t!("Worker is shutting down", "el Worker se está apagando"))
@@ -1798,6 +1896,13 @@ async fn run_job(
     let _ = tokio::task::spawn_blocking(move || drop(cgroup)).await;
 
     let event = match ending {
+        Ending::Outside => {
+            let why = Finding::new("L4", "").explain();
+            if compile.is_none() {
+                registry.checked(Some(&job_type), true, &Err(why.clone()));
+            }
+            failed(job_id, JobFailureKind::Error, why, None)
+        }
         Ending::TimedOut => failed(
             job_id,
             JobFailureKind::Timeout,
@@ -1840,7 +1945,7 @@ async fn run_job(
             (Some(0), _) => match &files {
                 // Its results count only once they are all on the Master.
                 Some((transfer, _)) => {
-                    match artifacts::collect(transfer, job_id, work_dir, &sent).await {
+                    match artifacts::collect(transfer, job_id, work_dir, &sent, outputs).await {
                         Ok(outputs) => Event::Complete(JobComplete {
                             job_id: job_id.to_owned(),
                             exit_code: 0,
@@ -1851,7 +1956,10 @@ async fn run_job(
                         Err(error) => failed(
                             job_id,
                             JobFailureKind::Error,
-                            format!("sending the job's results: {error:#}"),
+                            match error.downcast_ref::<fusion_build::sheet::Refused>() {
+                                Some(refused) => refused.to_string(),
+                                None => format!("sending the job's results: {error:#}"),
+                            },
                             None,
                         ),
                     }
@@ -1909,6 +2017,27 @@ async fn run_job(
         _ => {}
     }
     event
+}
+
+/// Ends only if the job was never inside its cgroup after 5 s, seen from
+/// outside: its launcher goes in before starting it, but a busy machine may
+/// take a while to run the launcher. Not being able to look is not that.
+async fn outside(pid: Option<Pid>, cgroup: Option<&JobCgroup>) {
+    if let (Some(pid), Some(cgroup)) = (pid, cgroup) {
+        let pid = pid.as_raw().unsigned_abs();
+        let started = Instant::now();
+        // CPU time used there: it was inside, and moved itself elsewhere, as
+        // Flatpak and Snap programs do.
+        while fusion_resources::in_cgroup(pid, cgroup.path()) == Some(false)
+            && cgroup.cpu_usec() == Some(0)
+        {
+            if started.elapsed() >= Duration::from_secs(5) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    std::future::pending().await
 }
 
 /// FCM A1: the median of how many threads of the cgroup at `dir` wanted a
@@ -1990,7 +2119,7 @@ async fn forward_output(
     job_id: String,
     stream: OutputStream,
     mut reader: impl AsyncRead + Unpin,
-    events: mpsc::Sender<WorkerJobEvent>,
+    events: Events,
     output: Option<SharedOutput>,
     mut ended: tokio::sync::watch::Receiver<bool>,
 ) {
@@ -2021,9 +2150,8 @@ async fn forward_output(
                         _ => break,
                     }
                 }
-                send(
-                    &events,
-                    Event::Progress(JobProgress {
+                events
+                    .send(Event::Progress(JobProgress {
                         job_id: job_id.clone(),
                         stream: stream as i32,
                         data: buffer[..read].to_vec(),
@@ -2036,9 +2164,8 @@ async fn forward_output(
                             kept.extend_from_slice(&buffer[..read.min(room)]);
                             offset
                         }),
-                    }),
-                )
-                .await;
+                    }))
+                    .await;
             }
         }
     }
@@ -2055,10 +2182,27 @@ fn failed(job_id: &str, kind: JobFailureKind, message: String, exit_code: Option
     })
 }
 
-async fn send(events: &mpsc::Sender<WorkerJobEvent>, event: Event) {
-    // While the Master is unreachable this waits (the channel is full), and
-    // the job's output waits with it.
-    let _ = events.send(WorkerJobEvent { event: Some(event) }).await;
+/// Where the events of one sending of a job go.
+#[derive(Clone)]
+struct Events {
+    queue: mpsc::Sender<WorkerJobEvent>,
+    attempt_id: String,
+}
+
+impl Events {
+    fn message(&self, event: Event) -> WorkerJobEvent {
+        WorkerJobEvent {
+            event: Some(event),
+            attempt_id: self.attempt_id.clone(),
+            ..WorkerJobEvent::default()
+        }
+    }
+
+    async fn send(&self, event: Event) {
+        // While the Master is unreachable this waits (the channel is full),
+        // and the job's output waits with it.
+        let _ = self.queue.send(self.message(event)).await;
+    }
 }
 
 pub(crate) fn now_unix_ms() -> i64 {
@@ -2107,6 +2251,8 @@ mod tests {
                 member_name: String::new(),
                 hosts: Vec::new(),
                 wait_for: Vec::new(),
+                attempt_id: String::new(),
+                sheet: String::new(),
             })),
         }
     }
@@ -2248,31 +2394,85 @@ mod tests {
         executor
             .abandon("the Worker lost the Master for too long")
             .await;
-        assert_eq!(executor.resumable(), vec![job_id]);
+        assert_eq!(executor.resumable().job_ids, vec![job_id]);
     }
 
-    /// A job that finished before a long outage is still sent again at the
-    /// reconnection (it was lost on the T410 when 180 s had passed).
+    /// S3-0: a job that ended by itself, but whose event does not fit in the
+    /// queue (the Master is away), is still kept when it gives up on it.
     #[tokio::test]
-    async fn a_finished_job_outlives_a_long_outage() {
+    async fn stopping_keeps_a_job_that_ended_and_waits_to_tell_it() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (executor, _events) = executor(dir.path(), JobRegistry::defaults());
-        let Some(long_ago) = Instant::now().checked_sub(KEEP_FINISHED * 2) else {
-            return;
+        let (mut executor, _events) = executor(dir.path(), JobRegistry::defaults());
+        let job_id = uuid::Uuid::new_v4().to_string();
+        executor.handle(submit(&job_id, "sleep", &["1"], 10)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        while executor.events.try_send(WorkerJobEvent::default()).is_ok() {}
+        while executor.finished_events().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(executor.running_jobs(), 1, "waiting to send it");
+        executor.abandon("test").await;
+        assert_eq!(executor.finished_events().len(), 1);
+    }
+
+    /// One that ends as the Worker is told to stop: the same signal may have
+    /// reached it, so it does not count as ended.
+    #[tokio::test]
+    async fn a_job_that_ends_as_the_worker_stops_is_not_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut executor, mut events) = executor(dir.path(), JobRegistry::defaults());
+        let job_id = uuid::Uuid::new_v4().to_string();
+        executor.handle(submit(&job_id, "echo", &["x"], 10)).await;
+        collect_until_terminal(&mut events).await;
+        assert_eq!(executor.finished_events().len(), 1);
+        executor.shutdown("test", Instant::now()).await;
+        assert!(executor.finished_events().is_empty());
+    }
+
+    /// S3-0: every event says which sending of the job it is about, and the
+    /// next one waits until the earlier one has stopped here.
+    #[tokio::test]
+    async fn events_say_their_attempt_and_two_never_run_at_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut executor, mut events) = executor(dir.path(), JobRegistry::defaults());
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let sent = |attempt_id: &str| {
+            let mut command = submit(&job_id, "sleep", &["30"], 60);
+            if let Some(Command::Submit(submit)) = &mut command.command {
+                submit.attempt_id = attempt_id.to_owned();
+            }
+            command
         };
-        let event = WorkerJobEvent {
-            event: Some(Event::Complete(JobComplete {
-                job_id: "done".to_owned(),
-                ..JobComplete::default()
+        executor.handle(sent("one")).await;
+        for _ in 0..2 {
+            assert_eq!(events.recv().await.expect("event").attempt_id, "one");
+        }
+        executor.handle(sent("two")).await;
+        let refused = events.recv().await.expect("event");
+        assert_eq!(refused.attempt_id, "two");
+        assert!(matches!(
+            refused.event,
+            Some(Event::Accept(accept)) if !accept.accepted && accept.retry_later
+        ));
+        let resume = executor.resumable();
+        assert_eq!(
+            (resume.job_ids, resume.attempt_ids),
+            (vec![job_id.clone()], vec!["one".to_owned()])
+        );
+        // Told to stop an attempt that is not the one running.
+        let cancel = |attempt_id: &str| MasterJobCommand {
+            command: Some(Command::Cancel(JobCancel {
+                job_id: job_id.clone(),
+                attempt_id: attempt_id.to_owned(),
+                ..JobCancel::default()
             })),
         };
-        executor
-            .finished
-            .lock()
-            .expect("finished lock")
-            .insert("done".to_owned(), (long_ago, event));
-        executor.touch_finished();
-        assert_eq!(executor.finished_events().len(), 1);
+        executor.handle(cancel("zero")).await;
+        assert!(executor.running[&job_id].cancel.is_some());
+        executor.handle(cancel("one")).await;
+        assert!(executor.running[&job_id].cancel.is_none());
+        executor.shutdown("test", Instant::now()).await;
+        assert_eq!(events.recv().await.expect("event").attempt_id, "one");
     }
 
     /// A1: the job is told how many threads it may use (no CPU limit here:
@@ -2368,6 +2568,7 @@ mod tests {
                 RunningJob {
                     cancel: None,
                     handle: tokio::spawn(async {}),
+                    attempt_id: String::new(),
                     unit: false,
                     frozen: false,
                     held: watch::channel(false).0,
@@ -2412,6 +2613,97 @@ mod tests {
         }
     }
 
+    /// T8 and T11: each value is checked here whatever the Master checked,
+    /// before a folder or a process exists.
+    #[tokio::test]
+    async fn a_lying_master_starts_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        crate::types_d::tests::put(dir.path(), "copy", "");
+        crate::types_d::tests::put(dir.path(), "strict", r#""requires_limits": ["cpu"],"#);
+        let alone = r#"{ "format": 1, "name": "none", "idempotent": true,
+            "version": { "args": [], "line_starts": "x" },
+            "params": [{ "name": "n", "kind": "integer", "min": 0, "max": 9 }],
+            "command": ["{n}"], "outputs": { "files": 1 },
+            "split": { "by": "none" }, "collect": { "as": "folder" } }"#;
+        crate::types_d::tests::put_text(dir.path(), "none", alone);
+        let registry = JobRegistry::with_sheets(dir.path());
+        let (mut executor, mut events) = executor(dir.path(), registry);
+        let cache = dir.path().join("cache");
+        executor.files = Some(Arc::new(artifacts::Transfer::new(cache, None)));
+        let before = std::fs::read_dir(dir.path()).expect("dir").count();
+        for (job_type, args, code, later) in [
+            ("copy", &["a", "1", "x"][..], "F11", false),
+            ("copy", &["a"], "F11", false),
+            ("copy", &["a", "10"], "F11", false),
+            ("copy", &["../a", "1"], "F11", false),
+            // Right, but the file did not come with the job.
+            ("copy", &["a", "1"], "F11", false),
+            // This Worker's problem, not the job's: it waits for another.
+            ("strict", &["a", "1"], "F15", true),
+        ] {
+            let job_id = uuid::Uuid::new_v4().to_string();
+            executor.handle(submit(&job_id, job_type, args, 10)).await;
+            match first_event(&mut events).await {
+                Event::Accept(accept) => {
+                    assert!(!accept.accepted && accept.retry_later == later, "{args:?}");
+                    assert!(accept.reason.starts_with(code), "{}", accept.reason);
+                }
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+        // For another sheet, or for a sheet where the type has none.
+        for job_type in ["copy", "echo"] {
+            let mut command = submit(&uuid::Uuid::new_v4().to_string(), job_type, &["a"], 10);
+            if let Some(Command::Submit(submit)) = command.command.as_mut() {
+                submit.sheet = "0".repeat(64);
+            }
+            executor.handle(command).await;
+            match first_event(&mut events).await {
+                Event::Accept(accept) => assert!(
+                    !accept.accepted && accept.retry_later && accept.reason.starts_with("F08: "),
+                    "{accept:?}"
+                ),
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+        // For its own, its values are looked at.
+        let own = executor.registry.announced();
+        let own = own.iter().find(|info| info.name == "copy").expect("copy");
+        let mut command = submit(&uuid::Uuid::new_v4().to_string(), "copy", &["a"], 10);
+        if let Some(Command::Submit(submit)) = command.command.as_mut() {
+            submit.sheet = own.sheet.clone();
+        }
+        executor.handle(command).await;
+        match first_event(&mut events).await {
+            Event::Accept(accept) => assert!(accept.reason.starts_with("F11"), "{accept:?}"),
+            other => panic!("unexpected event {other:?}"),
+        }
+        // Nor does it get a network: its owner was told it has none.
+        let mut command = submit(&uuid::Uuid::new_v4().to_string(), "none", &["1"], 10);
+        if let Some(Command::Submit(submit)) = command.command.as_mut() {
+            submit.run_id = "run".to_owned();
+        }
+        executor.handle(command).await;
+        match first_event(&mut events).await {
+            Event::Accept(accept) => {
+                assert!(
+                    !accept.accepted && accept.reason.starts_with("F12"),
+                    "{accept:?}"
+                );
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+        assert!(executor.running.is_empty());
+        assert!(
+            !dir.path().join("jobs").exists()
+                || std::fs::read_dir(dir.path().join("jobs"))
+                    .expect("jobs")
+                    .count()
+                    == 0
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), before);
+    }
+
     #[tokio::test]
     async fn cpu_requests_are_refused_without_the_cpu_controller() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2441,15 +2733,111 @@ mod tests {
         executor.handle(command).await;
         match first_event(&mut events).await {
             Event::Accept(accept) => {
-                assert!(!accept.accepted);
-                assert!(
-                    accept.reason.contains("cpu controller"),
-                    "{}",
-                    accept.reason
-                );
+                assert!(!accept.accepted && accept.retry_later);
+                assert!(accept.reason.contains("CPU limit"), "{}", accept.reason);
             }
             other => panic!("unexpected event {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_limit_the_worker_cannot_apply_is_refused_even_with_allow_unlimited() {
+        let all = Enforceable {
+            memory: true,
+            cpu: true,
+            pids: true,
+        };
+        let memory = Limits {
+            memory_max_bytes: Some(1 << 30),
+            ..Limits::default()
+        };
+        let cpu = Limits {
+            cpu_millicores: Some(500),
+            ..Limits::default()
+        };
+        let pids = Limits {
+            pids_max: Some(50),
+            ..Limits::default()
+        };
+        for (asked, applied, says) in [
+            (
+                memory,
+                Enforceable {
+                    memory: false,
+                    ..all
+                },
+                "memory",
+            ),
+            (cpu, Enforceable { cpu: false, ..all }, "CPU"),
+            (pids, Enforceable { pids: false, ..all }, "process"),
+        ] {
+            let why = refused_limit(&asked, applied, None).expect("refused");
+            assert!(why.contains(&format!("a {says} limit")), "{why}");
+            let none = Enforceable::default();
+            let why = refused_limit(&asked, none, Some("cgroups v2 unavailable"));
+            assert!(why.expect("refused").contains("cgroups v2 unavailable"));
+            assert_eq!(refused_limit(&asked, all, None), None);
+            assert_eq!(refused_limit(&Limits::default(), applied, None), None);
+        }
+        assert_eq!(
+            refused_limit(&Limits::default(), Enforceable::default(), None),
+            None
+        );
+    }
+
+    /// Sends echo with --memory, or without, to `executor`.
+    async fn echo_with_memory(executor: &mut Executor, memory: Option<u64>) {
+        let mut command = submit(&uuid::Uuid::new_v4().to_string(), "echo", &["x"], 10);
+        if let Some(Command::Submit(submit)) = command.command.as_mut() {
+            submit.limits = memory.map(|memory| JobLimits {
+                memory_max_bytes: Some(memory),
+                ..JobLimits::default()
+            });
+        }
+        executor.handle(command).await;
+    }
+
+    #[tokio::test]
+    async fn a_job_with_a_limit_goes_elsewhere_when_unlimited_is_allowed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut executor, mut events) = executor(dir.path(), JobRegistry::defaults());
+        echo_with_memory(&mut executor, Some(1 << 20)).await;
+        let event = first_event(&mut events).await;
+        assert!(
+            matches!(&event, Event::Accept(accept) if !accept.accepted && accept.retry_later
+                && accept.reason.contains("cgroups disabled")),
+            "{event:?}"
+        );
+        echo_with_memory(&mut executor, None).await;
+        let (_, terminal) = collect_until_terminal(&mut events).await;
+        assert!(matches!(terminal, Event::Complete(_)), "{terminal:?}");
+    }
+
+    #[tokio::test]
+    async fn a_lost_limit_is_refused_from_then_on() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut executor, mut events) = executor(dir.path(), JobRegistry::defaults());
+        let all = Enforceable {
+            memory: true,
+            cpu: true,
+            pids: true,
+        };
+        let registry = Arc::clone(&executor.registry);
+        registry.limits_checked(Ok((all, Vec::new())), 0);
+        echo_with_memory(&mut executor, Some(1 << 20)).await;
+        let (seen, _) = collect_until_terminal(&mut events).await;
+        assert!(matches!(&seen[0], Event::Accept(accept) if accept.accepted));
+        let less = Enforceable {
+            memory: false,
+            ..all
+        };
+        registry.limits_checked(Ok((less, vec![Finding::new("L1", "")])), 0);
+        echo_with_memory(&mut executor, Some(1 << 20)).await;
+        let event = first_event(&mut events).await;
+        assert!(
+            matches!(&event, Event::Accept(accept) if !accept.accepted && accept.retry_later),
+            "{event:?}"
+        );
     }
 
     #[test]
@@ -2568,7 +2956,7 @@ mod tests {
         let kept = executor.kept_output(std::slice::from_ref(&job_id));
         assert!(matches!(
             &kept[..],
-            [WorkerJobEvent { event: Some(Event::Progress(progress)) }]
+            [WorkerJobEvent { event: Some(Event::Progress(progress)), .. }]
                 if progress.data == b"hola fusion\n" && progress.offset == Some(0)
         ));
     }
@@ -2584,7 +2972,7 @@ mod tests {
         let event = events.recv().await.expect("event").event.expect("set");
         assert!(matches!(event, Event::Accept(accept) if !accept.accepted));
         // R6: kept, so a Master that missed it hears it after reconnecting.
-        assert_eq!(executor.resumable(), vec![job_id]);
+        assert_eq!(executor.resumable().job_ids, vec![job_id]);
         assert!(executor.finished_events().iter().any(|kept| matches!(
             &kept.event,
             Some(Event::Accept(accept)) if !accept.accepted
@@ -2632,7 +3020,7 @@ mod tests {
             .handle(MasterJobCommand {
                 command: Some(Command::Cancel(JobCancel {
                     job_id: job_id.clone(),
-                    reason: String::new(),
+                    ..JobCancel::default()
                 })),
             })
             .await;

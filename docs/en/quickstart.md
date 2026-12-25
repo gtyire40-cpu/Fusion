@@ -202,7 +202,9 @@ there and, with the Master stopped:
 fusion master offsite restore fusion-master-….s2 --key THE-KEY
 ```
 
-Then start the Master: the Workers connect to it as before.
+Then start the Master: the Workers connect to it as before. Jobs that were
+waiting in the copy and are not safe to run twice stay interrupted, as they
+may have run already: `fusion job retry` sends them.
 
 ## If something does not work
 

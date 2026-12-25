@@ -74,5 +74,6 @@ mod tests {
         };
         let decoded = JobSubmit::decode(old.encode_to_vec().as_slice()).expect("decode");
         assert_eq!(decoded.requirements, None);
+        assert!(decoded.sheet.is_empty());
     }
 }

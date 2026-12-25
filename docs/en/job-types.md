@@ -45,7 +45,7 @@ The Worker reads the file when it starts: restart it after changing it. First, c
 | `version` | The program's version, recorded with every job. |
 | `idempotent` | `false` if repeating it after a failure is not safe: the Master does not retry it by itself. |
 | `files` | `true`: it receives files in `in/` (read-only) and returns what it leaves in `out/`. |
-| `sandbox` | `true`: it runs in a bubblewrap sandbox (section 5). |
+| `sandbox` | `true`: it runs in a bubblewrap sandbox (section 5). `false`: no sandbox, with access to everything your user has. Always say it: see the warning in section 5. |
 | `read_only` | With `sandbox`: folders shown inside the sandbox, read-only and at the same path (for example a Python environment in your home). Up to 16; never one that holds the Worker's data. |
 | `cacheable` | `true`: the Master may reuse its result for the same request on a Worker with the same environment, once two runs gave the same output (see [Predictive Compute](predictive-compute.md)). Only for an ELF program with `sandbox` and `files` set to `true`, without adapter or `read_only`. The files in `out/` are reused, not the console output. |
 | `hardware_sensitive` | With `cacheable`: its result depends on the CPU; only Workers with the same CPU model and flags share results. |
@@ -72,7 +72,20 @@ The program runs with bubblewrap:
 
 Its install folder is visible read-only (only the file, if the program sits loose in a home folder, in `~/.config`, in `~/.local` or in `~/.local/share`, where your data and Fusion's keys are). Give each program a folder of its own: the job can read everything in it. The Worker's CPU, memory and process limits still apply inside. Without bubblewrap on the machine, the type is turned off and the Worker warns when it starts.
 
-**Fusion checks the sandbox instead of trusting that it started.** When it starts, and before each sandboxed job, the Worker looks from inside at the namespaces, permissions, mounts, open files and network; when it starts, it also tries to get out. If something opens the sandbox, the job never runs unprotected: the type is turned off and it says why, and the job waits for another Worker without using its attempts. If it just could not be looked at (a very busy machine), the job waits too, and the third time in a row the type goes off for 10 minutes. Types without a sandbox go on. `fusion doctor` and `fusion worker types` show it. Passing the check means that the sandbox is set up as designed, not that it cannot be broken.
+**Fusion checks the sandbox instead of trusting that it started.** When it starts, and before each sandboxed job, the Worker looks from inside at the namespaces, permissions, mounts, open files and network; when it starts, it also tries to get out. If something opens the sandbox, the job never runs unprotected: the type is turned off and it says why, and the job waits for another Worker without using its attempts. If it just could not be looked at (a very busy machine), the job waits too, and the third time in a row the type goes off for 10 minutes. Types without a sandbox go on. `fusion doctor` and `fusion worker types` show it. Passing the check means that the sandbox is set up as designed, not that it cannot be broken. While the Worker runs it is repeated, ways out included, if `bubblewrap` changes, after a suspension and once a day (every 10 minutes it looks at whether it is due).
+
+**A type that does not say `"sandbox"`** works as always, without one, but the Worker warns when it starts, and so do `fusion worker types` and `fusion doctor`. Add one of these two lines:
+
+- `"sandbox": true`: isolated, no network and none of your files. Try it first with `fusion worker types` and a job.
+- `"sandbox": false`: with access to everything your user has, as until now.
+
+**The next version will turn off the types that do not say it** (the Worker will start and the other types will go on). Fusion never changes your `job-types.json`. Types with an `adapter` already use the sandbox: nothing to add.
+
+**Limits are tried too.** When it starts, and whenever the sandbox check is repeated, the Worker goes over the memory, process and CPU limits on purpose in a trial cgroup and looks at whether the kernel stops it. A limit counts as applied only if it was written, read back with the same value, and its test passed. While a job runs, it also checks that the job is inside its cgroup.
+
+- A job that asks for `--memory`, `--cpus` or `--pids` only goes to Workers that apply that limit. The others send it back to the queue without using its attempts, **with `--allow-unlimited` too** (they used to run it without the limit).
+- A job that asks for no limits runs where it always did.
+- `fusion job show` says why it waits, and `fusion doctor`, which limits that machine applies.
 
 Use it whenever the program receives other people's files or is not fully trusted. Do not use it if the program needs the network or files of the machine outside its install folder.
 
@@ -110,7 +123,7 @@ Each free Worker takes the next piece, and a piece whose Worker goes away is ret
 
 **Several pieces at once on a Worker:**
 - A piece without `--cpus` or `--memory` takes the Worker's whole budget, so each Worker does one at a time.
-- With what a piece needs (for example `--cpus 1 --memory 256M`), each Worker does as many at once as fit.
+- With what a piece needs (for example `--cpus 1 --memory 256M`), each Worker does as many at once as fit. A Worker without cgroups (`--allow-unlimited`) does not take them, because it cannot apply those limits.
 - With `"sandbox": true`, input files are not copied for each piece: the piece sees the cached one, read-only. Without the sandbox they are copied, and with many pieces and big files the copies can hold the disk back for seconds.
 
 Declare `"version"` in the type: it is recorded with every job (`fusion job show` says which version did it). `fusion render` already requires the same Blender version of every piece; for other programs `fusion job submit` has no such option yet, so make sure all the Workers have the same version.
@@ -143,10 +156,83 @@ ffmpeg -f concat -safe 0 -i list.txt -c copy joined.mp4
 
 **Memory:** without `--memory`, each job reserves the Worker's whole memory budget, so a Worker does only one piece at a time. For small single-threaded pieces, ask for `--cpus 1 --memory 256M` (or what the program needs): then several fit on each Worker at once.
 
-## 8. Limits to know
+## 8. Sheets: split and join without scripts (format on trial)
+
+> The sheet format **is on trial**: it may change in the next version, and sheets would then have to be authorised again. For something that has to last, use `job-types.json`.
+
+With `job-types.json`, splitting the work and joining the results is up to you. A **sheet** is a `.json` file that says that too. Fusion splits the work, sends each piece only its own files and leaves you the joined result. A sheet has no scripts and uses no shell: it is a command with gaps to fill in.
+
+This one shrinks videos, one per piece. Save it as `video-shrink.json`:
+
+```json
+{
+  "format": 1,
+  "name": "video-shrink",
+  "idempotent": true,
+  "version": { "args": ["-version"], "line_starts": "ffmpeg version " },
+  "params": [
+    { "name": "video", "kind": "input", "ends_with": ".mp4" },
+    { "name": "height", "kind": "choice", "of": ["480", "720", "1080"] }
+  ],
+  "command": [
+    "-loglevel", "error", "-i", "{in}/{video}", "-vf", "scale=-2:{height}",
+    "-c:v", "libx264", "-threads", "{threads}", "{out}/{video}"
+  ],
+  "outputs": { "files": 1 },
+  "split": { "by": "files", "input": "video" },
+  "collect": { "as": "folder" }
+}
+```
+
+**On each Worker**, its owner authorises it and restarts the Worker:
+
+```bash
+fusion worker types add video-shrink.json --program /usr/bin/ffmpeg
+```
+
+It shows the exact command and asks before installing. It takes no shells or interpreters (`sh`, `python`, `awk`…): they would run whatever the Master sent. The program always runs in the sandbox. If one byte of the sheet changes later, that type is off the next time the Worker starts. `fusion worker types remove video-shrink` takes it away, also when it restarts.
+
+**On the Master**, with that same file:
+
+```bash
+fusion type import video-shrink.json
+fusion type list
+fusion type run video-shrink --input "video=my videos/" --set height=720 --out small
+```
+
+Also from the page, in **Applications → Data sheets**: it shows which machines have each sheet, asks for the values, counts the pieces of each machine and saves the result. The paths are those of the Master's machine, and are typed. One sheet at a time, without CPU or memory limits; for the rest, the terminal. If the Master restarts midway, the batch goes on and `fusion type collect` collects it.
+
+- `--input NAME=FILE` can be repeated. A folder stands for the files right in it: hidden files, subfolders and files that do not end as the sheet asks do not count. Names may have letters, numbers, spaces and `. _ - ( ) & +`; with any other sign (a comma, for example) they have to be renamed.
+- A name is always the last sheet imported with it. The file can be given too (`fusion type run video-shrink.json …`): that one is used, without changing what the name means.
+- If the sheet asks for two files, the one that is not split goes whole to every piece. Only what the program leaves in `{out}` counts: what it prints stays in the log. In the sandbox every machine uses `LANG=C.UTF-8`, so decimals and sorting do not change from one to another.
+- `--set NAME=VALUE` gives the other values. `fusion type list` says which ones each sheet asks for.
+- `--out` has to be a new name: Fusion never writes over anything.
+- `--per N`, only if the sheet splits by numbers (`range`): how many go in each piece. Without it Fusion chooses. `--cpus`, `--memory`, `--node`, `--at`, `--timeout` and `--retries` are as in `fusion job submit`.
+- Ctrl+C stops waiting, but the batch goes on. With `--no-wait`, instead of `--out`, it does not wait at all. Then join it with `fusion type collect <batch> small`.
+- **Many small files:** add `--cpus 1 --memory 512M` (or what the program uses), if your machines apply limits (section 5): if none does, the batch keeps waiting. Without limits each machine does only one piece at a time (with `--node` it is sent them all). Compressing 48 texts of 3 MB between two machines took 37 s instead of 59–77 s.
+- Only a whole batch is joined. If a piece is missing, it says which one and writes nothing.
+
+**The keys of a sheet:**
+
+| Key | What it says |
+|---|---|
+| `format`, `name` | `1`, and the name of the type. |
+| `idempotent` | `true` if repeating a piece is harmless. With `false` it is not retried on its own. |
+| `version` | Which arguments make the program say its version, and how the line that has it starts. The pieces come from the same version of the program only if your machines have the same one: Fusion records it, it does not make it equal. |
+| `params` | The values given when it is run. `kind`: `input` (a file; `ends_with` optional), `integer` (`min`, `max`, and `not_below` with the name of another), `choice` (`of`: the list) or `text` (`max` characters; only letters, numbers and `. _ -`). |
+| `command` | The program's arguments. Gaps: `{in}`, `{out}`, `{threads}`, `{param}`, `{param+1}`, `{param:06}` (with leading zeros) and `{param:stem}` (without the extension). Also inside an argument: `-o={out}/{csv:stem}.txt`. A brace that is not a gap cannot be written. |
+| `outputs` | `{"files": 1}`: how many files each piece leaves, or `{"files": "range"}`: one per number. If it leaves another amount, the piece fails. |
+| `split` | `by`: `files` (one file per piece, with `input`), `blocks` (one file in blocks of `mib` MiB, with `input`), `range` (numbers, with `first` and `last`) or `none`. |
+| `collect` | `as`: `folder` (every result in one folder) or `concat` (one after another in one file). `concat` only works if the format allows it: `zstd` and `gzip` do, an `.mp4` does not. |
+| `requires_limits` | Optional: `cpu`, `memory`, `processes`. The Worker offers it only if it really enforces those limits. |
+| `cacheable` | Optional: `true` if the program always gives the same bytes for the same input. Pieces that a machine already did twice with the same result are delivered without repeating them (and the type needs 3 confirmed results first). So adding one video to the folder computes only that one. Changing the sheet, the program or its libraries starts from zero. |
+
+A batch uses one sheet only. `fusion type run` always uses the Master's: a machine with another one of the same name does not work on it, and `fusion job show` says why. With `fusion job submit --range`, the one most machines have does the work.
+
+## 9. Limits to know
 
 - `--file` and batches are launched on the Master's machine: the files are read there.
-- **Every piece of a batch receives all its files.** With many large files, each Worker downloads all of them (once: then they are in its cache). Sending each piece only its own files comes later.
+- **Every piece of a batch receives all its files.** With many large files, each Worker downloads all of them (once: then they are in its cache). To give each piece only its own, use a sheet (section 8).
 - 2 GiB per file and 4 GiB per job; the Master keeps the files 7 days after the job ends.
 - CPU only; GPUs come in Phase 8.
 

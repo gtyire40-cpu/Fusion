@@ -199,7 +199,9 @@ Para recuperar el Master en un equipo nuevo: instala Fusion, copia allí la
 fusion master offsite restore fusion-master-….s2 --key LA-CLAVE
 ```
 
-Después arranca el Master: los Workers se conectan a él como antes.
+Después arranca el Master: los Workers se conectan a él como antes. Los
+trabajos que esperaban en la copia y no se pueden repetir quedan
+interrumpidos, porque quizá ya se hicieron: `fusion job retry` los envía.
 
 ## Si algo no funciona
 

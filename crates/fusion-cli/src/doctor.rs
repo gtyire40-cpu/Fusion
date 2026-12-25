@@ -69,7 +69,7 @@ pub fn run(data_dir: Option<PathBuf>) -> Result<()> {
         master_service.is_some() || fusion_master::backup::database_path(&master_dir).is_file();
 
     println!("\n{}", t!("This machine", "Este equipo"));
-    machine(&mut report, worker_here, &worker_dir);
+    machine(&mut report, worker_here, &worker_dir, exe.as_deref());
 
     println!("\nWorker ({})", worker_dir.display());
     if worker_here {
@@ -116,7 +116,56 @@ pub fn run(data_dir: Option<PathBuf>) -> Result<()> {
     }
 }
 
-fn machine(report: &mut Report, worker_here: bool, worker_dir: &Path) {
+/// Whether the limits hold when gone over on purpose, as a Worker tries them.
+fn limits(report: &mut Report, exe: Option<&Path>) {
+    let look = exe
+        .ok_or_else(|| "?".to_owned())
+        .and_then(|exe| fusion_worker::limits::look(exe, false));
+    match look {
+        Ok((now, found)) => {
+            let works: Vec<String> = [
+                (now.memory, t!("memory", "memoria")),
+                (now.cpu, "CPU".to_owned()),
+                (now.pids, t!("processes", "procesos")),
+            ]
+            .into_iter()
+            .filter_map(|(works, name)| works.then_some(name))
+            .collect();
+            if !works.is_empty() {
+                report.line(
+                    Mark::Ok,
+                    t!(
+                        "limits applied (gone over on purpose): {}",
+                        "límites que se aplican (probado a pasarlos): {}",
+                        works.join(", ")
+                    ),
+                    None,
+                );
+            }
+            for one in found {
+                report.line(
+                    Mark::Warn,
+                    one.explain(),
+                    Some(t!(
+                        "jobs that ask for that limit go to another Worker; the others work",
+                        "los trabajos que piden ese límite van a otro Worker; los demás funcionan"
+                    )),
+                );
+            }
+        }
+        Err(why) => report.line(
+            Mark::Warn,
+            t!(
+                "the limits could not be tried: {}",
+                "no se pudieron probar los límites: {}",
+                why
+            ),
+            None,
+        ),
+    }
+}
+
+fn machine(report: &mut Report, worker_here: bool, worker_dir: &Path, exe: Option<&Path>) {
     let systemd = output("systemctl", &["--user", "is-system-running"]);
     match systemd.as_deref() {
         Some("running" | "degraded") => report.line(
@@ -190,6 +239,12 @@ fn machine(report: &mut Report, worker_here: bool, worker_dir: &Path) {
             ),
             None,
         );
+    }
+    if ["memory", "pids"]
+        .iter()
+        .all(|need| !missing.contains(need))
+    {
+        limits(report, exe);
     }
 
     match (fusion_build::remote::probe_sandbox(), fusion_worker::sandbox::probe()) {
@@ -304,6 +359,13 @@ fn worker(
                 "ejecuta una vez fusion worker join y apruébalo en el Master"
             )),
         ),
+    }
+    match fusion_worker::job_types::unsaid(data_dir) {
+        Ok(told) => told
+            .into_iter()
+            .for_each(|text| report.line(Mark::Warn, text, None)),
+        // The Worker does not start with it.
+        Err(error) => report.line(Mark::Fail, format!("{error:#}"), None),
     }
     service_state(report, Role::Worker, service, exe);
     let Some((_, addresses, port)) = paired else {

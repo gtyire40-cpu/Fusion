@@ -78,6 +78,9 @@ enum Command {
         /// Queue it and return without waiting (collect it later with fusion batch fetch).
         #[arg(long)]
         no_wait: bool,
+        /// Not before this time: HH:MM (the next time the clock shows it) or "YYYY-MM-DD HH:MM". It is queued and returns without waiting.
+        #[arg(long, value_name = "TIME")]
+        at: Option<String>,
         /// Seconds each piece may take.
         #[arg(long, value_name = "SECONDS")]
         timeout: Option<u64>,
@@ -86,6 +89,13 @@ enum Command {
         retries: u32,
         #[arg(long)]
         data_dir: Option<std::path::PathBuf>,
+    },
+    /// Job types described by a sheet: split a work, run it on the Workers
+    /// and join its results (run on the Master). The format is on trial: it
+    /// may still change.
+    Type {
+        #[command(subcommand)]
+        command: TypeCommand,
     },
     /// Run a build with every compiler call going through Fusion's cache
     /// (for example: fusion build -- make -j8).
@@ -245,6 +255,9 @@ enum JobCommand {
         /// With --speculative: how long it may be useful (e.g. 90s, 10m, 1h). Default: 10m.
         #[arg(long, value_name = "TIME", requires = "speculative")]
         useful_for: Option<String>,
+        /// Not before this time: HH:MM (the next time the clock shows it) or "YYYY-MM-DD HH:MM". It waits in the queue without taking a Worker.
+        #[arg(long, value_name = "TIME", conflicts_with = "speculative")]
+        at: Option<String>,
         /// Memory limit for the job (e.g. 512M, 2G). Default: the Worker budget.
         #[arg(long, value_name = "SIZE")]
         memory: Option<String>,
@@ -341,6 +354,71 @@ enum JobCommand {
     Retry {
         /// Job ID or a unique prefix.
         job: String,
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TypeCommand {
+    /// Keep a sheet on this Master, to run it by its name.
+    Import {
+        /// The .json sheet.
+        file: std::path::PathBuf,
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
+    /// The sheets kept, with what each one asks for.
+    List {
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
+    /// Split a work, run it on the Workers that have that same sheet and join its results.
+    Run {
+        /// The name of a sheet kept with import, or a .json sheet.
+        sheet: String,
+        /// An input file (repeat it for more). A folder stands for the files right in it.
+        #[arg(long = "input", value_name = "NAME=FILE")]
+        inputs: Vec<String>,
+        /// A value the sheet asks for (repeat it for more).
+        #[arg(long = "set", value_name = "NAME=VALUE", allow_hyphen_values = true)]
+        values: Vec<String>,
+        /// Numbers in each piece, for a sheet that splits by range. Default: Fusion chooses.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        per: Option<u64>,
+        /// Where the joined result goes: a new file or folder, as the sheet says.
+        #[arg(long, value_name = "PATH", required_unless_present = "no_wait")]
+        out: Option<std::path::PathBuf>,
+        /// Queue it and return without waiting (join it later with fusion type collect).
+        #[arg(long, conflicts_with = "out")]
+        no_wait: bool,
+        /// Not before this time: HH:MM (the next time the clock shows it) or "YYYY-MM-DD HH:MM".
+        #[arg(long, value_name = "TIME")]
+        at: Option<String>,
+        /// Only on this Worker. Default: the Master chooses.
+        #[arg(long, value_name = "NODE")]
+        node: Option<String>,
+        /// Memory limit of each piece (e.g. 512M, 2G). Default: the Worker budget.
+        #[arg(long, value_name = "SIZE")]
+        memory: Option<String>,
+        /// CPU limit of each piece in cores (e.g. 1.5). Default: the Worker budget.
+        #[arg(long, value_name = "CPUS")]
+        cpus: Option<String>,
+        /// Seconds each piece may take.
+        #[arg(long, value_name = "SECONDS")]
+        timeout: Option<u64>,
+        /// Times to retry a piece whose Worker went away.
+        #[arg(long, default_value_t = 3, value_name = "N")]
+        retries: u32,
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
+    /// Join the results of a finished batch of a sheet.
+    Collect {
+        /// The batch, or the start of its identifier.
+        batch: String,
+        /// Where the joined result goes: a new file or folder, as the sheet says.
+        out: std::path::PathBuf,
         #[arg(long)]
         data_dir: Option<std::path::PathBuf>,
     },
@@ -781,6 +859,7 @@ async fn run() -> Result<()> {
             blender_version,
             out,
             no_wait,
+            at,
             timeout,
             retries,
             data_dir,
@@ -796,11 +875,16 @@ async fn run() -> Result<()> {
                 blender,
                 blender_version,
                 out,
+                not_before_ms: at
+                    .as_deref()
+                    .map(fusion_master::jobs::parse_at)
+                    .transpose()?,
                 wait: !no_wait,
                 timeout_secs: timeout,
                 retries,
             },
         ),
+        Command::Type { command } => run_type_command(command),
         Command::Batch { command } => {
             use fusion_master::{batch, resolve_data_dir};
             match command {
@@ -1046,6 +1130,71 @@ fn parse_secs(text: &str) -> Result<u64> {
         })
 }
 
+fn run_type_command(command: TypeCommand) -> anyhow::Result<()> {
+    use fusion_master::{jobs, resolve_data_dir, sheets};
+    match command {
+        TypeCommand::Import { file, data_dir } => {
+            sheets::import(&resolve_data_dir(data_dir)?, &file)
+        }
+        TypeCommand::List { data_dir } => sheets::list(&resolve_data_dir(data_dir)?),
+        TypeCommand::Run {
+            sheet,
+            inputs,
+            values,
+            per,
+            out,
+            no_wait: _,
+            at,
+            node,
+            memory,
+            cpus,
+            timeout,
+            retries,
+            data_dir,
+        } => sheets::run(
+            &resolve_data_dir(data_dir)?,
+            sheets::Run {
+                sheet,
+                inputs,
+                values,
+                per,
+                out,
+                options: jobs::SubmitOptions {
+                    node,
+                    job_type: String::new(),
+                    args: Vec::new(),
+                    timeout_secs: timeout,
+                    retries,
+                    retry_on: Vec::new(),
+                    priority: 0,
+                    memory_max_bytes: memory
+                        .as_deref()
+                        .map(fusion_resources::parse_size)
+                        .transpose()?,
+                    cpu_millicores: cpus
+                        .as_deref()
+                        .map(fusion_resources::parse_cpus)
+                        .transpose()?,
+                    pids_max: None,
+                    min_cpus: None,
+                    min_memory_bytes: None,
+                    architectures: Vec::new(),
+                    files: Vec::new(),
+                    type_version: None,
+                    network: None,
+                    useful_for_secs: None,
+                    not_before_ms: at.as_deref().map(jobs::parse_at).transpose()?,
+                },
+            },
+        ),
+        TypeCommand::Collect {
+            batch,
+            out,
+            data_dir,
+        } => sheets::collect(&resolve_data_dir(data_dir)?, &batch, &out),
+    }
+}
+
 async fn run_job_command(command: JobCommand) -> Result<()> {
     use fusion_master::{jobs, resolve_data_dir};
     match command {
@@ -1057,6 +1206,7 @@ async fn run_job_command(command: JobCommand) -> Result<()> {
             priority,
             speculative,
             useful_for,
+            at,
             memory,
             cpus,
             pids,
@@ -1107,6 +1257,7 @@ async fn run_job_command(command: JobCommand) -> Result<()> {
                 useful_for_secs: speculative
                     .then(|| parse_secs(useful_for.as_deref().unwrap_or("10m")))
                     .transpose()?,
+                not_before_ms: at.as_deref().map(jobs::parse_at).transpose()?,
             };
             match range {
                 Some(range) => fusion_master::batch::submit_batch(

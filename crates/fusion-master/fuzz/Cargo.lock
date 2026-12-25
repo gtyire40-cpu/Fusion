@@ -496,7 +496,7 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "fusion-build"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "fusion-i18n",
@@ -514,7 +514,7 @@ dependencies = [
 
 [[package]]
 name = "fusion-discovery"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "fusion-i18n",
@@ -525,11 +525,11 @@ dependencies = [
 
 [[package]]
 name = "fusion-i18n"
-version = "0.1.7"
+version = "0.1.8"
 
 [[package]]
 name = "fusion-master"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "clap",
@@ -572,7 +572,7 @@ dependencies = [
 
 [[package]]
 name = "fusion-network"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "fusion-i18n",
@@ -590,7 +590,7 @@ dependencies = [
 
 [[package]]
 name = "fusion-proto"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "prost",
  "prost-build",
@@ -601,7 +601,7 @@ dependencies = [
 
 [[package]]
 name = "fusion-resources"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "fusion-i18n",
@@ -610,7 +610,7 @@ dependencies = [
 
 [[package]]
 name = "fusion-scheduler"
-version = "0.1.7"
+version = "0.1.8"
 
 [[package]]
 name = "futures-channel"

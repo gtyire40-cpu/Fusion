@@ -102,8 +102,8 @@ Report vulnerabilities privately: see [SECURITY.en.md](SECURITY.en.md).
 `sh packaging/build.sh` makes in `target/packages` a `.deb` and a `.tar.gz` with `fusion` and the `fusion-app` window:
 
 ```bash
-sudo apt install ./fusion_0.1.7_amd64.deb                              # Debian, Ubuntu, Mint
-tar xzf fusion-0.1.7-x86_64.tar.gz && fusion-0.1.7-x86_64/install.sh   # any distribution, in ~/.local
+sudo apt install ./fusion_0.1.8_amd64.deb                              # Debian, Ubuntu, Mint
+tar xzf fusion-0.1.8-x86_64.tar.gz && fusion-0.1.8-x86_64/install.sh   # any distribution, in ~/.local
 ```
 
 `install.sh --rollback` goes back to the previous version and `install.sh --uninstall` removes the programs (not your data).

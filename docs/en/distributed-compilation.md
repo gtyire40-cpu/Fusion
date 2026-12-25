@@ -156,7 +156,7 @@ None of this breaks the build: a compiler that is not GCC, options a Worker woul
 
 It is always correct: an ahead-of-time result enters the cache with its fingerprint and is only used if it matches. At worst, background CPU is wasted. If the system runs out of inotify watches, it says so and explains how to raise the limit.
 
-**From VS Code's terminals (experimental, unreleased).** With **Compile ahead** switched on in the dashboard ([dashboard.md](dashboard.md), section 4.10), nobody has to start `fusion watch`: the first compiler run in one of those terminals leaves one running, which learns from what `make` compiles. It uses one core, watches the last 4 projects and ends after 4 h without compiling or when switched off. Measured on the ASUS (25-12-2026) with a file that takes 5 s: saving, waiting 7 s and running `make` goes from 5.0 s to 0.04 s, with objects identical to `gcc`'s. If `make` is run right after saving, almost nothing is gained.
+**From VS Code's terminals (experimental).** With **Compile ahead** switched on in the dashboard ([dashboard.md](dashboard.md), section 4.10), nobody has to start `fusion watch`: the first compiler run in one of those terminals leaves one running, which learns from what `make` compiles. It uses one core, watches the last 4 projects and ends after 4 h without compiling or when switched off. Measured on the ASUS (25-12-2026) with a file that takes 5 s: saving, waiting 7 s and running `make` goes from 5.0 s to 0.04 s, with objects identical to `gcc`'s. If `make` is run right after saving, almost nothing is gained.
 
 ### 3.7 Preprocessing on another machine (trees)
 

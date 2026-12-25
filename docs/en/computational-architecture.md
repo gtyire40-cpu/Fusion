@@ -200,7 +200,7 @@ For each application in experiment X7, seven variants are measured:
 - **Proposal (not implemented):** confirm with the second natural request, not with an extra run. An eager confirmation would only pay for types known to repeat a lot.
 - **Limit:** the same as above. With real usage history, the calculation is repeated with the same script.
 
-**X10, warm cache (20-12-2026)** **[Fact]**. Script `target/rm/x10/x10.py`, on the ASUS (NVMe), over the lab Master (7326 jobs, a 415 MB database), read-only. For the 60 most recent repeated recipes: find the latest run by its recipe in SQLite (no index for it: it scans the table) and read and decompress its files (11.7 MiB in all). First pass right after dropping the kernel's cache (`echo 3 > /proc/sys/vm/drop_caches`, run by the user), second at once:
+**X10, warm cache (20-12-2026)** **[Fact]**. Script `target/rm/x10/x10.py`, on the ASUS (NVMe), over the lab Master (7326 jobs, a 415 MB database), read-only. For the 60 most recent repeated recipes: find the latest run by its recipe in SQLite (no index for it: it scans the table) and read and decompress its files (11.7 MiB in all). First pass right after dropping the kernel's cache (`echo 3 > /proc/sys/vm/drop_caches`, by hand), second at once:
 
 | | Lookup | Read |
 | --- | --- | --- |

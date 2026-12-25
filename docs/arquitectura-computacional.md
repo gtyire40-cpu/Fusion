@@ -200,7 +200,7 @@ Por cada aplicación del experimento X7 se miden siete variantes:
 - **Propuesta (no implementada):** confirmar con la segunda petición natural, no con una ejecución extra. Solo merecería la pena una confirmación anticipada en tipos que se sabe que se repiten mucho.
 - **Límite:** los mismos que arriba. Con historial de uso real, el cálculo se repite con el mismo guion.
 
-**X10, caché caliente (20-12-2026)** **[Hecho]**. Guion `target/rm/x10/x10.py`, en el ASUS (NVMe), sobre el Master del laboratorio (7326 trabajos, base de 415 MB), solo lectura. Para las 60 recetas repetidas más recientes: buscar la última ejecución por su receta en SQLite (sin índice para eso: recorre la tabla) y leer y descomprimir sus archivos (11,7 MiB en total). Primera pasada justo tras vaciar la caché del kernel (`echo 3 > /proc/sys/vm/drop_caches`, lo ejecutó el usuario), segunda enseguida:
+**X10, caché caliente (20-12-2026)** **[Hecho]**. Guion `target/rm/x10/x10.py`, en el ASUS (NVMe), sobre el Master del laboratorio (7326 trabajos, base de 415 MB), solo lectura. Para las 60 recetas repetidas más recientes: buscar la última ejecución por su receta en SQLite (sin índice para eso: recorre la tabla) y leer y descomprimir sus archivos (11,7 MiB en total). Primera pasada justo tras vaciar la caché del kernel (`echo 3 > /proc/sys/vm/drop_caches`, a mano), segunda enseguida:
 
 | | Buscar | Leer |
 | --- | --- | --- |

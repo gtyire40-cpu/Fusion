@@ -368,7 +368,7 @@ La computación heterogénea CPU/GPU es una línea aparte, con su propio informe
 
 ### La fórmula de E1, cambiada (24-12-2026)
 
-**Estado: cambiada con el visto bueno del usuario, sin validar.** Falta una sesión con el X280 enchufado y el ASUS libre.
+**Estado: cambiada, sin validar.** Falta una sesión con el X280 enchufado y el ASUS libre.
 
 - **Antes:** `s·W + 2·RTT + (entrada + salida) / bajada`. En el X280 se quedó corta entre un 19,0 y un 23,5 % (5 tandas de 200, 24-12-2026): E1 no se cumplió, y ese resultado no cambia.
 - **Ahora:** `s·W + F + 2·RTT + entrada / bajada + salida / subida`, con un margen de ±5 % y nunca menor de 0,05 s.
@@ -416,7 +416,7 @@ Si fallan la 1 o la 2, solo especula el ASUS. Si falla la 3, no se sigue.
 
 Red ASUS → X280 por Wi-Fi: 8,9–9,3 MiB/s; RTT de 4,5 a 109 ms (media 50). Los dos equipos ya están medidos enchufados y en reposo (el ASUS, con el navegador cerrado: `e0-asus-idle.out`).
 
-Corrección del 23-12-2026 (X280 con batería, orientativo): el resultado viaja en la otra dirección, X280 → ASUS, y esa va más lenta: 3,3–3,9 MiB/s, frente a 5,9–6,1 MiB/s hacia el X280 en la misma sesión (32 MiB por ssh, tres veces). Fusion sube los resultados a esa misma velocidad: el trabajo menos el programa es 0,03 s sin salida y 0,24 s con 790 KB (`target/rm/x280/e1ext/dry-x280-battery.csv`). El T de la fórmula usó la velocidad de bajada. El guion de E1 (`target/rm/x280/e1.py`) mide ahora la subida antes de las tandas y da la diferencia con las dos velocidades. El criterio de E1 cambió el 24-12-2026, decidido por el usuario (más abajo).
+Corrección del 23-12-2026 (X280 con batería, orientativo): el resultado viaja en la otra dirección, X280 → ASUS, y esa va más lenta: 3,3–3,9 MiB/s, frente a 5,9–6,1 MiB/s hacia el X280 en la misma sesión (32 MiB por ssh, tres veces). Fusion sube los resultados a esa misma velocidad: el trabajo menos el programa es 0,03 s sin salida y 0,24 s con 790 KB (`target/rm/x280/e1ext/dry-x280-battery.csv`). El T de la fórmula usó la velocidad de bajada. El guion de E1 (`target/rm/x280/e1.py`) mide ahora la subida antes de las tandas y da la diferencia con las dos velocidades. El criterio de E1 cambió el 24-12-2026 (más abajo).
 
 - **Condición 3, el cálculo** **[Hipótesis, con esos valores]**. s ≈ 2,2 (1,0 / 0,46). Con RTT = 50 ms y 9 MiB/s:
 
@@ -463,7 +463,7 @@ Un acierto ahorra L ≈ 0,46 s (lo que tardaría el ASUS al pedirlo). Un fallo c
   - **Hechos:** frente a una sesión, el peso 20 no sirve: compite `user@1000.service` contra `session-N.scope`, con el mismo peso (100), y el dueño se queda con la mitad. Dentro de `app.slice` el peso 20 deja al dueño algo más del 80 % de la CPU disputada, y aun así va un 30 % más lento. Con el vigilante, el dueño no lo nota.
   - **Límite:** es una imitación con los mismos ajustes, no un trabajo enviado al Master. El Worker del X280 es la versión 0.1.0.
   - **En el ASUS** (GNOME: los programas del dueño sí están en `app.slice`; `jobs-asus.sh`, `shrink-asus.sh`, 8 pares, con un navegador abierto): con el trabajo imitado, el dueño va un 42–75 % más lento; con el vigilante congelando, −3,2 a +0,1 %, pero los trabajos solo estuvieron descongelados un 3–20 % del tiempo (el navegador pasa de 0,3 CPUs). Recortar el `cpu.max` de los trabajos a «CPUs − dueño − 2» en vez de congelar no sirve: con unas 9 de 16 CPUs para los trabajos, el dueño siguió un 42–60 % más lento. **Hipótesis:** en el ASUS pesan los núcleos compartidos (SMT), la caché y el turbo, no el reparto de CPU.
-  - **Implementado (20-12-2026, sin publicar):** el Worker congela sus trabajos mientras se usa la CPU fuera de Fusion (`crates/fusion-worker/src/owner.rs`), como una pausa: el tiempo congelado no cuenta para el límite, las unidades se van a otro equipo y el Master no le envía nada nuevo. Lleva marca de núcleo (`PR_SCHED_CORE`). `--share-cpu` lo desactiva; con el Master en el mismo equipo ya está desactivado. Decidido con el usuario.
+  - **Implementado (20-12-2026, sin publicar):** el Worker congela sus trabajos mientras se usa la CPU fuera de Fusion (`crates/fusion-worker/src/owner.rs`), como una pausa: el tiempo congelado no cuenta para el límite, las unidades se van a otro equipo y el Master no le envía nada nuevo. Lleva marca de núcleo (`PR_SCHED_CORE`). `--share-cpu` lo desactiva; con el Master en el mismo equipo ya está desactivado.
   - **Con un lote real en el X280** **[Hecho]** (Master del laboratorio en el ASUS, solo el Worker del X280 con el binario nuevo; 128 trozos de `xzpart`; el dueño, 6 veces la carga fija desde una sesión SSH):
 
 | | Dueño (s por carga) | Lote |

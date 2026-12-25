@@ -156,7 +156,7 @@ Nada de esto rompe el build: un compilador que no es GCC, opciones que un Worker
 
 Siempre es correcto: un resultado anticipado entra en la caché con su huella y solo se usa si coincide. En el peor caso se pierde CPU en segundo plano. Si el sistema se queda sin vigilancias de inotify, lo dice y explica cómo subir el límite.
 
-**Desde los terminales de VS Code (experimental, sin publicar).** Con **Compilar por adelantado** encendido en el panel ([dashboard.md](dashboard.md), sección 4.10), nadie tiene que lanzar `fusion watch`: el primer compilador que se ejecuta en uno de esos terminales deja uno en marcha, que aprende de lo que compila `make`. Usa un núcleo, vigila los 4 últimos proyectos y termina tras 4 h sin compilar o al apagarlo. Medido en el ASUS (25-12-2026) con un archivo de 5 s: guardar, esperar 7 s y `make` pasa de 5,0 s a 0,04 s, con objetos idénticos a los de `gcc`. Si `make` se lanza justo al guardar, no se gana casi nada.
+**Desde los terminales de VS Code (experimental).** Con **Compilar por adelantado** encendido en el panel ([dashboard.md](dashboard.md), sección 4.10), nadie tiene que lanzar `fusion watch`: el primer compilador que se ejecuta en uno de esos terminales deja uno en marcha, que aprende de lo que compila `make`. Usa un núcleo, vigila los 4 últimos proyectos y termina tras 4 h sin compilar o al apagarlo. Medido en el ASUS (25-12-2026) con un archivo de 5 s: guardar, esperar 7 s y `make` pasa de 5,0 s a 0,04 s, con objetos idénticos a los de `gcc`. Si `make` se lanza justo al guardar, no se gana casi nada.
 
 ### 3.7 Preprocesar en otro equipo (árboles)
 

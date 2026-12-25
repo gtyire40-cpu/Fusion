@@ -102,8 +102,8 @@ Las vulnerabilidades se reportan en privado: ver [SECURITY.md](SECURITY.md).
 `sh packaging/build.sh` crea en `target/packages` un `.deb` y un `.tar.gz` con `fusion` y la ventana `fusion-app`:
 
 ```bash
-sudo apt install ./fusion_0.1.7_amd64.deb                              # Debian, Ubuntu, Mint
-tar xzf fusion-0.1.7-x86_64.tar.gz && fusion-0.1.7-x86_64/install.sh   # cualquier distribución, en ~/.local
+sudo apt install ./fusion_0.1.8_amd64.deb                              # Debian, Ubuntu, Mint
+tar xzf fusion-0.1.8-x86_64.tar.gz && fusion-0.1.8-x86_64/install.sh   # cualquier distribución, en ~/.local
 ```
 
 `install.sh --rollback` vuelve a la versión anterior y `install.sh --uninstall` quita los programas (no tus datos).

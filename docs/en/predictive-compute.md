@@ -368,7 +368,7 @@ Heterogeneous CPU/GPU computing is a separate line, with its own report.
 
 ### The E1 formula, changed (24-12-2026)
 
-**Status: changed with the user's approval, not validated.** It needs a session with the X280 plugged in and the ASUS free.
+**Status: changed, not validated.** It needs a session with the X280 plugged in and the ASUS free.
 
 - **Before:** `s·W + 2·RTT + (input + output) / down`. On the X280 it fell short by 19.0 to 23.5 % (5 runs of 200, 24-12-2026): E1 was not met, and that result stands.
 - **Now:** `s·W + F + 2·RTT + input / down + output / up`, with a margin of ±5 %, never under 0.05 s.
@@ -461,7 +461,7 @@ A hit saves L ≈ 0.46 s (what the ASUS would take when asked). A miss costs abo
   - **Facts:** against a session, weight 20 does not help: `user@1000.service` competes with `session-N.scope`, at the same weight (100), and the owner gets half. Inside `app.slice`, weight 20 leaves the owner a bit over 80 % of the contended CPU, and it is still 30 % slower. With the watcher, the owner does not notice.
   - **Limit:** it is an imitation with the same settings, not a job sent to the Master. The X280 Worker is version 0.1.0.
   - **On the ASUS** (GNOME: the owner's programs are in `app.slice`; `jobs-asus.sh`, `shrink-asus.sh`, 8 pairs, with a browser open): with the imitated job, the owner is 42–75 % slower; with the freezing watcher, −3.2 to +0.1 %, but the jobs were thawed only 3–20 % of the time (the browser goes over 0.3 CPUs). Shrinking the jobs' `cpu.max` to "CPUs − owner − 2" instead of freezing does not help: with about 9 of 16 CPUs for the jobs, the owner was still 42–60 % slower. **Hypothesis:** on the ASUS what weighs is shared cores (SMT), cache and turbo, not the CPU share.
-  - **Implemented (20-12-2026, unreleased):** the Worker freezes its jobs while the CPU is used outside Fusion (`crates/fusion-worker/src/owner.rs`), like a pause: frozen time does not count towards the timeout, units go to another machine and the Master sends it nothing new. It carries a core cookie (`PR_SCHED_CORE`). `--share-cpu` turns it off; with the Master on the same machine it is already off. Decided with the user.
+  - **Implemented (20-12-2026, unreleased):** the Worker freezes its jobs while the CPU is used outside Fusion (`crates/fusion-worker/src/owner.rs`), like a pause: frozen time does not count towards the timeout, units go to another machine and the Master sends it nothing new. It carries a core cookie (`PR_SCHED_CORE`). `--share-cpu` turns it off; with the Master on the same machine it is already off.
   - **With a real batch on the X280** **[Fact]** (lab Master on the ASUS, only the X280 Worker with the new binary; 128 `xzpart` pieces; the owner, the fixed load 6 times from an SSH session):
 
 | | Owner (s per load) | Batch |

@@ -20,15 +20,15 @@ Ubuntu 22.04, Debian 12, Fedora 35 o cualquiera más reciente.
 Con el `.deb` (Debian, Ubuntu, Pop!_OS, Mint):
 
 ```bash
-sudo apt install ./fusion_0.1.7_amd64.deb
+sudo apt install ./fusion_0.1.8_amd64.deb
 ```
 
 En cualquier otra distribución, con el `.tar.gz` (se instala en `~/.local`,
 sin `sudo`):
 
 ```bash
-tar xzf fusion-0.1.7-x86_64.tar.gz
-fusion-0.1.7-x86_64/install.sh
+tar xzf fusion-0.1.8-x86_64.tar.gz
+fusion-0.1.8-x86_64/install.sh
 ```
 
 Si al final te dice que añadas `~/.local/bin` al `PATH`, hazlo (o abre una

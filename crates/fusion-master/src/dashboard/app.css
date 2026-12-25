@@ -2,8 +2,8 @@
  * paper: oklch(18.3% 0.031 263) · accent: oklch(54.6% 0.215 263) · display: VT323 (OFL, embedded) · body: VT323
  * nav: sidebar of seven sections with icons (user's choice), a scrolling bar under 60rem · signature: the cluster topology, links drawn by real traffic · states: full, loading, empty, error, coming, settings
  * axes: dark/pixel/chromatic-blue · posture: full palette (blue CPU, green memory, violet queue, cyan units, three state colours) · contrast: pass · v2.0.0 */
-/* Hallmark · pre-emit critique: P4 H4 E4 S5 R3 V4 · weakest: R, the user's reference asks for chrome on every window; kept it to title bars that fold for real, no fake window buttons */
-/* Hallmark · waive 29 · one soft halo stroke only on topology links carrying units now · the user asked that busy cluster links glow */
+/* Hallmark · pre-emit critique: P4 H4 E4 S5 R3 V4 · weakest: R, the reference asks for chrome on every window; kept it to title bars that fold for real, no fake window buttons */
+/* Hallmark · waive 29 · one soft halo stroke only on topology links carrying units now · busy cluster links must glow */
 @import url("./tokens.css");
 @import url("./base.css");
 

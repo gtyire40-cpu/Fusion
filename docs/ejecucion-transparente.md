@@ -4,7 +4,7 @@
 
 Ampliar poco a poco qué programas y scripts Linux pueden aprovechar los Workers de Fusion, aunque no se hicieran para computación distribuida, sin modificarlos y sin debilitar el modelo de confianza de Fusion.
 
-**Estado:** especificación de investigación aprobada (21-12-2026). En curso solo la fase F0 (seguridad y batería); **no hay nada implementado**, y cada fase siguiente depende de sus pruebas de viabilidad y de la decisión del usuario. Es una línea del [gestor de núcleos](gestor-de-nucleos.md) (FCM) que amplía la técnica A3 (interceptar órdenes). Parte del diseño de A3, que queda como fase 1 de este documento. Se apoya en la [caché computacional](cache-computacional.md) (clave, confirmación, disputas) y en la [arquitectura computacional](arquitectura-computacional.md) (un solo planificador). Ninguna mejora de rendimiento se da por demostrada sin probarla en los equipos reales (ASUS, X280, T410).
+**Estado:** especificación de investigación aprobada (21-12-2026). En curso solo la fase F0 (seguridad y batería); **no hay nada implementado**, y cada fase siguiente depende de sus pruebas de viabilidad y de una decisión expresa. Es una línea del [gestor de núcleos](gestor-de-nucleos.md) (FCM) que amplía la técnica A3 (interceptar órdenes). Parte del diseño de A3, que queda como fase 1 de este documento. Se apoya en la [caché computacional](cache-computacional.md) (clave, confirmación, disputas) y en la [arquitectura computacional](arquitectura-computacional.md) (un solo planificador). Ninguna mejora de rendimiento se da por demostrada sin probarla en los equipos reales (ASUS, X280, T410).
 
 | Marca | Significa |
 | --- | --- |
@@ -127,7 +127,7 @@ Ejecutar "sin preparar nada" choca con S1: el Worker tendría que ejecutar un bi
 
 ### 3.6 Modelo definitivo (F0, 22-12-2026)
 
-**[Decidido con el usuario, 22-12-2026]** Concreta 3.2–3.5 en reglas que se pueden comprobar una a una. Nada de lo que sigue se construye fuera de las fases y sus GO.
+**[Decidido, 22-12-2026]** Concreta 3.2–3.5 en reglas que se pueden comprobar una a una. Nada de lo que sigue se construye fuera de las fases y sus GO.
 
 **Encendido (S5).** La ejecución transparente está apagada en los dos lados:
 
@@ -176,7 +176,7 @@ Ejecutar "sin preparar nada" choca con S1: el Worker tendría que ejecutar un bi
 | Especulación | S-h |
 | Apagado | Con el mecanismo apagado, la batería da los mismos tiempos y salidas que sin Fusion interceptando (S5) |
 
-**Decisiones del usuario (22-12-2026):**
+**Decisiones (22-12-2026):**
 
 1. **Worker por defecto:** apagado; lo activa su dueño a mano.
 2. **Archivos con nombre de secreto dentro del proyecto** (`.env`, `*.pem`…): nunca se envían; la orden que los necesite se queda en local.
@@ -336,7 +336,7 @@ Cada implementación lleva **nombre y versión**, que entran en la clave del reg
 | **seccomp con notificación** (`SECCOMP_RET_USER_NOTIF`) | Un supervisor recibe solo las llamadas filtradas (`openat`, `execve`…) | Su manual dice que *no* está pensado para aplicar una política de seguridad ([seccomp_unotify(2)](https://man7.org/linux/man-pages/man2/seccomp_unotify.2.html)); el filtro se hereda en los hijos ([kernel, seccomp](https://docs.kernel.org/userspace-api/seccomp_filter.html)) | Experimental |
 | **Syscall User Dispatch** | Enviar a una función propia las llamadas de una zona de código | *"not a sandboxing mechanism"*; se desactiva con cada `fork` o `exec` ([kernel](https://docs.kernel.org/admin-guide/syscall-user-dispatch.html)) | Experimental, poco útil aquí |
 | **LD_PRELOAD** | Sustituir funciones de bibliotecas | Pasa por el cargador dinámico: no sirve con binarios estáticos, y los programas en Go hacen las llamadas al sistema directamente, sin libc ([experiencia de mirrord](https://dev.to/aviramha/hooking-go-from-rust-hitchhikers-guide-to-the-go-laxy-1bj5)) | Ingeniería conocida, cobertura parcial |
-| **eBPF** | Observar con muy poco coste | Muchas distribuciones desactivan eBPF sin privilegios (Ubuntu, por ejemplo: [anuncio](https://discourse.ubuntu.com/t/unprivileged-ebpf-disabled-by-default-for-ubuntu-20-04-lts-18-04-lts-16-04-esm/27047)); en nuestros equipos el usuario no tiene `sudo` sin contraseña | Experimental, depende de permisos |
+| **eBPF** | Observar con muy poco coste | Muchas distribuciones desactivan eBPF sin privilegios (Ubuntu, por ejemplo: [anuncio](https://discourse.ubuntu.com/t/unprivileged-ebpf-disabled-by-default-for-ubuntu-20-04-lts-18-04-lts-16-04-esm/27047)); en nuestros equipos no hay `sudo` sin contraseña | Experimental, depende de permisos |
 | **Archivos bajo demanda (FUSE)** | El programa ve los archivos del cliente y cada uno viaja al abrirlo | Vangoor y otros: de imperceptible a −83 % de rendimiento según la carga, latencia por operación hasta 4× frente a Ext4 ([FAST 2017](https://www.usenix.org/conference/fast17/technical-sessions/presentation/vangoor)); además cada archivo que se abre es un viaje por la red | Experimental |
 
 **[Propuesta] Estrategia:**
@@ -480,7 +480,7 @@ Las métricas de rendimiento se dan **por aplicación y por capacidad (T o I)**,
 
 ## 13. Fases
 
-Cada fase tiene criterios de entrada, pruebas de viabilidad (PV) y un GO/NO-GO medido en los equipos. Un NO-GO no cierra la línea: se decide seguir, cambiar de técnica o ampliar el plazo, como en el nivel C. La implementación de cada fase depende de sus PV y de la decisión del usuario.
+Cada fase tiene criterios de entrada, pruebas de viabilidad (PV) y un GO/NO-GO medido en los equipos. Un NO-GO no cierra la línea: se decide seguir, cambiar de técnica o ampliar el plazo, como en el nivel C. La implementación de cada fase depende de sus PV y de una decisión expresa.
 
 ### Reglas para todos los GO
 
@@ -497,7 +497,7 @@ Cada fase tiene criterios de entrada, pruebas de viabilidad (PV) y un GO/NO-GO m
 - **Entrada:** este documento aprobado.
 - **Trabajo:** escribir el modelo de seguridad definitivo (sección 3); preparar la batería principal y los controles, con sus entradas, y un guion que los ejecute **sin Fusion** (tiempos de referencia); comprobar qué aplicaciones están instaladas en cada equipo (instalar algo necesita el permiso de su dueño).
 - **PV0:** la batería principal (T e I) y los controles corren en los tres equipos y dan los tiempos de referencia.
-- **GO:** modelo aprobado por el usuario; batería reproducible (dos pasadas con las mismas salidas y tiempos dentro del ±5 %); versiones y lo que falta en cada equipo, documentados.
+- **GO:** modelo aprobado; batería reproducible (dos pasadas con las mismas salidas y tiempos dentro del ±5 %); versiones y lo que falta en cada equipo, documentados.
 - **En curso (22-12-2026) [Hecho]:** la batería principal está en [bench/fcm](../bench/fcm) (`make-inputs.sh` genera todas las entradas sin descargar nada; `run.sh` ejecuta cada carga sin Fusion; `digest.py` compara los PNG por sus píxeles, porque Blender y GIMP guardan tiempos y fechas en los metadatos). Tiempos de referencia, dos pasadas, segundos:
 
 | Carga | ASUS (16 hilos) | X280 (4 hilos) | Misma salida en los dos equipos |

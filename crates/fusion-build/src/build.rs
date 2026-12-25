@@ -183,11 +183,11 @@ impl Summary {
         if self.alone > 0 && remote == 0 {
             text.push_str(&fusion_i18n::t!(
                 "\nfusion: no other machine could take units of this build, so it compiled here \
-                 (the Master's output says why). Start `fusion worker join --compile-units` on \
-                 other machines to share it.",
+                 (the Master's output says why). To share it, tick «Help compiling» in \
+                 the panel of other machines (or start `fusion worker join --compile-units` there).",
                 "\nfusion: ningún otro equipo podía tomar unidades de este build, así que se compiló aquí \
-                 (la salida del Master dice por qué). Arranca `fusion worker join --compile-units` en \
-                 otros equipos para repartirlo."
+                 (la salida del Master dice por qué). Para repartirlo, marca «Ayudar a compilar» en \
+                 el panel de otros equipos (o arranca allí `fusion worker join --compile-units`)."
             ));
         }
         Some(text)

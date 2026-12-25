@@ -180,6 +180,7 @@ impl JobRegistry {
         if let Ok(program) = std::env::current_exe() {
             registry.add_benchmark(program);
         }
+        registry.add_ticked(data_dir);
         for (name, spec) in &registry.types {
             if let Some(shown) = shows_data(data_dir, &spec.read_only) {
                 bail!(fusion_i18n::t!(
@@ -382,6 +383,31 @@ impl JobRegistry {
                 ),
             }
         }
+    }
+
+    /// The Blender its owner ticked in the panel, unless job-types.json has
+    /// that type, on or off: that file wins.
+    fn add_ticked(&mut self, data_dir: &Path) {
+        let name = fusion_build::blender::RENDER_TYPE;
+        if !crate::helps::ticked(data_dir).contains(crate::helps::BLENDER)
+            || self.types.contains_key(name)
+            || self.off.contains_key(name)
+        {
+            return;
+        }
+        match crate::helps::blender(&crate::apps::dirs()) {
+            Ok(program) => {
+                let spec = serde_json::json!({ "program": program, "adapter": "blender" });
+                let spec = serde_json::from_value(spec).expect("a job type");
+                self.types.insert(name.to_owned(), spec);
+            }
+            Err(why) => drop(self.off.insert(name.to_owned(), why)),
+        }
+    }
+
+    /// Why a type of this Worker was left out as it was read.
+    pub fn off_reason(&self, job_type: &str) -> Option<&str> {
+        self.off.get(job_type).map(String::as_str)
     }
 
     /// The `benchmark` type: this same binary with the hidden argument.

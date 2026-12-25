@@ -97,6 +97,10 @@ pub(super) struct Asked {
     /// A compiler to package, and a package to remove.
     compiler: String,
     id: String,
+    /// Only the diagnosis of an application (app-check).
+    only_seen: bool,
+    /// What to use for it (app-use).
+    key: String,
     // A render: its .blend, its frames (empty: the scene's) and its folder.
     scene: String,
     frames: String,
@@ -603,17 +607,43 @@ impl Dashboard {
                 json!({ "ok": true, "job": id })
             }
             "app-check" => {
-                let answer = self.start_check(&asked.id, &asked.node)?;
+                let answer = self.start_check(&asked.id, &asked.node, asked.only_seen)?;
                 log(&connection, "app-check", None, &asked.id)?;
                 answer
             }
+            "app-look" => self.look_app(&asked.id, &asked.node)?,
+            "app-use" => {
+                let answer = self.use_for_app(&asked.id, &asked.node, &asked.key, asked.on)?;
+                let did = format!("{} {} {}", asked.id, asked.key, asked.on);
+                let name: Option<String> = connection
+                    .query_row(
+                        "SELECT node_name FROM nodes WHERE node_id = ?1",
+                        [&asked.node],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let node = name.as_deref().map(|name| (asked.node.as_str(), name));
+                log(&connection, action, node, &did)?;
+                answer
+            }
             "app-check-stop" => self.stop_check(),
+            "app-check-enough" => self.enough(),
             "app-render" => {
                 let answer = self.start_render(&asked.scene, &asked.frames, &asked.out)?;
                 log(&connection, "app-render", None, &asked.scene)?;
                 answer
             }
             "app-render-stop" => self.stop_render(),
+            "accelerate" => {
+                let answer = super::accelerate::set(data_dir, &asked.id, asked.on)?;
+                log(
+                    &connection,
+                    action,
+                    None,
+                    &format!("{} {}", asked.id, asked.on),
+                )?;
+                answer
+            }
             "app-sheet" => {
                 let answer = self.start_sheet(&asked.id, &asked.values, asked.per, &asked.out)?;
                 log(&connection, "app-sheet", None, &asked.id)?;

@@ -11,7 +11,7 @@ Fusion no reescribe esos programas. Los arranca, les da los archivos que necesit
 **Lo que no es:**
 - **No acelera un programa cualquiera.** Un juego, el navegador o Word no se pueden repartir sin cambiarlos. Fusion solo reparte lo que el programa ya sabe hacer por trozos: fotogramas, tareas de Ray o procesos de MPI.
 - **No es un runtime universal** (otro Ray, Legion o HPX). Si un programa necesita uno, Fusion lo arranca; no lo sustituye.
-- **No toca programas ajenos.** Fusion nunca mueve ni toca un programa que no haya arrancado él.
+- **No toca programas ajenos sin que su dueño lo pida.** Si el dueño lo marca, Fusion puede darle prioridad a uno y observarlo desde fuera ([dashboard.md](dashboard.md), sección 4.10). Nunca lo modifica ni lo pasa a otro equipo.
 
 | Tipo de programa | Ejemplos | Con Fusion |
 |---|---|---|
@@ -76,7 +76,7 @@ Un `.blend` puede llevar scripts de Python. Por eso:
 - Las escenas que necesitan scripts no se aceptan.
 - Corre en bubblewrap **sin red**, sin ver las carpetas personales, `/run`, `/var` ni los datos del Worker, con la entrada en solo lectura.
 - Con los límites de CPU, memoria y procesos del Worker, como usuario sin privilegios.
-- El dueño decide si su equipo renderiza: el tipo solo existe si él lo añade a su `job-types.json`.
+- El dueño decide si su equipo renderiza: el tipo solo existe si él marca «Ayudar con Blender» en el panel de su Worker o lo añade a su `job-types.json`.
 
 ### 3.3 Compatibilidad
 

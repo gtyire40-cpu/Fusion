@@ -18,6 +18,11 @@ const T = {
     jobs_about: "The last 20 jobs since the Worker started, with the end of their output. Compilation units are not listed.",
     jobs_none: "No jobs since the Worker started.", running: "running", ok: "done", failed: "failed", rejected: "rejected",
     show: "Show", hide: "Hide", stdout: "Output", stderr: "Errors", empty: "(nothing)",
+    helps_title: "What this machine helps with", helps_about: "Tick it and that is all: this machine lends its power to the other machines of its Master. Unticking it undoes it.",
+    help_blender: "Help with Blender: renders frames of the animations sent from the Master", help_compile: "Help compiling: builds parts of C and C++ projects",
+    help_live: "It helps.", help_off: "It does not help.", help_own: "It already helps, set in its job-types.json or its start options: it is taken away there.",
+    help_applying: "It applies by itself as soon as this machine ends what it is doing. Until then it takes no new jobs.", help_no: "Ticked, but it cannot help: {why}", help_checking: "Checking that it can work here…",
+    done_help: "Saved: it applies in a few seconds.",
     cache_title: "Local build cache", cache_clear: "Empty it", cache_about: "What fusion build compiled on this machine. Emptying it only makes the next build slower.",
     cache_path: "Folder", cache_holds: "Holds", cache_items: "{n} entries, {size}", cache_none: "Not created yet.",
     cache_ask: "Empty the local build cache?", cache_ask_text: "Its entries are deleted; the next build compiles them again.",
@@ -29,12 +34,28 @@ const T = {
     done_pause: "Paused: its jobs are frozen within a second.", done_resume: "Resumed: it takes work again within a second.",
     done_budget: "Budget changed: it applies within a second. Running jobs go on.", done_reset: "Budget back to its options within a second.",
     apps_title: "Applications", apps_share: "The Master may", apps_off: "Off: see nothing", apps_see: "See their names",
-    apps_about: "Fusion reads this machine's menu and opens nothing. With «See», the Master gets the name and kind of each application, never paths, commands or what is open. «See and activate» comes with the application check.",
-    apps_room_about: "Mark the ones that make room: while one is open, this machine takes no new jobs (what runs stays) and the Master is only told «busy». Marking a browser you keep open all day leaves this machine without work for Fusion; it makes sense for games or video editing. It is recognised by how the desktop opened it or by its program, and Steam's games by Steam: one started from another launcher (Lutris) or through an interpreter (Python, Java…) may not be. Fusion's own jobs never count.",
+    apps_use: "See and use them",
+    apps_what: "Tick the applications that you want to",
+    what_prefer: "Go first, at full speed (FCM)",
+    what_ahead: "Load ahead (Predictive Compute)",
+    what_shaders: "Keep their drawing prepared (FCC)",
+    what_room: "Have this machine free for them",
+    apps_about: "With «See», the Master gets the name and kind of each application, never paths, commands or what is open. With «See and use», whoever manages the Master may also open one of this list, watch it from outside while it is used and choose what is ticked below. Nothing else: no other program can be started, nor its windows or files seen.",
+    apps_room_about: "While one is open, this machine takes no new jobs (what runs stays) and the Master is only told «busy». Marking a browser you keep open all day leaves this machine without work for Fusion; it makes sense for games or video editing. It is recognised by how the desktop opened it or by its program, and Steam's and Lutris' games by them: one started through an interpreter (Python, Java…) may not be. Fusion's own jobs never count.",
     apps_search: "Search", apps_none: "No application in this machine's menu.", apps_free: "None of the marked ones is open.",
-    apps_busy: "Busy: {name} is open; it takes no new jobs.", apps_room: "Makes room", f_busy: "Busy for you",
-    done_apps_see: "The Master sees the names of this machine's applications within 2 seconds.", done_apps_off: "This machine no longer shares its applications.",
-    done_room: "Marked: while it is open, this machine takes no new jobs.", done_unroom: "Unmarked.",
+    apps_busy: "Busy: {name} is open; it takes no new jobs.", apps_watched: "Your Master is watching {name} from outside, to see what suits it. Close it, or take that permission away, to stop it.", f_busy: "Busy for you",
+    done_apps_see: "The Master sees the names of this machine's applications within 2 seconds.",
+    done_apps_use: "The Master may open, watch and speed up this machine's applications from now on.", done_apps_off: "This machine no longer shares its applications.",
+    prefer_about_only: "While one is open, the other programs let it through when they compete. This machine has no speed setting Fusion can change. It ends when it closes, when you untick it or when the Worker stops. If you notice something odd, untick it.",
+    prefer_about: "While one is open, the other programs let it through when they compete and, if this machine is plugged in, it goes at full speed. It ends when it closes, when you untick it or when the Worker stops, and everything goes back. If you notice something odd, untick it.",
+    ahead_about: "While one is open, Fusion notes which files it reads, only on this machine. The next times it has them in memory before you open it, without taking more than half of what is free. It is noticed the first time after switching on, with what reads a lot.",
+    shaders_about: "The graphics driver throws away what it prepared when it gets to 1 GB, and preparing it again causes stutters. With this, up to 10 GB are kept. It counts for all the programs of your session, from the next time you log in.",
+    chosen_title: "Switched on",
+    prefer_speed: "This machine is at full speed for it.",
+    ahead_some: "{size} ready to load ahead.",
+    ahead_none: "Open it once for a minute so that Fusion learns what it reads.",
+    prefer_on: "On now: it goes first.", prefer_waits: "It will be given when you open it.", prefer_shared: "The system did not let Fusion move it away from the programs it was opened with: it goes on as always.", prefer_failed: "The system refused it: it goes on as always.",
+    done_room: "Ticked: it applies within 2 seconds.", done_unroom: "Unticked: everything goes back within 2 seconds.",
     done_cache: "Local build cache emptied.", e_request: "That request is not valid.", e_origin: "Refused: the request did not come from this page.",
     e_budget_empty: "Write at least one value.",
     pref_lang: "Language", lang_auto: "Same as this Worker", pref_poll: "Refresh", poll_2: "Every 2 s", poll_5: "Every 5 s",
@@ -59,6 +80,11 @@ const T = {
     jobs_about: "Los últimos 20 trabajos desde que arrancó el Worker, con el final de su salida. Las unidades de compilación no salen.",
     jobs_none: "Ningún trabajo desde que arrancó el Worker.", running: "en marcha", ok: "terminado", failed: "falló", rejected: "rechazado",
     show: "Ver", hide: "Ocultar", stdout: "Salida", stderr: "Errores", empty: "(nada)",
+    helps_title: "Con qué ayuda este equipo", helps_about: "Márcalo y ya está: este equipo presta su potencia a los demás equipos de su Master. Al desmarcarlo, se deshace.",
+    help_blender: "Ayudar con Blender: hace fotogramas de las animaciones que manda el Master", help_compile: "Ayudar a compilar: construye partes de proyectos en C y C++",
+    help_live: "Ayuda.", help_off: "No ayuda.", help_own: "Ya ayuda, puesto en su job-types.json o en sus opciones de arranque: se quita allí.",
+    help_applying: "Se aplica solo en cuanto este equipo acabe lo que está haciendo. Hasta entonces no recibe trabajos nuevos.", help_no: "Marcado, pero no puede ayudar: {why}", help_checking: "Comprobando que aquí puede funcionar…",
+    done_help: "Guardado: se aplica en unos segundos.",
     cache_title: "Caché local de compilación", cache_clear: "Vaciarla", cache_about: "Lo que fusion build compiló en este equipo. Vaciarla solo hace más lenta la próxima compilación.",
     cache_path: "Carpeta", cache_holds: "Contiene", cache_items: "{n} entradas, {size}", cache_none: "Aún no se ha creado.",
     cache_ask: "¿Vaciar la caché local de compilación?", cache_ask_text: "Se borran sus entradas; la próxima compilación las vuelve a compilar.",
@@ -70,12 +96,28 @@ const T = {
     done_pause: "En pausa: sus trabajos se congelan en un segundo.", done_resume: "Reanudado: vuelve a aceptar trabajo en un segundo.",
     done_budget: "Presupuesto cambiado: se aplica en un segundo. Los trabajos en marcha siguen.", done_reset: "El presupuesto vuelve a sus opciones en un segundo.",
     apps_title: "Aplicaciones", apps_share: "El Master puede", apps_off: "Apagado: no ver nada", apps_see: "Ver sus nombres",
-    apps_about: "Fusion lee el menú de este equipo y no abre nada. Con «Ver», el Master recibe el nombre y la clase de cada aplicación, nunca rutas, órdenes ni qué está abierto. «Ver y activar» llegará con la prueba de aplicaciones.",
-    apps_room_about: "Marca las que hacen sitio: mientras una está abierta, este equipo no recibe trabajos nuevos (lo que está en marcha sigue) y al Master solo le llega «ocupado». Marcar un navegador que tienes abierto todo el día deja este equipo sin trabajar para Fusion; tiene sentido para juegos o edición de vídeo. Se reconoce por cómo la abrió el escritorio o por su programa, y los juegos de Steam por Steam: las que arrancan desde otro lanzador (Lutris) o con un intérprete (Python, Java…) pueden no reconocerse. Los trabajos del propio Fusion nunca cuentan.",
+    apps_use: "Verlas y usarlas",
+    apps_what: "Marca las aplicaciones que quieres que",
+    what_prefer: "Vayan por delante y a toda velocidad (FCM)",
+    what_ahead: "Carguen por adelantado (Predictive Compute)",
+    what_shaders: "Guarden sus gráficos ya preparados (FCC)",
+    what_room: "Tengan el equipo libre para ellas",
+    apps_about: "Con «Ver», el Master recibe el nombre y la clase de cada aplicación, nunca rutas, órdenes ni qué está abierto. Con «Verlas y usarlas», quien lleva el Master puede además abrir una de esta lista, mirarla desde fuera mientras se usa y elegir lo que se marca aquí abajo. Nada más: no puede arrancar otros programas ni ver sus ventanas o archivos.",
+    apps_room_about: "Mientras una está abierta, este equipo no recibe trabajos nuevos (lo que está en marcha sigue) y al Master solo le llega «ocupado». Marcar un navegador que tienes abierto todo el día deja este equipo sin trabajar para Fusion; tiene sentido para juegos o edición de vídeo. Se reconoce por cómo la abrió el escritorio o por su programa, y los juegos de Steam y Lutris por ellos: las que arrancan con un intérprete (Python, Java…) pueden no reconocerse. Los trabajos del propio Fusion nunca cuentan.",
     apps_search: "Buscar", apps_none: "No hay aplicaciones en el menú de este equipo.", apps_free: "Ninguna de las marcadas está abierta.",
-    apps_busy: "Ocupado: {name} está abierta; no recibe trabajos nuevos.", apps_room: "Hace sitio", f_busy: "Ocupado para ti",
-    done_apps_see: "El Master verá los nombres de las aplicaciones de este equipo en 2 segundos.", done_apps_off: "Este equipo ya no comparte sus aplicaciones.",
-    done_room: "Marcada: mientras esté abierta, este equipo no recibe trabajos nuevos.", done_unroom: "Desmarcada.",
+    apps_busy: "Ocupado: {name} está abierta; no recibe trabajos nuevos.", apps_watched: "Tu Master está mirando {name} desde fuera, para ver qué le va bien. Ciérrala o quita ese permiso para pararlo.", f_busy: "Ocupado para ti",
+    done_apps_see: "El Master verá los nombres de las aplicaciones de este equipo en 2 segundos.",
+    done_apps_use: "Desde ahora el Master puede abrir, mirar y acelerar las aplicaciones de este equipo.", done_apps_off: "Este equipo ya no comparte sus aplicaciones.",
+    prefer_about_only: "Mientras una está abierta, los demás programas le ceden el paso cuando compiten. Este equipo no tiene un ajuste de velocidad que Fusion pueda cambiar. Termina al cerrarla, al desmarcarla o al parar el Worker. Si notas algo raro, desmárcala.",
+    prefer_about: "Mientras una está abierta, los demás programas le ceden el paso cuando compiten y, si este equipo está enchufado, va a toda velocidad. Termina al cerrarla, al desmarcarla o al parar el Worker, y todo vuelve como estaba. Si notas algo raro, desmárcala.",
+    ahead_about: "Mientras una está abierta, Fusion apunta qué archivos lee, solo en este equipo. Las próximas veces los tiene en memoria antes de que la abras, sin gastar más de la mitad de la que haya libre. Se nota la primera vez tras encender, con lo que lee mucho.",
+    shaders_about: "El controlador de la gráfica tira lo que ya había preparado al llegar a 1 GB, y volver a prepararlo da tirones. Con esto se guardan hasta 10 GB. Vale para todos los programas de tu sesión, desde la próxima vez que entres.",
+    chosen_title: "Encendido",
+    prefer_speed: "Este equipo va a toda velocidad por ella.",
+    ahead_some: "{size} listos para cargar por adelantado.",
+    ahead_none: "Ábrela una vez durante un minuto para que Fusion aprenda qué lee.",
+    prefer_on: "Puesta: va por delante.", prefer_waits: "Se le dará cuando la abras.", prefer_shared: "El sistema no ha dejado que Fusion la separe de los programas con los que se abrió: sigue como siempre.", prefer_failed: "El sistema no lo ha permitido: sigue como siempre.",
+    done_room: "Marcada: se aplica en 2 segundos.", done_unroom: "Desmarcada: todo vuelve como estaba en 2 segundos.",
     done_cache: "Caché local de compilación vaciada.", e_request: "Esa petición no es válida.", e_origin: "Rechazado: la petición no venía de esta página.",
     e_budget_empty: "Escribe al menos un valor.",
     pref_lang: "Idioma", lang_auto: "El de este Worker", pref_poll: "Actualizar", poll_2: "Cada 2 s", poll_5: "Cada 5 s",
@@ -246,13 +288,54 @@ function drawJobs(jobs) {
   arrive(body, "jobs");
 }
 
+function drawHelps(helps) {
+  const list = $("wk-helps");
+  if (list.dataset.lang !== lang) {
+    list.dataset.lang = lang;
+    list.replaceChildren(...helps.map(({ id }) => {
+      const item = el("div");
+      item.dataset.id = id;
+      const field = el("div", "field mg-check"), box = el("input"), label = el("label", "", t(`help_${id}`)), state = el("p", "legend");
+      box.type = "checkbox";
+      box.id = `wk-help-${id}`;
+      label.htmlFor = box.id;
+      state.id = `wk-help-${id}-state`;
+      state.setAttribute("role", "status");
+      box.setAttribute("aria-describedby", state.id);
+      box.addEventListener("change", async () => {
+        if (box.checked) state.textContent = t("help_checking");
+        box.setAttribute("aria-busy", "true");
+        if (!await act(box, box.checked ? "help" : "unhelp", { id }, "done_help")) box.checked = !box.checked;
+        box.removeAttribute("aria-busy");
+      });
+      field.append(box, label);
+      item.append(field, state);
+      return item;
+    }));
+  }
+  for (const help of helps) {
+    const box = $(`wk-help-${help.id}`), state = $(`wk-help-${help.id}-state`);
+    if (box.getAttribute("aria-busy") === "true") continue; // being checked
+    const fixed = help.own && !help.on;
+    box.checked = help.on || help.own;
+    box.disabled = fixed;
+    const say = help.own ? "own" : help.applying ? "applying" : help.live ? "live" : help.on ? "no" : "off";
+    const text = t(`help_${say}`, { why: help.why ?? "" });
+    if (state.textContent !== text) state.textContent = text;
+    state.className = `legend ${{ live: "state-ok", no: "state-bad" }[say] ?? "muted"}`;
+  }
+}
+
 // Built again only when the menu changes: a checkbox keeps its focus.
 function drawApps(apps) {
-  if (document.activeElement !== $("wk-apps-share")) $("wk-apps-share").value = apps.shared ? "see" : "off";
+  if (document.activeElement !== $("wk-apps-share")) $("wk-apps-share").value = apps.share;
   const open = apps.entries.find((entry) => entry.id === apps.open);
-  $("wk-apps-open").textContent = apps.open ? t("apps_busy", { name: open?.name ?? apps.open }) : t("apps_free");
+  const watched = apps.entries.find((entry) => entry.id === apps.watched);
+  $("wk-apps-open").textContent = [apps.open ? t("apps_busy", { name: open?.name ?? apps.open }) : t("apps_free"),
+    watched ? t("apps_watched", { name: watched.name }) : ""].join(" ").trim();
   $("wk-apps-open").className = apps.open ? "state-bad" : "muted";
-  const list = $("wk-apps-list");
+  const list = $("wk-apps-list"), what = $("wk-apps-what").value;
+  $("wk-apps-about").textContent = t({ room: "apps_room_about" }[what] ?? `${what}_about${what === "prefer" && !apps.can_speed ? "_only" : ""}`);
   const ids = apps.entries.map((entry) => entry.id).join("\n");
   if (list.dataset.ids !== ids || list.dataset.lang !== lang) {
     list.dataset.ids = ids;
@@ -264,21 +347,45 @@ function drawApps(apps) {
       const box = el("input");
       box.type = "checkbox";
       box.id = `wk-room-${n}`;
-      box.addEventListener("change", () => act(box, box.checked ? "room" : "unroom", { id: entry.id }, box.checked ? "done_room" : "done_unroom"));
+      box.addEventListener("change", () => act(box, `${box.checked ? "" : "un"}${$("wk-apps-what").value}`, { id: entry.id }, box.checked ? "done_room" : "done_unroom"));
       const label = el("label", "", entry.name);
       label.htmlFor = box.id;
       item.append(box, label);
       return item;
     }));
   }
-  const room = new Set(apps.entries.filter((entry) => entry.room).map((entry) => entry.id));
+  const on = new Set(apps.entries.filter((entry) => entry[what]).map((entry) => entry.id));
   const search = $("wk-apps-search").value.trim().toLowerCase();
+  const changed = list.dataset.what !== what;
+  list.dataset.what = what;
   for (const item of list.children) {
     const box = item.querySelector("input");
-    if (document.activeElement !== box && !box.disabled) box.checked = room.has(item.dataset.id);
+    if (changed || document.activeElement !== box && !box.disabled) box.checked = on.has(item.dataset.id);
     item.hidden = !!search && !item.dataset.name.includes(search);
   }
   $("wk-apps-none").hidden = apps.entries.length > 0;
+  drawChosen(apps);
+}
+
+// What is on for each one, and how it goes.
+function drawChosen(apps) {
+  const some = apps.entries.filter((entry) => ["room", "prefer", "ahead", "shaders"].some((what) => entry[what]));
+  $("wk-chosen").hidden = !some.length;
+  const rows = some.map((entry) => {
+    const says = [];
+    if (entry.prefer) says.push(t(`prefer_${entry.preferred ? "on" : entry.prefer_why ?? "waits"}`), ...entry.preferred && apps.full_speed ? [t("prefer_speed")] : []);
+    if (entry.ahead) says.push(entry.ahead_bytes ? t("ahead_some", { size: bytes(entry.ahead_bytes) }) : t("ahead_none"));
+    const names = ["prefer", "ahead", "shaders", "room"].filter((what) => entry[what]).map((what) => t(`what_${what}`)).join(" · ");
+    return { look: entry.preferred ? "state-ok" : entry.prefer_why ? "state-bad" : "", name: entry.name, text: [`${names}.`, ...says].join(" ") };
+  });
+  const list = $("wk-chosen-list"), shown = JSON.stringify(rows);
+  if (list.dataset.shown === shown) return;
+  list.dataset.shown = shown;
+  list.replaceChildren(...rows.map((row) => {
+    const item = el("li", row.look);
+    item.append(el("strong", "", row.name), ` ${row.text}`);
+    return item;
+  }));
 }
 
 function draw() {
@@ -319,6 +426,7 @@ function drawNow() {
   $("wk-budget-reset").disabled = data.set.length === 0;
   $("wk-budget-about").textContent = t(data.allow_master_budget ? "budget_about_master" : "budget_about_local");
   drawJobs(data.jobs);
+  drawHelps(data.helps);
   drawApps(data.apps);
   facts($("wk-cache"), cache ? [
     ["cache_path", cache.path],
@@ -413,6 +521,7 @@ for (const button of document.querySelectorAll(".fold")) {
 
 $("wk-apps-share").addEventListener("change", (event) => act(event.target, `apps-${event.target.value}`, {}, `done_apps_${event.target.value}`));
 $("wk-apps-search").addEventListener("input", () => draw());
+$("wk-apps-what").addEventListener("change", () => draw());
 $("wk-pause").addEventListener("click", (event) => act(event.currentTarget, "pause", {}, "done_pause"));
 $("wk-resume").addEventListener("click", (event) => act(event.currentTarget, "resume", {}, "done_resume"));
 $("wk-budget-set").addEventListener("click", async (event) => {

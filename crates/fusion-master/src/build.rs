@@ -123,6 +123,11 @@ pub struct UnitHub {
     backups_kept: Mutex<HashMap<String, String>>,
     /// D4: updates a Worker refused or could not apply: sha256 and why.
     updates_failed: Mutex<HashMap<String, (String, String)>>,
+    /// Diagnosis: an application asked to be watched on each Worker (empty:
+    /// no more), and what it last said of it, with the request it answers.
+    observe_requests: Mutex<HashMap<String, fusion_proto::v1::Observe>>,
+    app_requests: Mutex<HashMap<String, Vec<fusion_proto::v1::SetApp>>>,
+    observed: Mutex<HashMap<String, (u64, Option<fusion_proto::v1::Observed>)>>,
 }
 
 /// The units one node that launches builds asked this Master to place.
@@ -298,6 +303,15 @@ impl UnitHub {
                 );
                 return true;
             }
+            Event::Observed(seen) => {
+                let mut observed = self.observed.lock().expect("seen lock");
+                match observed.get_mut(node_id) {
+                    Some((request, last)) if *request == seen.request => *last = Some(seen.clone()),
+                    // The end of an earlier one, maybe of another application.
+                    _ => {}
+                }
+                return true;
+            }
             Event::Accept(e) => &e.job_id,
             Event::Start(e) => &e.job_id,
             Event::Progress(e) => &e.job_id,
@@ -458,6 +472,53 @@ impl UnitHub {
             .lock()
             .expect("budget lock")
             .remove(node_id)
+    }
+
+    /// What to use for an application there, in the order it was asked.
+    pub(crate) fn request_set_app(&self, node_id: &str, asked: fusion_proto::v1::SetApp) {
+        let mut requests = self.app_requests.lock().expect("app lock");
+        requests.entry(node_id.to_owned()).or_default().push(asked);
+    }
+
+    pub(crate) fn take_app_requests(&self, node_id: &str) -> Vec<fusion_proto::v1::SetApp> {
+        let mut requests = self.app_requests.lock().expect("app lock");
+        requests.remove(node_id).unwrap_or_default()
+    }
+
+    /// Watch `app` there (empty: stop), forgetting what was seen before, and
+    /// open it if `start`.
+    pub(crate) fn request_observe(&self, node_id: &str, app: &str, seconds: u32, start: bool) {
+        let mut request = 0;
+        if !app.is_empty() {
+            let mut observed = self.observed.lock().expect("seen lock");
+            let last = observed.get(node_id).map_or(0, |(request, _)| *request);
+            // By the clock: neither is it one from before this Master started.
+            let now = crate::now_unix_ms().unwrap_or(0);
+            request = u64::try_from(now).unwrap_or(0).max(last + 1);
+            observed.insert(node_id.to_owned(), (request, None));
+        }
+        let asked = fusion_proto::v1::Observe {
+            app: app.to_owned(),
+            seconds,
+            start,
+            request,
+        };
+        self.observe_requests
+            .lock()
+            .expect("observe lock")
+            .insert(node_id.to_owned(), asked);
+    }
+
+    pub(crate) fn take_observe_request(&self, node_id: &str) -> Option<fusion_proto::v1::Observe> {
+        self.observe_requests
+            .lock()
+            .expect("observe lock")
+            .remove(node_id)
+    }
+
+    pub(crate) fn observed(&self, node_id: &str) -> Option<fusion_proto::v1::Observed> {
+        let observed = self.observed.lock().expect("seen lock");
+        observed.get(node_id).and_then(|(_, last)| last.clone())
     }
 
     pub(crate) fn fusion_usage(&self, node_id: &str) -> Option<FusionUsage> {

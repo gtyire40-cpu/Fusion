@@ -96,6 +96,11 @@ pub fn path(cache_root: &Path, project: &Path) -> PathBuf {
         .join(format!("{}.json", crate::compiler::hex(&hash)))
 }
 
+/// A short name for `text`.
+pub(crate) fn short_hash(text: &str) -> String {
+    crate::compiler::hex(&Sha256::digest(text.as_bytes())[..8])
+}
+
 impl History {
     /// The saved history; empty if there is none or it cannot be read.
     pub fn load(path: &Path) -> Self {

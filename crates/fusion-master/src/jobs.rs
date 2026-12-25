@@ -2785,6 +2785,16 @@ pub async fn run_dispatcher(
                         command: Some(Command::Budget(budget)),
                     });
                 }
+                for asked in hub.take_app_requests(&node_id) {
+                    commands.push(MasterJobCommand {
+                        command: Some(Command::SetApp(asked)),
+                    });
+                }
+                if let Some(asked) = hub.take_observe_request(&node_id) {
+                    commands.push(MasterJobCommand {
+                        command: Some(Command::Observe(asked)),
+                    });
+                }
                 let mut commands = commands.into_iter();
                 while let Some(command) = commands.next() {
                     match sender.try_send(Ok(command)) {
@@ -5432,7 +5442,9 @@ fn record_event_in(
         Event::Complete(e) => &e.job_id,
         Event::Failed(e) => &e.job_id,
         Event::Resume(_) => bail!("JobResume only opens a job channel"),
-        Event::BackupKept(_) | Event::UpdateFailed(_) => bail!("not a job event"),
+        Event::BackupKept(_) | Event::UpdateFailed(_) | Event::Observed(_) => {
+            bail!("not a job event")
+        }
     }
     .clone();
     let owned: Option<(i64, bool)> = connection
@@ -5786,7 +5798,7 @@ fn record_event_in(
             }
         }
         // Rejected above.
-        Event::Resume(_) | Event::BackupKept(_) | Event::UpdateFailed(_) => {}
+        Event::Resume(_) | Event::BackupKept(_) | Event::UpdateFailed(_) | Event::Observed(_) => {}
     }
     if leaves_room {
         // A --node job this Worker had no room for: the first of them tries

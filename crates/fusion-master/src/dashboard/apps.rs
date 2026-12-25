@@ -63,13 +63,19 @@ pub(super) fn is_known(id: &str) -> bool {
         .any(|known| known.key == id || known.desktop.contains(&id))
 }
 
+/// The key of the library's application that has `id` in a menu.
+pub(super) fn known_key(id: &str) -> Option<&'static str> {
+    let known = KNOWN.iter().find(|known| known.desktop.contains(&id));
+    known.map(|known| known.key)
+}
+
 /// What a paired Worker announces is not limited when it registers.
 const MAX_GENERIC: usize = 100;
 const MAX_NAME: usize = 128;
 /// Per machine, as the Worker keeps them.
-const MAX_APPS: usize = 500;
+const MAX_APPS: usize = 1000;
 const MAX_APP_NAME: usize = 80;
-const CATEGORIES: [&str; 9] = [
+const CATEGORIES: [&str; 10] = [
     "game",
     "settings",
     "development",
@@ -78,6 +84,7 @@ const CATEGORIES: [&str; 9] = [
     "network",
     "office",
     "science",
+    "terminal",
     "other",
 ];
 
@@ -88,6 +95,7 @@ pub(crate) fn checked_apps(list: AppList) -> AppList {
     if !list.shared {
         return AppList::default();
     }
+    let (usable, can_speed) = (list.usable, list.can_speed);
     let mut seen = HashSet::new();
     let apps = list
         .apps
@@ -105,19 +113,30 @@ pub(crate) fn checked_apps(list: AppList) -> AppList {
                 return None;
             }
             let category = if CATEGORIES.contains(&app.category.as_str()) {
-                app.category
+                app.category.clone()
             } else {
                 "other".to_owned()
             };
             Some(DetectedApp {
-                id: app.id,
                 name,
                 category,
+                ..app
             })
         })
         .take(MAX_APPS)
         .collect();
-    AppList { shared: true, apps }
+    AppList {
+        shared: true,
+        usable,
+        can_speed,
+        apps,
+    }
+}
+
+fn all_apps(lists: &[(String, AppList)]) -> impl Iterator<Item = (&str, &DetectedApp)> {
+    lists
+        .iter()
+        .flat_map(|(node, list)| list.apps.iter().map(move |app| (node.as_str(), app)))
 }
 
 /// Schema 9: what passed a check, per application and machine: the last
@@ -128,6 +147,7 @@ pub(crate) fn checked_apps(list: AppList) -> AppList {
 /// Compiling waits for the check (part D): the Master never stored which
 /// machine compiled what.
 pub(crate) fn ensure_schema(connection: &rusqlite::Connection) -> Result<()> {
+    super::check::ensure_schema(connection)?;
     let exists: bool = connection.query_row(
         "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'app_checks')",
         [],
@@ -262,13 +282,16 @@ pub(crate) fn note_app_check(
     Ok(())
 }
 
-/// One row of «Detected».
+/// One row of «Detected»: the same application on the machines that have it.
 struct Detected {
     name: String,
     category: String,
     answer: &'static str,
     known: bool,
     nodes: Vec<String>,
+    /// The machines that have it in their menu, not only as a job type (it
+    /// can be opened and watched there), and what each one says of it.
+    menu: HashMap<String, DetectedApp>,
 }
 
 impl Detected {
@@ -276,6 +299,12 @@ impl Detected {
         if !self.nodes.iter().any(|id| id == node) {
             self.nodes.push(node.to_owned());
         }
+    }
+
+    /// The name its checks have on that machine.
+    fn key<'a>(&'a self, row: &'a str, node: &str) -> &'a str {
+        let own = self.menu.get(node).filter(|_| !self.known);
+        own.map_or(row, |app| &app.id)
     }
 }
 
@@ -286,15 +315,106 @@ fn known_row(known: &Known) -> Detected {
         answer: known.answer,
         known: true,
         nodes: Vec::new(),
+        menu: HashMap::new(),
     }
 }
 
-/// Fusion can only make room for it, and its owner's check is to open it.
-fn makes_room(row: &Detected) -> bool {
-    row.answer == "room" && !row.known
+/// The applications of these machines' menus, by row. The same one may have
+/// another id elsewhere (a distribution's package, Flatpak, a game with or
+/// without a menu entry): the same id or else the same name is one row, whose
+/// id is the first of its ids.
+fn menu_rows<'a>(
+    lists: impl Iterator<Item = (&'a str, &'a DetectedApp)>,
+) -> BTreeMap<String, Detected> {
+    let mut rows: Vec<Detected> = Vec::new();
+    let mut known_rows: BTreeMap<String, Detected> = BTreeMap::new();
+    let mut by_id: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    for (node, app) in lists {
+        let known = KNOWN
+            .iter()
+            .find(|known| known.desktop.contains(&app.id.as_str()));
+        if let Some(known) = known {
+            let row = known_rows
+                .entry(known.key.to_owned())
+                .or_insert_with(|| known_row(known));
+            row.add(node);
+            row.menu.entry(node.to_owned()).or_insert(app.clone());
+            continue;
+        }
+        let name = app.name.to_lowercase();
+        let at = [by_id.get(app.id.as_str()), by_name.get(&name)]
+            .into_iter()
+            .flatten()
+            .flatten()
+            .copied()
+            .find(|at| !rows[*at].menu.contains_key(node));
+        let at = at.unwrap_or_else(|| {
+            rows.push(Detected {
+                name: app.name.clone(),
+                category: app.category.clone(),
+                answer: "room",
+                known: false,
+                nodes: Vec::new(),
+                menu: HashMap::new(),
+            });
+            rows.len() - 1
+        });
+        for list in [
+            by_id.entry(&app.id).or_default(),
+            by_name.entry(name).or_default(),
+        ] {
+            if !list.contains(&at) {
+                list.push(at);
+            }
+        }
+        rows[at].add(node);
+        rows[at].menu.insert(node.to_owned(), app.clone());
+    }
+    for row in rows {
+        let mut id = row.menu.values().map(|app| &app.id).min().cloned();
+        while let Some(taken) = id.take_if(|id| known_rows.contains_key(id)) {
+            id = Some(format!("{taken} 2"));
+        }
+        known_rows.insert(id.expect("a row has a machine"), row);
+    }
+    known_rows
 }
 
 impl Dashboard {
+    /// The connected machines that have an application in their menu, each
+    /// with what it says of it; and the id of its row. `app`: that id, or the
+    /// one it has on some machine.
+    pub(super) fn having(
+        &self,
+        connection: &rusqlite::Connection,
+        app: &str,
+    ) -> Result<(String, Vec<(super::NodeView, DetectedApp)>)> {
+        let mut nodes = self.nodes(connection, crate::now_unix_ms()?)?;
+        nodes.retain(|node| node.state == "online");
+        let lists: Vec<(String, AppList)> = nodes
+            .iter()
+            .filter_map(|node| Some((node.id.clone(), self.hub.features(&node.id)?.apps?)))
+            .collect();
+        let mut rows = menu_rows(all_apps(&lists));
+        let key = known_key(app).unwrap_or(app);
+        let row = rows.remove_entry(key).or_else(|| {
+            rows.into_iter()
+                .find(|(_, row)| !row.known && row.menu.values().any(|one| one.id == app))
+        });
+        let Some((id, mut row)) = row else {
+            anyhow::bail!("e_check_app");
+        };
+        let having = nodes
+            .into_iter()
+            .filter_map(|node| {
+                let app = row.menu.remove(&node.id)?;
+                Some((node, app))
+            })
+            .collect();
+        Ok((id, having))
+    }
+
     pub(super) fn apps(&self) -> Result<Value> {
         let connection = crate::open_database(&self.data_dir)?;
         let now = crate::now_unix_ms()?;
@@ -314,13 +434,19 @@ impl Dashboard {
         }
 
         let mut nodes = Vec::new();
-        let mut detected: BTreeMap<String, Detected> = BTreeMap::new();
+        let all = self.nodes(&connection, now)?;
+        let lists: Vec<(String, AppList)> = all
+            .iter()
+            .filter(|node| node.state == "online")
+            .filter_map(|node| Some((node.id.clone(), self.hub.features(&node.id)?.apps?)))
+            .collect();
+        let mut detected = menu_rows(all_apps(&lists));
         let mut manual: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut long_names = HashSet::new();
         // (app, node) → the version its type announces, while online.
         let mut announced: HashMap<(String, String), String> = HashMap::new();
         let mut online_ids = Vec::new();
-        for node in self.nodes(&connection, now)? {
+        for node in all {
             if node.state == "revoked" {
                 continue;
             }
@@ -337,28 +463,6 @@ impl Dashboard {
             };
             if let Some(features) = &features {
                 online_ids.push(node.id.clone());
-                for app in features.apps.iter().flat_map(|list| &list.apps) {
-                    match KNOWN
-                        .iter()
-                        .find(|known| known.desktop.contains(&app.id.as_str()))
-                    {
-                        Some(known) => detected
-                            .entry(known.key.to_owned())
-                            .or_insert_with(|| known_row(known)),
-                        None => detected.entry(app.id.clone()).or_insert_with(|| Detected {
-                            name: app.name.clone(),
-                            category: app.category.clone(),
-                            answer: if app.category == "settings" {
-                                "nothing"
-                            } else {
-                                "room"
-                            },
-                            known: false,
-                            nodes: Vec::new(),
-                        }),
-                    }
-                    .add(&node.id);
-                }
                 // VS Code compiles there with this Master's GCC.
                 if features.compile.available {
                     let gcc = super::check::master_compiler().unwrap_or("gcc");
@@ -399,6 +503,8 @@ impl Dashboard {
                 "drained": node.drained,
                 "busy": node.busy,
                 "apps": sharing,
+                "usable": features.as_ref().and_then(|features| features.apps.as_ref())
+                    .is_some_and(|list| list.usable),
                 "here": features.as_ref().is_some_and(|features| crate::placement::same_machine(&features.compile.machine)),
             }));
         }
@@ -473,21 +579,52 @@ impl Dashboard {
             library.push(json!({ "id": known.key, "name": known.name, "cells": cells }));
         }
 
+        // Who helps with each one now, for the library's cards.
+        let mut helpers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (app, node) in announced.keys() {
+            helpers.entry(app).or_default().push(node);
+        }
+        for nodes in helpers.values_mut() {
+            nodes.sort_unstable();
+        }
+
         let mut rows: Vec<(String, Detected)> = detected.into_iter().collect();
-        rows.sort_by_key(|(_, row)| (!row.known, row.name.to_lowercase()));
+        // What people use before what the system needs.
+        let order = |row: &Detected| match row.category.as_str() {
+            _ if row.known => 0,
+            "game" => 1,
+            "settings" => 3,
+            "terminal" => 4,
+            _ => 2,
+        };
+        rows.sort_by_key(|(_, row)| (order(row), row.name.to_lowercase()));
         let can_check = |id: &str| {
             matches!(id, "blender" | "vscode") && announced.keys().any(|(app, _)| app == id)
         };
         for entry in &mut library {
             entry["can_check"] = json!(entry["id"].as_str().is_some_and(can_check));
         }
-        // Those that make room, where they passed and while their owner
-        // shares them.
-        for (id, row) in rows.iter().filter(|(_, row)| makes_room(row)) {
+        let accelerate = super::accelerate::view(&self.data_dir);
+        let diagnosed = super::check::diagnosed(&connection)?;
+        // The others, where they were tried and while their owner shares
+        // them: watched, or seen making room.
+        let mut tried: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (id, row) in &rows {
             let mut cells = Map::new();
-            for node in &row.nodes {
-                if let Some((_, Some(ok), ..)) = checks.get(&(id.clone(), node.clone())) {
-                    let cell = json!({ "state": "checked", "version": "", "at_ms": ok });
+            for node in row.menu.keys() {
+                let key = (row.key(id, node).to_owned(), node.clone());
+                let seen = diagnosed.get(&key);
+                if seen.is_some() {
+                    tried.entry(id).or_default().push(node);
+                }
+                let room = checks.get(&key).and_then(|check| check.1);
+                let at = match (seen, room) {
+                    _ if row.known => None,
+                    (seen, room) => seen.copied().max(room),
+                };
+                if let Some(at) = at {
+                    let state = if seen.is_some() { "seen" } else { "checked" };
+                    let cell = json!({ "state": state, "version": "", "at_ms": at });
                     cells.insert(node.clone(), cell);
                 }
             }
@@ -501,6 +638,25 @@ impl Dashboard {
         let detected: Vec<Value> = rows
             .iter()
             .map(|(id, row)| {
+                // What is on there; nothing to say of most.
+                let on: Map<String, Value> = row
+                    .menu
+                    .iter()
+                    .filter_map(|(node, app)| {
+                        let on = [
+                            ("prefer", app.prefer),
+                            ("files", app.ahead),
+                            ("shaders", app.shaders),
+                            ("room", app.room),
+                        ];
+                        let on: Vec<&str> = on
+                            .iter()
+                            .filter(|(_, on)| *on)
+                            .map(|(key, _)| *key)
+                            .collect();
+                        (!on.is_empty()).then(|| (node.clone(), json!(on)))
+                    })
+                    .collect();
                 json!({
                     "id": id,
                     "name": row.name,
@@ -508,7 +664,10 @@ impl Dashboard {
                     "answer": row.answer,
                     "known": row.known,
                     "nodes": row.nodes,
-                    "can_check": can_check(id) || makes_room(row),
+                    "menu": !row.menu.is_empty(),
+                    "on": on,
+                    "tried": tried.get(id.as_str()).map(Vec::as_slice).unwrap_or_default(),
+                    "can_check": can_check(id) || (!row.known && !row.menu.is_empty()),
                     "status": status.get(id.as_str()).copied().unwrap_or("unchecked"),
                 })
             })
@@ -525,6 +684,8 @@ impl Dashboard {
             "manual": manual,
             "omitted_types": omitted,
             "library": library,
+            "helpers": helpers,
+            "accelerate": accelerate,
             "sheets": self.sheets_view(&connection, now)?,
         }))
     }
@@ -652,11 +813,16 @@ mod tests {
             id: id.into(),
             name: name.into(),
             category: category.into(),
+            ..DetectedApp::default()
         }
     }
 
     fn shared(apps: Vec<DetectedApp>) -> AppList {
-        checked_apps(AppList { shared: true, apps })
+        checked_apps(AppList {
+            shared: true,
+            apps,
+            ..AppList::default()
+        })
     }
 
     fn row<'a>(answer: &'a Value, id: &str) -> Option<&'a Value> {
@@ -703,8 +869,8 @@ mod tests {
         hub.set_apps(
             "new",
             checked_apps(AppList {
-                shared: false,
                 apps: vec![app("brave", "Brave", "network")],
+                ..AppList::default()
             }),
         );
         let answer = page.apps().expect("apps");
@@ -762,11 +928,40 @@ mod tests {
         assert_eq!(brave["name"], "<img src=x onerror=alert(1)>");
         assert_eq!(
             row(&answer, "gnome-control-center").expect("settings")["answer"],
-            "nothing"
+            "room"
         );
         assert_eq!(row(&answer, "steam").expect("steam")["category"], "game");
         // Known ones first.
         assert_eq!(answer["detected"][0]["id"], "blender");
+        let rows = answer["detected"].as_array().expect("rows").iter();
+        let ids: Vec<&str> = rows.filter_map(|row| row["id"].as_str()).skip(2).collect();
+        assert_eq!(ids, ["steam", "brave-browser", "gnome-control-center"]);
+    }
+
+    #[test]
+    fn one_application_is_one_row_with_all_its_machines() {
+        let lists = [
+            // The same by its id, whatever its name in each language.
+            ("a", vec![app("calc", "Calculator", "office")]),
+            ("b", vec![app("calc", "Calculadora", "office")]),
+            // The same by its name: one is a package, the other a flatpak.
+            ("a", vec![app("gimp", "GIMP", "graphics")]),
+            ("b", vec![app("org.gimp.GIMP", "Gimp", "graphics")]),
+            // Two with the same name on one machine are two.
+            ("a", vec![app("term", "Terminal", "other")]),
+            ("a", vec![app("xterm", "Terminal", "other")]),
+        ];
+        let all = lists
+            .iter()
+            .flat_map(|(node, apps)| apps.iter().map(move |app| (*node, app)));
+        let rows = menu_rows(all);
+        let ids: Vec<&str> = rows.keys().map(String::as_str).collect();
+        assert_eq!(ids, ["calc", "gimp", "term", "xterm"]);
+        assert_eq!(rows["calc"].nodes, ["a", "b"]);
+        // Each machine is asked with the id it has there.
+        assert_eq!(rows["gimp"].key("gimp", "a"), "gimp");
+        assert_eq!(rows["gimp"].key("gimp", "b"), "org.gimp.GIMP");
+        assert_eq!(rows["term"].nodes, ["a"]);
     }
 
     #[test]
@@ -779,7 +974,7 @@ mod tests {
             app(&"x".repeat(129), "Long id", "other"),
             app("long", &"é".repeat(300), "game"),
         ];
-        apps.extend((0..600).map(|n| app(&format!("a{n}"), "A", "other")));
+        apps.extend((0..1100).map(|n| app(&format!("a{n}"), "A", "other")));
         let list = shared(apps);
         assert_eq!(list.apps.len(), MAX_APPS);
         assert_eq!(list.apps[0].id, "ok");
@@ -1202,27 +1397,48 @@ mod tests {
         use crate::dashboard::{APP_CSS, INDEX};
         assert!(INDEX.contains(r##"href="#/apps/library""##));
         assert!(INDEX.contains(r##"href="#/apps/detected""##));
-        assert!(INDEX.contains(r##"href="#/apps/sheets""##));
         // drawChrome reads each link's icon every second.
         let links: Vec<&str> = INDEX
             .split("<a ")
             .filter(|link| link.contains(r#"data-route="apps""#))
             .collect();
-        assert_eq!(links.len(), 3);
+        assert_eq!(links.len(), 2);
         for link in links {
             let link = &link[..link.find("</a>").expect("closed")];
             assert!(link.contains(r##"<use href="#i-"##), "{link}");
         }
         assert!(APP_CSS.contains(r#"[data-estado="apps-error"] .view-error"#));
 
-        let same = ["app_name_blender", "app_name_mpi"];
         let mut keys: Vec<String> = [
             "nav_apps",
             "nav_apps_library",
             "nav_apps_detected",
-            "nav_apps_sheets",
+            "lib_proven",
+            "lib_proven_intro",
+            "lib_yours",
+            "lib_acc",
+            "lib_acc_off_blender",
+            "lib_acc_off_vscode",
+            "lib_acc_on_blender",
+            "lib_acc_on_vscode",
+            "lib_acc_alone_blender",
+            "lib_acc_alone_vscode",
+            "e_acc_blender",
+            "e_acc_vscode",
+            "e_acc_gcc",
+            "e_acc_terminal",
+            "e_acc_settings",
+            "e_acc_changed",
+            "lib_help_on",
+            "lib_help_none",
+            "lib_help_here",
+            "lib_help_blender",
+            "lib_help_compile",
+            "lib_sheets",
+            "lib_name_vscode",
+            "lib_name_video",
+            "lib_name_zstd",
             "sh_intro",
-            "sh_empty",
             "sh_nobody",
             "sh_launch",
             "sh_doing",
@@ -1234,23 +1450,15 @@ mod tests {
             "app_library_intro",
             "app_detected_intro",
             "app_col_app",
-            "app_name_blender",
-            "app_name_mpi",
             "app_filter_node",
             "app_search",
-            "app_show_all",
             "app_col_does",
             "app_col_where",
             "app_col_status",
             "app_answer_splits",
             "app_answer_helps",
             "app_answer_room",
-            "app_answer_nothing",
-            "app_room_where",
-            "app_room_here",
-            "app_room_unknown",
             "app_status_checked",
-            "app_status_unchecked",
             "app_check_note",
             "app_status_redo",
             "app_share_off",
@@ -1269,7 +1477,6 @@ mod tests {
             "app_lib_unchecked",
             "app_lib_empty",
             "app_lib_how",
-            "card_what",
             "card_needs",
             "card_limits",
             "card_validated",
@@ -1277,17 +1484,28 @@ mod tests {
         .into_iter()
         .map(String::from)
         .collect();
-        for card in ["blender", "mpi"] {
+        for card in ["blender", "ray", "mpi", "vscode", "video", "zstd"] {
             for part in ["what", "needs", "limits", "validated"] {
                 keys.push(format!("card_{card}_{part}"));
             }
         }
+        // What each choice is, and every reason check/choose.rs gives.
+        for (tech, whys) in [
+            ("blender", "helped alone"),
+            ("vscode", "compiled no_compile compiles"),
+            ("ahead", "compiled no_compile compiles"),
+            ("prefer", "game usual waited slow card calm"),
+            ("files", "unseen unknown waited little"),
+            ("shaders", "unseen full fits"),
+            ("room", "game heavy light"),
+        ] {
+            keys.push(format!("ch_n_{tech}"));
+            keys.extend(whys.split(' ').map(|why| format!("ch_y_{tech}_{why}")));
+        }
         for key in &keys {
             let found = texts(key);
             assert_eq!(found.len(), 2, "{key}: once in English, once in Spanish");
-            if !same.contains(&key.as_str()) {
-                assert_ne!(found[0], found[1], "{key} is not translated");
-            }
+            assert_ne!(found[0], found[1], "{key} is not translated");
         }
     }
 }

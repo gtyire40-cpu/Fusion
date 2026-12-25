@@ -132,6 +132,59 @@ Six tabs (`#/admin/<tab>`) and a line at the top with the result of the last act
 
 **Nickname and note:** the nickname (up to 64 characters) replaces the name across the page; the note (up to 500) is only shown here. They are kept on the Master (table `node_notes`) and not sent to the Worker.
 
+### 4.10 Applications
+
+Two tabs (`#/apps/library` and `#/apps/detected`).
+
+**Library.** At the top, what Fusion already knows how to share out among real machines (Blender, Ray, MPI, C and C++, FFmpeg and zstd), with what each needs and its limits: this is information, it does not say whether you have them. Below, what was checked on your machines. Your data sheets show here only if you have any.
+
+**Accelerate with Fusion on this machine.** A checkbox on the Blender and the C and C++ cards. It is for the machine the Master runs on, and unticking it undoes it.
+
+- **Blender:** adds **Render Animation with Fusion** to its Render menu. F12 stays as it is.
+- **VS Code:** new terminals compile C and C++ with Fusion; you go on typing `make`. It adds one line to its settings and, once removed, the file is byte for byte as it was.
+- **Limits:** GCC only. Flatpak's or Snap's Blender does not work. `XDG_CONFIG_HOME` is not looked at. If this machine is much faster than the others, the first build takes longer (they are sent the compiler) and the next ones about the same; what shows is compiling again what was already compiled.
+
+**Detected.** Every application of the machines whose owner shares them: those of its menu, the games installed with Steam and Lutris, and the terminal programs with a menu entry. They can be searched and filtered by machine and by kind. The same application on several machines is one row. Heroic's games and programs without a menu entry do not show.
+
+| Column | What it says |
+|---|---|
+| **What Fusion does** | Whether it shares it out among machines or only helps it on its own, and what is switched on |
+| **Machines** | Where it is installed, which ones help with it already and which could |
+| **Try and choose** | The two buttons |
+
+**Try it.** If its owner chose **See and use them** (section 5), Fusion opens it; terminal ones, and those of a machine that only lets **See their names** if they are ticked to have the machine free, are opened by whoever is there. It watches it from outside, as a system monitor does, for 10 minutes at most or until **Enough, show me the diagnosis** is pressed. Better not in online matches: an anti-cheat may not like it. It looks every 100 ms, or slower so as not to spend more than 1 % of a core, so very short programs can be missed. The graphics card's time only shows if its driver tells it (Intel and AMD do; NVIDIA and nouveau do not).
+
+**Choose.** What can be used for that application on that machine. Everything can be ticked and applies at once; beside it, **Recommended**, **Not recommended** or **Try it to know**, and why. Unticking it leaves everything as it was.
+
+| | What it does | When it is noticed |
+|---|---|---|
+| **Go first, at full speed (FCM)** | The other programs give way to it on the processor and, if the machine is plugged in, its power setting goes to maximum performance while it is open | The machine was not at full speed, or other programs are working |
+| **Load ahead (Predictive Compute)** | Learns which files it reads and has them in memory before it is opened | The machine stands still for 2 s or more waiting for the disk. Hardly ever on an SSD |
+| **Keep the drawing already prepared (FCC)** | Mesa's shader cache, and NVIDIA's, goes from 1 to 10 GB. It is for the whole machine, from the next session | It is nearly full |
+| **Leave the machine free for it** | While it is open, that machine takes no new jobs | It is a game or uses quite a few cores |
+| **Blender, VS Code** | The checkboxes of the library, and compiling ahead ([distributed-compilation.md](distributed-compilation.md), section 3.6) | Some machine helps, or C or C++ is compiled |
+
+A game cannot be shared out among machines: each frame depends on the one before. Measured on 2026-12-25 by switching the checkbox on and off, with SuperTuxKart 1.5 (racing) and Xonotic 0.8.6 (shooter); each case twice on the IdeaPad and once on the T410:
+
+| Machine | Game | Situation | Without | With «Go first» |
+|---|---|---|---|---|
+| IdeaPad | SuperTuxKart | Power saver | 64–65 FPS | 168–169 FPS |
+| IdeaPad | SuperTuxKart, high graphics | Power saver | 48–49 FPS | 77 FPS |
+| IdeaPad | Xonotic | Power saver | 170–171 FPS | 410–411 FPS |
+| IdeaPad | SuperTuxKart | Balanced | 148 FPS | 166–168 FPS |
+| IdeaPad | Xonotic | Balanced | 384 FPS | 410–412 FPS |
+| IdeaPad | SuperTuxKart | Balanced and another program on every core | 118 FPS; worst 1 %, 73 | 119–122 FPS; worst 1 %, 80–83 |
+| IdeaPad | Xonotic | Balanced and another program on every core | 293–305 FPS | 302–303 FPS: not noticed |
+| T410 | SuperTuxKart | Another program on every core | 25 FPS and 187 stutters | 33 FPS and 13 stutters |
+| T410 | Xonotic | Another program on every core | 63 FPS | 69 FPS |
+| T410 | Both | Nothing else running | 35 and 68 FPS | The same: the graphics card sets the pace |
+
+A stutter is a frame that takes over 50 ms; those counts are of a 38 s race. At full speed the machine gets hotter: the IdeaPad goes from 41–56 to 61–68 °C. The T410, with every core busy, reached 100 °C with and without Fusion.
+
+With the drawing already prepared and without it, the FPS are the same on the IdeaPad (SuperTuxKart, 164–168; Xonotic, 409–412): keeping more can only help when the cache is nearly full, and that has not been measured. Loading ahead did not make a Steam game open sooner on the T410's SSD (13.5 and 14.1 s without; 13.5 and 15.3 s with it). The power setting is asked through the standard interface `net.hadess.PowerProfiles`: tested with power-profiles-daemon; not tested with Pop!_OS's `system76-power`. Where there is none (the T410), only the processor is given way.
+
+Trying it again with something on shows a table with before and now; it only counts if the same was done both times. Fusion cannot see from outside whether an application works badly: if something looks odd, switch it off.
+
 ## 5. Worker panel
 
 Each Worker serves its own small panel, for its machine only, on by default at `127.0.0.1:50056`:
@@ -141,12 +194,14 @@ fusion worker join … --dashboard=127.0.0.1:8080   # another address (goes afte
 fusion worker join … --no-dashboard               # off
 ```
 
-Five windows, in the same style:
+Its windows, in the same style:
 
 - **Status:** name, ID, which Master it is connected to and since when, whether it is paused and the version. **Pause** and **Resume** buttons (like `fusion worker pause|resume`).
 - **Budget for jobs:** the current one, its options', what was set and the machine's size. Changed here (like `fusion worker budget`). Says whether the Master can also change it.
 - **Its latest jobs:** the last 20 since it started, with the end of their output. Lost when the Worker restarts.
 - **Local compilation cache:** where it is, how much it holds, and Empty it.
+- **What this machine helps with:** two checkboxes, **Help with Blender** and **Help compiling** (C and C++). When one is ticked, Fusion first checks that it can work here (the program and the sandbox); if not, it says why and does not tick it. The Worker ends what it is doing, taking no new jobs, and starts again by itself to apply it. Unticking undoes it. Only the owner ticks it, on their machine: the Master sees who helps but cannot switch it on. What is already in `job-types.json` or in the start options wins, and is taken away there. Flatpak's and Snap's Blender do not work: they cannot run in the sandbox.
+- **Applications:** what the Master may do with them: **Off: see nothing** (to begin with), **See their names** or **See and use them**. With the last one, whoever runs the Master can open one of the list, watch it and choose what is ticked here; they cannot start anything else nor see windows or files. Below, the same four things of section 4.10 are chosen for each application, and **On** says which are really in place. To go first, Fusion moves the application and what it opened to a systemd group of its own if it has none (Steam's games, what a terminal starts) and gives it ten times the processor share (`CPUWeight`). It all ends when it closes, when unticked or when the Worker stops. If the Worker is killed outright, the power setting comes back by itself and the processor share lasts until the application closes.
 - **How it was started:** the command (without the pairing code), the data folder and whether it accepts compilation units.
 
 At the bottom of both panels' sidebars, the **Panel** selector switches between the Master's and the Worker's when both run on this machine.
@@ -168,7 +223,7 @@ Returns JSON. A value that does not exist is `null`, never `0`.
 | `POST /api/v1/benchmarks` | Runs the benchmark on the free Workers |
 | `GET /api/v1/admin` | Manage machines data |
 | `GET /api/v1/admin/caches` | What the shared and local caches hold |
-| `POST /api/v1/admin/{action}` | `code`, `code-cancel`, `approve`, `reject`, `drain`, `build`, `drain-all`, `revoke`, `forget`, `note`, `backup`, `benchmark`, `job-submit`, `job-cancel`, `job-retry`, `cache-clear`, `toolchain-pack`, `toolchain-remove`, `discover`, `app-check`, `app-check-stop`, `app-render`, `app-render-stop`, `app-sheet`, `app-sheet-stop` |
+| `POST /api/v1/admin/{action}` | `code`, `code-cancel`, `approve`, `reject`, `drain`, `build`, `drain-all`, `revoke`, `forget`, `note`, `backup`, `benchmark`, `job-submit`, `job-cancel`, `job-retry`, `cache-clear`, `toolchain-pack`, `toolchain-remove`, `discover`, `app-check`, `app-check-stop`, `app-check-enough`, `app-look`, `app-use`, `accelerate`, `app-render`, `app-render-stop`, `app-sheet`, `app-sheet-stop` |
 | `POST /api/v1/nodes/{id}/budget` | New budget for a Worker that allows it |
 | `GET /api/v1/apps` | Application library, detected applications and data sheets |
 | `GET /api/v1/apps/check` | The check of an application under way, or the last one: each machine, how it goes and whether the frames match |
@@ -182,7 +237,7 @@ Returns JSON. A value that does not exist is `null`, never `0`.
 | `GET /api/v1/reuse` | Results reused and guesses computed ahead, per job type |
 | `GET /api/v1/panels` | Whether this machine's Worker panel is running |
 
-The Worker panel serves `GET /api/v1/worker`, `GET /api/v1/worker/cache`, `GET /api/v1/panels` and `POST /api/v1/worker/{action}` (`pause`, `resume`, `budget`, `budget-reset`, `cache-clear`).
+The Worker panel serves `GET /api/v1/worker`, `GET /api/v1/worker/cache`, `GET /api/v1/panels` and `POST /api/v1/worker/{action}` (`pause`, `resume`, `budget`, `budget-reset`, `cache-clear`, `help`, `unhelp`, `apps-off`, `apps-see`, `apps-use`, and `room`, `prefer`, `ahead`, `shaders` with their opposites `unroom`, `unprefer`, `unahead`, `unshaders`).
 
 ## 7. Security
 
@@ -192,7 +247,7 @@ The Worker panel serves `GET /api/v1/worker`, `GET /api/v1/worker/cache`, `GET /
 - **Headers:** `Content-Security-Policy: default-src 'self'`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store` on the API.
 - **`POST`** only on the action routes, with a small body (16 KiB on the Master, 4 KiB on the Worker). Against CSRF: only `Content-Type: application/json`, and `Origin` / `Sec-Fetch-Site` must be this same page.
 - **No secrets in the API:** no keys, no certificates. The exception is the active pairing code, shown on purpose (it lasts minutes and is used once).
-- **Careful on a machine with several users:** without a token, any user of the machine can open `127.0.0.1:50055` and make codes, approve, drain or revoke, or pause the Worker from its panel. They can also see the names of your `.blend` files, send one to be rendered, and run a kept sheet on any file of yours and save its result in your folders. On a shared machine, do not turn on `--dashboard`.
+- **Careful on a machine with several users:** without a token, any user of the machine can open `127.0.0.1:50055` and make codes, approve, drain or revoke, or pause the Worker from its panel. They can also see the names of your `.blend` files, send one to be rendered, and run a kept sheet on any file of yours and save its result in your folders; switch on or off what speeds Blender and VS Code up, which is written in their settings; and open applications on the machines whose owner chose **See and use them**. On a shared machine, do not turn on `--dashboard`.
 
 ## 8. Mobile
 

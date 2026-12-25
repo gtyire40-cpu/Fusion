@@ -11,7 +11,7 @@ Fusion does not rewrite those programs. It starts them, gives them the files the
 **What it is not:**
 - **It does not speed up any program.** A game, the browser or Word cannot be split without changing them. Fusion only shares what the program already knows how to do in pieces: frames, Ray tasks or MPI processes.
 - **It is not a universal runtime** (another Ray, Legion or HPX). If a program needs one, Fusion starts it; it does not replace it.
-- **It does not touch other programs.** Fusion never moves or touches a program it did not start.
+- **It does not touch other programs unless their owner asks.** If the owner ticks it, Fusion can give one priority and watch it from outside ([dashboard.md](dashboard.md), section 4.10). It never changes it nor moves it to another machine.
 
 | Kind of program | Examples | With Fusion |
 |---|---|---|
@@ -76,7 +76,7 @@ A `.blend` can carry Python scripts. So:
 - Scenes that need scripts are not accepted.
 - It runs in bubblewrap **with no network**, without seeing home folders, `/run`, `/var` or the Worker's data, with the input read-only.
 - With the Worker's CPU, memory and process limits, as an unprivileged user.
-- The owner decides whether their machine renders: the type only exists if they add it to their `job-types.json`.
+- The owner decides whether their machine renders: the type only exists if they tick «Help with Blender» in their Worker's panel or add it to their `job-types.json`.
 
 ### 3.3 Compatibility
 

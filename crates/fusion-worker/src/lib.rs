@@ -16,6 +16,7 @@ macro_rules! say_err {
     }};
 }
 
+mod ahead;
 pub mod apps;
 pub mod artifacts;
 pub mod benchmark;
@@ -24,17 +25,24 @@ pub mod compile;
 pub mod dashboard;
 pub mod executor;
 mod finished;
+mod games;
+mod helps;
 pub mod isolation;
 pub mod job_types;
+mod launch;
 pub mod limits;
 pub mod mpi;
 pub mod net;
+mod observe;
 pub mod owner;
+mod prefer;
 pub mod sandbox;
+pub mod shaders;
 pub mod types_d;
 pub mod upkeep;
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     convert::Infallible,
     fmt, fs,
     net::{IpAddr, SocketAddr},
@@ -42,7 +50,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -316,10 +324,10 @@ pub enum WorkerCommand {
         #[arg(long, global = true)]
         data_dir: Option<PathBuf>,
     },
-    /// This machine's applications (its menu, read without opening any): whether the Master may see them (off at first) and the ones that make room. Without an action, lists them.
+    /// This machine's applications (its menu, read without opening any): whether the Master may see or use them (off at first) and the ones that make room. Without an action, lists them.
     Apps {
-        /// off: the Master sees nothing; see: it sees their names; room or unroom ID: while that application is open, this machine takes no new jobs.
-        #[arg(value_parser = ["off", "see", "room", "unroom"])]
+        /// off: the Master sees nothing; see: it sees their names; use: it may also open one, watch it and choose what is used for it; room or unroom ID: while that application is open, this machine takes no new jobs.
+        #[arg(value_parser = ["off", "see", "use", "room", "unroom"])]
         action: Option<String>,
         /// The application, for room and unroom.
         id: Option<String>,
@@ -1437,6 +1445,33 @@ const INSTANCE_LOCK: &str = "worker.lock";
 const PAUSE_MARK: &str = "paused";
 /// How often the Worker looks at the pause mark.
 const PAUSE_CHECK: Duration = Duration::from_secs(1);
+/// Checks between a change of what it helps with and starting again: the
+/// Master hears first that it takes nothing new, and unticking undoes it.
+const RESTART_NOTICE: u32 = 3;
+
+/// Why any of what its owner ticked does not work now.
+fn helps_why(
+    ticked: &BTreeSet<&'static str>,
+    registry: &JobRegistry,
+    units: &CompileSupport,
+    data_dir: &Path,
+) -> BTreeMap<&'static str, String> {
+    let render = fusion_build::blender::RENDER_TYPE;
+    let mut whys = BTreeMap::new();
+    if ticked.contains(helps::COMPILE) && !units.available {
+        whys.insert(helps::COMPILE, units.unavailable_reason.clone());
+    }
+    let renders = registry.announced().iter().any(|kind| kind.name == render);
+    if ticked.contains(helps::BLENDER) && !renders {
+        let why = registry
+            .off_reason(render)
+            .map(str::to_owned)
+            .or_else(|| helps::check(helps::BLENDER, data_dir).err())
+            .unwrap_or_default();
+        whys.insert(helps::BLENDER, why);
+    }
+    whys
+}
 
 /// `fusion worker pause` / `resume`: the running Worker follows the mark
 /// within [`PAUSE_CHECK`]; one started later starts paused.
@@ -1494,9 +1529,11 @@ fn set_pause_mark(data_dir: Option<PathBuf>, paused: bool, notify: bool) -> Resu
 
 /// `fusion worker apps`: changes what was asked, then lists the menu.
 fn worker_apps(data_dir: &Path, action: Option<&str>, id: Option<&str>) -> Result<()> {
-    let entries = apps::scan(&apps::dirs());
+    let entries = apps::all(&apps::dirs());
     match (action, id) {
-        (Some("off" | "see"), None) => apps::set_shared(data_dir, action == Some("see"))?,
+        (Some(word @ ("off" | "see" | "use")), None) => {
+            apps::set_share(data_dir, apps::Share::from_word(word).unwrap_or_default())?
+        }
         (Some(room @ ("room" | "unroom")), Some(id)) => {
             if room == "room" && !entries.iter().any(|entry| entry.id == id) {
                 bail!(t!(
@@ -1504,29 +1541,32 @@ fn worker_apps(data_dir: &Path, action: Option<&str>, id: Option<&str>) -> Resul
                     "{id:?} no está en el menú de este equipo (mira fusion worker apps)"
                 ));
             }
-            apps::set_room(data_dir, id, room == "room")?
+            apps::set_mark(data_dir, apps::ROOM_FILE, id, room == "room")?
         }
         (None, None) => {}
         _ => bail!(t!(
-            "use: fusion worker apps [off | see | room ID | unroom ID]",
-            "uso: fusion worker apps [off | see | room ID | unroom ID]"
+            "use: fusion worker apps [off | see | use | room ID | unroom ID]",
+            "uso: fusion worker apps [off | see | use | room ID | unroom ID]"
         )),
     }
     say!(
         "{}",
-        if apps::shared(data_dir) {
-            t!(
-                "The Master sees the names of these applications (fusion worker apps off to stop).",
-                "El Master ve los nombres de estas aplicaciones (fusion worker apps off para dejar de compartirlas)."
-            )
-        } else {
-            t!(
+        match apps::share(data_dir) {
+            apps::Share::Use => t!(
+                "The Master sees the names of these applications, and may open one of them, watch it and choose what is used for it (fusion worker apps see, or off, to stop).",
+                "El Master ve los nombres de estas aplicaciones, y puede abrir una, observarla y elegir qué se usa con ella (fusion worker apps see, u off, para que deje de poder)."
+            ),
+            apps::Share::See => t!(
+                "The Master sees the names of these applications (fusion worker apps off to stop; use to let it also open and speed them up).",
+                "El Master ve los nombres de estas aplicaciones (fusion worker apps off para dejar de compartirlas; use para que también pueda abrirlas y acelerarlas)."
+            ),
+            apps::Share::Off => t!(
                 "This machine does not share its applications (fusion worker apps see to let the Master see their names).",
                 "Este equipo no comparte sus aplicaciones (fusion worker apps see para que el Master vea sus nombres)."
-            )
+            ),
         }
     );
-    let room = apps::room(data_dir);
+    let room = apps::marks(data_dir, apps::ROOM_FILE);
     for entry in &entries {
         let mark = if room.contains(&entry.id) {
             "[x]"
@@ -1717,6 +1757,17 @@ fn master_budget(data_dir: &Path, allowed: bool, budget: &JobBudget) -> Result<S
     ))
 }
 
+/// The Worker and what it runs, never an application of its owner's.
+fn own_processes(policy: &executor::ExecutionPolicy) -> apps::Own {
+    apps::Own {
+        pid: std::process::id(),
+        cgroup: policy.cgroups.as_ref().and_then(|cgroups| {
+            let inside = cgroups.own_dir().strip_prefix("/sys/fs/cgroup").ok()?;
+            Some(format!("/{}", inside.display()))
+        }),
+    }
+}
+
 /// Follows the pause mark and the budget file for as long as the Worker
 /// runs (`base`: the budget of its options).
 async fn follow_owner(
@@ -1724,6 +1775,7 @@ async fn follow_owner(
     executor: Arc<tokio::sync::Mutex<Executor>>,
     base: fusion_resources::Budget,
     apps: tokio::sync::watch::Sender<apps::Local>,
+    ticked: BTreeSet<&'static str>,
 ) {
     let mark = data_dir.join(PAUSE_MARK);
     let mut tick = tokio::time::interval(PAUSE_CHECK);
@@ -1731,24 +1783,45 @@ async fn follow_owner(
     let dirs = apps::dirs();
     let mut stamp = apps::stamp(&dirs);
     let mut linger = apps::Linger::default();
+    let mut ahead = ahead::Follow::default();
     // Its own processes and its jobs' never make it busy.
-    let own = apps::Own {
-        pid: std::process::id(),
-        cgroup: executor
-            .lock()
-            .await
-            .policy
-            .cgroups
-            .as_ref()
-            .and_then(|cgroups| {
-                let inside = cgroups.own_dir().strip_prefix("/sys/fs/cgroup").ok()?;
-                Some(format!("/{}", inside.display()))
-            }),
-    };
+    let own = own_processes(&executor.lock().await.policy);
     let mut ticks: u64 = 0;
+    // Seconds since what it helps with is not what it started with.
+    let mut changed: u32 = 0;
+    let mut stuck = false;
     loop {
         tick.tick().await;
         ticks += 1;
+        changed = if stuck || helps::ticked(&data_dir) == ticked {
+            0
+        } else {
+            changed + 1
+        };
+        // Told first, so the Master sends nothing meanwhile. The lock stays
+        // held: no job can start between looking and starting again.
+        if changed > RESTART_NOTICE {
+            let executor = executor.lock().await;
+            if executor.running_jobs() == 0 {
+                say!(
+                    "{}",
+                    t!(
+                        "What this machine helps with changed in its panel: starting again to apply it.",
+                        "En su panel ha cambiado con qué ayuda este equipo: se arranca otra vez para aplicarlo."
+                    )
+                );
+                let error = upkeep::restart();
+                stuck = true;
+                say_err!(
+                    "{}",
+                    t!(
+                        "It could not start again ({error:#}): restart the Worker to apply it.",
+                        "No ha podido arrancar otra vez ({error:#}): reinicia el Worker para aplicarlo."
+                    )
+                );
+            }
+        }
+        let restarting = changed > 0 && !stuck;
         // Aplicaciones: the menu every 10 s if its folders changed, the
         // marked ones every 2 s.
         if ticks % 2 == 0 {
@@ -1764,26 +1837,73 @@ async fn follow_owner(
                 apps.borrow().clone(),
                 own.clone(),
             );
+            let idle = executor.lock().await.running_jobs() == 0;
+            let mut follow = std::mem::take(&mut ahead);
             let read = tokio::task::spawn_blocking(move || {
                 let entries = if rescan {
-                    apps::scan(&dirs)
+                    apps::all(&dirs)
                 } else {
                     old.entries
                 };
-                let marked = apps::marked_programs(&entries, &apps::room(&data_dir));
-                let open = apps::open_now(Path::new("/proc"), &marked, &own);
-                (apps::shared(&data_dir), entries, open)
+                let chosen = apps::Chosen::read(&data_dir);
+                let mut marked = apps::marked_programs(&entries, &chosen.followed());
+                if !chosen.ahead.is_empty() {
+                    // Only to read ahead: neither makes it busy.
+                    for id in ahead::LAUNCHERS {
+                        if !marked.iter().any(|(one, _)| one == id) {
+                            let starts = apps::Starts::Program(id.to_owned());
+                            marked.push((id.to_owned(), Some(starts)));
+                        }
+                    }
+                }
+                let open: Vec<_> = apps::open_all(Path::new("/proc"), &marked, &own)
+                    .into_iter()
+                    .map(|one| {
+                        let starts = marked.iter().find(|(id, _)| *id == one.id);
+                        let starts = starts.and_then(|(_, starts)| starts.clone());
+                        (one, starts)
+                    })
+                    .collect();
+                let mut given = prefer::NOW.lock().expect("preference lock");
+                given.follow(&chosen.prefer, &open, &prefer::Systemd);
+                let preferred: Vec<String> = given.units.keys().cloned().collect();
+                let why = given.why.iter().map(|(id, why)| (id.clone(), *why));
+                let not_preferred: Vec<_> = why.collect();
+                drop(given);
+                // Also when it could not go first: at full speed it can.
+                let full_speed =
+                    prefer::full_speed(open.iter().any(|(one, _)| chosen.prefer.contains(&one.id)));
+                let now = std::time::Instant::now();
+                let tasks = follow.tick(now, &chosen.ahead, &entries, &open, idle && resting());
+                ahead::run(&data_dir, tasks);
+                if chosen.ahead != old.chosen.ahead {
+                    ahead::forget(&data_dir, &chosen.ahead);
+                }
+                if let Err(error) = shaders::keep(!chosen.shaders.is_empty()) {
+                    say_err!("{error:#}");
+                }
+                let open = open
+                    .into_iter()
+                    .map(|(one, _)| one.id)
+                    .find(|id| chosen.room.contains(id));
+                let local = apps::Local {
+                    share: apps::share(&data_dir),
+                    chosen,
+                    entries,
+                    open,
+                    restarting,
+                    preferred,
+                    not_preferred,
+                    full_speed,
+                    can_speed: prefer::can_speed(),
+                };
+                (local, follow)
             })
             .await;
-            if let Ok((shared, entries, open)) = read {
-                stamp = fresh;
-                let open = linger.update(open, std::time::Instant::now());
+            if let Ok((mut new, follow)) = read {
+                (stamp, ahead) = (fresh, follow);
+                new.open = linger.update(new.open, std::time::Instant::now());
                 apps.send_if_modified(|local| {
-                    let new = apps::Local {
-                        shared,
-                        entries,
-                        open,
-                    };
                     let changed = *local != new;
                     *local = new;
                     changed
@@ -1815,6 +1935,42 @@ async fn follow_owner(
             }
         }
     }
+}
+
+/// What the Master asks to use for one application: only of this machine's
+/// menu, and only while its owner lets it.
+fn set_app(data_dir: &Path, local: &apps::Local, asked: &fusion_proto::v1::SetApp) -> Result<()> {
+    if apps::share(data_dir) != apps::Share::Use {
+        bail!(t!("its owner does not let it", "su dueño no se lo permite"));
+    }
+    if !local.entries.iter().any(|entry| entry.id == asked.app) {
+        bail!(t!(
+            "it is not in this machine's menu",
+            "no está en el menú de este equipo"
+        ));
+    }
+    for (file, on) in [
+        (apps::ROOM_FILE, asked.room),
+        (apps::PREFER_FILE, asked.prefer),
+        (apps::AHEAD_FILE, asked.ahead),
+        (apps::SHADERS_FILE, asked.shaders),
+    ] {
+        if let Some(on) = on {
+            apps::set_mark(data_dir, file, &asked.app, on)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether the machine has little to do: less than a quarter of its cores.
+fn resting() -> bool {
+    let load = fs::read_to_string("/proc/loadavg").unwrap_or_default();
+    let load = load
+        .split(' ')
+        .next()
+        .and_then(|one| one.parse::<f64>().ok());
+    let cpus = std::thread::available_parallelism().map_or(1, |cpus| cpus.get());
+    load.is_some_and(|load| load < cpus as f64 / 4.0)
 }
 
 /// Takes the data directory for this Worker, or says another one has it.
@@ -1957,8 +2113,10 @@ async fn join(options: JoinOptions) -> Result<()> {
         options.mdns,
         options.node_port,
     )?;
-    let (compile_support, bwrap) = compile::support(options.compile_units, &options.data_dir);
-    if options.compile_units {
+    let ticked = helps::ticked(&options.data_dir);
+    let compile_units = options.compile_units || ticked.contains(helps::COMPILE);
+    let (compile_support, bwrap) = compile::support(compile_units, &options.data_dir);
+    if compile_units {
         match &bwrap {
             Some(path) => {
                 let path = path.display();
@@ -2058,15 +2216,18 @@ async fn join(options: JoinOptions) -> Result<()> {
         .is_some_and(|cgroups| cgroups.controllers().cpu);
     let executor = Arc::new(tokio::sync::Mutex::new(executor));
     let (apps_sender, apps) = tokio::sync::watch::channel(apps::Local {
-        shared: apps::shared(&options.data_dir),
-        entries: apps::scan(&apps::dirs()),
-        open: None,
+        share: apps::share(&options.data_dir),
+        chosen: apps::Chosen::read(&options.data_dir),
+        entries: apps::all(&apps::dirs()),
+        can_speed: prefer::can_speed(),
+        ..apps::Local::default()
     });
     let _owner = AbortOnDrop(tokio::spawn(follow_owner(
         options.data_dir.clone(),
         Arc::clone(&executor),
         options.base_budget,
         apps_sender,
+        ticked.clone(),
     )));
     let _yield = match &policy.cgroups {
         Some(cgroups) if options.yield_cpu => {
@@ -2102,6 +2263,9 @@ async fn join(options: JoinOptions) -> Result<()> {
                 base: options.base_budget,
                 allow_master_budget: options.allow_master_budget,
                 compile_units: session_compile_units,
+                helps_why: helps_why(&ticked, &registry, &compile_support, &options.data_dir),
+                ticked,
+                registry: Arc::clone(&registry),
                 journal: executor.lock().await.journal(),
                 apps: apps.clone(),
             };
@@ -2143,6 +2307,7 @@ async fn join(options: JoinOptions) -> Result<()> {
         unit_threads,
         events: Arc::new(tokio::sync::Mutex::new(event_rx)),
         answers,
+        stop_watching: Arc::default(),
         generation: Arc::new(AtomicU64::new(0)),
         asleep_at_contact: time_asleep(),
         first_addresses,
@@ -2292,6 +2457,8 @@ struct Session {
     events: Arc<tokio::sync::Mutex<mpsc::Receiver<WorkerJobEvent>>>,
     /// For answers to the Master that are not job events (S2, D4).
     answers: mpsc::Sender<WorkerJobEvent>,
+    /// Ends the watching of an application under way.
+    stop_watching: Arc<AtomicBool>,
     /// Counts job channels; a grace period ends only if no new one opened.
     generation: Arc<AtomicU64>,
     /// [`time_asleep`] when the Master last answered.
@@ -2761,6 +2928,7 @@ impl Session {
 
     /// Stops every job (the Worker stops).
     async fn stop_jobs(&self, reason: &str) {
+        let _ = tokio::task::spawn_blocking(prefer::stop).await;
         let mut executor = self.executor.lock().await;
         if executor.running_jobs() > 0 {
             {
@@ -2920,6 +3088,32 @@ impl Session {
                                 let _ = answers.send(WorkerJobEvent { event: Some(event), ..WorkerJobEvent::default() }).await;
                             });
                         }
+                        Some(MasterJobCommand { command: Some(Command::Observe(asked)) }) => {
+                            // One at a time: another, or none, ends it.
+                            self.stop_watching.store(true, Ordering::Relaxed);
+                            if !asked.app.is_empty() {
+                                say!("{}", t!(
+                                    "The Master asked to watch {} from outside, to see what could speed it up.",
+                                    "El Master ha pedido observar {} desde fuera, para ver qué podría acelerarla.",
+                                    asked.app
+                                ));
+                                self.stop_watching = Arc::default();
+                                observe::start(
+                                    self.data_dir.clone(),
+                                    &self.apps.borrow(),
+                                    own_processes(&policy),
+                                    asked,
+                                    Arc::clone(&self.stop_watching),
+                                    self.answers.clone(),
+                                );
+                            }
+                        }
+                        Some(MasterJobCommand { command: Some(Command::SetApp(asked)) }) => {
+                            let local = self.apps.borrow().clone();
+                            if let Err(error) = set_app(&self.data_dir, &local, &asked) {
+                                say_err!("{}", t!("What the Master asked for an application was refused: {error:#}", "Rechazado lo que el Master ha pedido para una aplicación: {error:#}"));
+                            }
+                        }
                         Some(command) => {
                             // Its events leave through this session. If they
                             // stopped (the Master closed it while this Worker
@@ -2958,7 +3152,7 @@ impl Session {
                     let paused_now = *paused.borrow();
                     let (app_list, busy) = {
                         let local = apps.borrow();
-                        (local.list(), local.open.is_some())
+                        (local.list(), local.open.is_some() || local.restarting)
                     };
                     let apps_new = (apps_sent.as_ref() != Some(&app_list)).then(|| app_list.clone());
                     let answer = tokio::time::timeout(
@@ -3489,6 +3683,38 @@ fn default_node_name() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_master_uses_only_what_its_owner_lets_it() {
+        use crate::apps::{self, Share};
+        let dir = tempfile::tempdir().expect("dir");
+        let asked = |app: &str| fusion_proto::v1::SetApp {
+            app: app.to_owned(),
+            prefer: Some(true),
+            ..Default::default()
+        };
+        let local = apps::Local {
+            entries: vec![apps::Entry {
+                id: "gimp".to_owned(),
+                name: "GIMP".to_owned(),
+                category: "graphics",
+                starts: None,
+                folder: None,
+            }],
+            ..Default::default()
+        };
+        let set = |app: &str| super::set_app(dir.path(), &local, &asked(app)).is_ok();
+        let on = || apps::Chosen::read(dir.path()).prefer;
+        for share in [Share::Off, Share::See] {
+            apps::set_share(dir.path(), share).expect("share");
+            assert!(!set("gimp") && on().is_empty());
+        }
+        apps::set_share(dir.path(), Share::Use).expect("share");
+        assert!(!set("../gimp") && !set("other") && on().is_empty());
+        assert!(set("gimp"));
+        assert_eq!(on().into_iter().collect::<Vec<_>>(), ["gimp"]);
+        assert!(apps::Chosen::read(dir.path()).room.is_empty());
+    }
+
     #[test]
     fn a_suspension_counts_in_the_grace_but_leaves_time_to_come_back() {
         use std::time::Duration;

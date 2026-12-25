@@ -26,6 +26,7 @@ use tokio::net::TcpListener;
 
 use crate::{build::UnitHub, shared_cache::SharedCache};
 
+pub(crate) mod accelerate;
 pub(crate) mod admin;
 mod apps;
 mod check;

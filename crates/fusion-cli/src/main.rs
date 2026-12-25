@@ -123,6 +123,9 @@ enum Command {
         /// Keep compiling on battery (it pauses by default).
         #[arg(long)]
         on_battery: bool,
+        // For an editor's terminals: started by their compilers.
+        #[arg(long, hide = true)]
+        terminals: Option<String>,
     },
     /// Compile through Fusion: fusion cc <compiler> <arguments> (what
     /// `fusion build` uses; also a CMake compiler launcher: "fusion;cc").
@@ -602,6 +605,7 @@ fn main() {
     // parser: a build makes hundreds of them.
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if let Some(call) = fusion_build::masquerade_call(args.clone()) {
+        fusion_build::terminals::join();
         std::process::exit(compile(call));
     }
     if args.get(1).is_some_and(|arg| arg == "cc") {
@@ -1034,7 +1038,11 @@ async fn run() -> Result<()> {
             local,
             data_dir,
             on_battery,
+            terminals,
         } => {
+            if let Some(kind) = terminals {
+                return fusion_build::terminals::run(kind == "color").await;
+            }
             let master = if local {
                 None
             } else {
@@ -1044,6 +1052,15 @@ async fn run() -> Result<()> {
             // and joins later is used from the next `fusion watch`.
             let (jobs, trees) = build_jobs(master.as_deref(), false).await;
             fusion_build::watch::run(fusion_build::watch::Options {
+                root: std::env::current_dir().with_context(|| {
+                    fusion_i18n::t!(
+                        "reading the working directory",
+                        "leyendo la carpeta de trabajo"
+                    )
+                })?,
+                // The next build most likely runs in a terminal like this one.
+                color: std::io::IsTerminal::is_terminal(&std::io::stdout()),
+                ready: None,
                 master,
                 on_battery,
                 trees,

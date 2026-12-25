@@ -464,6 +464,11 @@ message AppList {
   // False: its owner shares nothing (and apps is empty).
   bool shared = 1;
   repeated DetectedApp apps = 2;
+  // Its owner also lets the Master open one of them, watch it and choose
+  // what is used for it (SetApp, Observe.start).
+  bool usable = 3;
+  // It can be put at full speed (see Observed.speed); told if usable.
+  bool can_speed = 4;
 }
 
 // One entry of its menu (.desktop): never paths, commands or files.
@@ -472,8 +477,13 @@ message DetectedApp {
   string id = 1;
   string name = 2;
   // game, settings, development, graphics, media, network, office,
-  // science or other.
+  // science, terminal or other.
   string category = 3;
+  // What is chosen for it there; only told if the list is usable.
+  bool room = 4;
+  bool prefer = 5;
+  bool ahead = 6;
+  bool shaders = 7;
 }
 
 message JobBudget {
@@ -561,7 +571,111 @@ message MasterJobCommand {
     SelfUpdate self_update = 6;
     // S3-0: only sent to Workers with protocol 9.
     JobStored stored = 7;
+    // Diagnosis: watch an application from outside. Only to protocol 9.
+    Observe observe = 8;
+    // Only to Workers whose AppList is usable.
+    SetApp set_app = 9;
   }
+}
+
+// What to use for one application of its menu. Absent: as it is.
+message SetApp {
+  string app = 1;
+  // Takes no new jobs while it is open.
+  optional bool room = 2;
+  // FCM: the cores before the rest, and full speed if it is plugged in.
+  optional bool prefer = 3;
+  // Predictive Compute: reads ahead the files it used the other times.
+  optional bool ahead = 4;
+  // FCC: the drawing programs already compiled are kept.
+  optional bool shaders = 5;
+}
+
+// Watch an application its owner marked, until it closes or for `seconds`
+// (at most 600). Empty app: stop watching now.
+message Observe {
+  string app = 1;
+  uint32 seconds = 2;
+  // Open it too. Only if the AppList is usable.
+  bool start = 3;
+  // Said again in each Observed: what an earlier one saw is not this one's.
+  uint64 request = 4;
+}
+
+// What a Worker has seen of the application it watches: numbers, every two
+// seconds and at the end. What it ran is compared there and never sent.
+message Observed {
+  string app = 1;
+  // Empty while it watches; then closed, stopped, time, not-open or
+  // not-marked.
+  string ended = 2;
+  bool open = 3;
+  // Seconds measured, times it looked for programs, the time between two
+  // looks and what looking took, of one core.
+  uint32 seconds = 4;
+  uint32 looks = 5;
+  uint32 every_ms = 6;
+  uint32 cost_permille = 7;
+  // FCM: cores of the machine; used, on average and at most in one second;
+  // and the time waiting for something else, held by one full thread, and
+  // on nearly all the cores.
+  uint32 cpus = 8;
+  uint32 cores_milli = 9;
+  uint32 peak_cores_milli = 10;
+  uint32 waiting_permille = 11;
+  uint32 one_thread_permille = 12;
+  uint32 full_permille = 13;
+  uint32 threads = 14;
+  uint32 processes = 15;
+  uint64 memory_bytes = 16;
+  // FCC: programs it ran, those run again exactly the same, and what those
+  // took.
+  uint32 launched = 17;
+  uint32 repeated = 18;
+  uint64 repeated_ms = 19;
+  // Predictive Compute: guesses of the next program, and those right.
+  uint32 bets = 20;
+  uint32 right = 21;
+  repeated ObservedProgram programs = 22;
+  // FCM: whether the desktop gave it a group of its own, where it can have
+  // preference, and the time some of it waited for a core (from the group's
+  // cpu.pressure; absent where the kernel does not count it).
+  bool own_group = 23;
+  optional uint32 cpu_wait_permille = 24;
+  // How long it was compiling, by the clock, and whether it had preference.
+  uint64 compiling_ms = 25;
+  bool preferred = 26;
+  // Predictive Compute: read from the disk since it opened, and whether its
+  // files were read ahead.
+  uint64 read_bytes = 27;
+  bool ahead = 28;
+  // The time its graphics card was drawing for it; absent where the driver
+  // does not tell.
+  optional uint32 gpu_permille = 29;
+  // FCC: the drawing programs kept on this machine, and the most it keeps.
+  uint64 shaders_bytes = 30;
+  uint64 shaders_max_bytes = 31;
+  bool shaders = 32;
+  // performance, balanced or power-saver; empty where it cannot be chosen.
+  string speed = 33;
+  bool plugged = 34;
+  // Asked to open it, it could not: it waits for whoever is there to.
+  bool not_started = 35;
+  // The time the whole machine stood still waiting for its disk while it
+  // opened and was watched; absent where the kernel does not count it.
+  optional uint64 disk_wait_ms = 36;
+  // The Observe it answers.
+  uint64 request = 37;
+}
+
+message ObservedProgram {
+  // Empty: one Fusion does not know.
+  string name = 1;
+  uint32 count = 2;
+  uint32 most_at_once = 3;
+  uint64 run_ms = 4;
+  uint32 repeated = 5;
+  uint64 repeated_ms = 6;
 }
 
 // The Master has stored how this attempt ended (or has no use for it): the
@@ -663,6 +777,8 @@ message WorkerJobEvent {
     BackupKept backup_kept = 7;
     // D4: a SelfUpdate was refused or failed; it goes on with its program.
     UpdateFailed update_failed = 8;
+    // Diagnosis: what it sees of the application it watches.
+    Observed observed = 11;
   }
   // Protocol 9: the attempt_id of the JobSubmit it is about.
   string attempt_id = 9;

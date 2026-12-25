@@ -200,7 +200,7 @@ fusion type list
 fusion type run video-shrink --input "video=my videos/" --set height=720 --out small
 ```
 
-Also from the page, in **Applications → Data sheets**: it shows which machines have each sheet, asks for the values, counts the pieces of each machine and saves the result. The paths are those of the Master's machine, and are typed. One sheet at a time, without CPU or memory limits; for the rest, the terminal. If the Master restarts midway, the batch goes on and `fusion type collect` collects it.
+Also from the page, in **Applications → Application library → Your data sheets** (there once one is kept): it shows which machines have each sheet, asks for the values, counts the pieces of each machine and saves the result. The paths are those of the Master's machine, and are typed. One sheet at a time, without CPU or memory limits; for the rest, the terminal. If the Master restarts midway, the batch goes on and `fusion type collect` collects it.
 
 - `--input NAME=FILE` can be repeated. A folder stands for the files right in it: hidden files, subfolders and files that do not end as the sheet asks do not count. Names may have letters, numbers, spaces and `. _ - ( ) & +`; with any other sign (a comma, for example) they have to be renamed.
 - A name is always the last sheet imported with it. The file can be given too (`fusion type run video-shrink.json …`): that one is used, without changing what the name means.

@@ -277,6 +277,17 @@ pub async fn run_daily(data_dir: PathBuf) {
     let mut tick = tokio::time::interval(Duration::from_secs(3600));
     loop {
         tick.tick().await;
+        // The compilers' cache of VS Code's terminals, on the same clock.
+        let trimmed = tokio::task::spawn_blocking(crate::dashboard::accelerate::trim_cache);
+        if let Ok(Err(error)) = trimmed.await {
+            eprintln!(
+                "{}",
+                fusion_i18n::t!(
+                    "fusion: could not trim the cache: {error:#}",
+                    "fusion: no se pudo recortar la caché: {error:#}"
+                )
+            );
+        }
         let dir = data_dir.clone();
         match tokio::task::spawn_blocking(move || daily_if_due(&dir)).await {
             Ok(Ok(Some(path))) => println!(

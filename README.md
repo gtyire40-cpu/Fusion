@@ -23,7 +23,7 @@ Cada ordenador es una isla: si uno está saturado mientras otro está parado, na
 ### Qué no hace
 
 - No suma la RAM ni la VRAM de varios equipos.
-- No hace que un juego use la CPU o la GPU de otro ordenador ni aumenta los FPS.
+- No hace que un juego use la CPU o la GPU de otro ordenador. En su propio equipo sí puede darle prioridad y máxima velocidad mientras está abierto ([cuánto se nota](docs/dashboard.md#410-aplicaciones)).
 - No reparte cualquier aplicación sin adaptarla: la tarea tiene que poder dividirse.
 - No garantiza que más equipos sean siempre más rápido.
 
@@ -207,6 +207,7 @@ Un equipo también puede apartarse solo mientras usas una aplicación. Se hace e
 fusion worker apps                          # las aplicaciones de su menú; no abre ninguna
 fusion worker apps room blender             # mientras Blender esté abierto, no recibe trabajos nuevos (unroom lo quita)
 fusion worker apps see                      # el Master puede ver los nombres (apagado al principio; off lo apaga)
+fusion worker apps use                      # además puede abrir una, observarla y elegir qué la acelera
 ```
 
 Lo que ya estaba en marcha sigue. Al cerrar la aplicación vuelve a recibir trabajos en unos 20 segundos. Los trabajos del propio Fusion no cuentan como aplicación abierta.
@@ -231,7 +232,9 @@ fusion cache stats
 
 `fusion build` pone delante en el `PATH` unos enlaces `cc`, `gcc`, `clang`… y funciona con make, autotools, Meson y Ninja. En CMake usa `-DCMAKE_C_COMPILER_LAUNCHER="fusion;cc"`. La huella de cada fichero incluye todo su código preprocesado, el compilador exacto y las opciones, así que nunca reutiliza un resultado viejo. Si algo falla, el compilador se ejecuta tal cual: el build nunca se rompe.
 
-Para repartir, los Workers deben aceptar unidades (`fusion worker join --compile-units`, que necesita bubblewrap). Todos usan el compilador del equipo que lanza el build, empaquetado y aislado. Para lanzar builds desde otro equipo: `fusion nodes allow-build <nodo>` en el Master. Más en [docs/compilacion-distribuida.md](docs/compilacion-distribuida.md).
+Para que los terminales de VS Code compilen así sin escribir nada más, marca **Acelerar con Fusion** en Aplicaciones → Biblioteca del panel. Blender tiene la misma casilla.
+
+Para repartir, los Workers deben aceptar unidades (casilla «Ayudar a compilar» de su panel, o `fusion worker join --compile-units`; necesita bubblewrap). Todos usan el compilador del equipo que lanza el build, empaquetado y aislado. Para lanzar builds desde otro equipo: `fusion nodes allow-build <nodo>` en el Master. Más en [docs/compilacion-distribuida.md](docs/compilacion-distribuida.md).
 
 ### Blender, Ray y MPI
 

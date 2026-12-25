@@ -23,7 +23,7 @@ Every computer is an island: if one is overloaded while another sits idle, nobod
 ### What it does not do
 
 - It does not add up the RAM or VRAM of several machines.
-- It does not make a game use another computer's CPU or GPU, nor raise FPS.
+- It does not make a game use another computer's CPU or GPU. On its own machine it can give it priority and full speed while it is open ([how much it shows](docs/en/dashboard.md#410-applications)).
 - It does not spread any application without adapting it: the task must be splittable.
 - It does not promise that more machines are always faster.
 
@@ -207,6 +207,7 @@ A machine can also step aside on its own while you use an application. It is set
 fusion worker apps                          # the applications of its menu; it opens none
 fusion worker apps room blender             # while Blender is open, it takes no new jobs (unroom undoes it)
 fusion worker apps see                      # lets the Master see the names (off at first; off turns it off)
+fusion worker apps use                      # it may also open one, watch it and choose what speeds it up
 ```
 
 What was already running goes on. Once the application is closed, it takes jobs again in about 20 seconds. Fusion's own jobs do not count as an open application.
@@ -231,7 +232,9 @@ fusion cache stats
 
 `fusion build` puts `cc`, `gcc`, `clang`… links first in `PATH` and works with make, autotools, Meson and Ninja. In CMake use `-DCMAKE_C_COMPILER_LAUNCHER="fusion;cc"`. Each file's fingerprint includes all its preprocessed code, the exact compiler and the options, so it never reuses a stale result. If anything fails, the compiler runs as is: the build never breaks.
 
-To share, Workers must accept units (`fusion worker join --compile-units`, which needs bubblewrap). They all use the building machine's compiler, packed and isolated. To start builds from another machine: `fusion nodes allow-build <node>` on the Master. More in [docs/en/distributed-compilation.md](docs/en/distributed-compilation.md).
+To have VS Code's terminals compile this way without typing anything else, tick **Accelerate with Fusion** in the dashboard, under Applications → Library. Blender has the same checkbox.
+
+To share, Workers must accept units (the «Help compiling» checkbox of their panel, or `fusion worker join --compile-units`; needs bubblewrap). They all use the building machine's compiler, packed and isolated. To start builds from another machine: `fusion nodes allow-build <node>` on the Master. More in [docs/en/distributed-compilation.md](docs/en/distributed-compilation.md).
 
 ### Blender, Ray and MPI
 

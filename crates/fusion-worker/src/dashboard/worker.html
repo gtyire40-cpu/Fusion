@@ -143,6 +143,13 @@
             <p class="legend muted" data-i18n="start_about">Start options change only with a restart, which is done in its terminal.</p>
           </div>
         </section>
+        <section class="win wk-apps" aria-labelledby="t-wk-helps">
+          <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-play"/></svg><h2 id="t-wk-helps" data-i18n="helps_title">What this machine helps with</h2><button type="button" class="fold" aria-controls="b-wk-helps" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-wk-helps">
+            <p class="muted" data-i18n="helps_about">Tick it and that is all.</p>
+            <div id="wk-helps"></div>
+          </div>
+        </section>
         <section class="win wk-apps" aria-labelledby="t-wk-apps">
           <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-check"/></svg><h2 id="t-wk-apps" data-i18n="apps_title">Applications</h2><button type="button" class="fold" aria-controls="b-wk-apps" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
           <div class="win-body" id="b-wk-apps">
@@ -151,14 +158,28 @@
               <select id="wk-apps-share">
                 <option value="off" data-i18n="apps_off">Off: see nothing</option>
                 <option value="see" data-i18n="apps_see">See their names</option>
+                <option value="use" data-i18n="apps_use">See and use them</option>
               </select>
             </div>
             <p class="legend muted" data-i18n="apps_about">Fusion reads this machine's menu and opens nothing.</p>
             <p id="wk-apps-open" role="status"></p>
-            <p class="legend muted" data-i18n="apps_room_about">Mark the ones that make room.</p>
+            <div class="field">
+              <label for="wk-apps-what" data-i18n="apps_what">Tick the applications that</label>
+              <select id="wk-apps-what">
+                <option value="prefer" data-i18n="what_prefer">Go first, at full speed (FCM)</option>
+                <option value="ahead" data-i18n="what_ahead">Load ahead (Predictive Compute)</option>
+                <option value="shaders" data-i18n="what_shaders">Keep their drawing prepared (FCC)</option>
+                <option value="room" data-i18n="what_room">Leave this machine free for them</option>
+              </select>
+            </div>
+            <p class="legend muted" id="wk-apps-about"></p>
             <div class="field"><label for="wk-apps-search" data-i18n="apps_search">Search</label><input type="search" id="wk-apps-search" autocomplete="off"></div>
             <ul class="wk-apps-list" id="wk-apps-list" aria-labelledby="t-wk-apps"></ul>
             <p class="legend muted" id="wk-apps-none" data-i18n="apps_none" hidden>No application in this machine's menu.</p>
+            <div id="wk-chosen" hidden>
+              <h3 data-i18n="chosen_title">Switched on</h3>
+              <ul class="apps-share" id="wk-chosen-list"></ul>
+            </div>
           </div>
         </section>
         <section class="win wk-settings" aria-labelledby="t-wk-settings">

@@ -730,8 +730,8 @@ impl Planner {
                 )
             } else {
                 fusion_i18n::t!(
-                    "start `fusion worker join --compile-units` on other machines",
-                    "arranca `fusion worker join --compile-units` en otros equipos"
+                    "tick «Help compiling» in the panel of other machines, or start `fusion worker join --compile-units` there",
+                    "marca «Ayudar a compilar» en el panel de otros equipos, o arranca allí `fusion worker join --compile-units`"
                 )
             };
             match client {

@@ -36,6 +36,8 @@ const SETTLE: Duration = Duration::from_secs(1);
 const RECHECK: Duration = Duration::from_secs(2);
 
 pub struct Options {
+    /// The project: where it is built from.
+    pub root: PathBuf,
     /// Where to distribute the units (the Master's or the Worker's socket).
     pub master: Option<PathBuf>,
     /// Keep compiling on battery.
@@ -45,6 +47,11 @@ pub struct Options {
     /// Units compiling at once with `trees` (as `fusion build` would run
     /// them): this machine only gathers their files.
     pub jobs: usize,
+    /// Whether the next build's messages go to a terminal.
+    pub color: bool,
+    /// Nobody reads what it says (an editor's terminals): each unit ready
+    /// goes here instead.
+    pub ready: Option<mpsc::UnboundedSender<Unit>>,
 }
 
 /// The project as the history knows it: its units and, for each file
@@ -221,14 +228,13 @@ fn pause_reason(cache_root: &Path, on_battery: bool) -> Option<String> {
 /// Runs until Ctrl+C.
 pub async fn run(options: Options) -> Result<()> {
     let cache_root = Cache::default_root()?;
-    let root = std::env::current_dir().with_context(|| {
-        fusion_i18n::t!(
-            "reading the working directory",
-            "leyendo la carpeta de trabajo"
-        )
-    })?;
-    let history_path = history::path(&cache_root, &root);
-    let root = std::fs::canonicalize(&root)?;
+    let say = |text: String| {
+        if options.ready.is_none() {
+            println!("{text}");
+        }
+    };
+    let history_path = history::path(&cache_root, &options.root);
+    let root = std::fs::canonicalize(&options.root)?;
     let mut project = Project::load(&history_path, &root);
     if project.units.is_empty() {
         bail!(fusion_i18n::t!(
@@ -240,15 +246,12 @@ pub async fn run(options: Options) -> Result<()> {
     }
     let (mut watcher, mut changes) = Watcher::start()?;
     watcher.add(&project.dirs)?;
-    println!(
-        "{}",
-        fusion_i18n::t!(
-            "Watching {} directories for the {} units of the last build. Ctrl+C to stop.",
-            "Vigilando {} carpetas para las {} unidades de la última compilación. Ctrl+C para parar.",
-            project.dirs.len(),
-            project.units.len()
-        )
-    );
+    say(fusion_i18n::t!(
+        "Watching {} directories for the {} units of the last build. Ctrl+C to stop.",
+        "Vigilando {} carpetas para las {} unidades de la última compilación. Ctrl+C para parar.",
+        project.dirs.len(),
+        project.units.len()
+    ));
     let exe = std::env::current_exe().with_context(|| {
         fusion_i18n::t!(
             "finding the Fusion executable",
@@ -257,9 +260,8 @@ pub async fn run(options: Options) -> Result<()> {
     })?;
     let ahead_options = ahead::Options {
         exe,
-        master: options.master,
-        // The next build most likely runs in a terminal like this one.
-        color: std::io::IsTerminal::is_terminal(&std::io::stdout()),
+        master: options.master.clone(),
+        color: options.color,
         idle: true,
         trees: options.trees,
     };
@@ -294,13 +296,8 @@ pub async fn run(options: Options) -> Result<()> {
         };
         if reason != paused {
             match &reason {
-                Some(reason) => println!(
-                    "{}",
-                    fusion_i18n::t!("Paused: {reason}.", "En pausa: {reason}.")
-                ),
-                None if paused.is_some() => {
-                    println!("{}", fusion_i18n::t!("Resumed.", "Reanudado."))
-                }
+                Some(reason) => say(fusion_i18n::t!("Paused: {reason}.", "En pausa: {reason}.")),
+                None if paused.is_some() => say(fusion_i18n::t!("Resumed.", "Reanudado.")),
                 None => {}
             }
             paused = reason;
@@ -383,6 +380,9 @@ pub async fn run(options: Options) -> Result<()> {
                         }
                     }
                     if ok {
+                        if let Some(done) = &options.ready {
+                            let _ = done.send(project.units[index].clone());
+                        }
                         ready.push(project.units[index].clone());
                     } else {
                         failed += 1;
@@ -398,7 +398,7 @@ pub async fn run(options: Options) -> Result<()> {
                             "; {failed} did not compile (the build will show why)"
                         ));
                     }
-                    println!("{line}.");
+                    say(format!("{line}."));
                     ready.clear();
                     failed = 0;
                 }
@@ -406,7 +406,7 @@ pub async fn run(options: Options) -> Result<()> {
             () = recheck => {}
             result = tokio::signal::ctrl_c() => {
                 result.with_context(|| fusion_i18n::t!("waiting for Ctrl+C", "esperando Ctrl+C"))?;
-                println!("{}", fusion_i18n::t!("Stopping.", "Parando."));
+                say(fusion_i18n::t!("Stopping.", "Parando."));
                 return Ok(());
             }
         }

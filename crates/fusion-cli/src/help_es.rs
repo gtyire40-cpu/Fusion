@@ -316,11 +316,11 @@ fn es(en: &str) -> Option<&'static str> {
         "Requirement: the Worker must have this much memory available (e.g. 4G)" => {
             "Requisito: el Worker debe tener esta memoria disponible (por ejemplo 4G)"
         }
-        "This machine's applications (its menu, read without opening any): whether the Master may see them (off at first) and the ones that make room. Without an action, lists them" => {
-            "Las aplicaciones de este equipo (su menú, leído sin abrir ninguna): si el Master puede verlas (apagado al principio) y las que hacen sitio. Sin acción, las lista"
+        "This machine's applications (its menu, read without opening any): whether the Master may see or use them (off at first) and the ones that make room. Without an action, lists them" => {
+            "Las aplicaciones de este equipo (su menú, leído sin abrir ninguna): si el Master puede verlas o usarlas (apagado al principio) y las que hacen sitio. Sin acción, las lista"
         }
-        "off: the Master sees nothing; see: it sees their names; room or unroom ID: while that application is open, this machine takes no new jobs" => {
-            "off: el Master no ve nada; see: ve sus nombres; room o unroom ID: mientras esa aplicación está abierta, este equipo no recibe trabajos nuevos"
+        "off: the Master sees nothing; see: it sees their names; use: it may also open one, watch it and choose what is used for it; room or unroom ID: while that application is open, this machine takes no new jobs" => {
+            "off: el Master no ve nada; see: ve sus nombres; use: además puede abrir una, observarla y elegir qué se usa con ella; room o unroom ID: mientras esa aplicación está abierta, este equipo no recibe trabajos nuevos"
         }
         "The application, for room and unroom" => "La aplicación, para room y unroom",
         "Resume a paused Worker: its jobs go on and it takes new work again" => {

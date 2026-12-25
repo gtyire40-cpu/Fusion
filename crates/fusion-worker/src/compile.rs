@@ -50,8 +50,8 @@ pub fn support(enabled: bool, data_dir: &Path) -> (CompileSupport, Option<PathBu
         return (
             CompileSupport {
                 available: false,
-                unavailable_reason: "not enabled on this Worker (start it with \
-                                     fusion worker join --compile-units)"
+                unavailable_reason: "not enabled on this Worker (tick «Help compiling» \
+                                     in its panel, or start it with fusion worker join --compile-units)"
                     .to_owned(),
                 arch,
                 machine: remote::machine_id(),

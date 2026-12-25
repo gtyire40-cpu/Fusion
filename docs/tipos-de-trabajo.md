@@ -200,7 +200,7 @@ fusion type list
 fusion type run video-achica --input "video=mis vídeos/" --set height=720 --out pequeños
 ```
 
-También desde el panel, en **Aplicaciones → Fichas**: enseña qué equipos tienen cada ficha, pide los valores, cuenta los trozos de cada equipo y guarda el resultado. Las rutas son las del equipo del Master y se escriben a mano. Va una ficha a la vez, sin límites de CPU ni memoria; para lo demás, el terminal. Si el Master se reinicia a mitad, el lote sigue y se recoge con `fusion type collect`.
+También desde el panel, en **Aplicaciones → Biblioteca de aplicaciones → Tus fichas** (sale cuando hay alguna guardada): enseña qué equipos tienen cada ficha, pide los valores, cuenta los trozos de cada equipo y guarda el resultado. Las rutas son las del equipo del Master y se escriben a mano. Va una ficha a la vez, sin límites de CPU ni memoria; para lo demás, el terminal. Si el Master se reinicia a mitad, el lote sigue y se recoge con `fusion type collect`.
 
 - `--input NOMBRE=ARCHIVO` se puede repetir. Una carpeta vale por los archivos que tiene justo dentro: no cuentan los ocultos, ni las subcarpetas, ni los que no acaben como pide la ficha. Los nombres pueden llevar letras, números, espacios y `. _ - ( ) & +`; con otro signo (una coma, por ejemplo), hay que cambiarles el nombre.
 - Un nombre es siempre la última ficha importada con él. También se puede dar el archivo (`fusion type run video-achica.json …`): se usa ese, sin cambiar lo que significa el nombre.

@@ -132,6 +132,59 @@ Seis pestañas (`#/admin/<pestaña>`) y una línea arriba con el resultado de la
 
 **Apodo y nota:** el apodo (hasta 64 caracteres) sustituye al nombre en toda la página; la nota (hasta 500) solo se ve aquí. Se guardan en el Master (tabla `node_notes`) y no se mandan al Worker.
 
+### 4.10 Aplicaciones
+
+Dos pestañas (`#/apps/library` y `#/apps/detected`).
+
+**Biblioteca.** Arriba, lo que Fusion ya sabe repartir entre equipos de verdad (Blender, Ray, MPI, C y C++, FFmpeg y zstd), con lo que necesita y sus límites: es información, no dice si lo tienes. Debajo, lo comprobado en tus equipos. Tus fichas de datos salen aquí solo si tienes alguna.
+
+**Acelerar con Fusion en este equipo.** Una casilla en las tarjetas de Blender y de C y C++. Vale para el equipo donde está el Master y se deshace al desmarcarla.
+
+- **Blender:** añade **Renderizar animación con Fusion** a su menú Render. F12 sigue igual.
+- **VS Code:** los terminales nuevos compilan C y C++ con Fusion; se sigue escribiendo `make`. Añade una línea a sus ajustes y, al quitarla, el archivo queda byte a byte como estaba.
+- **Límites:** solo GCC. El Blender de Flatpak o de Snap no vale. No se mira `XDG_CONFIG_HOME`. Si este equipo es mucho más rápido que los demás, la primera compilación tarda más (se les envía el compilador) y las siguientes van más o menos igual; lo que se nota es volver a compilar lo ya compilado.
+
+**Detectadas.** Todas las aplicaciones de los equipos cuyo dueño las comparte: las de su menú, los juegos instalados de Steam y de Lutris y los programas de terminal que tienen entrada de menú. Se pueden buscar y filtrar por equipo y por tipo. La misma aplicación en varios equipos sale en una sola fila. Los juegos de Heroic y los programas sin entrada de menú no salen.
+
+| Columna | Qué dice |
+|---|---|
+| **Qué hace Fusion** | Si la reparte entre equipos o solo la ayuda en el suyo, y qué hay encendido |
+| **Equipos** | Dónde está instalada, quién ayuda ya con ella y quién podría |
+| **Probar y elegir** | Los dos botones |
+
+**Probar.** Si su dueño ha elegido **Verlas y usarlas** (sección 5), Fusion la abre; las de terminal, y las de un equipo que solo deja **Ver sus nombres** si están marcadas para tener el equipo libre, las abre quien esté allí. La observa desde fuera, como un monitor del sistema, 10 minutos como mucho o hasta pulsar **Ya está, enséñame el diagnóstico**. En partidas en línea no conviene: a un antitrampas puede no gustarle. Mira cada 100 ms, o más despacio para no gastar más de un 1 % de un núcleo, así que los programas muy cortos se le pueden escapar. El tiempo de la gráfica solo sale si su controlador lo dice (Intel y AMD sí; NVIDIA y nouveau no).
+
+**Elegir.** Lo que se puede usar con esa aplicación en ese equipo. Todo se puede marcar y se aplica al momento; al lado pone **Recomendado**, **No recomendado** o **Pruébala para saberlo**, y por qué. Al desmarcarlo, todo vuelve como estaba.
+
+| | Qué hace | Cuándo se nota |
+|---|---|---|
+| **Ir por delante y a toda velocidad (FCM)** | Los demás programas le ceden el procesador y, si el equipo está enchufado, su ajuste de energía pasa a máximo rendimiento mientras está abierta | El equipo no estaba a máxima velocidad, o hay otros programas trabajando |
+| **Cargar por adelantado (Predictive Compute)** | Aprende qué archivos lee y los tiene en memoria antes de abrirla | El equipo pasa 2 s o más parado esperando al disco. En un SSD casi nunca |
+| **Guardar los gráficos ya preparados (FCC)** | La caché de sombreadores de Mesa, y la de NVIDIA, pasa de 1 a 10 GB. Vale para todo el equipo, desde la próxima sesión | Está casi llena |
+| **Dejarle el equipo libre** | Mientras está abierta, ese equipo no recibe trabajos nuevos | Es un juego o usa bastantes núcleos |
+| **Blender, VS Code** | Las casillas de la Biblioteca, y compilar por adelantado ([compilacion-distribuida.md](compilacion-distribuida.md), sección 3.6) | Hay equipos que ayudan, o se compila C o C++ |
+
+Un juego no se puede repartir entre equipos: cada fotograma depende del anterior. Lo medido el 25-12-2026 encendiendo y apagando la casilla, con SuperTuxKart 1.5 (carreras) y Xonotic 0.8.6 (disparos); dos veces cada caso en el IdeaPad y una en el T410:
+
+| Equipo | Juego | Situación | Sin | Con «Ir por delante» |
+|---|---|---|---|---|
+| IdeaPad | SuperTuxKart | En modo ahorro | 64–65 FPS | 168–169 FPS |
+| IdeaPad | SuperTuxKart, gráficos altos | En modo ahorro | 48–49 FPS | 77 FPS |
+| IdeaPad | Xonotic | En modo ahorro | 170–171 FPS | 410–411 FPS |
+| IdeaPad | SuperTuxKart | En modo equilibrado | 148 FPS | 166–168 FPS |
+| IdeaPad | Xonotic | En modo equilibrado | 384 FPS | 410–412 FPS |
+| IdeaPad | SuperTuxKart | Equilibrado y otro programa en todos los núcleos | 118 FPS; el 1 % peor, 73 | 119–122 FPS; el 1 % peor, 80–83 |
+| IdeaPad | Xonotic | Equilibrado y otro programa en todos los núcleos | 293–305 FPS | 302–303 FPS: no se nota |
+| T410 | SuperTuxKart | Otro programa en todos los núcleos | 25 FPS y 187 tirones | 33 FPS y 13 tirones |
+| T410 | Xonotic | Otro programa en todos los núcleos | 63 FPS | 69 FPS |
+| T410 | Los dos | Sin nada más en marcha | 35 y 68 FPS | Igual: manda la gráfica |
+
+Un tirón es una imagen que tarda más de 50 ms; esos números son de una carrera de 38 s. A toda velocidad el equipo se calienta más: el IdeaPad pasa de 41–56 a 61–68 °C. En el T410, con todos los núcleos ocupados, llegó a 100 °C con y sin Fusion.
+
+Con los gráficos ya preparados y sin ellos, los FPS son iguales en el IdeaPad (SuperTuxKart, 164–168; Xonotic, 409–412): guardar más solo puede ayudar cuando la caché está casi llena, y eso no se ha medido. Cargar por adelantado no acortó la apertura de un juego de Steam en el SSD del T410 (13,5 y 14,1 s sin ella; 13,5 y 15,3 s con ella). El ajuste de energía se pide por la interfaz estándar `net.hadess.PowerProfiles`: probado con power-profiles-daemon; con el `system76-power` de Pop!_OS, sin probar. Donde no la hay (el T410), solo se cede el procesador.
+
+Al repetir la prueba con algo encendido, sale una tabla con el antes y el ahora; solo vale si se ha hecho lo mismo las dos veces. Fusion no puede ver desde fuera si una aplicación va mal: si se nota algo raro, hay que apagarlo.
+
 ## 5. Panel del Worker
 
 Cada Worker sirve su propio panel pequeño, solo para su equipo, encendido por defecto en `127.0.0.1:50056`:
@@ -141,12 +194,14 @@ fusion worker join … --dashboard=127.0.0.1:8080   # otra dirección (va tras =
 fusion worker join … --no-dashboard               # apagado
 ```
 
-Cinco ventanas, con el mismo estilo:
+Sus ventanas, con el mismo estilo:
 
 - **Estado:** nombre, ID, a qué Master está conectado y desde cuándo, si está en pausa y la versión. Botones **Pausar** y **Reanudar** (como `fusion worker pause|resume`).
 - **Presupuesto para trabajos:** el de ahora, el de sus opciones, lo fijado y el tamaño del equipo. Se cambia aquí (como `fusion worker budget`). Dice si el Master también puede cambiarlo.
 - **Sus últimos trabajos:** los 20 últimos desde que arrancó, con el final de su salida. Se pierden al reiniciar el Worker.
 - **Caché local de compilación:** dónde está, cuánto guarda, y Vaciarla.
+- **Con qué ayuda este equipo:** dos casillas, **Ayudar con Blender** y **Ayudar a compilar** (C y C++). Al marcar una, Fusion comprueba antes que aquí puede funcionar (el programa y la caja) y, si no, dice por qué y no la marca. El Worker termina lo que esté haciendo, sin recibir trabajos nuevos, y se rearranca solo para aplicarlo. Al desmarcarla, se deshace. Solo la marca el dueño, en su equipo: el Master ve quién ayuda, pero no puede activarla. Lo que ya esté en `job-types.json` o en las opciones de arranque manda y se quita allí. El Blender de Flatpak o de Snap no sirve: no se puede ejecutar en la caja.
+- **Aplicaciones:** qué puede hacer el Master con ellas: **Apagado: no ver nada** (de fábrica), **Ver sus nombres** o **Verlas y usarlas**. Con lo último, quien lleva el Master puede abrir una de la lista, observarla y elegir lo que se marca aquí; no puede arrancar otra cosa ni ver ventanas o archivos. Debajo se eligen las mismas cuatro cosas de la sección 4.10 para cada aplicación, y **Encendido** dice cuáles están puestas de verdad. Para ir por delante, Fusion mueve la aplicación y lo que haya abierto a un grupo propio de systemd si no lo tiene (los juegos de Steam, lo lanzado desde un terminal) y le da diez veces más parte del procesador (`CPUWeight`). Todo termina al cerrarla, al desmarcarla o al parar el Worker. Si el Worker muere de golpe, el ajuste de energía vuelve solo y la parte del procesador dura hasta que se cierre la aplicación.
 - **Cómo se arrancó:** el comando (sin el código de emparejamiento), la carpeta de datos y si acepta unidades de compilación.
 
 Abajo en la barra lateral de los dos paneles, el selector **Panel** cambia entre el del Master y el del Worker si los dos están en marcha en este equipo.
@@ -168,7 +223,7 @@ Devuelve JSON. Un dato que no existe va como `null`, nunca como `0`.
 | `POST /api/v1/benchmarks` | Lanza la prueba en los Workers libres |
 | `GET /api/v1/admin` | Datos de Administrar equipos |
 | `GET /api/v1/admin/caches` | Qué guardan la caché compartida y la local |
-| `POST /api/v1/admin/{acción}` | `code`, `code-cancel`, `approve`, `reject`, `drain`, `build`, `drain-all`, `revoke`, `forget`, `note`, `backup`, `benchmark`, `job-submit`, `job-cancel`, `job-retry`, `cache-clear`, `toolchain-pack`, `toolchain-remove`, `discover`, `app-check`, `app-check-stop`, `app-render`, `app-render-stop`, `app-sheet`, `app-sheet-stop` |
+| `POST /api/v1/admin/{acción}` | `code`, `code-cancel`, `approve`, `reject`, `drain`, `build`, `drain-all`, `revoke`, `forget`, `note`, `backup`, `benchmark`, `job-submit`, `job-cancel`, `job-retry`, `cache-clear`, `toolchain-pack`, `toolchain-remove`, `discover`, `app-check`, `app-check-stop`, `app-check-enough`, `app-look`, `app-use`, `accelerate`, `app-render`, `app-render-stop`, `app-sheet`, `app-sheet-stop` |
 | `POST /api/v1/nodes/{id}/budget` | Nuevo presupuesto para un Worker que lo permite |
 | `GET /api/v1/apps` | Biblioteca de aplicaciones, aplicaciones detectadas y fichas |
 | `GET /api/v1/apps/check` | La prueba de una aplicación en marcha, o la última: cada equipo, cómo va y si los fotogramas coinciden |
@@ -182,7 +237,7 @@ Devuelve JSON. Un dato que no existe va como `null`, nunca como `0`.
 | `GET /api/v1/reuse` | Resultados reutilizados y cálculos adelantados, por tipo de trabajo |
 | `GET /api/v1/panels` | Si el panel del Worker de este equipo está en marcha |
 
-El panel del Worker sirve `GET /api/v1/worker`, `GET /api/v1/worker/cache`, `GET /api/v1/panels` y `POST /api/v1/worker/{acción}` (`pause`, `resume`, `budget`, `budget-reset`, `cache-clear`).
+El panel del Worker sirve `GET /api/v1/worker`, `GET /api/v1/worker/cache`, `GET /api/v1/panels` y `POST /api/v1/worker/{acción}` (`pause`, `resume`, `budget`, `budget-reset`, `cache-clear`, `help`, `unhelp`, `apps-off`, `apps-see`, `apps-use`, y `room`, `prefer`, `ahead`, `shaders` con sus contrarias `unroom`, `unprefer`, `unahead`, `unshaders`).
 
 ## 7. Seguridad
 
@@ -192,7 +247,7 @@ El panel del Worker sirve `GET /api/v1/worker`, `GET /api/v1/worker/cache`, `GET
 - **Cabeceras:** `Content-Security-Policy: default-src 'self'`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store` en la API.
 - **`POST`** solo en las rutas de acciones, con cuerpo pequeño (16 KiB en el Master, 4 KiB en el Worker). Contra CSRF: solo `Content-Type: application/json`, y `Origin` / `Sec-Fetch-Site` tienen que ser esta misma página.
 - **Sin secretos en la API:** ni claves, ni certificados. La excepción es el código de emparejamiento activo, que se enseña a propósito (dura minutos y se usa una vez).
-- **Ojo en un equipo con varios usuarios:** sin token, cualquier usuario del equipo puede abrir `127.0.0.1:50055` y crear códigos, aprobar, drenar o revocar, o pausar el Worker desde su panel. También puede ver los nombres de tus `.blend`, mandar a repartir uno, y lanzar una ficha guardada con cualquier archivo tuyo y guardar el resultado en tus carpetas. En un equipo compartido, no enciendas `--dashboard`.
+- **Ojo en un equipo con varios usuarios:** sin token, cualquier usuario del equipo puede abrir `127.0.0.1:50055` y crear códigos, aprobar, drenar o revocar, o pausar el Worker desde su panel. También puede ver los nombres de tus `.blend`, mandar a repartir uno, y lanzar una ficha guardada con cualquier archivo tuyo y guardar el resultado en tus carpetas; encender o apagar lo que acelera Blender y VS Code, que se escribe en sus ajustes; y abrir aplicaciones en los equipos cuyo dueño eligió **Verlas y usarlas**. En un equipo compartido, no enciendas `--dashboard`.
 
 ## 8. Móvil
 

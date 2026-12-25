@@ -156,6 +156,8 @@ None of this breaks the build: a compiler that is not GCC, options a Worker woul
 
 It is always correct: an ahead-of-time result enters the cache with its fingerprint and is only used if it matches. At worst, background CPU is wasted. If the system runs out of inotify watches, it says so and explains how to raise the limit.
 
+**From VS Code's terminals (experimental, unreleased).** With **Compile ahead** switched on in the dashboard ([dashboard.md](dashboard.md), section 4.10), nobody has to start `fusion watch`: the first compiler run in one of those terminals leaves one running, which learns from what `make` compiles. It uses one core, watches the last 4 projects and ends after 4 h without compiling or when switched off. Measured on the ASUS (25-12-2026) with a file that takes 5 s: saving, waiting 7 s and running `make` goes from 5.0 s to 0.04 s, with objects identical to `gcc`'s. If `make` is run right after saving, almost nothing is gained.
+
 ### 3.7 Preprocessing on another machine (trees)
 
 When the building machine is slow at preprocessing, the unit's file tree is sent and the Worker preprocesses.
@@ -192,7 +194,7 @@ Nodes negotiate the protocol version; an old one never receives what it does not
 - **Sandbox:** bubblewrap with no network, read-only root, a single temporary directory, no `/proc`, inside the job's cgroup. On start, the Worker tries a sandbox just like a real unit's.
 - **Without user namespaces** (hardened kernels, some containers): the Worker explains it and accepts no units.
 - **Architecture:** a Worker of another architecture rejects the package with a clear message.
-- **Turning it on:** the Worker's owner turns it on with `fusion worker join --compile-units`.
+- **Turning it on:** the Worker's owner turns it on by ticking «Help compiling» in its panel, or with `fusion worker join --compile-units`.
 - **Preprocessing for another machine:** with `-E -fdirectives-only` (resolves `#include` but does not expand macros) and compiling with `-fpreprocessed -fdirectives-only`, the machine code and debug info are the same as compiling the source. With `-g`, GCC notes `-fdirectives-only` among the options used (GCC 12 and older also in `DW_AT_producer`).
 - **Always on the machine:** units with `-g3` and those asking for code for the machine's CPU (`-march=native`, `-mcpu=native`), because another machine would compile for its own.
 

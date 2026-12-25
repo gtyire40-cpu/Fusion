@@ -7,7 +7,9 @@
 //!
 //! An application Fusion can only make room for (Brave, a game…) runs
 //! nothing: whoever is there opens it and closes it, and the check is that
-//! the Master sees that machine stop taking jobs and take them again.
+//! the Master sees that machine stop taking jobs and take them again. While
+//! it is open its machine watches it, for the diagnosis; the applications of
+//! the library can be diagnosed the same way.
 
 use std::{
     io::Read as _,
@@ -22,15 +24,21 @@ use serde_json::{Value, json};
 
 use super::Dashboard;
 
+mod choose;
 mod compile;
+mod diagnosis;
+use crate::build::UnitHub;
 use crate::jobs::{SubmitOptions, artifact_store, queue_job, truncate};
 pub(crate) use compile::master_compiler;
+pub(super) use diagnosis::{diagnosed, ensure_schema};
 
 /// Fusion's own cube: 256 × 160, Cycles on the CPU, 24 samples.
 const SAMPLE: &[u8] = include_bytes!("sample.blend");
 const SAMPLE_NAME: &str = "sample.blend";
 /// A machine may take this long to start it, and as long to do it.
 const STEP: Duration = Duration::from_secs(120);
+/// The longest an application is watched while it is used.
+const WATCHED: Duration = Duration::from_secs(600);
 /// Two processors never do exactly the same sums: measured between a Ryzen,
 /// an i5-520M and a third one, the furthest channel was 13 of 255 away and
 /// 0.1 % of them differed at all. Far apart is over 16, in 1 of 1000 pixels.
@@ -66,6 +74,27 @@ pub(super) struct Check {
     apart: f64,
     result: Option<&'static str>,
     stop: bool,
+    /// Only a diagnosis: of one of the library's, which has its own check.
+    only_seen: bool,
+    /// Watched enough: what there is, is the diagnosis.
+    enough: bool,
+    /// What its machine sees of it (see `diagnosis`), and the last time.
+    seen: Option<Value>,
+    before: Option<Value>,
+    /// On this Master's own machine.
+    here: bool,
+    /// What its machine calls it: its checks are kept by it.
+    key: String,
+    /// Fusion opens it, or tells whoever is there to.
+    opens: bool,
+}
+
+/// To choose one of these machines.
+fn names<T>(having: &[(super::NodeView, T)]) -> Vec<Value> {
+    having
+        .iter()
+        .map(|(one, _)| json!({ "id": one.id, "name": one.alias.as_ref().unwrap_or(&one.name) }))
+        .collect()
 }
 
 pub(super) type Shared = Arc<Mutex<Option<Check>>>;
@@ -78,18 +107,21 @@ impl Dashboard {
     /// `POST /api/v1/admin/app-check`. `node`: only for those that make
     /// room, where it is opened; with several and none chosen, the answer
     /// is the list to choose from.
-    pub(super) fn start_check(&self, app: &str, node: &str) -> Result<Value> {
+    /// `only_seen`: only the diagnosis, also of one of the library's.
+    pub(super) fn start_check(&self, app: &str, node: &str, only_seen: bool) -> Result<Value> {
         let mut current = self.check.lock().expect("check lock");
         if current.as_ref().is_some_and(|check| check.result.is_none()) {
             bail!("e_check_busy");
         }
         let connection = crate::open_database(&self.data_dir)?;
-        if app == "blender" {
+        if only_seen {
+            self.start_room(&connection, &mut current, app, node, true)
+        } else if app == "blender" {
             self.start_frames(&connection, &mut current)
         } else if app == compile::APP {
             self.start_compile(&connection, &mut current)
         } else {
-            self.start_room(&connection, &mut current, app, node)
+            self.start_room(&connection, &mut current, app, node, false)
         }
     }
 
@@ -172,6 +204,13 @@ impl Dashboard {
             apart: 0.0,
             result: None,
             stop: false,
+            only_seen: false,
+            enough: false,
+            seen: None,
+            before: None,
+            here: false,
+            key: String::new(),
+            opens: false,
         });
         self.watch(follow);
         Ok(json!({ "ok": true }))
@@ -202,37 +241,57 @@ impl Dashboard {
         current: &mut Option<Check>,
         app: &str,
         node: &str,
+        only_seen: bool,
     ) -> Result<Value> {
         // The library's own names are not a menu entry's to take.
-        if super::apps::is_known(app) {
+        if !only_seen && super::apps::is_known(app) {
             bail!("e_check_app");
         }
-        let mut having = self.nodes(connection, crate::now_unix_ms()?)?;
-        having.retain(|one| {
-            one.state == "online"
-                && (node.is_empty() || one.id == node)
-                && self.hub.features(&one.id).is_some_and(|features| {
-                    let mut apps = features.apps.iter().flat_map(|list| &list.apps);
-                    apps.any(|one| one.id == app && one.category != "settings")
-                })
-        });
+        let (app, mut having) = self.having(connection, app)?;
+        having.retain(|(one, _)| node.is_empty() || one.id == node);
         if having.len() > 1 {
-            let label = |one: &super::NodeView| one.alias.clone().unwrap_or(one.name.clone());
-            let choose: Vec<Value> = having
-                .iter()
-                .map(|one| json!({ "id": one.id, "name": label(one) }))
-                .collect();
-            return Ok(json!({ "ok": true, "choose": choose }));
+            return Ok(json!({ "ok": true, "choose": names(&having) }));
         }
-        let Some(one) = having.pop() else {
+        let Some((one, found)) = having.pop() else {
             bail!("e_check_app");
         };
+        let features = self.hub.features(&one.id);
+        let here = features
+            .as_ref()
+            .is_some_and(|features| crate::placement::same_machine(&features.compile.machine));
+        let usable = features
+            .as_ref()
+            .is_some_and(|features| features.apps.as_ref().is_some_and(|list| list.usable));
         // Something else is open there: who would have made room?
-        if one.busy {
+        if one.busy && !usable {
             bail!("e_check_open");
         }
+        // A Worker from before does not know how to watch.
+        let watches = features
+            .is_some_and(|features| features.protocol >= fusion_network::protocol::ATTEMPTS);
+        if only_seen && !watches {
+            bail!("e_check_old");
+        }
+        // Where its owner lets it, Fusion opens it: watching it is the check,
+        // without marking it to make room. What needs a terminal is opened by
+        // whoever is there.
+        let only_seen = only_seen || usable;
+        if watches {
+            let seconds = u32::try_from(WATCHED.as_secs()).expect("ten minutes");
+            let start = usable && found.category != "terminal";
+            self.hub.request_observe(&one.id, &found.id, seconds, start);
+        }
+        let key = super::apps::known_key(&found.id).map_or(found.id, str::to_owned);
         *current = Some(Check {
-            app: app.to_owned(),
+            only_seen,
+            opens: usable,
+            // Nothing to wait for: only the room it makes is checked.
+            enough: !watches,
+            seen: None,
+            before: diagnosis::plain(connection, &key, &one.id)?,
+            here,
+            key,
+            app,
             kind: "room",
             runs: vec![Run {
                 node: one.id,
@@ -251,7 +310,8 @@ impl Dashboard {
             result: None,
             stop: false,
         });
-        self.watch(|data_dir, check| follow_room(data_dir, check, STEP));
+        let hub = Arc::clone(&self.hub);
+        self.watch(move |data_dir, check| follow_room(data_dir, &hub, check, STEP));
         Ok(json!({ "ok": true }))
     }
 
@@ -259,6 +319,15 @@ impl Dashboard {
     pub(super) fn stop_check(&self) -> Value {
         if let Some(check) = self.check.lock().expect("check lock").as_mut() {
             check.stop = true;
+        }
+        json!({ "ok": true })
+    }
+
+    /// `POST /api/v1/admin/app-check-enough`: the diagnosis is what was seen
+    /// until now.
+    pub(super) fn enough(&self) -> Value {
+        if let Some(check) = self.check.lock().expect("check lock").as_mut() {
+            check.enough = true;
         }
         json!({ "ok": true })
     }
@@ -273,6 +342,11 @@ impl Dashboard {
             "app": check.app,
             "kind": check.kind,
             "result": check.result,
+            "only_seen": check.only_seen,
+            "enough": check.enough,
+            "seen": check.seen,
+            "opens": check.opens,
+            "before": check.before,
             "compared": check.compared,
             "apart": check.apart,
             "skipped": check.skipped.iter()
@@ -386,44 +460,89 @@ fn follow(data_dir: &Path, check: &Shared) -> Result<()> {
 }
 
 /// Waits for whoever is there to open it (its machine says it is busy) and
-/// to close it (it takes jobs again), each within `step`.
-fn follow_room(data_dir: &Path, check: &Shared, step: Duration) -> Result<()> {
+/// to close it (it takes jobs again), each within `step`. While it is open
+/// its machine tells what it sees of it: closing it, asking for no more or
+/// [`WATCHED`] ends that.
+fn follow_room(data_dir: &Path, hub: &UnitHub, check: &Shared, step: Duration) -> Result<()> {
     let connection = crate::open_database(data_dir)?;
     let mut since = Instant::now();
+    // True from the start if its Worker does not know how to watch.
+    let mut asked_enough = {
+        let current = check.lock().expect("check lock");
+        current.as_ref().is_some_and(|check| check.enough)
+    };
     loop {
         std::thread::sleep(Duration::from_millis(300));
-        let (app, node, state, stop) = {
+        let (app, node, state, stop, enough, only_seen, here) = {
             let current = check.lock().expect("check lock");
-            let Some(Check {
-                app, runs, stop, ..
-            }) = current.as_ref()
-            else {
+            let Some(check) = current.as_ref() else {
                 return Ok(());
             };
             (
-                app.clone(),
-                runs[0].node.clone(),
-                runs[0].state.clone(),
-                *stop,
+                check.key.clone(),
+                check.runs[0].node.clone(),
+                check.runs[0].state.clone(),
+                check.stop,
+                check.enough,
+                check.only_seen,
+                check.here,
             )
         };
         let now = crate::now_unix_ms()?;
-        let (busy, seen): (bool, i64) = connection.query_row(
+        let seen = hub.observed(&node);
+        let watched = seen.as_ref().is_some_and(|seen| !seen.ended.is_empty());
+        let opened = seen.as_ref().is_some_and(|seen| seen.open);
+        let view = seen.map(|seen| {
+            let on = super::accelerate::view(data_dir);
+            let mut view = diagnosis::view(&app, here, &seen, &on);
+            view["at_ms"] = json!(now);
+            view
+        });
+        if (stop || enough) && !asked_enough {
+            asked_enough = true;
+            hub.request_observe(&node, "", 0, false);
+            since = Instant::now();
+        }
+        let (busy, last): (bool, i64) = connection.query_row(
             "SELECT busy, last_seen_ms FROM nodes WHERE node_id = ?1",
             [&node],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        // Time to use it as long as it is watched, then to close it.
+        let left = if state == "close" && !watched && !asked_enough {
+            WATCHED + step
+        } else {
+            step
+        };
         let (next, reason) = match state.as_str() {
             _ if stop => ("cancelled", ""),
             // Its Worker went, and what it last said means nothing.
-            _ if now - seen > crate::OFFLINE_AFTER_MS => ("failed", "gone"),
-            "open" if busy => ("close", ""),
-            "close" if !busy => ("completed", ""),
+            _ if now - last > crate::OFFLINE_AFTER_MS => ("failed", "gone"),
+            "open" if only_seen && opened => ("close", ""),
+            "open" if !only_seen && busy => ("close", ""),
             "open" if since.elapsed() > step => ("failed", "not-open"),
-            "close" if since.elapsed() > step => ("failed", "not-closed"),
-            _ => continue,
+            // Only looking: it need not be closed.
+            "close" if only_seen && watched => ("completed", ""),
+            "close" if !only_seen && !busy => ("completed", ""),
+            "close" if since.elapsed() > left => ("failed", "not-closed"),
+            _ => ("", ""),
         };
-        if next == "completed" {
+        if let Some(check) = check.lock().expect("check lock").as_mut() {
+            check.seen = view.or_else(|| check.seen.take());
+        }
+        if next.is_empty() {
+            // From when the watching ended, there is `step` to close it.
+            if watched && !asked_enough {
+                asked_enough = true;
+                since = Instant::now();
+            }
+            continue;
+        }
+        if next == "failed" {
+            // If it was still to be sent, it would open there much later.
+            hub.request_observe(&node, "", 0, false);
+        }
+        if next == "completed" && !only_seen {
             connection.execute(
                 "INSERT INTO app_checks (app, node_id, ok_ms) VALUES (?1, ?2, ?3)
                  ON CONFLICT (app, node_id) DO UPDATE SET ok_ms = excluded.ok_ms",
@@ -432,6 +551,9 @@ fn follow_room(data_dir: &Path, check: &Shared, step: Duration) -> Result<()> {
         }
         since = Instant::now();
         if let Some(check) = check.lock().expect("check lock").as_mut() {
+            if let (true, Some(seen)) = (next == "completed", &check.seen) {
+                diagnosis::keep(&connection, &app, &node, seen)?;
+            }
             let run = &mut check.runs[0];
             (run.state, run.reason) = (next.to_owned(), reason.to_owned());
             check.result = match next {
@@ -543,7 +665,7 @@ mod tests {
     use fusion_proto::v1::{AppList, CompileSupport, DetectedApp, JobSupport, JobTypeInfo};
 
     use super::*;
-    use crate::{build::UnitHub, dashboard::Setup, shared_cache::SharedCache};
+    use crate::{dashboard::Setup, shared_cache::SharedCache};
 
     fn page(dir: &Path, machines: &[&str]) -> Dashboard {
         crate::initialize_database(dir).expect("database");
@@ -615,8 +737,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let page = page(dir.path(), &["a", "b"]);
         assert_eq!(page.check_view(), Value::Null);
-        page.start_check("blender", "").expect("start");
-        let busy = page.start_check("blender", "").expect_err("one at a time");
+        page.start_check("blender", "", false).expect("start");
+        let busy = page
+            .start_check("blender", "", false)
+            .expect_err("one at a time");
         assert_eq!(busy.to_string(), "e_check_busy");
         let view = page.check_view();
         assert_eq!(view["runs"].as_array().expect("runs").len(), 2, "{view}");
@@ -641,7 +765,7 @@ mod tests {
     fn frames_that_differ_or_a_machine_that_fails_do_not_pass() {
         let dir = tempfile::tempdir().expect("dir");
         let page = page(dir.path(), &["a", "b"]);
-        page.start_check("blender", "").expect("start");
+        page.start_check("blender", "", false).expect("start");
         finish(dir.path(), "a", "completed", &suite("basn2c08.png"));
         finish(dir.path(), "b", "completed", &suite("basn0g08.png"));
         let view = ended(&page);
@@ -651,7 +775,7 @@ mod tests {
             "{view}"
         );
 
-        page.start_check("blender", "").expect("again");
+        page.start_check("blender", "", false).expect("again");
         finish(dir.path(), "a", "completed", &suite("basn2c08.png"));
         finish(dir.path(), "b", "failed", b"");
         let view = ended(&page);
@@ -667,7 +791,7 @@ mod tests {
     fn stopping_cancels_its_jobs_and_without_machines_it_says_so() {
         let dir = tempfile::tempdir().expect("dir");
         let one = page(dir.path(), &["a"]);
-        one.start_check("blender", "").expect("start");
+        one.start_check("blender", "", false).expect("start");
         one.stop_check();
         let view = ended(&one);
         assert_eq!(view["result"], "stopped", "{view}");
@@ -675,7 +799,11 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("dir");
         let none = page(dir.path(), &[]);
-        let why = |app| none.start_check(app, "").expect_err("no").to_string();
+        let why = |app| {
+            none.start_check(app, "", false)
+                .expect_err("no")
+                .to_string()
+        };
         assert_eq!(why("blender"), "e_check_none");
         assert_eq!(why("gimp"), "e_check_app");
     }
@@ -688,17 +816,26 @@ mod tests {
             id: id.into(),
             name: "Brave".into(),
             category: "network".into(),
+            ..DetectedApp::default()
         };
         for node in ["a", "b"] {
             let apps = vec![brave("brave"), brave("mpi")];
-            let list = AppList { shared: true, apps };
+            let list = AppList {
+                shared: true,
+                apps,
+                ..AppList::default()
+            };
             page.hub.set_apps(node, list);
         }
-        let no = |app, node| page.start_check(app, node).expect_err("no").to_string();
+        let no = |app, node| {
+            page.start_check(app, node, false)
+                .expect_err("no")
+                .to_string()
+        };
         assert_eq!(no("gimp", ""), "e_check_app");
         // It would pass for the MPI of the library.
         assert_eq!(no("mpi", "a"), "e_check_app");
-        let choose = page.start_check("brave", "").expect("choose");
+        let choose = page.start_check("brave", "", false).expect("choose");
         assert_eq!(choose["choose"].as_array().expect("list").len(), 2);
         assert_eq!(page.check_view(), Value::Null);
 
@@ -711,7 +848,7 @@ mod tests {
         busy(true);
         assert_eq!(no("brave", "a"), "e_check_open");
         busy(false);
-        page.start_check("brave", "a").expect("start");
+        page.start_check("brave", "a", false).expect("start");
         assert_eq!(page.check_view()["runs"][0]["state"], "open");
         busy(true);
         std::thread::sleep(Duration::from_millis(900));
@@ -738,6 +875,53 @@ mod tests {
     }
 
     #[test]
+    fn what_is_chosen_reaches_its_machine_only_with_its_owners_leave() {
+        let dir = tempfile::tempdir().expect("dir");
+        let page = page(dir.path(), &["a", "b"]);
+        let list = |id: &str, usable: bool, prefer: bool| AppList {
+            shared: true,
+            usable,
+            can_speed: false,
+            apps: vec![DetectedApp {
+                id: id.into(),
+                name: "GIMP".into(),
+                category: "graphics".into(),
+                prefer,
+                ..DetectedApp::default()
+            }],
+        };
+        page.hub.set_apps("a", list("gimp", false, false));
+        page.hub.set_apps("b", list("org.gimp.GIMP", true, false));
+        let choose = page.look_app("gimp", "").expect("which");
+        assert_eq!(choose["choose"].as_array().expect("list").len(), 2);
+        let used = |node, key| page.use_for_app("gimp", node, key, true);
+        let no = |node, key| used(node, key).expect_err("no").to_string();
+        assert_eq!(no("a", "prefer"), "e_app_use");
+        assert_eq!(no("b", "sh"), "e_request");
+        assert_eq!(no("c", "prefer"), "e_check_app");
+        assert!(page.hub.take_app_requests("a").is_empty());
+        used("b", "prefer").expect("asked");
+        let asked = page.hub.take_app_requests("b");
+        assert_eq!(asked.len(), 1);
+        assert_eq!(
+            (asked[0].app.as_str(), asked[0].prefer, asked[0].room),
+            ("org.gimp.GIMP", Some(true), None)
+        );
+        // On when its machine says so, not when it is asked.
+        let on = |page: &Dashboard| {
+            let look = page.look_app("gimp", "b").expect("look");
+            look["techs"][0]["on"] == true
+        };
+        assert!(!on(&page));
+        assert_eq!(
+            page.look_app("gimp", "b").expect("look")["can_speed"],
+            false
+        );
+        page.hub.set_apps("b", list("org.gimp.GIMP", true, true));
+        assert!(on(&page));
+    }
+
+    #[test]
     fn nobody_opening_it_does_not_pass() {
         let dir = tempfile::tempdir().expect("dir");
         let page = page(dir.path(), &["a"]);
@@ -761,11 +945,55 @@ mod tests {
             apart: 0.0,
             result: None,
             stop: false,
+            only_seen: false,
+            enough: true,
+            seen: None,
+            before: None,
+            here: false,
+            key: "brave".into(),
+            opens: false,
         });
-        follow_room(dir.path(), &page.check, Duration::from_millis(500)).expect("follow");
+        follow_room(
+            dir.path(),
+            &page.hub,
+            &page.check,
+            Duration::from_millis(500),
+        )
+        .expect("follow");
         let view = page.check_view();
         assert_eq!(view["result"], "failed");
         assert_eq!(view["runs"][0]["reason"], "not-open");
+    }
+
+    /// The end of an earlier watch, maybe of another application, must not
+    /// pass for this one's; nor may a request outlive its check.
+    #[test]
+    fn only_what_answers_the_last_request_counts() {
+        use fusion_proto::v1::{Observed, worker_job_event::Event};
+        let hub = UnitHub::default();
+        let says = |request: u64| {
+            hub.take_event(
+                "a",
+                &Event::Observed(Observed {
+                    ended: "stopped".into(),
+                    request,
+                    ..Observed::default()
+                }),
+            )
+        };
+        assert!(says(0));
+        assert!(hub.observed("a").is_none(), "nobody asked");
+        hub.request_observe("a", "one", 60, true);
+        let first = hub.take_observe_request("a").expect("asked").request;
+        hub.request_observe("a", "two", 60, true);
+        let second = hub.take_observe_request("a").expect("asked").request;
+        assert!(second > first && first > 0);
+        says(first);
+        assert!(hub.observed("a").is_none(), "it is the other one's end");
+        // Asking for no more still waits for the last word of this one.
+        hub.request_observe("a", "", 0, false);
+        says(second);
+        assert_eq!(hub.observed("a").expect("its own").request, second);
     }
 
     #[test]

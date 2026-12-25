@@ -56,7 +56,7 @@ Without restarting anything:
 | `--share-cpu` | no (yes with the Master on this machine) | Lets jobs run while your programs use the CPU. Without it, the Worker freezes its jobs as soon as your programs use the CPU, and they go on a second later; frozen time does not count. |
 | `--cpu-weight` | 20 | CPU weight against your programs (which have 100): with the CPU full, your programs get 100 parts for every 20 of Fusion. |
 | `--files-cache` | the lower of 5 GiB and 10 % of the free disk | Disk for the copies of job files. |
-| `--compile-units` | no | Takes compilation units from other machines (needs bubblewrap). |
+| `--compile-units` | no | Takes compilation units from other machines (needs bubblewrap). Also with the «Help compiling» checkbox of its panel. |
 | `--allow-master-budget` | no | Lets the Master change this machine's budget from its dashboard. |
 | `--dashboard[=ADDRESS]` / `--no-dashboard` | on at `127.0.0.1:50056` | The Worker's web panel, on this machine only. |
 | `--no-mdns` | looks with mDNS | Does not look for the Master on the local network. |

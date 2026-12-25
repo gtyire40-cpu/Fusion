@@ -110,7 +110,6 @@
             <ul>
               <li><a href="#/apps/library" data-route="apps" data-arg="library"><svg class="icon" aria-hidden="true"><use href="#i-list"/></svg><span data-i18n="nav_apps_library">Application library</span></a></li>
               <li><a href="#/apps/detected" data-route="apps" data-arg="detected"><svg class="icon" aria-hidden="true"><use href="#i-monitor"/></svg><span data-i18n="nav_apps_detected">Detected applications</span></a></li>
-              <li><a href="#/apps/sheets" data-route="apps" data-arg="sheets"><svg class="icon" aria-hidden="true"><use href="#i-doc"/></svg><span data-i18n="nav_apps_sheets">Data sheets</span></a></li>
             </ul>
           </details></li>
         </ul>
@@ -573,10 +572,12 @@
             <ul class="ck-shots" id="ck-shots"></ul>
           </div>
           <ol class="ck-steps" id="ck-steps"></ol>
+          <div class="ck-seen" id="ck-seen"></div>
           <p class="ck-result" id="ck-result" role="status"></p>
           <div id="ck-command"></div>
         </div>
         <div class="mg-d-buttons">
+          <button type="button" class="btn" id="ck-enough" data-i18n="ck_seen_enough" hidden>Enough, show me the diagnosis</button>
           <button type="button" class="btn" id="ck-again" data-i18n="ck_again" hidden>Check again</button>
           <button type="button" class="btn danger" id="ck-stop" data-i18n="rn_stop" hidden>Cancel the job</button>
           <button type="button" class="btn" id="ck-close"></button>
@@ -606,8 +607,15 @@
       </div>
 
       <div class="view view-apps grid">
+        <section class="win apps-win" data-tab="library" aria-labelledby="t-apps-proven">
+          <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-list"/></svg><h2 id="t-apps-proven" data-i18n="lib_proven">Proven by Fusion</h2></header>
+          <div class="win-body">
+            <p class="muted" data-i18n="lib_proven_intro">Programs already shared out among real machines.</p>
+            <div class="apps-cards" id="apps-proven"></div>
+          </div>
+        </section>
         <section class="win apps-win" data-tab="library" aria-labelledby="t-apps-library">
-          <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-list"/></svg><h2 id="t-apps-library" data-i18n="nav_apps_library">Application library</h2></header>
+          <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-monitor"/></svg><h2 id="t-apps-library" data-i18n="lib_yours">Checked on your machines</h2></header>
           <div class="win-body">
             <p class="muted" data-i18n="app_library_intro">Only what passed a real check, with when, where and which version.</p>
             <div class="apps-cards" id="apps-cards"></div>
@@ -615,6 +623,13 @@
               <p class="legend muted" data-i18n="app_lib_empty">Nothing has passed a check yet.</p>
               <p><a class="btn" href="#/apps/detected" data-i18n="app_lib_go">Check one in Detected applications</a></p>
             </div>
+          </div>
+        </section>
+        <section class="win apps-win" data-tab="library" id="apps-sheets-win" hidden aria-labelledby="t-apps-sheets">
+          <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-doc"/></svg><h2 id="t-apps-sheets" data-i18n="lib_sheets">Data sheets</h2></header>
+          <div class="win-body">
+            <p class="muted" data-i18n="sh_intro">The sheets kept in this Master.</p>
+            <div class="apps-cards" id="apps-sheets"></div>
           </div>
         </section>
         <section class="win apps-win" data-tab="detected" aria-labelledby="t-apps-detected">
@@ -625,7 +640,8 @@
             <div class="filters">
               <div class="field"><label for="apps-f-search" data-i18n="app_search">Search</label><input type="search" id="apps-f-search" autocomplete="off"></div>
               <div class="field"><label for="apps-f-node" data-i18n="app_filter_node">Machine</label><select id="apps-f-node"></select></div>
-              <div class="field mg-check"><input type="checkbox" id="apps-f-all"><label for="apps-f-all" data-i18n="app_show_all">Also settings and games</label></div>
+              <div class="field"><label for="apps-f-kind" data-i18n="app_kind">Kind</label><select id="apps-f-kind"></select></div>
+              <p class="legend muted" id="apps-count" role="status"></p>
             </div>
             <div class="scroll-x"><table class="apps-table">
               <thead><tr><th scope="col" data-i18n="app_col_app">Application</th><th scope="col" data-i18n="app_col_does">What Fusion does</th><th scope="col" data-i18n="app_col_where">Machines</th><th scope="col" data-i18n="app_col_status">State</th></tr></thead>
@@ -633,17 +649,8 @@
             </table></div>
             <p class="legend muted" id="apps-none" data-i18n="app_none_detected" hidden>No application to show.</p>
             <p class="legend muted" data-i18n="app_check_note">Tick an application to try it for real.</p>
-            <p class="legend muted" id="apps-room" hidden><span data-i18n="app_room_where">Marked in the panel of each machine.</span> <a id="apps-room-here" href="http://127.0.0.1:50056/" target="_blank" rel="noopener" data-i18n="app_room_here" hidden>Mark it in this machine's panel</a></p>
             <details class="apps-manual" id="apps-manual"><summary id="apps-manual-title"></summary><ul id="apps-manual-list"></ul></details>
             <p class="legend muted" id="apps-omitted" hidden></p>
-          </div>
-        </section>
-        <section class="win apps-win" data-tab="sheets" aria-labelledby="t-apps-sheets">
-          <header class="win-title"><svg class="icon c-cpu" aria-hidden="true"><use href="#i-doc"/></svg><h2 id="t-apps-sheets" data-i18n="nav_apps_sheets">Data sheets</h2></header>
-          <div class="win-body">
-            <p class="muted" data-i18n="sh_intro">The sheets kept in this Master.</p>
-            <div class="apps-cards" id="apps-sheets"></div>
-            <p class="legend muted" id="apps-sheets-empty" data-i18n="sh_empty" hidden>No sheets kept.</p>
           </div>
         </section>
       </div>

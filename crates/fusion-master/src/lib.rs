@@ -912,6 +912,7 @@ pub(crate) fn forget(data_dir: &Path, node: &str) -> Result<Forgotten> {
     )?;
     transaction.execute("DELETE FROM node_notes WHERE node_id = ?1", [&node_id])?;
     transaction.execute("DELETE FROM app_checks WHERE node_id = ?1", [&node_id])?;
+    transaction.execute("DELETE FROM app_diagnoses WHERE node_id = ?1", [&node_id])?;
     let pairing_request = transaction.execute(
         "DELETE FROM pairing_requests WHERE node_id = ?1",
         [&node_id],

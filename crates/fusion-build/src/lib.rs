@@ -18,6 +18,7 @@ pub mod invocation;
 pub mod remote;
 pub mod sheet;
 pub mod socket;
+pub mod terminals;
 pub mod toolchain;
 pub mod tree;
 pub mod watch;

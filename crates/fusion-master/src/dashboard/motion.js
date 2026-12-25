@@ -14,9 +14,30 @@ function move(node, frames, options) {
   return node.animate(frames, { easing: EASE, ...options });
 }
 
+// While a button is held down nothing is redrawn: one replaced between the
+// press and the release would lose the click. At most 10 s, in case the
+// release never comes.
+let pressed = 0, waiting = null;
+addEventListener("pointerdown", (event) => {
+  if (event.target.closest?.("a, button, label, summary, input[type=checkbox]")) pressed = Date.now();
+}, true);
+for (const over of ["pointerup", "pointercancel", "blur"]) {
+  // `blur` only of the window: without capturing, a control's does not come.
+  addEventListener(over, () => setTimeout(() => {
+    const redraw = waiting;
+    pressed = 0;
+    waiting = null;
+    if (redraw) keepFocus(redraw);
+  }));
+}
+
 // A redraw replaces the rows: keyboard focus goes back to the same control
 // of the same row (by its data-key), not to the top of the page.
 function keepFocus(redraw) {
+  if (Date.now() - pressed < 10000) {
+    waiting = redraw;
+    return;
+  }
   const was = document.activeElement;
   const row = was?.closest?.("[data-key]");
   const box = row?.parentElement?.id;

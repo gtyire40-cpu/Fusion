@@ -641,7 +641,14 @@ impl Executor {
                 .stored(&stored.job_id, &stored.attempt_id),
             // The Session writes it to the budget file (it needs the data directory).
             // The Session handles these (they need the data directory).
-            Some(Command::Budget(_) | Command::KeepBackup(_) | Command::SelfUpdate(_)) | None => {}
+            Some(
+                Command::Budget(_)
+                | Command::KeepBackup(_)
+                | Command::SelfUpdate(_)
+                | Command::Observe(_)
+                | Command::SetApp(_),
+            )
+            | None => {}
         }
     }
 
@@ -693,10 +700,10 @@ impl Executor {
             Some(unit) => {
                 let context = self.compile.as_ref().ok_or_else(|| {
                     fusion_i18n::t!(
-                        "this Worker does not accept compilation units (start it with \
-                         fusion worker join --compile-units)",
-                        "este Worker no acepta unidades de compilación (arráncalo con \
-                         fusion worker join --compile-units)"
+                        "this Worker does not accept compilation units (tick «Help compiling» in \
+                         its panel, or start it with fusion worker join --compile-units)",
+                        "este Worker no acepta unidades de compilación (marca «Ayudar a compilar» en \
+                         su panel, o arráncalo con fusion worker join --compile-units)"
                     )
                 })?;
                 compile::validate(unit)?;

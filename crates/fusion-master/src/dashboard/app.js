@@ -233,19 +233,100 @@ const T = {
     ad_b_about: "Copies in {dir}. The Master also makes one a day by itself.", ad_close: "Close",
     ad_lf_action: "Action", ad_lf_all: "All", ad_lf_any: "Any machine",
     ad_log_job_submit: "Job {d} queued", ad_log_job_cancel: "Job {d} cancelled", ad_log_job_retry: "Job {d} queued again",
+    ad_log_app_check: "Tried {d}", ad_log_app_use: "{d} on {name}", ad_log_app_render: "Render launched: {d}", ad_log_app_sheet: "Sheet launched: {d}", ad_log_accelerate: "Accelerate {d}", ad_log_on: "on", ad_log_off: "off",
     ad_log_cache_clear: "Cache emptied ({d})", ad_log_toolchain_pack: "Compiler packaged ({d})", ad_log_toolchain_remove: "Compiler package removed ({d})",
     nav_apps: "Applications", nav_apps_library: "Application library", nav_apps_detected: "Detected applications",
     app_library_intro: "Only what passed a real check, with when, where and which version. Blender and MPI count the jobs that already ended well.",
-    app_detected_intro: "The applications in the menu of each machine whose owner shares them (off at first: fusion worker apps see, or the machine's own panel). Fusion reads the menu; it opens nothing.",
-    app_col_app: "Application", app_name_blender: "Blender", app_name_mpi: "MPI",
-    app_filter_node: "Machine", app_search: "Search", app_show_all: "Also settings and games",
-    app_col_does: "What Fusion does", app_col_where: "Machines", app_col_status: "State",
-    app_answer_splits: "Shares out", app_answer_helps: "Helps what it starts", app_answer_room: "Can make room", app_answer_nothing: "Nothing",
-    app_helps_vscode: "Compiling C/C++ from its terminal: fusion build -- make -j8",
-    app_room_where: "Marked in the panel of each machine: while it is open, that machine takes no new jobs.",
-    app_room_here: "Mark it in this machine's panel",
-    app_room_unknown: "Fusion cannot share it out yet.",
-    app_status_checked: "Checked", app_status_unchecked: "Not checked", app_check_note: "Tick an application and Fusion tries it for real: Blender draws a sample; those that make room, you open and close. For the others, «Not checked» says nothing against them.",
+    app_detected_intro: "All the applications, games and commands of the machines that share them. «Try it» uses one and tells you what suits it; «Choose» lets you switch it on by hand.",
+    app_col_app: "Application",
+    app_filter_node: "Machine", app_search: "Search",
+    app_col_does: "What Fusion does", app_col_where: "Machines", app_col_status: "Try and choose",
+    app_answer_splits: "Shares its work out among your machines", app_answer_helps: "Shares out what it compiles and keeps what was compiled", app_answer_room: "Can make room",
+    app_mpi: "Runs one program on several machines at once",
+    app_can_game: "It cannot be shared out, but it can go first and, if its machine allows it, at full speed",
+    app_can_app: "It cannot be shared out; it can go first when the machine is busy",
+    app_can_little: "Nothing by itself: it hardly needs it",
+    app_on: "On in {node}: {what}",
+    app_acc_on: "Switched on",
+    app_acc_off: "Switched off: press «Choose»",
+    app_at: "Installed: {names}",
+    app_help_now: "Helping: {names}",
+    app_help_none: "None helps yet",
+    app_help_could: "Could help: {names}",
+    app_help_box: "Tick it in the panel of that machine, under «What it helps with»",
+    app_help_own: "Sped up by the machine where you open it",
+    app_kind: "Kind",
+    app_kind_all: "All",
+    app_kind_app: "Programs",
+    app_kind_game: "Games",
+    app_kind_settings: "System settings",
+    app_kind_terminal: "Terminal commands",
+    app_shown: "{n} of {all}",
+    app_share_offline: "{node}: off, or without connection. What it has shows when it comes back",
+    app_share_see: "{node}: Fusion sees its applications but may not open or speed them up from here. Its owner allows it in its panel, under Applications: «See and use them»",
+    app_lib_seen: "tried on {date}",
+    card_seen_what: "You tried it with Fusion. In «Choose» is what suits it.",
+    ck_open_doing: "Opening it on {name}…",
+    ck_open_you: "Fusion could not open it by itself: open it on {name} and wait here (2 minutes)",
+    ck_intro_choice: "Tick what you want for {app} on {name}. It applies at once, and unticking it leaves everything as it was.",
+    ch_good: "Recommended",
+    ch_bad: "Not recommended",
+    ch_maybe: "Try it to know",
+    ch_n_prefer: "Go first, at full speed (FCM)",
+    ch_n_files: "Load ahead (Predictive Compute)",
+    ch_n_shaders: "Keep the drawing already prepared (FCC)",
+    ch_n_room: "Leave the machine free for it",
+    ch_n_blender: "Share out the render among your machines",
+    ch_n_vscode: "Share out what it compiles and keep it (FCC)",
+    ch_n_ahead: "Compile ahead (Predictive Compute)",
+    ch_w_prefer_only: "While it is open, the other programs let it through. That machine has no speed setting Fusion can change. When you close it, everything goes back.",
+    ch_w_prefer: "While it is open, the other programs let it through and, if the machine is plugged in, it goes at full speed. When you close it, everything goes back.",
+    ch_w_files: "Fusion learns which files it reads and has them in memory before you open it.",
+    ch_w_shaders: "The graphics card's work already prepared is not thrown away at 1 GB. It counts for that whole machine, from its next session.",
+    ch_w_room: "While it is open, that machine takes no new Fusion jobs.",
+    ch_w_blender: "Puts the button «Render Animation with Fusion» in Blender. F12 does not change.",
+    ch_y_prefer_game: "In games it is what is noticed most.",
+    ch_y_prefer_usual: "It usually has cores to spare: it would hardly be noticed.",
+    ch_y_prefer_waited: "It waited for a core {p} of the time.",
+    ch_y_prefer_on: "It was already on when it was watched: switch it off and try again to know.",
+    ch_y_files_on: "It was already on when it was watched: switch it off and try again to know.",
+    ch_y_shaders_on: "It was already on when it was watched: switch it off and try again to know.",
+    app_held_paused: "{name} (paused)", app_held_drained: "{name} (no new jobs)", app_held_busy: "{name} (in use)",
+    ch_y_prefer_calm: "It hardly waited for a core ({p}): it would not be noticed.",
+    ch_y_prefer_slow: "That machine was not at full speed.",
+    ch_y_prefer_card: "The graphics card worked {p} of the time: it is what sets the pace.",
+    ch_y_files_unseen: "It depends on how much it reads.",
+    ch_y_files_waited: "The machine stood still {secs} s waiting for the disk.",
+    ch_y_files_little: "The machine only stood still {secs} s waiting for the disk: it would not be noticed.",
+    ch_y_files_unknown: "That machine does not tell how long it waits for the disk.",
+    ch_y_shaders_unseen: "It only helps when that 1 GB is nearly full.",
+    ch_y_shaders_full: "There is {size} of {most}: nearly full.",
+    ch_y_shaders_fits: "There is {size} of {most}: it fits.",
+    ch_y_room_game: "So that nothing gets in the way of the game.",
+    ch_y_room_heavy: "It uses quite a few cores.",
+    ch_y_room_light: "It uses little: Fusion's jobs fit beside it.",
+    ch_y_blender_helped: "Machines helping now: {n}.",
+    ch_y_blender_alone: "No machine helps with it yet.",
+    ch_y_vscode_compiles: "If you write C or C++.",
+    ch_y_vscode_compiled: "It compiled while it was watched.",
+    ch_y_vscode_no_compile: "It compiled nothing while it was watched.",
+    ch_y_ahead_compiles: "If you write C or C++. It switches on the one above too.",
+    ch_y_ahead_compiled: "It compiled while it was watched.",
+    ch_y_ahead_no_compile: "It compiled nothing while it was watched.",
+    ch_saving: "Asking {name}…",
+    ch_slow: "{name} has not answered yet. It will apply when it does.",
+    ch_share_no: "Sharing it out among several machines: Fusion does not know how to with this program.",
+    ch_share_game: "Sharing it out among several machines: not possible with a game, each frame depends on the one before.",
+    ch_permission: "One permission is missing, only once: in the panel of {name}, under Applications, choose «See and use them».",
+    ch_panel: "Open that panel",
+    dg_disk: "It read {size} from the disk.",
+    dg_card: "The graphics card worked {p} of the time.",
+    dg_speed: "The machine was set to {speed}.",
+    dg_speed_performance: "full speed",
+    dg_speed_balanced: "balanced",
+    "dg_speed_power-saver": "power saving",
+    dg_details: "What was seen",
+    app_status_checked: "Tried", app_check_note: "Trying Blender or VS Code uses a sample that comes with Fusion. The others are opened and watched from outside while you use them.",
     app_try: "Try it", app_try_again: "Try it again",
     ck_title: "Trying {app}", ck_intro: "A small sample that comes with Fusion runs on each machine; none of your files are used.",
     ck_found: "Installed on {names}", ck_skip_busy: "{name} is left out: busy for its owner", ck_skip_paused: "{name} is left out: paused by its owner", ck_skip_drained: "{name} is left out: drained",
@@ -259,19 +340,66 @@ const T = {
     ck_cc_completed: "{name} compiled it in {time}: {version}, object of {size}",
     ck_cc_cmp_waiting: "Compare the object files", ck_cc_cmp_same: "The object files are identical, byte by byte", ck_cc_cmp_differ: "The object files are not the same", ck_cc_cmp_versions: "Not compared: each machine used another compiler", ck_cc_cmp_alone: "Nobody to compare with: only one machine compiled it", ck_cc_cmp_none: "Nothing to compare",
     ck_passed_compile: "Compiling works. It is in the library. In your project folder:",
-    ck_intro_room: "Fusion opens nothing: you open {app} there, and Fusion looks at whether that machine stops taking jobs.",
-    ck_choose: "On which machine will you open {app}?",
+    ck_intro_room: "Use {app} there as always, doing what you find slow. Fusion looks from outside and, at the end, says what can speed it up. Not for online matches: an anti-cheat may not like it.",
+    ck_choose: "On which machine?",
     ck_room_menu: "It is in the menu of {name}", ck_room_open: "Mark it in the panel of {name}, open it there and wait here (2 minutes)", ck_room_opened: "{name} has seen it open",
     ck_room_held: "While it is open, {name} takes no new jobs", ck_room_close: "Close it: {name} takes jobs again about 20 seconds later", ck_room_closed: "Closed: {name} takes jobs again",
     "ck_room_not-open": "In 2 minutes {name} has not seen it open. Is it marked in its panel?", "ck_room_not-closed": "In 2 minutes {name} has not seen it closed: something of it may still be running", ck_room_gone: "{name} is no longer connected",
     ck_room_busy: "in use", ck_room_free: "free", ck_passed_room: "{app} makes room. It is in the library.",
-    e_check_open: "That machine is already in use for its owner: close what makes room there, wait 20 seconds and try again",
+    e_check_old: "That machine's Fusion is from before and cannot watch an application: update it", app_watch: "Try it while you use it",
+    ck_seen_title: "Trying {app}", ck_seen_intro: "Use {app} as always, doing what you find slow. Fusion looks from outside, as a system monitor does. Not for online matches: an anti-cheat may not like it.",
+    ck_seen_enough: "Enough, show me the diagnosis", ck_seen_now: "Use it as always: {name} is watching it ({time} so far, 10 minutes at most)", ck_seen_over: "Watched for {time}", ck_seen_unmarked: "Its owner unmarked it: the watching ended there",
+    ck_seen_close: "Close {app}, or press the button when you have used it enough",
+    dg_speeds: "Fusion can speed it up", dg_partly: "Fusion helps it in part", dg_room: "There is nothing to share out here. Below is what can help it on its own machine", dg_unknown: "It could not be known: it has to be used for at least 15 seconds", dg_wait: "Watching…",
+    dg_fcm: "Cores (FCM)", dg_fcc: "Not repeating work (FCC)", dg_pc: "Guessing ahead (Predictive Compute)",
+    dg_cores: "It uses {cores} of {cpus} cores on average, {peak} at most.", dg_more: "{threads} threads and {memory} of memory, at most.",
+    dg_fcm_waits: "{p} of the time it waits for something else (the screen, the graphics card, the disk or the network): more cores would not make it faster.",
+    dg_fcm_one: "{p} of the time a single full thread holds it back: neither more cores nor other machines help with that.",
+    dg_fcm_full: "{p} of the time it uses nearly all the cores: with more, that part would be shorter; {p} less time at most.", dg_fcm_some: "It has cores to spare.",
+    dg_once: "It runs up to {n} {of} at once: that work could be shared out.", dg_once_other: "It runs the same program up to {n} times at once. Fusion does not know that program and does not share it out today.",
+    dg_fcc_none: "It runs no other programs: there is nothing to keep.", dg_fcc_never: "It ran {n} programs, and none twice the same: keeping them would have saved nothing.",
+    dg_fcc_repeats: "It repeated {r} of {n} programs exactly the same: keeping them would have saved {time} of work at most.", dg_fcc_others: "It repeated {r} of {n} programs exactly the same: {time} of work at most. Fusion does not know how to keep those.",
+    dg_pc_none: "There is nothing to guess.", dg_pc_misses: "It would have guessed the next program {r} times of {n}: guessing would waste work.", dg_pc_hits: "It would have guessed the next program {r} times of {n}: it could be done ahead.",
+    dg_foot: "It looked {looks} times, every {ms} ms (what lasts less can be missed), and looking took {cost} of one core. These are possibilities: nothing was speeded up.",
+    dg_foot_on: "It looked {looks} times, every {ms} ms (what lasts less can be missed), and looking took {cost} of one core. Switched on meanwhile: {on}.",
+    dg_hand: "Choose by hand",
+    dg_acc_fcc: "VS Code's new terminals compile C and C++ with Fusion. It is the same checkbox as in the library.", dg_acc_pc: "When you save a file, Fusion compiles what it touches before you ask for it. It uses one core more meanwhile.",
+    dg_no_terminals: "It compiles, and Fusion can share that out if you ask for it in a terminal: fusion build -- make",
+    dg_pc_counts: "Done ahead: {ahead}. Used afterwards: {used}.", dg_pc_waste: "Little of it is used: better switch it off.",
+    dg_compare: "Before and now", dg_cmp_before: "Before, with nothing on ({date})", dg_cmp_now: "Now, with {on}", dg_cmp_nothing: "nothing on",
+    dg_cmp_cores: "Cores on average", dg_cmp_wait: "Time waiting for a core", dg_cmp_each: "Time for each compiled file", dg_cmp_same: "Repeated programs", dg_cmp_right: "Guessed",
+    dg_cmp_worse: "It went worse than before: better switch it off.", dg_cmp_better: "It went better than before.", dg_cmp_even: "No difference worth mentioning.", dg_cmp_note: "It only counts if you did the same both times.",
+    app_hand: "Choose", ck_kept: "What was seen on {name}, on {date}.",
+    e_app_use: "That machine's owner does not let Fusion use its applications from here", e_check_open: "That machine is already in use for its owner: close what makes room there, wait 20 seconds and try again",
     app_lib_room: "makes room · checked on {date}", card_room_what: "While it is open, its machine takes no new jobs.",
     rn_use: "Use it", rn_see: "See the render ({p})", rn_title: "Share out an animation", rn_go: "Launch",
     rn_text: "Choose a project: the list has the .blend files of your home folder. Its images and textures must be packed inside it.", rn_text_none: "Write the path of the .blend. Its images and textures must be packed inside it.",
     rn_scene: "Project (.blend)", rn_frames: "Frames, for example 1-250 (empty: those of the project)", rn_out: "Save the frames in",
-    nav_apps_sheets: "Data sheets", sh_intro: "The sheets kept in this Master (fusion type import): what each one asks for, and which machines have that same one, authorised by their owner.",
-    sh_empty: "No sheets kept. From a terminal: fusion type import FILE.json", sh_asks: "It asks for: {list}", sh_same: "With this same sheet: {names}", sh_other: "Another sheet with the same name (they do not work on this one): {names}",
+    lib_proven: "Proven by Fusion", lib_proven_intro: "Programs we have already shared out among real machines. This is information: it does not say whether you have them.",
+    lib_acc: "Accelerate with Fusion on this machine",
+    lib_acc_off_blender: "Ticking it adds a button to Blender's Render menu. F12 stays as it is.", lib_acc_off_vscode: "Ticking it makes VS Code's new terminals compile C and C++ with Fusion: you go on typing make. It adds one line to its settings.",
+    lib_acc_on_blender: "On: in Blender, Render menu, «Render Animation with Fusion». If Blender was open, close it and open it again.", lib_acc_on_vscode: "On: open a new terminal in VS Code and compile as always. What was already compiled is reused, and the other machines help when this one cannot cope. If this one is much faster than them, it shows mostly when compiling again; the first time it is slower, as they are sent the compiler.",
+    lib_acc_alone_blender: "The button is in Blender, but no machine helps yet: the render would wait.", lib_acc_alone_vscode: "On, but no machine helps yet: everything compiles on this machine.",
+    e_acc_home: "This Master does not know its home folder", e_acc_blender: "No Blender settings in this user's folder. Open Blender once and try again (Flatpak's and Snap's do not work yet)", e_acc_vscode: "VS Code was not found in this user's folder. Open it once and try again",
+    e_acc_gcc: "This machine has no GCC, and it is the only compiler Fusion shares out", e_acc_terminal: "VS Code's settings already have terminal.integrated.env.linux of yours: Fusion does not touch it", e_acc_settings: "VS Code's settings file cannot be understood: it is left as it is", e_acc_changed: "Fusion's line in VS Code's settings was changed by hand: take it away there (terminal.integrated.env.linux)",
+    lib_help_on: "Helping now: {names}", lib_help_none: "No connected machine helps with this yet.", lib_help_here: "Open this machine's panel",
+    lib_help_blender: "To have {names} help too, its owner ticks «Help with Blender» in that machine's panel.", lib_help_compile: "To have {names} help too, its owner ticks «Help compiling» in that machine's panel.",
+    lib_yours: "Checked on your machines", lib_sheets: "Your data sheets",
+    lib_name_blender: "Blender", lib_name_ray: "Ray", lib_name_mpi: "MPI", lib_name_vscode: "C and C++ (also from VS Code)", lib_name_video: "Video with FFmpeg", lib_name_zstd: "Compressing with zstd",
+    card_ray_what: "Shares out the tasks of a Python script that uses Ray, without changing it (fusion ray run).",
+    card_ray_needs: "The same version of Python and Ray on each Worker, a job type for it, and Workers that can run private networks. It takes one whole Worker per node.",
+    card_ray_limits: "It does not share out a script that does not use Ray. Without the Ray web page: there is no network to the outside.",
+    card_ray_validated: "Tested on the ASUS, the X280 and the T410 (December 2026, Ray 2.61): the right result, also with the X280's Wi-Fi off for a minute halfway.",
+    card_video_what: "Splits a video into pieces, processes them on several Workers and joins them (fusion type run, with a data sheet).",
+    card_video_needs: "FFmpeg on each Worker, and a data sheet authorised by the owner of each one. It runs in the sandbox, without network.",
+    card_video_limits: "The data sheet format is on trial: it may change in another version. The video editor you use does not change: it is a separate job.",
+    card_video_validated: "Tested on 24-12-2026 between the T410 and the IdeaPad: one video in 8 pieces.",
+    card_zstd_what: "Compresses a large file in blocks on several Workers and joins them into a single one (fusion type run, with a data sheet).",
+    card_zstd_needs: "zstd on each Worker, and a data sheet authorised by the owner of each one. It runs in the sandbox, without network.",
+    card_zstd_limits: "The data sheet format is on trial: it may change in another version. With small files, sending them can take longer than compressing them.",
+    card_zstd_validated: "Tested on 25-12-2026 between the T410 and the IdeaPad: 1 GiB in 64 blocks, with a Worker killed halfway, came back whole and identical.",
+    sh_intro: "The sheets kept in this Master (fusion type import): what each one asks for, and which machines have that same one, authorised by their owner.",
+    sh_asks: "It asks for: {list}", sh_same: "With this same sheet: {names}", sh_other: "Another sheet with the same name (they do not work on this one): {names}",
     sh_nobody: "No connected machine has this sheet. Its owner authorises it on each machine, with this same file:", sh_file: "Download {name}.json", sh_program: "PROGRAM",
     sh_k_input: "a file or folder of this machine", sh_k_input_end: "a file or folder of this machine (*{end})", sh_k_integer: "a number from {min} to {max}", sh_k_choice: "one of: {of}", sh_k_text: "a text of up to {max}: letters, numbers and . _ -",
     sh_launch: "Launch", sh_see: "See it ({p})", sh_title: "Launch {name}", sh_text: "Paths of this machine, whole or from ~/. A folder stands for the files right in it. Nothing is overwritten.", sh_per: "Numbers per piece (empty: automatic)",
@@ -294,9 +422,9 @@ const T = {
     app_lib_redo: "check again: it has {now}, checked {version}", app_lib_missing: "does not have it", app_lib_unchecked: "{now} · not checked",
     app_lib_empty: "Nothing has passed a check yet. An application enters when it does, on at least one machine.", app_lib_go: "Check one in Detected applications",
     app_lib_how: "How it works",
-    card_what: "What it does", card_needs: "What it needs", card_limits: "What it does not do", card_validated: "Validation",
+    card_needs: "What it needs", card_limits: "What it does not do", card_validated: "Validation",
     card_blender_what: "Shares out the frames of an animation among Workers (fusion render).",
-    card_blender_needs: "Blender on each Worker and a blender-render job type that uses the blender adapter. It runs in the sandbox, without network.",
+    card_blender_needs: "Blender on each Worker, and «Help with Blender» ticked in its panel (or a blender-render job type that uses the blender adapter). It runs in the sandbox, without network.",
     card_blender_limits: "It shares out by frames: one frame is never split among machines. The scene is checked, with Blender, on the machine that launches the command before it is sent.",
     card_blender_validated: "Tested on real machines (ASUS, X280 and T410, December 2026, Blender 4.5 LTS): a project shared out among two machines, and a Worker cut halfway without lost or repeated frames. Frames from different processors are compared with a tolerance (PSNR of at least 60 dB), not byte for byte.",
     card_mpi_what: "Runs the processes of an MPI program in a private network among Workers (fusion mpi run).",
@@ -304,7 +432,7 @@ const T = {
     card_mpi_limits: "If a member falls, fusion mpi run stops the group but does not start it again (without checkpoints it would start from scratch). Starting again is for templates with \"restart\".",
     card_mpi_validated: "Tested between the ASUS and the X280 over Wi-Fi (Open MPI 4.1.6) and between the ASUS and the T410 (18-12-2026, unpublished program).",
     card_vscode_what: "Compiles a C or C++ project on several Workers at once (fusion build -- make -j8), each unit with this Master's compiler.",
-    card_vscode_needs: "GCC on this Master, and Workers started with --compile-units (they need bubblewrap). VS Code is only needed on your machine.",
+    card_vscode_needs: "GCC on this Master, and Workers with «Help compiling» ticked in their panel, or started with --compile-units (they need bubblewrap). VS Code is only needed on your machine.",
     card_vscode_limits: "Only GCC for now. Linking, and units with options that must stay here, are done locally.",
     card_vscode_validated: "Tested on 25-12-2026 between the T410 and the IdeaPad with the ASUS's GCC 16.2.0: the same object file, byte by byte, on both.",
     e_args: "Too many arguments (64 at most)",
@@ -534,20 +662,101 @@ const T = {
     ad_b_about: "Copias en {dir}. El Master además hace una al día él solo.", ad_close: "Cerrar",
     ad_lf_action: "Acción", ad_lf_all: "Todas", ad_lf_any: "Cualquier equipo",
     ad_log_job_submit: "Trabajo {d} en cola", ad_log_job_cancel: "Trabajo {d} cancelado", ad_log_job_retry: "Trabajo {d} otra vez en cola",
+    ad_log_app_check: "Probada {d}", ad_log_app_use: "{d} en {name}", ad_log_app_render: "Render lanzado: {d}", ad_log_app_sheet: "Ficha lanzada: {d}", ad_log_accelerate: "Acelerar {d}", ad_log_on: "encendido", ad_log_off: "apagado",
     ad_log_cache_clear: "Caché vaciada ({d})", ad_log_toolchain_pack: "Compilador empaquetado ({d})", ad_log_toolchain_remove: "Paquete de compilador quitado ({d})",
     nav_apps: "Aplicaciones", nav_apps_library: "Biblioteca de aplicaciones", nav_apps_detected: "Aplicaciones detectadas",
     app_library_intro: "Solo lo que ha pasado una prueba de verdad, con fecha, equipo y versión. Blender y MPI cuentan los trabajos que ya terminaron bien.",
-    app_detected_intro: "Las aplicaciones del menú de cada equipo cuyo dueño las comparte (apagado al principio: fusion worker apps see, o el panel de ese equipo). Fusion lee el menú; no abre nada.",
-    app_col_app: "Aplicación", app_name_blender: "Blender", app_name_mpi: "MPI",
-    app_filter_node: "Equipo", app_search: "Buscar", app_show_all: "Ver también ajustes y juegos",
-    app_col_does: "Qué hace Fusion", app_col_where: "Equipos", app_col_status: "Estado",
-    app_answer_splits: "Reparte", app_answer_helps: "Ayuda a lo que lanza", app_answer_room: "Puede hacer sitio", app_answer_nothing: "Nada",
-    app_helps_vscode: "Compilar C/C++ desde su terminal: fusion build -- make -j8",
-    app_room_where: "Se marca en el panel de cada equipo: mientras está abierta, ese equipo no recibe trabajos nuevos.",
-    app_room_here: "Márcala en el panel de este equipo",
-    app_room_unknown: "Fusion todavía no sabe repartirla.",
-    app_status_checked: "Comprobada", app_status_unchecked: "Sin probar", app_check_note: "Marca una aplicación y Fusion la prueba de verdad: Blender dibuja una muestra; las que hacen sitio las abres y cierras tú. En las demás, «Sin probar» no dice nada en contra.",
-    app_try: "Probarla", app_try_again: "Probar otra vez",
+    app_detected_intro: "Todas las aplicaciones, juegos y programas de terminal de los equipos que los comparten. «Probar» la usa y te dice qué le va bien; «Elegir» te deja encenderlo a mano.",
+    app_col_app: "Aplicación",
+    app_filter_node: "Equipo", app_search: "Buscar",
+    app_col_does: "Qué hace Fusion", app_col_where: "Equipos", app_col_status: "Probar y elegir",
+    app_answer_splits: "Reparte su trabajo entre tus equipos", app_answer_helps: "Reparte lo que compila y guarda lo ya compilado", app_answer_room: "Puede hacer sitio",
+    app_mpi: "Ejecuta un programa en varios equipos a la vez",
+    app_can_game: "No se puede repartir, pero puede ir por delante y, si su equipo lo permite, a toda velocidad",
+    app_can_app: "No se puede repartir; puede ir por delante cuando el equipo está ocupado",
+    app_can_little: "Nada por sí solo: apenas lo necesita",
+    app_on: "Encendido en {node}: {what}",
+    app_acc_on: "Encendido",
+    app_acc_off: "Apagado: pulsa «Elegir»",
+    app_at: "Instalada: {names}",
+    app_help_now: "Ayudan: {names}",
+    app_help_none: "Todavía no ayuda ninguno",
+    app_help_could: "Podrían ayudar: {names}",
+    app_help_box: "Se marca en el panel de ese equipo, en «Con qué ayuda»",
+    app_help_own: "La acelera el equipo donde la abras",
+    app_kind: "Tipo",
+    app_kind_all: "Todas",
+    app_kind_app: "Programas",
+    app_kind_game: "Juegos",
+    app_kind_settings: "Ajustes del sistema",
+    app_kind_terminal: "Programas de terminal",
+    app_shown: "{n} de {all}",
+    app_share_offline: "{node}: apagado o sin conexión. Lo que tiene saldrá cuando vuelva",
+    app_share_see: "{node}: Fusion ve sus aplicaciones, pero no puede abrirlas ni acelerarlas desde aquí. Lo permite su dueño en su panel, en Aplicaciones: «Verlas y usarlas»",
+    app_lib_seen: "probada el {date}",
+    card_seen_what: "La probaste con Fusion. En «Elegir» está lo que le va bien.",
+    ck_open_doing: "Abriéndola en {name}…",
+    ck_open_you: "Fusion no ha podido abrirla sola: ábrela tú en {name} y espera aquí (2 minutos)",
+    ck_intro_choice: "Marca lo que quieras para {app} en {name}. Se aplica al momento, y al desmarcarlo todo queda como estaba.",
+    ch_good: "Recomendado",
+    ch_bad: "No recomendado",
+    ch_maybe: "Pruébala para saberlo",
+    ch_n_prefer: "Ir por delante y a toda velocidad (FCM)",
+    ch_n_files: "Cargar por adelantado (Predictive Compute)",
+    ch_n_shaders: "Guardar los gráficos ya preparados (FCC)",
+    ch_n_room: "Dejarle el equipo libre",
+    ch_n_blender: "Repartir el render entre tus equipos",
+    ch_n_vscode: "Repartir lo que compila y guardarlo (FCC)",
+    ch_n_ahead: "Compilar por adelantado (Predictive Compute)",
+    ch_w_prefer_only: "Mientras está abierta, los demás programas le ceden el paso. Ese equipo no tiene un ajuste de velocidad que Fusion pueda cambiar. Al cerrarla, todo vuelve como estaba.",
+    ch_w_prefer: "Mientras está abierta, los demás programas le ceden el paso y, si el equipo está enchufado, va a toda velocidad. Al cerrarla, todo vuelve como estaba.",
+    ch_w_files: "Fusion aprende qué archivos lee y los tiene en memoria antes de que la abras.",
+    ch_w_shaders: "Lo que ya se preparó para la gráfica no se tira al llegar a 1 GB. Vale para todo ese equipo, desde su próxima sesión.",
+    ch_w_room: "Mientras está abierta, ese equipo no recibe trabajos nuevos de Fusion.",
+    ch_w_blender: "Pone en Blender el botón «Renderizar animación con Fusion». F12 no cambia.",
+    ch_y_prefer_game: "En juegos es lo que más se nota.",
+    ch_y_prefer_usual: "Normalmente le sobran núcleos: apenas se notaría.",
+    ch_y_prefer_waited: "Ha esperado un núcleo el {p} del tiempo.",
+    ch_y_prefer_on: "Ya estaba encendida cuando se miró: apágala y prueba otra vez para saberlo.",
+    ch_y_files_on: "Ya estaba encendida cuando se miró: apágala y prueba otra vez para saberlo.",
+    ch_y_shaders_on: "Ya estaba encendida cuando se miró: apágala y prueba otra vez para saberlo.",
+    app_held_paused: "{name} (en pausa)", app_held_drained: "{name} (sin trabajos nuevos)", app_held_busy: "{name} (en uso)",
+    ch_y_prefer_calm: "Casi no ha esperado un núcleo ({p}): no se notaría.",
+    ch_y_prefer_slow: "Ese equipo no iba a toda velocidad.",
+    ch_y_prefer_card: "La gráfica ha trabajado el {p} del tiempo: es ella la que marca el ritmo.",
+    ch_y_files_unseen: "Depende de cuánto lea.",
+    ch_y_files_waited: "El equipo ha estado {secs} s parado esperando al disco.",
+    ch_y_files_little: "El equipo solo ha estado {secs} s parado esperando al disco: no se notaría.",
+    ch_y_files_unknown: "Ese equipo no dice cuánto espera al disco.",
+    ch_y_shaders_unseen: "Solo sirve cuando ese 1 GB está casi lleno.",
+    ch_y_shaders_full: "Hay {size} de {most}: casi lleno.",
+    ch_y_shaders_fits: "Hay {size} de {most}: cabe de sobra.",
+    ch_y_room_game: "Para que nada estorbe al juego.",
+    ch_y_room_heavy: "Usa bastantes núcleos.",
+    ch_y_room_light: "Usa poco: los trabajos de Fusion caben a su lado.",
+    ch_y_blender_helped: "Equipos que ayudan ahora: {n}.",
+    ch_y_blender_alone: "Todavía no ayuda ningún equipo.",
+    ch_y_vscode_compiles: "Si programas en C o C++.",
+    ch_y_vscode_compiled: "Ha compilado mientras la miraba.",
+    ch_y_vscode_no_compile: "No ha compilado nada mientras la miraba.",
+    ch_y_ahead_compiles: "Si programas en C o C++. Enciende también la de arriba.",
+    ch_y_ahead_compiled: "Ha compilado mientras la miraba.",
+    ch_y_ahead_no_compile: "No ha compilado nada mientras la miraba.",
+    ch_saving: "Pidiéndoselo a {name}…",
+    ch_slow: "{name} no ha contestado todavía. Se aplicará cuando lo haga.",
+    ch_share_no: "Repartirla entre varios equipos: con este programa Fusion no sabe.",
+    ch_share_game: "Repartirlo entre varios equipos: con un juego no se puede, cada imagen depende de la anterior.",
+    ch_permission: "Falta un permiso, solo una vez: en el panel de {name}, en Aplicaciones, elige «Verlas y usarlas».",
+    ch_panel: "Abrir ese panel",
+    dg_disk: "Ha leído {size} del disco.",
+    dg_card: "La gráfica ha trabajado el {p} del tiempo.",
+    dg_speed: "El equipo estaba en modo {speed}.",
+    dg_speed_performance: "máxima velocidad",
+    dg_speed_balanced: "equilibrado",
+    "dg_speed_power-saver": "ahorro de energía",
+    dg_details: "Lo que se ha visto",
+    app_status_checked: "Probada", app_check_note: "Probar Blender o VS Code usa una muestra que viene con Fusion. Las demás se abren y se miran desde fuera mientras las usas.",
+    app_try: "Probar", app_try_again: "Probar otra vez",
     ck_title: "Probando {app}", ck_intro: "En cada equipo se ejecuta una muestra pequeña que viene con Fusion; no se usa ningún archivo tuyo.",
     ck_found: "Está instalada en {names}", ck_skip_busy: "{name} se queda fuera: lo está usando su dueño", ck_skip_paused: "{name} se queda fuera: su dueño lo ha pausado", ck_skip_drained: "{name} se queda fuera: está apartado",
     ck_queued: "{name}: esperando su turno", ck_running: "{name}: dibujando el fotograma…", ck_completed: "{name} lo ha dibujado en {time}", ck_failed: "{name} no ha podido: {reason}", ck_cancelled: "{name}: cancelado",
@@ -560,19 +769,66 @@ const T = {
     ck_cc_completed: "{name} lo ha compilado en {time}: {version}, objeto de {size}",
     ck_cc_cmp_waiting: "Comparar los archivos objeto", ck_cc_cmp_same: "Los archivos objeto son idénticos, byte a byte", ck_cc_cmp_differ: "Los archivos objeto no son iguales", ck_cc_cmp_versions: "Sin comparar: cada equipo ha usado otro compilador", ck_cc_cmp_alone: "Sin nadie con quien comparar: solo lo ha compilado un equipo", ck_cc_cmp_none: "Nada que comparar",
     ck_passed_compile: "Compilar funciona. Ya está en la Biblioteca. En la carpeta de tu proyecto:",
-    ck_intro_room: "Fusion no abre nada: abres tú {app} en ese equipo, y Fusion mira si deja de recibir trabajos.",
-    ck_choose: "¿En qué equipo vas a abrir {app}?",
+    ck_intro_room: "Usa {app} en ese equipo como siempre, haciendo lo que se te hace lento. Fusion mira desde fuera y, al acabar, te dice qué la puede acelerar. No lo hagas en partidas en línea: a un antitrampas puede no gustarle.",
+    ck_choose: "¿En qué equipo?",
     ck_room_menu: "Está en el menú de {name}", ck_room_open: "Márcala en el panel de {name}, ábrela allí y espera aquí (2 minutos)", ck_room_opened: "{name} la ha visto abierta",
     ck_room_held: "Mientras está abierta, {name} no recibe trabajos nuevos", ck_room_close: "Ciérrala: {name} vuelve a recibir trabajos unos 20 segundos después", ck_room_closed: "Cerrada: {name} vuelve a recibir trabajos",
     "ck_room_not-open": "En 2 minutos {name} no la ha visto abierta. ¿Está marcada en su panel?", "ck_room_not-closed": "En 2 minutos {name} no la ha visto cerrada: puede que quede algo suyo en marcha", ck_room_gone: "{name} ya no está conectado",
     ck_room_busy: "en uso", ck_room_free: "libre", ck_passed_room: "{app} hace sitio. Ya está en la Biblioteca.",
-    e_check_open: "Ese equipo ya está en uso por su dueño: cierra lo que hace sitio allí, espera 20 segundos y repite",
+    e_check_old: "El Fusion de ese equipo es de antes y no sabe observar una aplicación: actualízalo", app_watch: "Probarla mientras la usas",
+    ck_seen_title: "Probando {app}", ck_seen_intro: "Usa {app} como siempre, haciendo lo que se te hace lento. Fusion mira desde fuera, como un monitor del sistema. No lo hagas en partidas en línea: a un antitrampas puede no gustarle.",
+    ck_seen_enough: "Ya está, enséñame el diagnóstico", ck_seen_now: "Úsala como siempre: {name} la está observando (lleva {time}, 10 minutos como mucho)", ck_seen_over: "Observada durante {time}", ck_seen_unmarked: "Su dueño la ha desmarcado: ahí ha acabado la observación",
+    ck_seen_close: "Cierra {app}, o pulsa el botón cuando la hayas usado bastante",
+    dg_speeds: "Fusion la puede acelerar", dg_partly: "Fusion la ayuda en parte", dg_room: "Aquí no hay trabajo que repartir. Abajo está lo que puede ayudarla en su propio equipo", dg_unknown: "No se ha podido saber: hay que usarla al menos 15 segundos", dg_wait: "Observando…",
+    dg_fcm: "Núcleos (FCM)", dg_fcc: "No repetir trabajo (FCC)", dg_pc: "Adelantarse (Predictive Compute)",
+    dg_cores: "Usa {cores} de {cpus} núcleos de media, {peak} como mucho.", dg_more: "{threads} hilos y {memory} de memoria, como mucho.",
+    dg_fcm_waits: "El {p} del tiempo espera a otra cosa (la pantalla, la gráfica, el disco o la red): con más núcleos no iría más rápido.",
+    dg_fcm_one: "El {p} del tiempo la frena un solo hilo lleno: ni más núcleos ni otros equipos ayudan con eso.",
+    dg_fcm_full: "El {p} del tiempo usa casi todos los núcleos: con más, esa parte duraría menos; un {p} menos de tiempo como mucho.", dg_fcm_some: "Le sobran núcleos.",
+    dg_once: "Ejecuta hasta {n} {of} a la vez: ese trabajo se podría repartir.", dg_once_other: "Ejecuta el mismo programa hasta {n} veces a la vez. Fusion no conoce ese programa y hoy no lo reparte.",
+    dg_fcc_none: "No ejecuta otros programas: no hay nada que guardar.", dg_fcc_never: "Ha ejecutado {n} programas y ninguno dos veces igual: guardarlos no habría ahorrado nada.",
+    dg_fcc_repeats: "Ha repetido {r} de {n} programas exactamente igual: guardarlos habría ahorrado {time} de trabajo como mucho.", dg_fcc_others: "Ha repetido {r} de {n} programas exactamente igual: {time} de trabajo como mucho. Fusion no sabe guardar esos.",
+    dg_pc_none: "No hay nada que adivinar.", dg_pc_misses: "Habría acertado el programa siguiente {r} veces de {n}: adelantarse gastaría trabajo en balde.", dg_pc_hits: "Habría acertado el programa siguiente {r} veces de {n}: se podría adelantar.",
+    dg_foot: "Ha mirado {looks} veces, cada {ms} ms (lo que dura menos se le puede escapar), y mirar ha costado un {cost} de un núcleo. Son posibilidades: no se ha acelerado nada.",
+    dg_foot_on: "Ha mirado {looks} veces, cada {ms} ms (lo que dura menos se le puede escapar), y mirar ha costado un {cost} de un núcleo. Encendido mientras tanto: {on}.",
+    dg_hand: "Elegir a mano",
+    dg_acc_fcc: "Los terminales nuevos de VS Code compilan C y C++ con Fusion. Es la misma casilla que la de la Biblioteca.", dg_acc_pc: "Al guardar un archivo, Fusion compila lo que toca antes de que lo pidas. Mientras tanto gasta un núcleo más.",
+    dg_no_terminals: "Compila, y eso Fusion lo puede repartir si se lo pides en un terminal: fusion build -- make",
+    dg_pc_counts: "Adelantados: {ahead}. Usados después: {used}.", dg_pc_waste: "Se usa poco de lo que adelanta: mejor apagarlo.",
+    dg_compare: "Antes y ahora", dg_cmp_before: "Antes, sin nada encendido ({date})", dg_cmp_now: "Ahora, con {on}", dg_cmp_nothing: "nada encendido",
+    dg_cmp_cores: "Núcleos de media", dg_cmp_wait: "Tiempo esperando un núcleo", dg_cmp_each: "Tiempo por archivo compilado", dg_cmp_same: "Programas repetidos", dg_cmp_right: "Acertados",
+    dg_cmp_worse: "Ha ido peor que antes: mejor apagarlo.", dg_cmp_better: "Ha ido mejor que antes.", dg_cmp_even: "Sin diferencia que merezca la pena.", dg_cmp_note: "Solo vale si has hecho lo mismo las dos veces.",
+    app_hand: "Elegir", ck_kept: "Lo que se vio en {name}, el {date}.",
+    e_app_use: "El dueño de ese equipo no deja que Fusion use sus aplicaciones desde aquí", e_check_open: "Ese equipo ya está en uso por su dueño: cierra lo que hace sitio allí, espera 20 segundos y repite",
     app_lib_room: "hace sitio · comprobada el {date}", card_room_what: "Mientras está abierta, su equipo no recibe trabajos nuevos.",
     rn_use: "Usar", rn_see: "Ver el render ({p})", rn_title: "Repartir una animación", rn_go: "Lanzar",
     rn_text: "Elige un proyecto: en la lista están los .blend de tu carpeta personal. Sus imágenes y texturas tienen que ir empaquetadas dentro.", rn_text_none: "Escribe la ruta del .blend. Sus imágenes y texturas tienen que ir empaquetadas dentro.",
     rn_scene: "Proyecto (.blend)", rn_frames: "Fotogramas, por ejemplo 1-250 (vacío: los del proyecto)", rn_out: "Guardar los fotogramas en",
-    nav_apps_sheets: "Fichas", sh_intro: "Las fichas guardadas en este Master (fusion type import): qué pide cada una, y qué equipos tienen esa misma, autorizada por su dueño.",
-    sh_empty: "No hay fichas guardadas. Desde un terminal: fusion type import ARCHIVO.json", sh_asks: "Pide: {list}", sh_same: "Con esta misma ficha: {names}", sh_other: "Otra ficha con el mismo nombre (no trabajan en esta): {names}",
+    lib_proven: "Probadas por Fusion", lib_proven_intro: "Programas que ya hemos repartido entre equipos de verdad. Es información: no dice si tú los tienes.",
+    lib_acc: "Acelerar con Fusion en este equipo",
+    lib_acc_off_blender: "Al marcarla, Blender gana un botón en su menú Render. F12 sigue igual.", lib_acc_off_vscode: "Al marcarla, los terminales nuevos de VS Code compilan C y C++ con Fusion: tú sigues escribiendo make. Añade una línea a sus ajustes.",
+    lib_acc_on_blender: "Puesto: en Blender, menú Render, «Renderizar animación con Fusion». Si Blender estaba abierto, ciérralo y vuelve a abrirlo.", lib_acc_on_vscode: "Puesto: abre un terminal nuevo en VS Code y compila como siempre. Lo ya compilado se reutiliza, y los otros equipos ayudan cuando este no da abasto. Si este es mucho más rápido que ellos, se nota sobre todo al volver a compilar; la primera vez tarda más, porque se les envía el compilador.",
+    lib_acc_alone_blender: "El botón está en Blender, pero todavía no ayuda ningún equipo: el render se quedaría esperando.", lib_acc_alone_vscode: "Puesto, pero todavía no ayuda ningún equipo: todo se compila en este.",
+    e_acc_home: "Este Master no sabe cuál es su carpeta personal", e_acc_blender: "No hay ajustes de Blender en la carpeta de este usuario. Abre Blender una vez y repite (el de Flatpak y el de Snap aún no sirven)", e_acc_vscode: "No encuentro VS Code en la carpeta de este usuario. Ábrelo una vez y repite",
+    e_acc_gcc: "Este equipo no tiene GCC, y es el único compilador que Fusion reparte", e_acc_terminal: "Los ajustes de VS Code ya tienen un terminal.integrated.env.linux tuyo: Fusion no lo toca", e_acc_settings: "No entiendo el archivo de ajustes de VS Code: se deja como está", e_acc_changed: "Alguien ha cambiado a mano la línea de Fusion en los ajustes de VS Code: quítala allí (terminal.integrated.env.linux)",
+    lib_help_on: "Ayudan ahora: {names}", lib_help_none: "Ningún equipo conectado ayuda todavía con esto.", lib_help_here: "Abrir el panel de este equipo",
+    lib_help_blender: "Para que ayude también {names}, su dueño marca «Ayudar con Blender» en el panel de ese equipo.", lib_help_compile: "Para que ayude también {names}, su dueño marca «Ayudar a compilar» en el panel de ese equipo.",
+    lib_yours: "Probadas en tus equipos", lib_sheets: "Tus fichas",
+    lib_name_blender: "Blender", lib_name_ray: "Ray", lib_name_mpi: "MPI", lib_name_vscode: "C y C++ (también desde VS Code)", lib_name_video: "Vídeo con FFmpeg", lib_name_zstd: "Comprimir con zstd",
+    card_ray_what: "Reparte las tareas de un script de Python que usa Ray, sin cambiarlo (fusion ray run).",
+    card_ray_needs: "La misma versión de Python y de Ray en cada Worker, un tipo de trabajo para él y Workers que puedan usar redes privadas. Ocupa un Worker entero por nodo.",
+    card_ray_limits: "No reparte un script que no use Ray. Sin la página web de Ray: no hay red hacia fuera.",
+    card_ray_validated: "Probado en el ASUS, el X280 y el T410 (diciembre de 2026, Ray 2.61): resultado correcto, también con el Wi-Fi del X280 apagado un minuto a mitad.",
+    card_video_what: "Parte un vídeo en trozos, los procesa en varios Workers y los une (fusion type run, con una ficha).",
+    card_video_needs: "FFmpeg en cada Worker y una ficha autorizada por el dueño de cada uno. Se ejecuta en caja y sin red.",
+    card_video_limits: "El formato de las fichas está en pruebas: puede cambiar en otra versión. No cambia tu editor de vídeo: es un trabajo aparte.",
+    card_video_validated: "Probado el 24-12-2026 entre el T410 y el IdeaPad: un vídeo en 8 trozos.",
+    card_zstd_what: "Comprime un archivo grande por bloques en varios Workers y los une en uno solo (fusion type run, con una ficha).",
+    card_zstd_needs: "zstd en cada Worker y una ficha autorizada por el dueño de cada uno. Se ejecuta en caja y sin red.",
+    card_zstd_limits: "El formato de las fichas está en pruebas: puede cambiar en otra versión. Con archivos pequeños, enviarlos puede tardar más que comprimirlos.",
+    card_zstd_validated: "Probado el 25-12-2026 entre el T410 y el IdeaPad: 1 GiB en 64 bloques, con un Worker parado a la fuerza a mitad, volvió entero e idéntico.",
+    sh_intro: "Las fichas guardadas en este Master (fusion type import): qué pide cada una, y qué equipos tienen esa misma, autorizada por su dueño.",
+    sh_asks: "Pide: {list}", sh_same: "Con esta misma ficha: {names}", sh_other: "Otra ficha con el mismo nombre (no trabajan en esta): {names}",
     sh_nobody: "Ningún equipo conectado tiene esta ficha. Su dueño la autoriza en cada equipo, con este mismo archivo:", sh_file: "Descargar {name}.json", sh_program: "PROGRAMA",
     sh_k_input: "un archivo o carpeta de este equipo", sh_k_input_end: "un archivo o carpeta de este equipo (*{end})", sh_k_integer: "un número de {min} a {max}", sh_k_choice: "uno de: {of}", sh_k_text: "un texto de hasta {max}: letras, números y . _ -",
     sh_launch: "Lanzar", sh_see: "Verlo ({p})", sh_title: "Lanzar {name}", sh_text: "Rutas de este equipo, enteras o desde ~/. Una carpeta vale por los archivos que tiene justo dentro. No se pisa nada.", sh_per: "Números por trozo (vacío: automático)",
@@ -595,9 +851,9 @@ const T = {
     app_lib_redo: "hay que repetirla: tiene {now}, se comprobó {version}", app_lib_missing: "no la tiene", app_lib_unchecked: "{now} · sin probar",
     app_lib_empty: "Todavía no ha pasado ninguna prueba. Una aplicación entra al pasarla en al menos un equipo.", app_lib_go: "Probar una en Aplicaciones detectadas",
     app_lib_how: "Cómo funciona",
-    card_what: "Qué hace", card_needs: "Qué necesita", card_limits: "Qué no hace", card_validated: "Estado de validación",
+    card_needs: "Qué necesita", card_limits: "Qué no hace", card_validated: "Estado de validación",
     card_blender_what: "Reparte los fotogramas de una animación entre Workers (fusion render).",
-    card_blender_needs: "Blender en cada Worker y un tipo blender-render que use el adaptador blender. Se ejecuta en caja y sin red.",
+    card_blender_needs: "Blender en cada Worker y «Ayudar con Blender» marcado en su panel (o un tipo blender-render que use el adaptador blender). Se ejecuta en caja y sin red.",
     card_blender_limits: "Reparte por fotogramas: un fotograma nunca se divide entre equipos. La escena se revisa, con Blender, en el equipo que lanza la orden antes de enviarla.",
     card_blender_validated: "Probado en equipos reales (ASUS, X280 y T410, diciembre de 2026, Blender 4.5 LTS): un proyecto repartido entre dos equipos y un Worker cortado a mitad sin fotogramas perdidos ni repetidos. Los fotogramas de procesadores distintos se comparan con tolerancia (PSNR de al menos 60 dB), no byte a byte.",
     card_mpi_what: "Ejecuta los procesos de un programa MPI en una red privada entre Workers (fusion mpi run).",
@@ -605,7 +861,7 @@ const T = {
     card_mpi_limits: "Si cae un miembro, fusion mpi run para el grupo pero no lo vuelve a lanzar (sin puntos de control, empezaría de cero). Volver a lanzarlo es de las plantillas con \"restart\".",
     card_mpi_validated: "Probado entre el ASUS y el X280 por Wi-Fi (Open MPI 4.1.6) y entre el ASUS y el T410 (18-12-2026, programa sin publicar).",
     card_vscode_what: "Compila un proyecto C o C++ en varios Workers a la vez (fusion build -- make -j8), cada unidad con el compilador de este Master.",
-    card_vscode_needs: "GCC en este Master, y Workers arrancados con --compile-units (necesitan bubblewrap). VS Code solo hace falta en tu equipo.",
+    card_vscode_needs: "GCC en este Master, y Workers con «Ayudar a compilar» marcado en su panel, o arrancados con --compile-units (necesitan bubblewrap). VS Code solo hace falta en tu equipo.",
     card_vscode_limits: "Por ahora solo GCC. El enlazado, y las unidades con opciones que tienen que quedarse aquí, se hacen en local.",
     card_vscode_validated: "Probado el 25-12-2026 entre el T410 y el IdeaPad con el GCC 16.2.0 del ASUS: el mismo archivo objeto, byte a byte, en los dos.",
     e_args: "Demasiados argumentos (como mucho 64)",
@@ -1788,6 +2044,14 @@ function drawBackups(data) {
   })));
 }
 
+// «blender true», «steam-620 prefer false»: said as the page calls them.
+function logDetail({ action, detail }) {
+  if (action !== "accelerate" && action !== "app-use") return detail;
+  const words = detail.split(" "), on = t(words.pop() === "true" ? "ad_log_on" : "ad_log_off"), key = words.pop();
+  const what = t(`ch_n_${key}`);
+  return `${words.length ? `${words.join(" ")}: ` : ""}${what}: ${on}`;
+}
+
 function drawAdmin(data) {
   const focused = document.activeElement?.dataset?.focus; // given back after the redraw
   drawTabs(data);
@@ -1866,7 +2130,7 @@ function drawAdmin(data) {
     mark.append(svg("use", { href: `#${LOG_ICONS[entry.action] ?? "i-info"}` }));
     const time = el("time", "num", when(entry.ms));
     time.dateTime = new Date(entry.ms).toISOString();
-    item.append(time, mark, el("p", "", t(`ad_log_${entry.action.replaceAll("-", "_")}`, { name: entry.node_name ?? "?", d: entry.detail })));
+    item.append(time, mark, el("p", "", t(`ad_log_${entry.action.replaceAll("-", "_")}`, { name: entry.node_name ?? "?", d: logDetail(entry) })));
     return item;
   })));
 
@@ -2786,39 +3050,67 @@ function drawPrefs() {
 
 // ---- Applications: what passed a check, and what each machine's menu has ----
 
-const appsTab = () => ["detected", "sheets"].includes(routeArg) ? routeArg : "library";
+const appsTab = () => routeArg === "detected" ? "detected" : "library";
 const appDate = (ms) => new Date(ms).toLocaleDateString(lang, { dateStyle: "short" });
 const appLabel = (node) => node.alias || node.name;
-// Hidden until asked: most of a menu, and nothing Fusion can share out.
-const APP_HIDDEN = ["game", "settings"];
+const appKind = (app) => ["game", "settings", "terminal"].includes(app.category) ? app.category : "app";
+const techNames = (keys) => keys.map((key) => t(`ch_n_${key}`)).join(" · ");
 
-function appDoes(app) {
-  const td = el("td");
-  td.append(el("span", "apps-line", t(`app_answer_${app.answer}`)));
-  const note = (text) => td.append(el("span", "apps-note muted", text));
-  if (app.id === "vscode") note(t("app_helps_vscode"));
-  if (app.answer === "room" && !app.known) note(t("app_room_unknown"));
+function appDoes(app, data, label) {
+  const td = el("td"), line = (text, look = "apps-note muted") => td.append(el("span", look, text));
+  const kind = appKind(app);
+  line(t(app.id === "mpi" ? "app_mpi" : app.known ? `app_answer_${app.answer}` : { game: "app_can_game", app: "app_can_app" }[kind] ?? "app_can_little"), "apps-does");
+  if (app.id in data.accelerate) line(t(data.accelerate[app.id] ? "app_acc_on" : "app_acc_off"), data.accelerate[app.id] ? "apps-note state-ok" : "apps-note muted");
+  for (const [node, keys] of Object.entries(app.on)) {
+    line(t("app_on", { node: label(node), what: techNames(keys) }), "apps-note state-ok");
+    td.lastChild.append(" ", ...keys.map((key) => techArt(key, true)));
+  }
   return td;
 }
 
-// The box is ticked by passing the check, not by the click: the click starts it.
-function tryBox(app) {
-  const wrap = el("span", "mg-check ck-try");
-  const box = el("input");
-  const passed = app.status === "checked";
-  Object.assign(box, { type: "checkbox", id: `ck-try-${app.id}`, checked: passed, disabled: passed });
-  const name = el("label", "", passed ? t("app_status_checked") : app.status === "redo" ? t("app_status_redo") : t("app_try"));
-  name.htmlFor = box.id;
-  box.addEventListener("click", (event) => { event.preventDefault(); startCheck(app.id, app.name); });
-  wrap.append(box, name);
-  return passed ? [wrap, tryAgain(app)] : [wrap];
+// One that helps, but would take nothing now, says why.
+const held = (node) => node && ["paused", "drained", "busy"].find((why) => node[why]);
+const helperName = (data, id) => {
+  const node = data.nodes.find((one) => one.id === id), name = node ? appLabel(node) : id;
+  return held(node) ? t(`app_held_${held(node)}`, { name }) : name;
+};
+
+// Where it is, and which machines help with it or could.
+function appWhere(app, data, label) {
+  const td = el("td"), line = (text, look, why = "") => { const note = el("span", look, text); if (why) note.title = why; td.append(note); };
+  const names = (ids) => ids.map(label).join(" · ");
+  line(t("app_at", { names: names(app.nodes) }), "apps-does");
+  if (!app.known) { line(t("app_help_own"), "apps-note muted"); return td; }
+  const now = data.helpers[app.id] ?? [], online = data.nodes.filter((node) => node.state === "online").map((node) => node.id);
+  const could = online.filter((id) => !now.includes(id));
+  const ready = now.some((id) => !held(data.nodes.find((one) => one.id === id)));
+  line(now.length ? t("app_help_now", { names: now.map((id) => helperName(data, id)).join(" · ") }) : t("app_help_none"), `apps-note ${ready ? "state-ok" : "muted"}`);
+  if (could.length && app.id !== "mpi") line(t("app_help_could", { names: names(could) }), "apps-note muted", t("app_help_box"));
+  return td;
+}
+
+function appButton(text, run) {
+  const button = el("button", "btn ck-more", text);
+  button.type = "button";
+  button.addEventListener("click", run);
+  return button;
+}
+
+// The same two for every one: try it, and choose.
+function appButtons(app) {
+  const wrap = el("div", "ck-buttons"), tried = app.status === "checked";
+  if (app.can_check || app.menu) {
+    // The library's have a sample; with nobody to run it, they are watched.
+    const button = appButton(t(tried ? "app_try_again" : "app_try"), () => startCheck(app.id, app.name, "", app.known && !app.can_check));
+    button.id = `ck-try-${app.id}`;
+    wrap.append(button);
+  }
+  if (app.menu) wrap.append(appButton(t("app_hand"), () => openChoice(app.id, app.name)));
+  return wrap;
 }
 
 function tryAgain(app) {
-  const button = el("button", "btn ck-more", t("app_try_again"));
-  button.type = "button";
-  button.addEventListener("click", () => startCheck(app.id, app.name));
-  return button;
+  return appButton(t("app_try_again"), () => startCheck(app.id, app.name));
 }
 
 // ---- The check of an application, step by step as its machines answer ----
@@ -2837,17 +3129,18 @@ const CK_CELLS = (() => { // the three faces of Fusion's cube, 9 cells each, fro
   return cells.sort((one, other) => other.y - one.y);
 })();
 
-async function startCheck(app, name, node = "") {
+async function startCheck(app, name, node = "", only_seen = false) {
   let answer;
   try {
-    answer = await act("app-check", { id: app, node });
+    answer = await act("app-check", { id: app, node, only_seen });
   } catch (error) {
     // One started from another tab: this window shows that one.
     const busy = error.message === t("e_check_busy") && (await checkState().catch(() => null))?.app === app;
     if (!busy) { say(error.message, "bad"); play("bad"); return; }
   }
-  openCheck({ app, name, node, load: checkState, view: (state) => state.kind === "room" ? roomView(state, name) : state.kind === "compile" ? compileView(state) : framesView(state) },
-    t("ck_title", { app: name }), t({ blender: "ck_intro", vscode: "ck_intro_compile" }[app] ?? "ck_intro_room", { app: name }));
+  if (check?.app !== app) check = null;
+  openCheck({ app, name, node, only_seen, load: checkState, view: (state) => state.kind === "room" ? roomView(state, name) : state.kind === "compile" ? compileView(state) : framesView(state) },
+    t(only_seen ? "ck_seen_title" : "ck_title", { app: name }), t(only_seen ? "ck_seen_intro" : { blender: "ck_intro", vscode: "ck_intro_compile" }[app] ?? "ck_intro_room", { app: name }));
   if (answer?.choose) return chooseMachine(check, answer.choose);
   followCheck(check);
 }
@@ -2864,9 +3157,14 @@ function openCheck(mine, title, intro) {
   $("ck-steps").replaceChildren();
   $("ck-intro").textContent = intro;
   $("ck-command").replaceChildren();
+  $("ck-seen").replaceChildren();
+  dialog.classList.remove("ck-only-seen");
+  $("ck-enough").hidden = true;
   $("ck-result").textContent = "";
   $("ck-result").className = "ck-result";
   $("ck-again").hidden = true;
+  $("ck-again").textContent = t("ck_again");
+  $("ck-seen").dataset.shown = "";
   $("ck-stop").hidden = !mine.keeps;
   $("ck-close").textContent = t(mine.keeps ? "ad_close" : "ad_cancel");
   if (!dialog.open) dialog.showModal();
@@ -2874,14 +3172,15 @@ function openCheck(mine, title, intro) {
 }
 
 // It is on several machines: on which one it will be opened.
-function chooseMachine(mine, machines) {
+function chooseMachine(mine, machines, chosen = (node) => startCheck(mine.app, mine.name, node, mine.only_seen)) {
   mine.result = "choose"; // nothing runs yet: closing cancels nothing
+  $("ck-dialog").classList.remove("ck-only-seen");
   $("ck-intro").textContent = t("ck_choose", { app: mine.name });
   $("ck-steps").replaceChildren(...machines.map((machine) => {
     const item = el("li", "ck-machine");
     const button = el("button", "btn", machine.name);
     button.type = "button";
-    button.addEventListener("click", () => startCheck(mine.app, mine.name, machine.id));
+    button.addEventListener("click", () => chosen(machine.id));
     item.append(button);
     return item;
   }));
@@ -2940,19 +3239,24 @@ function framesView(state) {
   return { steps, shots, done, total: 2 + 2 * state.runs.length };
 }
 
-// Whoever is there opens it and closes it; the machine tells whether it is in use.
+// Fusion opens it, or whoever is there; the machine tells whether it is in use.
 function roomView(state, app) {
   const [run] = state.runs;
   const words = { app, name: run.name };
   const seen = run.state === "close" || run.state === "completed" || run.reason === "not-closed";
   const over = run.state === "completed", bad = run.state === "failed", live = !state.result;
+  const opening = state.opens ? state.seen?.not_started ? "ck_open_you" : "ck_open_doing" : "ck_room_open";
   const steps = [
     { key: "menu", mark: "ok", text: t("ck_room_menu", words) },
-    { key: "open", mark: seen ? "ok" : bad ? "bad" : live ? "now" : "off", text: t(seen ? "ck_room_opened" : bad ? `ck_room_${run.reason}` : "ck_room_open", words),
-      link: !seen && appsData?.nodes.some((node) => node.id === run.node && node.here) ? { href: "http://127.0.0.1:50056/", text: t("app_room_here"), away: true } : null },
-    { key: "held", mark: seen ? "ok" : "next", text: t("ck_room_held", words) },
+    { key: "open", mark: seen ? "ok" : bad ? "bad" : live ? "now" : "off", text: t(seen ? "ck_room_opened" : bad ? state.opens && run.reason === "not-open" ? "ck_open_you" : `ck_room_${run.reason}` : opening, words),
+      link: !seen && !state.opens && appsData?.nodes.some((node) => node.id === run.node && node.here) ? { href: "http://127.0.0.1:50056/", text: t("ch_panel"), away: true } : null },
+    ...state.only_seen ? [] : [{ key: "held", mark: seen ? "ok" : "next", text: t("ck_room_held", words) }],
+    ...state.seen?.open ? [{ key: "watch", mark: state.seen.ended ? "ok" : live ? "now" : "off",
+      text: t(state.seen.ended === "not-marked" ? "ck_seen_unmarked" : state.seen.ended ? "ck_seen_over" : "ck_seen_now", { ...words, time: span(state.seen.seconds * 1000) }) }] : [],
     { key: "close", mark: over ? "ok" : bad && seen ? "bad" : seen && live ? "now" : "next", text: t(over ? "ck_room_closed" : bad && seen ? `ck_room_${run.reason}` : "ck_room_close", words) },
   ];
+  if (state.only_seen) steps[steps.length - 1] = { key: "close", mark: over ? "ok" : bad && seen ? "bad" : "next", text: t(bad && seen ? `ck_room_${run.reason}` : "ck_seen_close", words) };
+  if (state.only_seen && over) steps.pop();
   const shots = [{ name: `${run.name}: ${t(run.state === "close" ? "ck_room_busy" : "ck_room_free")}`, look: run.state === "close" ? "app" : over ? "free" : live ? "wait" : "none", fill: () => {
     if (over) return el("span", "ck-free", "✓");
     const win = el("div", "ck-app");
@@ -2961,6 +3265,201 @@ function roomView(state, app) {
     return win;
   } }];
   return { steps, shots, done: over ? 4 : seen ? 3 : 1, total: 4 };
+}
+
+// What its machine sees of it, as it goes; at the end, the answer. Written
+// again whole: numbers change every two seconds, and nothing here is announced.
+function drawSeen(state) {
+  const seen = state.seen, box = $("ck-seen");
+  $("ck-enough").hidden = !seen?.open || !!seen.ended || state.enough || !!state.result;
+  const shown = JSON.stringify([seen, state.before, state.result, lang]);
+  if (!seen?.open || box.dataset.shown === shown && box.children.length) return;
+  box.dataset.shown = shown;
+  const { fcm, fcc, pc } = seen, p = (part) => `${num(part * 100)} %`;
+  const part = (key, texts) => {
+    const item = el("section", "ck-tech");
+    item.append(el("h3", "", t(key)), ...texts.map((text) => el("p", "", text)));
+    return item;
+  };
+  const counts = { r: num(fcc.repeated), n: num(fcc.launched), time: span(Math.max(1000, fcc.repeated_ms)) };
+  const cores = [t("dg_cores", { cores: num(fcm.cores, 1), cpus: num(fcm.cpus), peak: num(fcm.peak, 1) }),
+    t(`dg_fcm_${fcm.is}`, { p: p({ waits: fcm.waiting, one: fcm.one, full: fcm.full }[fcm.is] ?? 0) })];
+  if (fcm.at_once > 1) cores.push(t(fcm.at_once_of ? "dg_once" : "dg_once_other", { n: num(fcm.at_once), of: fcm.at_once_of }));
+  cores.push(t("dg_more", { threads: num(fcm.threads), memory: bytes(fcm.memory) }));
+  if (seen.card?.drawing != null) cores.push(t("dg_card", { p: p(seen.card.drawing) }));
+  if (seen.machine?.speed) cores.push(t("dg_speed", { speed: t(`dg_speed_${seen.machine.speed}`) }));
+  const on = onNames(seen);
+  const facts = [
+    part("dg_fcm", cores),
+    part("dg_fcc", [t(`dg_fcc_${fcc.is}`, counts)]),
+    part("dg_pc", [t(`dg_pc_${pc.is}`, { r: num(pc.right), n: num(pc.bets) }), t("dg_disk", { size: bytes(seen.disk?.read ?? 0) })]),
+    el("p", "muted", t(on ? "dg_foot_on" : "dg_foot", { looks: num(seen.looks), ms: num(seen.every_ms), cost: `${num(seen.cost * 100, 1)} %`, on })),
+  ];
+  const verdict = el("p", `ck-verdict ck-verdict-${seen.ended ? seen.verdict : "wait"}`, t(seen.ended ? `dg_${seen.verdict}` : "dg_wait"));
+  if (!seen.ended) { box.replaceChildren(verdict, ...facts); return; }
+  // First what can be done about it; what it goes by, for who wants to know.
+  const more = el("details", "ck-facts"), choice = el("div", "ck-choice");
+  more.append(el("summary", "", t("dg_details")), ...facts);
+  box.replaceChildren(verdict, ...state.before && state.before.at_ms !== seen.at_ms ? [drawCompared(state.before, seen)] : [], choice, more);
+  fillChoice(check, state.runs[0].node, choice);
+}
+
+// What each one does, drawn: it moves while it is switched on.
+const ART = {
+  ahead: "early", files: "early", vscode: "keep", shaders: "keep", blender: "split", prefer: "first", room: "aside",
+};
+const SHAPES = {
+  first: ["M1 2h5l6 6-6 6H1l6-6z", "M10 2h5l6 6-6 6h-5l6-6z", "M19 2h5l6 6-6 6h-5l6-6z"], // goes in front
+  early: ["M28 1h2v14h-2z", "M18 2h8v3h-8z", "M18 6.5h8v3h-8z", "M18 11h8v3h-8z"], // there before it is asked for
+  keep: ["M2 12h28v3H2z", "M6 9h20v2H6z", "M6 6h20v2H6z", "M6 3h20v2H6z"], // piled up for the next time
+  split: ["M11 3h4v4h-4z", "M17 3h4v4h-4z", "M11 9h4v4h-4z", "M17 9h4v4h-4z"], // a part for each machine
+  aside: ["M11 2h10v12H11z", "M4 5h4v6H4z", "M24 5h4v6h-4z"], // the rest makes room
+};
+function techArt(key, on) {
+  const kind = ART[key], art = svg("svg", { viewBox: "0 0 32 16", class: `art art-${kind}${on ? " art-on" : ""}`, "aria-hidden": "true" });
+  art.append(...SHAPES[kind].map((d) => svg("path", { d })));
+  return art;
+}
+
+const ON = { fcm: "prefer", fcc: "vscode", pc: "ahead", files: "files", shaders: "shaders" };
+const onNames = (seen) => techNames(Object.keys(ON).filter((key) => seen.on?.[key]).map((key) => ON[key]));
+
+// The same application with nothing switched on, and now.
+function drawCompared(before, seen) {
+  const box = el("section", "ck-tech"), table = el("table"), head = el("tr"), p = (part) => part == null ? "—" : `${num(part * 100, 1)} %`;
+  const each = (one) => one.compiles ? one.compiling_ms / one.compiles : null;
+  const time = (ms) => ms == null ? "—" : `${num(ms / 1000, 2)} s`;
+  const both = [before, seen];
+  const rows = [["cores", both.map((one) => num(one.fcm.cores, 1))], ["wait", both.map((one) => p(one.fcm.wait))]];
+  if (both.some(each)) rows.push(["each", both.map((one) => time(each(one)))]);
+  if (both.some((one) => one.fcc.launched)) rows.push(["same", both.map((one) => `${num(one.fcc.repeated)} / ${num(one.fcc.launched)}`)], ["right", both.map((one) => `${num(one.pc.right)} / ${num(one.pc.bets)}`)]);
+  const names = ["", t("dg_cmp_before", { date: appDate(before.at_ms) }), t("dg_cmp_now", { on: onNames(seen) || t("dg_cmp_nothing") })];
+  head.append(...names.map((name) => Object.assign(el(name ? "th" : "td", "", name), name ? { scope: "col" } : {})));
+  const body = el("tbody"), top = el("thead");
+  top.append(head);
+  body.append(...rows.map(([key, values]) => {
+    const row = el("tr");
+    row.append(Object.assign(el("th", "", t(`dg_cmp_${key}`)), { scope: "row" }), ...values.map((value) => el("td", "", value)));
+    return row;
+  }));
+  table.append(top, body);
+  box.append(el("h3", "", t("dg_compare")), table);
+  if (onNames(seen)) {
+    // Compiling, what a file takes; otherwise, what it waited for a core.
+    const [was, is] = both.map(each), wait = both.map((one) => one.fcm.wait);
+    const change = was && is ? (is - was) / was / 0.1 : wait.includes(null) ? 0 : (wait[1] - wait[0]) / 0.05;
+    const says = change >= 1 ? "worse" : change <= -1 ? "better" : "even";
+    box.append(el("p", { worse: "state-bad", better: "state-ok" }[says] ?? "", t(`dg_cmp_${says}`)));
+  }
+  box.append(el("p", "muted", t("dg_cmp_note")));
+  return box;
+}
+
+// What can be used for it on that machine: every one can be ticked, and says
+// whether it is worth it.
+async function fillChoice(mine, node, box) {
+  let look;
+  try {
+    look = await act("app-look", { id: mine.app, node });
+  } catch (error) {
+    box.replaceChildren(el("p", "state-bad", error.message));
+    return null;
+  }
+  if (check !== mine || look.choose) return look;
+  drawChoice(mine, look, box);
+  return look;
+}
+
+// `flipped`: the one just switched, when it is drawn again because of it.
+function drawChoice(mine, look, box, flipped = "") {
+  const words = { app: look.name, name: look.node_name }, seen = look.seen;
+  const tags = { true: ["good", "ch_good"], false: ["bad", "ch_bad"], null: ["maybe", "ch_maybe"] };
+  const picks = look.techs.map((tech) => {
+    const pick = el("div", "ck-pick"), field = el("div", "field mg-check"), tick = el("input"), label = el("label", "", t(`ch_n_${tech.key}`));
+    const [kind, says] = tags[String(tech.good)], tag = el("span", `ck-tag ck-tag-${kind}`, t(says));
+    Object.assign(tick, { type: "checkbox", id: `ch-${tech.key}`, checked: tech.on });
+    label.htmlFor = tick.id;
+    const n = tech.n ?? {}, part = typeof tech.n === "number" ? `${num(tech.n * 100)} %` : "", size = bytes(typeof tech.n === "number" ? tech.n : n.kept ?? 0);
+    const what = t({ vscode: "dg_acc_fcc", ahead: "dg_acc_pc", prefer: look.can_speed ? "ch_w_prefer" : "ch_w_prefer_only" }[tech.key] ?? `ch_w_${tech.key}`);
+    const why = el("p", "legend muted", `${what} ${t(`ch_y_${tech.key}_${tech.why}`, { p: part, size, most: bytes(n.most ?? 0), n: num(typeof tech.n === "number" ? tech.n : 0), secs: num((typeof tech.n === "number" ? tech.n : 0) / 1000, 1) })}`);
+    if (tech.key === "ahead" && tech.on && n.ahead) why.append(" ", t("dg_pc_counts", { ahead: num(n.ahead), used: num(n.used) }), ...n.ahead >= 10 && n.used < n.ahead * 0.6 ? [" ", t("dg_pc_waste")] : []);
+    const state = el("p", "legend");
+    state.setAttribute("role", "status");
+    why.id = `${tick.id}-why`;
+    tag.id = `${tick.id}-tag`;
+    tick.setAttribute("aria-describedby", `${tag.id} ${why.id}`);
+    tick.addEventListener("change", () => flip(mine, look, tech, tick, state, box));
+    field.append(tick, label, techArt(tech.key, tech.on));
+    pick.dataset.tech = tech.key;
+    pick.append(field, tag, why, state);
+    return pick;
+  });
+  const notes = [];
+  if (!look.known) notes.push(t(look.category === "game" ? "ch_share_game" : "ch_share_no"));
+  if (seen?.compiles && look.known !== "vscode") notes.push(t("dg_no_terminals"));
+  box.replaceChildren(el("h3", "", t("dg_hand")), ...picks, ...notes.map((text) => el("p", "legend muted", text)));
+  if (flipped) return glow(picks.find((pick) => pick.dataset.tech === flipped));
+  move(box, [{ opacity: 0 }, { opacity: 1 }], { duration: 200, easing: "steps(5)" });
+  // The verdict of each one is stamped, one after another.
+  picks.forEach((pick, i) => move(pick.querySelector(".ck-tag"), [{ transform: "scale(1.7) rotate(-6deg)", opacity: 0 }, { transform: "scale(0.94)", opacity: 1, offset: 0.7 }, { transform: "none" }],
+    { duration: 260, delay: 160 + i * 90, fill: "backwards" }));
+}
+
+// Disabling a control drops the keyboard's focus: it goes back, unless it is
+// already somewhere else.
+function release(control) {
+  control.disabled = false;
+  if (document.activeElement === document.body) control.focus({ preventScroll: true });
+}
+
+async function flip(mine, look, tech, tick, state, box) {
+  const wanted = tick.checked, words = { name: look.node_name };
+  const say = (text, look = "muted", ...more) => { state.className = `legend state-${look}`; state.replaceChildren(text, ...more); };
+  tick.disabled = true;
+  say(t("ch_saving", words));
+  try {
+    await act("app-use", { id: look.app, node: look.node, key: tech.key, on: wanted });
+  } catch (error) {
+    tick.checked = !wanted;
+    release(tick);
+    if (error.message !== t("e_app_use")) return say(error.message, "bad");
+    // Only that machine's owner can give it, there.
+    const link = Object.assign(el("a", "", t("ch_panel")), { href: "http://127.0.0.1:50056/", target: "_blank", rel: "noopener" });
+    return say(t("ch_permission", words), "bad", ...look.here ? [" ", link] : []);
+  }
+  // On when its machine says so, not when it is asked.
+  for (let i = 0; i < 16 && check === mine; i++) {
+    const now = await act("app-look", { id: look.app, node: look.node }).catch(() => null);
+    if (check !== mine || !box.contains(tick)) return;
+    if (now?.techs?.find((one) => one.key === tech.key)?.on === wanted) {
+      drawChoice(mine, now, box, tech.key);
+      $(tick.id)?.focus();
+      poll();
+      return;
+    }
+    await new Promise((wake) => setTimeout(wake, 500));
+  }
+  release(tick);
+  say(t("ch_slow", words), "bad");
+}
+
+// Choosing without trying it again: what it goes by is what was seen, if it was.
+async function openChoice(app, name, node = "") {
+  check = null;
+  openCheck({ app, name, node, only_seen: true, result: "kept" }, name, "");
+  const mine = check, box = $("ck-seen");
+  $("ck-dialog").classList.add("ck-only-seen");
+  $("ck-close").textContent = t("ad_close");
+  const look = await fillChoice(mine, node, box);
+  if (check !== mine || !look) return;
+  if (look.choose) return chooseMachine(mine, look.choose, (machine) => openChoice(app, name, machine));
+  mine.node = look.node;
+  $("ck-intro").textContent = t("ck_intro_choice", { app: name, name: look.node_name });
+  $("ck-again").textContent = t("app_watch");
+  $("ck-again").hidden = false;
+  if (!look.seen) return;
+  drawSeen({ seen: look.seen, before: look.before, result: "kept", runs: [{ node: look.node, name: look.node_name }] });
+  $("ck-intro").append(" ", t("ck_kept", { name: look.node_name, date: appDate(look.seen.at_ms) }));
 }
 
 // Each machine compiles the sample; what it shows is its own: compiler and object size.
@@ -2990,6 +3489,7 @@ function compileView(state) {
 }
 
 function drawCheck(mine, state) {
+  if (state.kind === "room") drawSeen(state);
   const { steps, shots: screens, done, total, says } = mine.view(state);
 
   // Only what changed is written again: the rest keeps still, also for a screen reader.
@@ -3059,7 +3559,7 @@ function drawCheck(mine, state) {
   }
   const passed = { room: "ck_passed_room", compile: "ck_passed_compile" }[state.kind] ?? "ck_passed";
   if (state.kind === "compile" && good) $("ck-command").replaceChildren(command("fusion build -- make -j8"));
-  $("ck-result").textContent = says ?? t({ passed, alone: "ck_alone", failed: "ck_bad", stopped: "ck_stopped" }[state.result], { app: mine.name });
+  $("ck-result").textContent = state.only_seen && good ? "" : says ?? t({ passed, alone: "ck_alone", failed: "ck_bad", stopped: "ck_stopped" }[state.result], { app: mine.name });
   $("ck-result").className = `ck-result ${good ? "state-ok" : state.result === "failed" ? "state-bad" : "muted"}`;
   $("ck-close").textContent = t("ad_close");
   $("ck-again").hidden = !!mine.keeps;
@@ -3076,7 +3576,8 @@ function endCheck() {
 }
 $("ck-dialog").addEventListener("close", endCheck); // also Esc
 $("ck-close").addEventListener("click", endCheck);
-$("ck-again").addEventListener("click", () => startCheck(check.app, check.name, check.node));
+$("ck-enough").addEventListener("click", () => act("app-check-enough").catch((error) => say(error.message, "bad")));
+$("ck-again").addEventListener("click", () => startCheck(check.app, check.name, check.node, check.only_seen));
 
 // ---- A Blender animation from the page: choose it, launch it, see it done ----
 
@@ -3201,7 +3702,7 @@ function drawAppsSheets(data) {
     }));
   }
   arrive(box, "apps-sheets");
-  $("apps-sheets-empty").hidden = data.sheets.length > 0;
+  $("apps-sheets-win").hidden = data.sheets.length === 0;
 }
 
 async function launchSheet(entry) {
@@ -3275,40 +3776,44 @@ function drawAppsDetected(data) {
   const label = (id) => nodes.has(id) ? appLabel(nodes.get(id)) : id;
   const sorted = [...data.nodes].sort((a, b) => (a.state === "online" ? 0 : 1) - (b.state === "online" ? 0 : 1));
   fillSelect("apps-f-node", [["", t("ad_lf_any")], ...sorted.map((node) => [node.id, appLabel(node)])]);
-  const only = $("apps-f-node").value;
-  const all = $("apps-f-all").checked;
+  const kinds = ["app", "game", "settings", "terminal"].filter((kind) => data.detected.some((app) => appKind(app) === kind));
+  fillSelect("apps-f-kind", [["", t("app_kind_all")], ...kinds.map((kind) => [kind, t(`app_kind_${kind}`)])]);
+  const only = $("apps-f-node").value, kind = $("apps-f-kind").value;
   const search = $("apps-f-search").value.trim().toLowerCase();
   const notes = [];
-  for (const node of sorted.filter((node) => node.state === "online")) {
+  for (const node of sorted) {
+    if (node.state !== "online") { notes.push(t("app_share_offline", { node: appLabel(node) })); continue; }
     if (node.busy) notes.push(t("app_busy", { node: appLabel(node) }));
     if (node.apps !== "shared") notes.push(t(`app_share_${node.apps}`, { node: appLabel(node) }));
+    else if (!node.usable) notes.push(t("app_share_see", { node: appLabel(node) }));
   }
   $("apps-share").replaceChildren(...notes.map((text) => el("li", "muted", text)));
 
-  const rows = data.detected.map((app) => {
-    const row = el("tr");
-    row.dataset.app = app.id;
-    row.dataset.key = app.id;
-    const head = el("th");
-    head.scope = "row";
-    const name = el("span", "apps-line", app.name);
-    name.title = app.name;
-    head.append(name);
-    const status = el("td", app.status === "checked" ? "state-ok" : "muted");
-    status.append(...(app.can_check ? tryBox(app) : [t(`app_status_${app.status}`)]));
-    row.append(head, appDoes(app), el("td", "", app.nodes.map(label).join(" · ")), status);
-    row.hidden = (!all && APP_HIDDEN.includes(app.category))
-      || (!!only && !app.nodes.includes(only))
-      || (!!search && !app.name.toLowerCase().includes(search));
-    return row;
-  });
-  $("apps-rows").replaceChildren(...rows);
-  // Filters in the key: filtering shows other rows, it does not animate them.
-  arrive($("apps-rows"), `apps-rows ${only} ${all} ${search}`);
-  $("apps-none").hidden = rows.some((row) => !row.hidden);
-  // Said once under the table, not on every row that can make room.
-  $("apps-room").hidden = !data.detected.some((app) => app.answer === "room");
-  $("apps-room-here").hidden = !data.nodes.some((node) => node.here);
+  const shown = data.detected.filter((app) => (!kind || appKind(app) === kind) && (!only || app.nodes.includes(only)) && (!search || app.name.toLowerCase().includes(search)));
+  $("apps-count").textContent = t("app_shown", { n: num(shown.length), all: num(data.detected.length) });
+  const body = $("apps-rows");
+  // A menu may have hundreds: written again only when something changed.
+  const written = JSON.stringify([shown, data.nodes.map((node) => [node.id, appLabel(node), node.state, held(node)]), data.helpers, data.accelerate, lang]);
+  if (body.dataset.written !== written || appsRow) {
+    body.dataset.written = written;
+    body.replaceChildren(...shown.map((app) => {
+      const row = el("tr");
+      row.dataset.app = app.id;
+      row.dataset.key = app.id;
+      const head = el("th");
+      head.scope = "row";
+      const name = el("span", "apps-line", app.name);
+      name.title = app.name;
+      head.append(name, el("span", "apps-note muted", t(`app_kind_${appKind(app)}`)));
+      const status = el("td");
+      status.append(...app.status === "checked" ? [el("span", "apps-note state-ok", `✓ ${t("app_status_checked")}`)] : app.status === "redo" ? [el("span", "apps-note muted", t("app_status_redo"))] : [], appButtons(app));
+      row.append(head, appDoes(app, data, label), appWhere(app, data, label), status);
+      return row;
+    }));
+    // Filters in the key: filtering shows other rows, it does not animate them.
+    arrive(body, `apps-rows ${only} ${kind} ${search}`);
+  }
+  $("apps-none").hidden = shown.length > 0;
   const manual = data.manual.filter((entry) => !only || entry.nodes.includes(only));
   $("apps-manual").hidden = data.manual.length + data.omitted_types === 0;
   $("apps-manual-title").textContent = t("app_manual", { n: num(data.manual.length + data.omitted_types) });
@@ -3317,12 +3822,10 @@ function drawAppsDetected(data) {
   $("apps-omitted").textContent = data.omitted_types ? t("app_omitted", { n: num(data.omitted_types) }) : "";
 
   if (!appsRow) return null;
-  const target = rows.find((row) => row.dataset.app === appsRow);
-  if (target?.hidden) {
+  const target = [...body.children].find((row) => row.dataset.app === appsRow);
+  if (!target && (search || only || kind) && data.detected.some((app) => app.id === appsRow)) {
     // A filter hides the row the link asks for: the filters go.
-    $("apps-f-search").value = "";
-    $("apps-f-node").value = "";
-    $("apps-f-all").checked = true;
+    for (const id of ["apps-f-search", "apps-f-node", "apps-f-kind"]) $(id).value = "";
     return drawAppsDetected(data);
   }
   appsRow = "";
@@ -3335,6 +3838,7 @@ function appCellText(cell) {
     case "checked": return cell.version ? t("app_lib_checked", { version: cell.version, date }) : t("app_lib_room", { date });
     case "failed": return t("app_lib_failed", { date, reason: cell.reason })
       + (cell.ok_ms == null ? "" : ` · ${t("app_lib_last_ok", { version: cell.version, date: appDate(cell.ok_ms) })}`);
+    case "seen": return t("app_lib_seen", { date });
     case "redo": return t("app_lib_redo", { now: cell.now, version: cell.version });
     case "unchecked": return t("app_lib_unchecked", { now: cell.now || "?" });
     default: return t("app_lib_missing");
@@ -3344,7 +3848,89 @@ function appCellText(cell) {
 let renderData = null; // the render launched from the page, as the last poll saw it
 const rendering = () => renderData != null && renderData.result == null;
 
+// What we shared out among real machines, whatever this Fusion has: each one has its evidence in ROADMAP.md.
+const PROVEN = ["blender", "ray", "mpi", "vscode", "video", "zstd"];
+
+function drawAppsProven() {
+  const box = $("apps-proven");
+  if (box.dataset.lang === lang) return;
+  box.dataset.lang = lang;
+  box.replaceChildren(...PROVEN.map((id) => {
+    const card = el("article", "apps-card");
+    card.dataset.key = id;
+    const head = el("header");
+    head.append(el("h3", "", t(`lib_name_${id}`)));
+    const more = el("details");
+    const facts = el("dl", "facts");
+    for (const part of ["needs", "limits", "validated"]) facts.append(el("dt", "", t(`card_${part}`)), el("dd", "", t(`card_${id}_${part}`)));
+    more.append(el("summary", "", t("app_lib_how")), facts);
+    card.append(head, el("p", "", t(`card_${id}_what`)));
+    if (TICKED.includes(id)) {
+      const helpers = el("div"), field = el("div", "field mg-check"), box = el("input"), label = el("label", "", t("lib_acc")), state = el("p", "legend muted");
+      box.type = "checkbox";
+      box.id = `lib-acc-${id}`;
+      label.htmlFor = box.id;
+      state.id = `lib-acc-${id}-state`;
+      state.setAttribute("role", "status");
+      box.setAttribute("aria-describedby", state.id);
+      box.addEventListener("change", async () => {
+        box.disabled = true;
+        try {
+          await act("accelerate", { id, on: box.checked });
+          state.dataset.error = "";
+        } catch (error) {
+          box.checked = !box.checked;
+          state.dataset.error = error.message;
+        }
+        release(box);
+        await poll();
+      });
+      field.append(box, label, techArt(id, false));
+      helpers.id = `lib-help-${id}`;
+      card.append(field, state, helpers);
+    }
+    card.append(more);
+    return card;
+  }));
+}
+
+// The ones each machine's owner switches on with a checkbox in its panel.
+const TICKED = ["blender", "vscode"];
+
+function drawHelpers(data) {
+  for (const id of TICKED) {
+    const on = data.helpers[id] ?? [], ready = on.some((node) => !held(data.nodes.find((one) => one.id === node))), away = data.nodes.filter((node) => node.state === "online" && !on.includes(node.id));
+    const rows = [on.length ? el("p", ready ? "state-ok" : "muted", t("lib_help_on", { names: on.map((node) => helperName(data, node)).join(" · ") })) : el("p", "muted", t("lib_help_none"))];
+    if (away.length) rows.push(el("p", "muted", t(id === "blender" ? "lib_help_blender" : "lib_help_compile", { names: away.map(appLabel).join(" · ") })));
+    if (away.some((node) => node.here)) {
+      const link = el("a", "", t("lib_help_here"));
+      Object.assign(link, { href: "http://127.0.0.1:50056/", target: "_blank", rel: "noopener" });
+      const row = el("p");
+      row.append(link);
+      rows.push(row);
+    }
+    const tick = $(`lib-acc-${id}`), state = $(`lib-acc-${id}-state`);
+    if (!tick.disabled) {
+      const works = data.accelerate[id];
+      if (works !== tick.checked) state.dataset.error = "";
+      tick.checked = works;
+      tick.parentElement.querySelector(".art").classList.toggle("art-on", works && ready);
+      const text = state.dataset.error || t(`lib_acc_${works ? ready ? "on" : "alone" : "off"}_${id}`);
+      if (state.textContent !== text) state.textContent = text;
+      state.className = `legend ${state.dataset.error ? "state-bad" : works && ready ? "state-ok" : "muted"}`;
+    }
+    const box = $(`lib-help-${id}`);
+    const shown = rows.map((row) => row.textContent).join("\n");
+    if (box.dataset.shown === shown) continue; // the link keeps its focus
+    box.dataset.shown = shown;
+    box.replaceChildren(...rows);
+  }
+}
+
 function drawAppsLibrary(data) {
+  drawAppsProven();
+  drawHelpers(data);
+  drawAppsSheets(data);
   const box = $("apps-cards");
   const ids = data.library.map((entry) => `${entry.id}${entry.can_check ? "+" : ""}`).join(",");
   // Built again only when what is in it changes: an open card stays open.
@@ -3361,12 +3947,7 @@ function drawAppsLibrary(data) {
       mark.setAttribute("aria-hidden", "true");
       works.append(mark, t("app_lib_works"));
       head.append(el("h3", "", entry.name), works);
-      const more = el("details");
-      const facts = el("dl", "facts");
-      if (!entry.room) for (const part of ["what", "needs", "limits", "validated"]) facts.append(el("dt", "", t(`card_${part}`)), el("dd", "", t(`card_${entry.id}_${part}`)));
-      more.append(el("summary", "", t("app_lib_how")), facts);
-      card.append(head, el("p", "", t(`card_${entry.room ? "room" : entry.id}_what`)), el("ul", "apps-nodes"));
-      if (!entry.room) card.append(more);
+      card.append(head, el("p", "", t(`card_${entry.room ? Object.values(entry.cells).some((cell) => cell.state === "seen") ? "seen" : "room" : entry.id}_what`)), el("ul", "apps-nodes"));
       const buttons = el("div", "ck-buttons");
       if (entry.id === "blender" && entry.can_check) {
         const use = el("button", "btn", t("rn_use"));
@@ -3376,6 +3957,7 @@ function drawAppsLibrary(data) {
         buttons.append(use);
       }
       if (entry.can_check) buttons.append(tryAgain(entry));
+      if (entry.room) buttons.append(appButton(t("app_hand"), () => openChoice(entry.id, entry.name)));
       card.append(buttons);
       return card;
     }));
@@ -3538,7 +4120,7 @@ function drawNow() {
     if (!appsData) return setState(failing ? "error-sin-datos" : "cargando");
     if (failing) $("error-text").textContent = t("error_stale", { ago: span(Date.now() - lastOkMs) });
     for (const win of document.querySelectorAll(".view-apps [data-tab]")) win.hidden = win.dataset.tab !== appsTab();
-    const target = { detected: drawAppsDetected, sheets: drawAppsSheets }[appsTab()]?.(appsData) ?? drawAppsLibrary(appsData);
+    const target = appsTab() === "detected" ? drawAppsDetected(appsData) : drawAppsLibrary(appsData);
     setState(failing ? "apps-error" : "apps");
     target?.scrollIntoView({ block: "center" });
     return;
@@ -3784,7 +4366,7 @@ for (const key of ["state", "type", "node", "lnode", "ljob", "lstream"]) {
     draw();
   });
 }
-for (const id of ["apps-f-node", "apps-f-all"]) $(id).addEventListener("change", () => draw());
+for (const id of ["apps-f-node", "apps-f-kind"]) $(id).addEventListener("change", () => draw());
 $("apps-f-search").addEventListener("input", () => draw());
 // The Applications menu stays as it was left; entering #/apps/… opens it.
 $("nav-apps").open = localStorage.getItem("fusion-apps-open") === "1";

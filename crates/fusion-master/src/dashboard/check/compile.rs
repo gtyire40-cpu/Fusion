@@ -139,6 +139,13 @@ impl Dashboard {
             apart: 0.0,
             result: None,
             stop: false,
+            only_seen: false,
+            enough: false,
+            seen: None,
+            before: None,
+            here: false,
+            key: String::new(),
+            opens: false,
         });
         self.watch(move |data_dir, check| follow(data_dir, check, &api, &handle, prepare));
         Ok(json!({ "ok": true }))
@@ -495,7 +502,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let page = page(dir.path(), &[("old", 2, true), ("off", 9, false)]);
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
-        let started = runtime.block_on(async { page.start_check(APP, "") });
+        let started = runtime.block_on(async { page.start_check(APP, "", false) });
         assert!(started.is_ok(), "{started:?}");
         let view = ended(&page);
         assert_eq!(view["kind"], "compile");
@@ -527,7 +534,10 @@ mod tests {
     fn without_machines_that_compile_it_says_so() {
         let dir = tempfile::tempdir().expect("dir");
         let page = page(dir.path(), &[("off", 9, false)]);
-        let why = page.start_check(APP, "").expect_err("none").to_string();
+        let why = page
+            .start_check(APP, "", false)
+            .expect_err("none")
+            .to_string();
         assert_eq!(why, "e_check_none");
     }
 
@@ -548,6 +558,13 @@ mod tests {
             apart: 0.0,
             result: None,
             stop: false,
+            only_seen: false,
+            enough: false,
+            seen: None,
+            before: None,
+            here: false,
+            key: String::new(),
+            opens: false,
         });
         let api = page.builds.get().expect("api").clone();
         follow(dir.path(), &page.check, &api, runtime.handle(), |_| {
@@ -575,6 +592,13 @@ mod tests {
             apart: 0.0,
             result: None,
             stop: false,
+            only_seen: false,
+            enough: false,
+            seen: None,
+            before: None,
+            here: false,
+            key: String::new(),
+            opens: false,
         });
         follow(dir.path(), &page.check, &api, runtime.handle(), fake).expect("follow");
         let view = page.check_view();
@@ -601,6 +625,13 @@ mod tests {
             apart: 0.0,
             result: None,
             stop: false,
+            only_seen: false,
+            enough: false,
+            seen: None,
+            before: None,
+            here: false,
+            key: String::new(),
+            opens: false,
         });
         let api = page.builds.get().expect("api").clone();
         follow(dir.path(), &page.check, &api, runtime.handle(), |path| {

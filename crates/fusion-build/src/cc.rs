@@ -129,7 +129,7 @@ pub trait Placer {
 }
 /// Environment variables that change the compiler's messages, or which
 /// programs GCC runs (and so the object it produces).
-const MESSAGE_ENV: &[&str] = &[
+pub(crate) const MESSAGE_ENV: &[&str] = &[
     "LANG",
     "LC_ALL",
     "LC_MESSAGES",
@@ -144,10 +144,17 @@ fn debug(message: impl FnOnce() -> String) {
     }
 }
 
+/// The log of `fusion build`, or the one of an editor's terminals.
+fn log_path() -> Option<std::path::PathBuf> {
+    std::env::var_os(LOG_ENV)
+        .map(Into::into)
+        .or_else(crate::terminals::log_file)
+}
+
 /// Appends one line to the build log of `fusion build`, if there is one.
 /// One `write` per line: concurrent compilers do not mix their lines.
 fn log(line: &str) {
-    let Some(path) = std::env::var_os(LOG_ENV) else {
+    let Some(path) = log_path() else {
         return;
     };
     if let Ok(mut file) = fs::OpenOptions::new().append(true).open(path) {
@@ -1473,7 +1480,7 @@ fn serve(unit: &Compilation, entry: &Entry, source: &str) -> Result<i32> {
 /// command, the files it was made from (from the line markers of `code`)
 /// and how long the build waited for it (`None`: from the cache).
 fn record(name: &OsStr, unit: &Compilation, code: &[u8], started: Option<Instant>) {
-    if std::env::var_os(LOG_ENV).is_none() {
+    if log_path().is_none() {
         return;
     }
     let Ok(cwd) = std::env::current_dir() else {
@@ -1491,7 +1498,7 @@ fn record_deps(
     deps: Vec<std::path::PathBuf>,
     started: Option<Instant>,
 ) {
-    if std::env::var_os(LOG_ENV).is_none() {
+    if log_path().is_none() {
         return;
     }
     if deps.is_empty() || deps.len() > history::MAX_DEPS {

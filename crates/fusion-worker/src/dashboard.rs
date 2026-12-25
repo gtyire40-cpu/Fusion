@@ -5,6 +5,7 @@
 //! same-origin JSON. It does what `fusion worker pause|resume|budget` do.
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     convert::Infallible,
     net::SocketAddr,
     path::PathBuf,
@@ -24,7 +25,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::watch};
 
-use crate::{executor::Journal, limits};
+use crate::{executor::Journal, job_types::JobRegistry, limits};
 
 /// Where `--dashboard` listens without an address.
 pub const DEFAULT_BIND: &str = "127.0.0.1:50056";
@@ -58,6 +59,11 @@ pub struct Panel {
     pub base: fusion_resources::Budget,
     pub allow_master_budget: bool,
     pub compile_units: bool,
+    /// What its owner had ticked to help with when it started, and why any
+    /// of it does not work here.
+    pub ticked: BTreeSet<&'static str>,
+    pub helps_why: BTreeMap<&'static str, String>,
+    pub registry: Arc<JobRegistry>,
     pub journal: Journal,
     /// Aplicaciones: its menu, what its owner shares and what is open.
     pub apps: watch::Receiver<crate::apps::Local>,
@@ -70,7 +76,7 @@ struct Asked {
     cpus: String,
     memory: String,
     pids: String,
-    /// The application of `room` and `unroom`.
+    /// The application of `room` and `unroom`, or what `help` is with.
     id: String,
 }
 
@@ -146,15 +152,47 @@ impl Panel {
             "allow_master_budget": self.allow_master_budget,
             "compile_units": self.compile_units,
             "apps": self.apps_json(),
+            "helps": self.helps_json(),
             "jobs": jobs,
         })
+    }
+
+    /// What this machine can help with. `live`: it does now; `own`: by its
+    /// own files or options, not by the box; `applying`: it changes when it
+    /// starts again.
+    fn helps_json(&self) -> Value {
+        let now = crate::helps::ticked(&self.data_dir);
+        let render = fusion_build::blender::RENDER_TYPE;
+        let render = self
+            .registry
+            .announced()
+            .iter()
+            .any(|kind| kind.name == render);
+        crate::helps::ALL
+            .into_iter()
+            .map(|id| {
+                let live = if id == crate::helps::BLENDER {
+                    render
+                } else {
+                    self.compile_units
+                };
+                json!({
+                    "id": id,
+                    "on": now.contains(id),
+                    "live": live,
+                    "own": live && !self.ticked.contains(id),
+                    "applying": now.contains(id) != self.ticked.contains(id),
+                    "why": self.helps_why.get(id),
+                })
+            })
+            .collect()
     }
 
     /// Its menu as its owner sees it: all of it, shared or not, with the
     /// marks to make room.
     fn apps_json(&self) -> Value {
         let local = self.apps.borrow().clone();
-        let room = crate::apps::room(&self.data_dir);
+        let chosen = crate::apps::Chosen::read(&self.data_dir);
         let entries: Vec<Value> = local
             .entries
             .iter()
@@ -163,13 +201,24 @@ impl Panel {
                     "id": entry.id,
                     "name": entry.name,
                     "category": entry.category,
-                    "room": room.contains(&entry.id),
+                    "room": chosen.room.contains(&entry.id),
+                    "prefer": chosen.prefer.contains(&entry.id),
+                    "ahead": chosen.ahead.contains(&entry.id),
+                    "ahead_bytes": chosen.ahead.contains(&entry.id)
+                        .then(|| crate::ahead::noted(&self.data_dir, &entry.id)).flatten(),
+                    "shaders": chosen.shaders.contains(&entry.id),
+                    "preferred": local.preferred.contains(&entry.id),
+                    "prefer_why": local.not_preferred.iter()
+                        .find(|(id, _)| *id == entry.id).map(|(_, why)| *why),
                 })
             })
             .collect();
         json!({
-            "shared": crate::apps::shared(&self.data_dir),
+            "share": crate::apps::share(&self.data_dir).word(),
+            "full_speed": local.full_speed,
+            "can_speed": local.can_speed,
             "open": local.open,
+            "watched": crate::observe::watched(),
             "entries": entries,
         })
     }
@@ -210,20 +259,26 @@ impl Panel {
             }
             // Where fusion-app opens: this machine's setting.
             "open-ask" | "open-window" | "open-browser" => fusion_i18n::set_open_in(&action[5..])?,
-            "apps-off" | "apps-see" => crate::apps::set_shared(&data_dir, action == "apps-see")?,
+            "apps-off" | "apps-see" | "apps-use" => {
+                let share = crate::apps::Share::from_word(&action[5..]).unwrap_or_default();
+                crate::apps::set_share(&data_dir, share)?
+            }
             // Only an application of its menu.
-            "room" | "unroom" => {
-                if !self
-                    .apps
-                    .borrow()
-                    .entries
-                    .iter()
-                    .any(|entry| entry.id == asked.id)
-                {
+            "room" | "unroom" | "prefer" | "unprefer" | "ahead" | "unahead" | "shaders"
+            | "unshaders" => {
+                let known = |entry: &crate::apps::Entry| entry.id == asked.id;
+                if !self.apps.borrow().entries.iter().any(known) {
                     bail!("e_request");
                 }
-                crate::apps::set_room(&data_dir, &asked.id, action == "room")?
+                let file = match action.trim_start_matches("un") {
+                    "room" => crate::apps::ROOM_FILE,
+                    "prefer" => crate::apps::PREFER_FILE,
+                    "ahead" => crate::apps::AHEAD_FILE,
+                    _ => crate::apps::SHADERS_FILE,
+                };
+                crate::apps::set_mark(&data_dir, file, &asked.id, !action.starts_with("un"))?
             }
+            "help" | "unhelp" => crate::helps::set(&data_dir, &asked.id, action == "help")?,
             "budget-reset" => crate::set_budget_file(&data_dir, None, None, None, true)?,
             "cache-clear" => {
                 fusion_build::cache::Cache::open(fusion_build::cache::Cache::default_root()?)
@@ -504,16 +559,20 @@ mod tests {
             base: budget,
             allow_master_budget: false,
             compile_units: false,
+            ticked: BTreeSet::new(),
+            helps_why: BTreeMap::new(),
+            registry: Arc::new(JobRegistry::defaults()),
             journal: Journal::default(),
             apps: watch::channel(crate::apps::Local {
-                shared: false,
                 entries: vec![crate::apps::Entry {
                     id: "steam".into(),
                     name: "Steam".into(),
                     category: "game",
                     starts: Some(crate::apps::Starts::Program("steam".into())),
+                    folder: None,
                 }],
                 open: None,
+                ..Default::default()
             })
             .1,
         };
@@ -587,18 +646,28 @@ mod tests {
         ask(address, &post("budget-reset"), "").await;
         assert_eq!(limits::read_budget_file(data_dir.path()), "");
         // Aplicaciones: off by default, and only its own menu's ids marked.
-        assert!(!crate::apps::shared(data_dir.path()));
-        ask(address, &post("apps-see"), "").await;
-        assert!(crate::apps::shared(data_dir.path()));
-        ask(address, &post("apps-off"), "").await;
-        assert!(!crate::apps::shared(data_dir.path()));
+        for (action, share) in [
+            ("apps-see", crate::apps::Share::See),
+            ("apps-use", crate::apps::Share::Use),
+            ("apps-off", crate::apps::Share::Off),
+        ] {
+            ask(address, &post(action), "").await;
+            assert_eq!(crate::apps::share(data_dir.path()), share);
+        }
         for body in [r#"{"id":"brave"}"#, r#"{"id":"../x"}"#, r#"{}"#] {
             let refused = ask(address, &post("room"), body).await;
             assert!(refused.starts_with("HTTP/1.1 400"), "{body}: {refused}");
         }
         let marked = ask(address, &post("room"), r#"{"id":"steam"}"#).await;
         assert!(marked.starts_with("HTTP/1.1 200"), "{marked}");
-        assert_eq!(crate::apps::room(data_dir.path()), ["steam"]);
+        for action in ["prefer", "ahead", "shaders"] {
+            ask(address, &post(action), r#"{"id":"steam"}"#).await;
+        }
+        let chosen = || crate::apps::Chosen::read(data_dir.path());
+        let all = chosen();
+        for ids in [all.room, all.prefer, all.ahead, all.shaders] {
+            assert_eq!(ids, ["steam"]);
+        }
         let state = ask(
             address,
             &format!("GET /api/v1/worker HTTP/1.1\r\n{host}"),
@@ -607,7 +676,15 @@ mod tests {
         .await;
         assert!(state.contains(r#""room":true"#), "{state}");
         ask(address, &post("unroom"), r#"{"id":"steam"}"#).await;
-        assert!(crate::apps::room(data_dir.path()).is_empty());
+        assert_eq!(chosen().followed(), ["steam"], "each one on its own");
+        ask(address, &post("unprefer"), r#"{"id":"steam"}"#).await;
+        ask(address, &post("unahead"), r#"{"id":"steam"}"#).await;
+        assert!(chosen().followed().is_empty());
+        // What it helps with: only the known ones; nothing here says it helps.
+        assert!(state.contains(r#""id":"blender""#), "{state}");
+        assert!(!state.contains(r#""live":true"#), "{state}");
+        let refused = ask(address, &post("help"), r#"{"id":"mining"}"#).await;
+        assert!(refused.starts_with("HTTP/1.1 400"), "{refused}");
         let unknown = ask(address, &post("shutdown"), "").await;
         assert!(unknown.starts_with("HTTP/1.1 400"), "{unknown}");
     }

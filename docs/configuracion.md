@@ -56,7 +56,7 @@ Sin reiniciar nada:
 | `--share-cpu` | no (sí con el Master en este equipo) | Deja correr los trabajos mientras tus programas usan la CPU. Sin ella, el Worker congela sus trabajos en cuanto tus programas usan la CPU y siguen un segundo después; el tiempo congelado no cuenta. |
 | `--cpu-weight` | 20 | Peso de CPU frente a tus programas (que tienen 100): con la CPU llena, tus programas reciben 100 partes por cada 20 de Fusion. |
 | `--files-cache` | lo menor entre 5 GiB y el 10 % del disco libre | Disco para las copias de los archivos de los trabajos. |
-| `--compile-units` | no | Acepta unidades de compilación de otros equipos (necesita bubblewrap). |
+| `--compile-units` | no | Acepta unidades de compilación de otros equipos (necesita bubblewrap). También con la casilla «Ayudar a compilar» de su panel. |
 | `--allow-master-budget` | no | Deja que el Master cambie el presupuesto de este equipo desde su panel. |
 | `--dashboard[=DIRECCIÓN]` / `--no-dashboard` | encendido en `127.0.0.1:50056` | Panel web del Worker, solo en este equipo. |
 | `--no-mdns` | busca por mDNS | No busca el Master en la red local. |

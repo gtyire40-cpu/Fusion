@@ -112,6 +112,12 @@ pub fn uninstall(role: Role) -> Result<()> {
     systemctl(&["disable", "--now", role.unit()])?;
     std::fs::remove_file(&path)?;
     systemctl(&["daemon-reload"])?;
+    if role == Role::Worker {
+        // It outlives the Worker on purpose, so nothing else would take it away.
+        if let Err(error) = fusion_worker::shaders::keep(false) {
+            eprintln!("{error:#}");
+        }
+    }
     println!(
         "{}",
         t!(
@@ -326,6 +332,17 @@ fn quote(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_apps_takes_every_word_its_help_tells() {
+        for words in ["off", "see", "use", "room x", "unroom x"] {
+            let line = format!("fusion worker apps {words}");
+            assert!(
+                crate::Cli::try_parse_from(line.split(' ')).is_ok(),
+                "{line}"
+            );
+        }
+    }
 
     #[test]
     fn the_worker_unit_runs_join_with_its_options_and_a_delegated_cgroup() {

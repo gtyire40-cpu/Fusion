@@ -1,8 +1,9 @@
 //! Aplicaciones (parts A and C): the applications of this machine's menu,
-//! read from its .desktop files without starting any; whether its owner
-//! lets the Master see them (`apps-share`); and the ones its owner marked
-//! to make room (`apps-room`): while one is open, the Worker tells the
-//! Master «busy», never which one.
+//! read from its .desktop files without starting any, and the games of
+//! `games`; whether its owner lets the Master see them, or also use them
+//! (`apps-share`); and what is chosen for each one, one file each: to make
+//! room (`apps-room`: while one is open, the Worker tells the Master «busy»,
+//! never which one), and what speeds it up (`prefer`, `ahead`, `shaders`).
 
 use std::{
     fs,
@@ -15,24 +16,28 @@ use anyhow::{Context, Result, bail};
 use fusion_network::protocol::{invisible, valid_app_id};
 use fusion_proto::v1::{AppList, DetectedApp};
 
-/// Present (with "see") while its owner shares the list; absent: off.
-pub const SHARE_FILE: &str = "apps-share";
-/// The desktop ids its owner marked to make room, one per line.
+/// "see" or "use" while its owner shares the list; absent: off.
+const SHARE_FILE: &str = "apps-share";
+/// What is chosen for each application: its id in the file, one per line.
 pub const ROOM_FILE: &str = "apps-room";
+pub const PREFER_FILE: &str = "apps-prefer";
+pub const AHEAD_FILE: &str = "apps-ahead";
+pub const SHADERS_FILE: &str = "apps-shaders";
 /// Larger .desktop files are skipped: a menu entry is a few KiB.
 const MAX_FILE: u64 = 64 * 1024;
 /// Files looked at in all, against a folder full of junk.
 const MAX_FILES: usize = 4000;
-/// Entries kept and sent.
-pub const MAX_APPS: usize = 500;
+/// Entries kept and sent: terminal commands are the first to go (Parrot's
+/// menu has 600).
+pub const MAX_APPS: usize = 1000;
 pub const MAX_NAME: usize = 80;
-/// Marks kept.
-const MAX_ROOM: usize = 32;
+/// Kept in each file.
+pub const MAX_MARKS: usize = 32;
 /// How long a marked application must stay closed before the Worker takes
 /// work again: opening and closing it quickly does not flap.
 pub const ROOM_LINGER: Duration = Duration::from_secs(20);
 /// The categories a Master accepts.
-pub const CATEGORIES: [&str; 9] = [
+pub const CATEGORIES: [&str; 10] = [
     "game",
     "settings",
     "development",
@@ -41,6 +46,7 @@ pub const CATEGORIES: [&str; 9] = [
     "network",
     "office",
     "science",
+    "terminal",
     "other",
 ];
 
@@ -52,39 +58,126 @@ pub enum Starts {
     /// A game Steam starts, by its number: Steam runs each one under a
     /// process of its own that says it.
     SteamGame(u32),
+    /// One Lutris starts, under a process of its own that says its title.
+    LutrisGame { title: String, slug: String },
 }
 
-/// One menu entry. `starts` stays here.
+impl Starts {
+    pub fn is_game(&self) -> bool {
+        !matches!(self, Self::Program(_))
+    }
+}
+
+/// One menu entry. `starts` and `folder` stay here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub id: String,
     pub name: String,
     pub category: &'static str,
     pub starts: Option<Starts>,
+    /// Where a game is installed, when its launcher says it.
+    pub folder: Option<PathBuf>,
+}
+
+/// What its owner lets the Master do with its applications.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Share {
+    #[default]
+    Off,
+    /// See their names.
+    See,
+    /// Also open one of them, watch it and choose what is used for it.
+    Use,
+}
+
+impl Share {
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::See => "see",
+            Self::Use => "use",
+        }
+    }
+
+    pub fn from_word(word: &str) -> Option<Self> {
+        [Self::Off, Self::See, Self::Use]
+            .into_iter()
+            .find(|share| share.word() == word)
+    }
+}
+
+/// What is chosen for the applications, by their ids.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Chosen {
+    pub room: Vec<String>,
+    pub prefer: Vec<String>,
+    pub ahead: Vec<String>,
+    pub shaders: Vec<String>,
+}
+
+impl Chosen {
+    pub fn read(data_dir: &Path) -> Self {
+        Self {
+            room: marks(data_dir, ROOM_FILE),
+            prefer: marks(data_dir, PREFER_FILE),
+            ahead: marks(data_dir, AHEAD_FILE),
+            shaders: marks(data_dir, SHADERS_FILE),
+        }
+    }
+
+    /// Those looked for while they are open.
+    pub fn followed(&self) -> Vec<String> {
+        let mut ids: Vec<String> = Vec::new();
+        for id in self.room.iter().chain(&self.prefer).chain(&self.ahead) {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        ids
+    }
 }
 
 /// What the Worker knows of its applications now.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Local {
-    pub shared: bool,
+    pub share: Share,
+    pub chosen: Chosen,
     pub entries: Vec<Entry>,
     /// A marked application that is open (or closed less than
     /// [`ROOM_LINGER`] ago).
     pub open: Option<String>,
+    /// It starts again when its jobs end, for what its owner ticked (see
+    /// `helps`): until then it takes nothing new.
+    pub restarting: bool,
+    /// Those with preference now, and why others have none (see `prefer`).
+    pub preferred: Vec<String>,
+    pub not_preferred: Vec<(String, &'static str)>,
+    /// The machine goes at full speed for one of them.
+    pub full_speed: bool,
+    /// It has such a setting.
+    pub can_speed: bool,
 }
 
 impl Local {
     /// What the Master may see: nothing unless shared.
     pub fn list(&self) -> AppList {
+        let usable = self.share == Share::Use;
+        let has = |ids: &[String], entry: &Entry| usable && ids.contains(&entry.id);
         AppList {
-            shared: self.shared,
-            apps: if self.shared {
+            shared: self.share != Share::Off,
+            usable,
+            can_speed: usable && self.can_speed,
+            apps: if self.share != Share::Off {
                 self.entries
                     .iter()
                     .map(|entry| DetectedApp {
                         id: entry.id.clone(),
                         name: entry.name.clone(),
                         category: entry.category.to_owned(),
+                        room: has(&self.chosen.room, entry),
+                        prefer: has(&self.chosen.prefer, entry),
+                        ahead: has(&self.chosen.ahead, entry),
+                        shaders: has(&self.chosen.shaders, entry),
                     })
                     .collect()
             } else {
@@ -129,11 +222,29 @@ pub fn dirs() -> Vec<PathBuf> {
     dirs
 }
 
+fn home() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+}
+
 /// When each folder last changed: a new stamp means read them again.
 pub fn stamp(dirs: &[PathBuf]) -> Vec<Option<SystemTime>> {
     dirs.iter()
+        .chain(&crate::games::places(&home()))
         .map(|dir| fs::metadata(dir).and_then(|meta| meta.modified()).ok())
         .collect()
+}
+
+/// All this machine has: its menu's and its launchers' games, by name.
+pub fn all(dirs: &[PathBuf]) -> Vec<Entry> {
+    let mut entries = scan(dirs);
+    crate::games::add(&mut entries, &home());
+    let name = |entry: &Entry| entry.name.to_lowercase();
+    entries.sort_by_key(|entry| (entry.category == "terminal", name(entry)));
+    entries.truncate(MAX_APPS);
+    entries.sort_by_key(name);
+    entries
 }
 
 /// The visible applications of these folders, by name. The first entry of
@@ -157,8 +268,60 @@ pub fn scan(dirs: &[PathBuf]) -> Vec<Entry> {
         }
     }
     entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    entries.truncate(MAX_APPS);
     entries
+}
+
+/// The Exec= line of the menu entry `id`: the first one of that id, as
+/// [`scan`] does.
+pub fn exec(dirs: &[PathBuf], id: &str) -> Option<String> {
+    let mut budget = MAX_FILES;
+    let path = dirs.iter().find_map(|dir| {
+        let mut files = Vec::new();
+        collect(dir, dir, 0, &mut files, &mut budget);
+        files.sort();
+        files.into_iter().find(|(one, _)| one == id)
+    })?;
+    exec_line(&read_entry(&path.1)?).map(str::to_owned)
+}
+
+fn exec_line(text: &str) -> Option<&str> {
+    text.lines()
+        .skip_while(|line| line.trim() != "[Desktop Entry]")
+        .skip(1)
+        .take_while(|line| !line.starts_with('['))
+        .find_map(|line| line.trim().strip_prefix("Exec="))
+}
+
+/// The programs, by full path, of the menu entries whose id has `word`.
+pub fn menu_programs(dirs: &[PathBuf], word: &str) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut budget = MAX_FILES;
+    for dir in dirs {
+        collect(dir, dir, 0, &mut files, &mut budget);
+    }
+    files
+        .into_iter()
+        .filter(|(id, _)| id.to_lowercase().contains(word))
+        .filter_map(|(_, path)| {
+            let text = read_entry(&path)?;
+            let exec = exec_line(&text)?;
+            // Its first full path, past `env VAR=…`; quoted, it may have spaces.
+            let start = exec.find('/')?;
+            let end = if exec[..start].ends_with('"') {
+                '"'
+            } else {
+                ' '
+            };
+            let program = PathBuf::from(exec[start..].split(end).next()?);
+            // Never an argument: `blender /a/scene.blend`.
+            let before = exec[..start].trim_end_matches('"').split_whitespace();
+            before
+                .into_iter()
+                .all(|word| word == "env" || word.contains('='))
+                .then_some(program)
+        })
+        .filter(|program| program.file_name().is_some_and(|name| name != "env"))
+        .collect()
 }
 
 /// The .desktop files under `dir` (subfolders make ids with '-').
@@ -204,10 +367,11 @@ fn collect(
 /// A file's text if it is small enough (links are followed: flatpak's
 /// exports are links).
 fn read_entry(path: &Path) -> Option<String> {
-    let file = fs::File::open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
+    // Opening a pipe would wait for who writes to it.
+    if !fs::metadata(path).ok()?.is_file() {
         return None;
     }
+    let file = fs::File::open(path).ok()?;
     let mut bytes = Vec::new();
     file.take(MAX_FILE + 1).read_to_end(&mut bytes).ok()?;
     if bytes.len() as u64 > MAX_FILE {
@@ -268,7 +432,7 @@ fn parse(id: &str, text: &str, lang: &str) -> Option<Entry> {
     let (mut kind, mut name, mut categories, mut exec) = (None, None, "", None);
     // (name, whether the key was exactly Name[lang]).
     let mut local: Option<(&str, bool)> = None;
-    let mut hidden = false;
+    let (mut hidden, mut terminal) = (false, false);
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('[') {
@@ -287,9 +451,8 @@ fn parse(id: &str, text: &str, lang: &str) -> Option<Entry> {
             "Name" => name = Some(value),
             "Categories" => categories = value,
             "Exec" => exec = Some(value),
-            // Commands that open a terminal are not applications here: Parrot's
-            // menu has 600, and they pushed the real ones out of the list.
-            "NoDisplay" | "Hidden" | "Terminal" => hidden |= value == "true",
+            "NoDisplay" | "Hidden" => hidden |= value == "true",
+            "Terminal" => terminal = value == "true",
             key => {
                 if let Some(locale) = key
                     .strip_prefix("Name[")
@@ -315,8 +478,13 @@ fn parse(id: &str, text: &str, lang: &str) -> Option<Entry> {
         name: local
             .and_then(|(local, _)| clean_name(local))
             .or_else(|| clean_name(name?))?,
-        category: category(categories),
+        category: if terminal {
+            "terminal"
+        } else {
+            category(categories)
+        },
         starts: exec.and_then(starts),
+        folder: None,
     })
 }
 
@@ -351,17 +519,19 @@ fn program(exec: &str) -> Option<String> {
     (!runner && !name.is_empty() && name.len() <= 64).then(|| name.to_owned())
 }
 
-/// Whether its owner shares the list.
-pub fn shared(data_dir: &Path) -> bool {
-    fs::read_to_string(data_dir.join(SHARE_FILE)).is_ok_and(|text| text.trim() == "see")
+/// What its owner lets the Master do.
+pub fn share(data_dir: &Path) -> Share {
+    let text = fs::read_to_string(data_dir.join(SHARE_FILE)).unwrap_or_default();
+    Share::from_word(text.trim()).unwrap_or_default()
 }
 
-/// `fusion worker apps off|see`.
-pub fn set_shared(data_dir: &Path, on: bool) -> Result<()> {
+/// `fusion worker apps off|see|use`.
+pub fn set_share(data_dir: &Path, share: Share) -> Result<()> {
     let path = data_dir.join(SHARE_FILE);
-    if on {
+    if share != Share::Off {
         fs::create_dir_all(data_dir)?;
-        fs::write(&path, "see\n").with_context(|| format!("writing {}", path.display()))
+        fs::write(&path, format!("{}\n", share.word()))
+            .with_context(|| format!("writing {}", path.display()))
     } else {
         match fs::remove_file(&path) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
@@ -372,9 +542,9 @@ pub fn set_shared(data_dir: &Path, on: bool) -> Result<()> {
     }
 }
 
-/// The ids its owner marked to make room.
-pub fn room(data_dir: &Path) -> Vec<String> {
-    let text = fs::read_to_string(data_dir.join(ROOM_FILE)).unwrap_or_default();
+/// The ids in `file`, one of the above.
+pub fn marks(data_dir: &Path, file: &str) -> Vec<String> {
+    let text = fs::read_to_string(data_dir.join(file)).unwrap_or_default();
     let mut ids: Vec<String> = text
         .lines()
         .map(str::trim)
@@ -382,37 +552,41 @@ pub fn room(data_dir: &Path) -> Vec<String> {
         .map(str::to_owned)
         .collect();
     ids.dedup();
-    ids.truncate(MAX_ROOM);
+    ids.truncate(MAX_MARKS);
     ids
 }
 
-/// `fusion worker apps room|unroom <id>`.
-pub fn set_room(data_dir: &Path, id: &str, on: bool) -> Result<()> {
+/// Puts `id` in `file`, or takes it out.
+pub fn set_mark(data_dir: &Path, file: &str, id: &str, on: bool) -> Result<()> {
     if !valid_app_id(id) {
         bail!(fusion_i18n::t!(
             "{id:?} is not an application id (see fusion worker apps)",
             "{id:?} no es un identificador de aplicación (mira fusion worker apps)"
         ));
     }
-    let mut ids = room(data_dir);
+    let mut ids = marks(data_dir, file);
     ids.retain(|marked| marked != id);
     if on {
-        if ids.len() >= MAX_ROOM {
+        if ids.len() >= MAX_MARKS {
             bail!(fusion_i18n::t!(
-                "at most {MAX_ROOM} applications can be marked",
-                "como mucho se pueden marcar {MAX_ROOM} aplicaciones"
+                "at most {MAX_MARKS} applications can be marked",
+                "como mucho se pueden marcar {MAX_MARKS} aplicaciones"
             ));
         }
         ids.push(id.to_owned());
     }
     fs::create_dir_all(data_dir)?;
-    let path = data_dir.join(ROOM_FILE);
+    let path = data_dir.join(file);
     let text: String = ids.iter().flat_map(|id| [id.as_str(), "\n"]).collect();
-    fs::write(&path, text).with_context(|| format!("writing {}", path.display()))
+    // Whole or not at all: read again every two seconds.
+    let new = path.with_extension("new");
+    fs::write(&new, text)
+        .and_then(|()| fs::rename(&new, &path))
+        .with_context(|| format!("writing {}", path.display()))
 }
 
 /// How systemd writes an id in a unit name ('-' is "\x2d").
-fn escaped(id: &str) -> String {
+pub fn escaped(id: &str) -> String {
     id.bytes()
         .map(|byte| match byte {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b':' | b'_' | b'.' => {
@@ -430,30 +604,104 @@ fn steam_game(cmdline: &str) -> Option<u32> {
     args.nth(1)?.strip_prefix("AppId=")?.parse().ok()
 }
 
+/// The title of the Lutris game a process of this command line runs: Lutris
+/// starts each one as `python3 …/lutris-wrapper <title> <n> <n> …`, which
+/// then may call itself `lutris-wrapper: <title>`, and lives as long as it.
+fn lutris_game(cmdline: &str) -> Option<&str> {
+    let mut args = cmdline.split('\0');
+    let first = args.next()?;
+    if let Some(title) = first.strip_prefix("lutris-wrapper: ") {
+        return Some(title.trim_end());
+    }
+    args.next()?
+        .ends_with("/lutris-wrapper")
+        .then(|| args.next())
+        .flatten()
+}
+
+/// Whether a program of this name may be a launcher's process for a game.
+fn wraps_games(name: &str) -> bool {
+    name == "reaper" || name.starts_with("python")
+}
+
+/// What a process runs, by its program and its command line. Of a Lutris
+/// game, only its title.
+pub fn runs(exe: &str, cmdline: &str) -> Option<Starts> {
+    let name = Path::new(exe).file_name()?.to_str()?;
+    let game = match name {
+        "reaper" => steam_game(cmdline).map(Starts::SteamGame),
+        name if wraps_games(name) => lutris_game(cmdline).map(|title| Starts::LutrisGame {
+            title: title.to_owned(),
+            slug: String::new(),
+        }),
+        _ => None,
+    };
+    Some(game.unwrap_or_else(|| Starts::Program(name.to_owned())))
+}
+
+/// How the group of its own that Fusion gave to `id` starts (see `prefer`).
+pub fn own_group(id: &str) -> String {
+    format!("app-fusion-own-{}-", escaped(id))
+}
+
+/// Whether a process in `cgroup` that runs `runs` is the application `id`,
+/// which starts `starts` (see [`open_now`]).
+pub fn is_app(id: &str, starts: Option<&Starts>, cgroup: &str, runs: Option<&Starts>) -> bool {
+    let own = own_group(id);
+    let id = escaped(id);
+    let (dash, at) = (format!("-{id}-"), format!("-{id}@"));
+    let scoped = cgroup.split('/').any(|unit| {
+        // A game's is its launcher's, unless Fusion gave it one.
+        if starts.is_some_and(Starts::is_game) {
+            unit.starts_with(own.as_str())
+        } else {
+            unit.starts_with("app-") && (unit.contains(dash.as_str()) || unit.contains(at.as_str()))
+        }
+    });
+    let same = match (runs, starts) {
+        (Some(Starts::LutrisGame { title, .. }), Some(Starts::LutrisGame { title: own, .. })) => {
+            title == own
+        }
+        (Some(runs), Some(starts)) => runs == starts,
+        _ => false,
+    };
+    scoped || same
+}
+
 /// The first of `marked` (id, what it starts) that has a process under
 /// `proc`: a desktop session puts each launched application in a scope named
 /// app-<launcher>-<id>-<n>.scope (flatpak too); otherwise the name of the
 /// program it runs. A Steam game only by its number: opened from the menu
 /// with Steam closed, its scope is Steam's, and stays after the game.
-/// shortcut: misses other programs started by another one (Lutris games); a
-/// list of their processes per ficha when hardware shows it (H5).
+#[cfg(test)]
 pub fn open_now(proc: &Path, marked: &[(String, Option<Starts>)], own: &Own) -> Option<String> {
+    let first = open_all(proc, marked, own).into_iter().next();
+    first.map(|one| one.id)
+}
+
+/// One that is open: its id, the cgroup of one of its processes, and all of
+/// them with what they started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Open {
+    pub id: String,
+    pub cgroup: String,
+    pub pids: Vec<u32>,
+}
+
+/// All those open.
+/// shortcut: misses what another program starts (other launchers' games); a
+/// list of their processes per ficha when hardware shows it (H5).
+pub fn open_all(proc: &Path, marked: &[(String, Option<Starts>)], own: &Own) -> Vec<Open> {
+    let mut open: Vec<Open> = Vec::new();
     if marked.is_empty() {
-        return None;
+        return open;
     }
-    let scopes: Vec<(String, String)> = marked
-        .iter()
-        .map(|(id, _)| {
-            let id_escaped = escaped(id);
-            (format!("-{id_escaped}-"), format!("-{id_escaped}@"))
-        })
-        .collect();
     let games = marked
         .iter()
-        .any(|(_, starts)| matches!(starts, Some(Starts::SteamGame(_))));
+        .any(|(_, starts)| starts.as_ref().is_some_and(Starts::is_game));
     // (pid, parent, cgroup, what it runs).
     let mut seen: Vec<(u32, u32, String, Option<Starts>)> = Vec::new();
-    for item in fs::read_dir(proc).ok()?.flatten() {
+    for item in fs::read_dir(proc).into_iter().flatten().flatten() {
         let Some(pid) = item
             .file_name()
             .to_str()
@@ -478,54 +726,60 @@ pub fn open_now(proc: &Path, marked: &[(String, Option<Starts>)], own: &Own) -> 
             .unwrap_or(0);
         let exe = fs::read_link(dir.join("exe"))
             .ok()
-            .and_then(|path| Some(path.file_name()?.to_str()?.to_owned()));
-        let game = (games && exe.as_deref() == Some("reaper"))
-            .then(|| steam_game(&small("cmdline")))
-            .flatten()
-            .map(Starts::SteamGame);
-        let runs = game.or(exe.map(Starts::Program));
+            .and_then(|path| Some(path.to_str()?.to_owned()))
+            .unwrap_or_default();
+        let program = exe.rsplit('/').next().unwrap_or_default();
+        let cmdline = if games && wraps_games(program) {
+            small("cmdline")
+        } else {
+            String::new()
+        };
+        let runs = runs(&exe, &cmdline);
         seen.push((pid, parent, small("cgroup"), runs));
     }
     // The Worker's own: what descends from it, and what runs in its cgroup
     // (jobs moved there may have another parent).
-    let mut fusion = vec![own.pid];
-    let mut grew = true;
-    while grew {
-        grew = false;
-        for (pid, parent, _, _) in &seen {
-            if fusion.contains(parent) && !fusion.contains(pid) {
-                fusion.push(*pid);
-                grew = true;
+    let descend = |family: &mut Vec<u32>| {
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for (pid, parent, _, _) in &seen {
+                if family.contains(parent) && !family.contains(pid) {
+                    family.push(*pid);
+                    grew = true;
+                }
             }
         }
-    }
-    let in_own_cgroup = |cgroup: &str| {
-        own.cgroup.as_deref().is_some_and(|mine| {
-            cgroup.lines().any(|line| {
-                line.split_once("::").is_some_and(|(_, path)| {
-                    path.strip_prefix(mine)
-                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-                })
-            })
-        })
     };
+    let mut fusion = vec![own.pid];
+    descend(&mut fusion);
     for (pid, _, cgroup, runs) in &seen {
-        if fusion.contains(pid) || in_own_cgroup(cgroup) {
+        if fusion.contains(pid) || own.has(cgroup) {
             continue;
         }
-        for ((id, starts), (dash, at)) in marked.iter().zip(&scopes) {
-            let game = matches!(starts, Some(Starts::SteamGame(_)));
-            let scoped = !game
-                && cgroup.split('/').any(|unit| {
-                    unit.starts_with("app-")
-                        && (unit.contains(dash.as_str()) || unit.contains(at.as_str()))
-                });
-            if scoped || (runs.is_some() && runs == starts) {
-                return Some(id.clone());
+        for (id, starts) in marked {
+            if !is_app(id, starts.as_ref(), cgroup, runs.as_ref()) {
+                continue;
+            }
+            match open.iter_mut().find(|one| &one.id == id) {
+                Some(one) => one.pids.push(*pid),
+                None => open.push(Open {
+                    id: id.clone(),
+                    cgroup: cgroup.clone(),
+                    pids: vec![*pid],
+                }),
             }
         }
     }
-    None
+    for one in &mut open {
+        descend(&mut one.pids);
+        // The Worker itself may have been started from a marked terminal.
+        one.pids.retain(|pid| {
+            let its = |(seen, _, cgroup, _): &(u32, u32, String, _)| seen == pid && own.has(cgroup);
+            !fusion.contains(pid) && !seen.iter().any(its)
+        });
+    }
+    open
 }
 
 /// The Worker itself, whose processes never make it busy.
@@ -535,6 +789,20 @@ pub struct Own {
     /// Its cgroup as /proc/<pid>/cgroup writes it ("/user.slice/…"), when
     /// it has one of its own for its jobs.
     pub cgroup: Option<String>,
+}
+
+impl Own {
+    /// Whether a process of this cgroup file is in the Worker's.
+    pub fn has(&self, cgroup: &str) -> bool {
+        self.cgroup.as_deref().is_some_and(|mine| {
+            cgroup.lines().any(|line| {
+                line.split_once("::").is_some_and(|(_, path)| {
+                    path.strip_prefix(mine)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                })
+            })
+        })
+    }
 }
 
 /// Follows what is open with [`ROOM_LINGER`]: the application seen last,
@@ -661,7 +929,7 @@ mod tests {
         write(
             system.path(),
             "samdump2.desktop",
-            &app("samdump2", "Terminal=true\n"),
+            &app("samdump2", "Terminal=true\nCategories=System;\n"),
         );
         // Huge: past 64 KiB.
         let huge = app("Huge", &"X-Pad=y\n".repeat(10_000));
@@ -678,8 +946,11 @@ mod tests {
         // A bad id is never read.
         write(system.path(), "bad\nid.desktop", &app("Bad", ""));
         let entries = scan(&[user.path().to_path_buf(), system.path().to_path_buf()]);
-        let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, ["Code mine"]);
+        let found: Vec<_> = entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.category))
+            .collect();
+        assert_eq!(found, [("Code mine", "other"), ("samdump2", "terminal")]);
     }
 
     #[test]
@@ -717,57 +988,70 @@ mod tests {
     fn at_most_max_apps_are_kept() {
         let dir = tempfile::tempdir().unwrap();
         for n in 0..MAX_APPS + 20 {
+            // The commands first by name, and the last ones to stay.
+            let extra = if n < 40 { "Terminal=true\n" } else { "" };
             write(
                 dir.path(),
                 &format!("a{n:04}.desktop"),
-                &app(&format!("A{n:04}"), ""),
+                &app(&format!("A{n:04}"), extra),
             );
         }
-        assert_eq!(scan(&[dir.path().to_path_buf()]).len(), MAX_APPS);
+        let kept = all(&[dir.path().to_path_buf()]);
+        let commands = kept.iter().filter(|e| e.category == "terminal").count();
+        assert_eq!(kept.len(), MAX_APPS);
+        assert!(commands <= 20, "{commands}");
     }
 
     #[test]
     fn off_sends_nothing() {
         let local = Local {
-            shared: false,
             entries: vec![Entry {
                 id: "brave".into(),
                 name: "Brave".into(),
                 category: "network",
                 starts: None,
+                folder: None,
             }],
-            open: None,
+            chosen: Chosen {
+                prefer: vec!["brave".into()],
+                ..Chosen::default()
+            },
+            can_speed: true,
+            ..Local::default()
         };
-        assert_eq!(
-            local.list(),
-            AppList {
-                shared: false,
-                apps: vec![]
-            }
-        );
-        let local = Local {
-            shared: true,
-            ..local
-        };
-        assert_eq!(local.list().apps.len(), 1);
+        assert_eq!(local.list(), AppList::default());
+        // What is chosen, only to who may change it.
+        for (share, tells) in [(Share::See, false), (Share::Use, true)] {
+            let local = Local {
+                share,
+                ..local.clone()
+            };
+            let list = local.list();
+            assert_eq!((list.usable, list.apps[0].prefer), (tells, tells));
+            assert_eq!(list.can_speed, tells);
+        }
     }
 
     #[test]
     fn share_and_room_marks_live_in_the_data_dir() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(!shared(dir.path()));
-        set_shared(dir.path(), true).unwrap();
-        assert!(shared(dir.path()));
-        set_shared(dir.path(), false).unwrap();
-        set_shared(dir.path(), false).unwrap();
-        assert!(!shared(dir.path()));
-        set_room(dir.path(), "steam", true).unwrap();
-        set_room(dir.path(), "brave", true).unwrap();
-        set_room(dir.path(), "steam", true).unwrap();
-        assert_eq!(room(dir.path()), ["brave", "steam"]);
-        set_room(dir.path(), "brave", false).unwrap();
-        assert_eq!(room(dir.path()), ["steam"]);
-        assert!(set_room(dir.path(), "a\nb", true).is_err());
+        let (one, other) = (ROOM_FILE, PREFER_FILE);
+        for word in ["off", "use", "see", "off", "off"] {
+            let wanted = Share::from_word(word).unwrap();
+            set_share(dir.path(), wanted).unwrap();
+            assert_eq!(share(dir.path()), wanted);
+        }
+        set_mark(dir.path(), one, "steam", true).unwrap();
+        set_mark(dir.path(), one, "brave", true).unwrap();
+        set_mark(dir.path(), one, "steam", true).unwrap();
+        set_mark(dir.path(), other, "steam", true).unwrap();
+        set_mark(dir.path(), other, "code", true).unwrap();
+        let chosen = Chosen::read(dir.path());
+        assert_eq!(chosen.room, ["brave", "steam"]);
+        assert_eq!(chosen.followed(), ["brave", "steam", "code"]);
+        set_mark(dir.path(), one, "brave", false).unwrap();
+        assert_eq!(marks(dir.path(), one), ["steam"]);
+        assert!(set_mark(dir.path(), one, "a\nb", true).is_err());
     }
 
     #[test]
@@ -836,9 +1120,9 @@ mod tests {
         let entries = scan(&[menu.path().to_path_buf()]);
         let data = tempfile::tempdir().unwrap();
         for entry in &entries {
-            set_room(data.path(), &entry.id, true).unwrap();
+            set_mark(data.path(), ROOM_FILE, &entry.id, true).unwrap();
         }
-        let marked = marked_programs(&entries, &room(data.path()));
+        let marked = marked_programs(&entries, &marks(data.path(), ROOM_FILE));
         assert_eq!(marked.len(), 2);
         let proc = tempfile::tempdir().unwrap();
         let nobody = Own {
@@ -860,8 +1144,50 @@ mod tests {
         );
         std::os::unix::fs::symlink("/x/steamrt64/reaper", proc.path().join("20/exe")).unwrap();
         assert_eq!(open().as_deref(), Some("Hearts of Iron IV"));
+        // What it started is the game's too, whatever it is called.
+        write(proc.path(), "21/stat", "21 (juego) S 20 1 1 0\n");
+        write(proc.path(), "21/cgroup", steam);
+        let all = open_all(proc.path(), &marked, &nobody);
+        assert_eq!((all.len(), &all[0].pids[..]), (1, &[20, 21][..]));
+        // The Worker started from it, and its jobs, are not the game's.
+        write(proc.path(), "30/stat", "30 (fusion) S 20 1 1 0\n");
+        write(proc.path(), "31/stat", "31 (cc) S 30 1 1 0\n");
+        write(proc.path(), "32/stat", "32 (cc) S 20 1 1 0\n");
+        write(proc.path(), "32/cgroup", "0::/app.slice/fusion.scope/job\n");
+        let worker = Own {
+            pid: 30,
+            cgroup: Some("/app.slice/fusion.scope".to_owned()),
+        };
+        let all = open_all(proc.path(), &marked, &worker);
+        assert_eq!(all[0].pids, [20, 21]);
         fs::remove_dir_all(proc.path().join("20")).unwrap();
         assert_eq!(open(), None);
+        // The group Fusion gave it is only the game's.
+        write(
+            proc.path(),
+            "21/cgroup",
+            "0::/app.slice/app-fusion-own-Garry\\x27s\\x20Mod-20.scope\n",
+        );
+        assert_eq!(open().as_deref(), Some("Garry's Mod"));
+    }
+
+    /// As /usr/share/lutris/bin/lutris-wrapper is called, and calls itself.
+    #[test]
+    fn a_lutris_game_is_known_by_its_title() {
+        let game = |title: &str| Starts::LutrisGame {
+            title: title.into(),
+            slug: "slug".into(),
+        };
+        for cmdline in [
+            "python3\0/usr/share/lutris/bin/lutris-wrapper\0GTA IV\x000\x000\x00wine\0",
+            "lutris-wrapper: GTA IV\0",
+        ] {
+            let runs = runs("/usr/bin/python3.12", cmdline);
+            let open = |title| is_app("lutris-x", Some(&game(title)), "", runs.as_ref());
+            assert!(open("GTA IV") && !open("GTA"), "{cmdline}");
+        }
+        let other = runs("/usr/bin/python3.12", "python3\0/usr/bin/lutris\0");
+        assert_eq!(other, Some(Starts::Program("python3.12".into())));
     }
 
     #[test]

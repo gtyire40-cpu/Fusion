@@ -156,6 +156,8 @@ Nada de esto rompe el build: un compilador que no es GCC, opciones que un Worker
 
 Siempre es correcto: un resultado anticipado entra en la caché con su huella y solo se usa si coincide. En el peor caso se pierde CPU en segundo plano. Si el sistema se queda sin vigilancias de inotify, lo dice y explica cómo subir el límite.
 
+**Desde los terminales de VS Code (experimental, sin publicar).** Con **Compilar por adelantado** encendido en el panel ([dashboard.md](dashboard.md), sección 4.10), nadie tiene que lanzar `fusion watch`: el primer compilador que se ejecuta en uno de esos terminales deja uno en marcha, que aprende de lo que compila `make`. Usa un núcleo, vigila los 4 últimos proyectos y termina tras 4 h sin compilar o al apagarlo. Medido en el ASUS (25-12-2026) con un archivo de 5 s: guardar, esperar 7 s y `make` pasa de 5,0 s a 0,04 s, con objetos idénticos a los de `gcc`. Si `make` se lanza justo al guardar, no se gana casi nada.
+
 ### 3.7 Preprocesar en otro equipo (árboles)
 
 Cuando el equipo que compila es lento preprocesando, se envía el árbol de archivos de la unidad y el Worker preprocesa.
@@ -192,7 +194,7 @@ Los nodos negocian la versión del protocolo; uno antiguo nunca recibe lo que no
 - **Sandbox:** bubblewrap sin red, raíz de solo lectura, un único directorio temporal, sin `/proc`, dentro del cgroup del trabajo. Al arrancar, el Worker prueba un sandbox igual que el de una unidad real.
 - **Sin espacios de nombres de usuario** (núcleos endurecidos, algunos contenedores): el Worker lo explica y no acepta unidades.
 - **Arquitectura:** un Worker de otra arquitectura rechaza el paquete con un mensaje claro.
-- **Activación:** el dueño del Worker lo activa con `fusion worker join --compile-units`.
+- **Activación:** el dueño del Worker lo activa marcando «Ayudar a compilar» en su panel, o con `fusion worker join --compile-units`.
 - **Preprocesar para otro equipo:** con `-E -fdirectives-only` (resuelve los `#include` pero no expande las macros) y compilando con `-fpreprocessed -fdirectives-only`, el código máquina y la información de depuración son los mismos que al compilar el fuente. Con `-g`, GCC anota `-fdirectives-only` entre las opciones usadas (GCC 12 y anteriores también en `DW_AT_producer`).
 - **Siempre en el equipo:** las unidades con `-g3` y las que piden código para la CPU del equipo (`-march=native`, `-mcpu=native`), porque otro equipo compilaría para la suya.
 

@@ -139,12 +139,28 @@ pub async fn apply_update(
             previous.display()
         )
     );
-    let error = std::process::Command::new(&program)
-        .args(without_code(std::env::args_os().skip(1)))
-        .exec();
+    let error = start_again(&program);
     Err(error).with_context(|| {
         fusion_i18n::t!("starting the new program", "arrancando el programa nuevo")
     })
+}
+
+/// Starts this same program again in its place, with the same arguments.
+/// Returns only on failure.
+pub fn restart() -> anyhow::Error {
+    match program() {
+        Ok(program) => start_again(&program).into(),
+        Err(error) => error,
+    }
+}
+
+fn start_again(program: &Path) -> std::io::Error {
+    crate::prefer::stop();
+    let error = std::process::Command::new(program)
+        .args(without_code(std::env::args_os().skip(1)))
+        .exec();
+    crate::prefer::go_on();
+    error
 }
 
 /// The same arguments without the pairing code: once paired, `join --code`

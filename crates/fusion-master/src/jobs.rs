@@ -6362,7 +6362,8 @@ mod tests {
             let status = std::process::Command::new(std::env::current_exe()?)
                 .args(["--exact", "jobs::tests::at_reads_this_machines_clock"])
                 .env("FUSION_TEST_AT", "1")
-                .env("TZ", "Europe/Madrid")
+                // Madrid, written out: a minimal system has no zone names.
+                .env("TZ", "CET-1CEST,M3.5.0,M10.5.0/3")
                 .stdout(std::process::Stdio::null())
                 .status()?;
             assert!(status.success());

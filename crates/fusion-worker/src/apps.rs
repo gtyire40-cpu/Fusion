@@ -12,6 +12,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use fusion_network::protocol::{invisible, valid_app_id};
 use fusion_proto::v1::{AppList, DetectedApp};
 
 /// Present (with "see") while its owner shares the list; absent: off.
@@ -24,7 +25,6 @@ const MAX_FILE: u64 = 64 * 1024;
 const MAX_FILES: usize = 4000;
 /// Entries kept and sent.
 pub const MAX_APPS: usize = 500;
-pub const MAX_ID: usize = 128;
 pub const MAX_NAME: usize = 80;
 /// Marks kept.
 const MAX_ROOM: usize = 32;
@@ -44,13 +44,23 @@ pub const CATEGORIES: [&str; 9] = [
     "other",
 ];
 
-/// One menu entry. `program` (the name of what it starts) stays here.
+/// What an entry starts, to know whether it is open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Starts {
+    /// The name of its program.
+    Program(String),
+    /// A game Steam starts, by its number: Steam runs each one under a
+    /// process of its own that says it.
+    SteamGame(u32),
+}
+
+/// One menu entry. `starts` stays here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub id: String,
     pub name: String,
     pub category: &'static str,
-    pub program: Option<String>,
+    pub starts: Option<Starts>,
 }
 
 /// What the Worker knows of its applications now.
@@ -184,7 +194,7 @@ fn collect(
         };
         if let Some(id) = relative.strip_suffix(".desktop") {
             let id = id.replace('/', "-");
-            if valid_id(&id) {
+            if valid_app_id(&id) {
                 files.push((id, path));
             }
         }
@@ -206,21 +216,12 @@ fn read_entry(path: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Desktop ids as Fusion takes them: letters, digits, '.', '_' and '-'.
-pub fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= MAX_ID
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-}
-
 /// A name to show: no control or invisible formatting characters, at most
 /// [`MAX_NAME`] characters, not empty.
 pub fn clean_name(name: &str) -> Option<String> {
     let clean: String = name
         .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'))
+        .filter(|&c| !invisible(c))
         .take(MAX_NAME)
         .collect();
     let clean = clean.trim();
@@ -315,8 +316,17 @@ fn parse(id: &str, text: &str, lang: &str) -> Option<Entry> {
             .and_then(|(local, _)| clean_name(local))
             .or_else(|| clean_name(name?))?,
         category: category(categories),
-        program: exec.and_then(program),
+        starts: exec.and_then(starts),
     })
+}
+
+/// What an Exec= line starts (Steam's own entry is steam, not a game).
+fn starts(exec: &str) -> Option<Starts> {
+    exec.split_whitespace()
+        .find_map(|word| word.trim_matches('"').strip_prefix("steam://rungameid/"))
+        .and_then(|game| game.parse().ok())
+        .map(Starts::SteamGame)
+        .or_else(|| program(exec).map(Starts::Program))
 }
 
 /// The name of the program an Exec= line starts, past `env VAR=…`; none
@@ -368,7 +378,7 @@ pub fn room(data_dir: &Path) -> Vec<String> {
     let mut ids: Vec<String> = text
         .lines()
         .map(str::trim)
-        .filter(|id| valid_id(id))
+        .filter(|id| valid_app_id(id))
         .map(str::to_owned)
         .collect();
     ids.dedup();
@@ -378,7 +388,7 @@ pub fn room(data_dir: &Path) -> Vec<String> {
 
 /// `fusion worker apps room|unroom <id>`.
 pub fn set_room(data_dir: &Path, id: &str, on: bool) -> Result<()> {
-    if !valid_id(id) {
+    if !valid_app_id(id) {
         bail!(fusion_i18n::t!(
             "{id:?} is not an application id (see fusion worker apps)",
             "{id:?} no es un identificador de aplicación (mira fusion worker apps)"
@@ -403,15 +413,31 @@ pub fn set_room(data_dir: &Path, id: &str, on: bool) -> Result<()> {
 
 /// How systemd writes an id in a unit name ('-' is "\x2d").
 fn escaped(id: &str) -> String {
-    id.replace('-', "\\x2d")
+    id.bytes()
+        .map(|byte| match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b':' | b'_' | b'.' => {
+                char::from(byte).to_string()
+            }
+            _ => format!("\\x{byte:02x}"),
+        })
+        .collect()
 }
 
-/// The first of `marked` (id, program) that has a process under `proc`:
-/// a desktop session puts each launched application in a scope named
+/// The Steam game a process of this command line runs: Steam starts each
+/// one as `…/reaper SteamLaunch AppId=<n> -- …`, which lives as long as it.
+fn steam_game(cmdline: &str) -> Option<u32> {
+    let mut args = cmdline.split('\0').skip_while(|arg| *arg != "SteamLaunch");
+    args.nth(1)?.strip_prefix("AppId=")?.parse().ok()
+}
+
+/// The first of `marked` (id, what it starts) that has a process under
+/// `proc`: a desktop session puts each launched application in a scope named
 /// app-<launcher>-<id>-<n>.scope (flatpak too); otherwise the name of the
-/// program it runs. shortcut: misses programs started by another one (Steam
-/// games); a list of their processes per ficha when hardware shows it (H5).
-pub fn open_now(proc: &Path, marked: &[(String, Option<String>)], own: &Own) -> Option<String> {
+/// program it runs. A Steam game only by its number: opened from the menu
+/// with Steam closed, its scope is Steam's, and stays after the game.
+/// shortcut: misses other programs started by another one (Lutris games); a
+/// list of their processes per ficha when hardware shows it (H5).
+pub fn open_now(proc: &Path, marked: &[(String, Option<Starts>)], own: &Own) -> Option<String> {
     if marked.is_empty() {
         return None;
     }
@@ -422,8 +448,11 @@ pub fn open_now(proc: &Path, marked: &[(String, Option<String>)], own: &Own) -> 
             (format!("-{id_escaped}-"), format!("-{id_escaped}@"))
         })
         .collect();
-    // (pid, parent, cgroup, program it runs).
-    let mut seen: Vec<(u32, u32, String, Option<String>)> = Vec::new();
+    let games = marked
+        .iter()
+        .any(|(_, starts)| matches!(starts, Some(Starts::SteamGame(_))));
+    // (pid, parent, cgroup, what it runs).
+    let mut seen: Vec<(u32, u32, String, Option<Starts>)> = Vec::new();
     for item in fs::read_dir(proc).ok()?.flatten() {
         let Some(pid) = item
             .file_name()
@@ -450,7 +479,12 @@ pub fn open_now(proc: &Path, marked: &[(String, Option<String>)], own: &Own) -> 
         let exe = fs::read_link(dir.join("exe"))
             .ok()
             .and_then(|path| Some(path.file_name()?.to_str()?.to_owned()));
-        seen.push((pid, parent, small("cgroup"), exe));
+        let game = (games && exe.as_deref() == Some("reaper"))
+            .then(|| steam_game(&small("cmdline")))
+            .flatten()
+            .map(Starts::SteamGame);
+        let runs = game.or(exe.map(Starts::Program));
+        seen.push((pid, parent, small("cgroup"), runs));
     }
     // The Worker's own: what descends from it, and what runs in its cgroup
     // (jobs moved there may have another parent).
@@ -475,16 +509,18 @@ pub fn open_now(proc: &Path, marked: &[(String, Option<String>)], own: &Own) -> 
             })
         })
     };
-    for (pid, _, cgroup, exe) in &seen {
+    for (pid, _, cgroup, runs) in &seen {
         if fusion.contains(pid) || in_own_cgroup(cgroup) {
             continue;
         }
-        for ((id, program), (dash, at)) in marked.iter().zip(&scopes) {
-            let scoped = cgroup.split('/').any(|unit| {
-                unit.starts_with("app-")
-                    && (unit.contains(dash.as_str()) || unit.contains(at.as_str()))
-            });
-            if scoped || (exe.is_some() && exe == program) {
+        for ((id, starts), (dash, at)) in marked.iter().zip(&scopes) {
+            let game = matches!(starts, Some(Starts::SteamGame(_)));
+            let scoped = !game
+                && cgroup.split('/').any(|unit| {
+                    unit.starts_with("app-")
+                        && (unit.contains(dash.as_str()) || unit.contains(at.as_str()))
+                });
+            if scoped || (runs.is_some() && runs == starts) {
                 return Some(id.clone());
             }
         }
@@ -527,14 +563,14 @@ impl Linger {
 }
 
 /// What `fusion worker apps` prints, and the panel shows.
-pub fn marked_programs(entries: &[Entry], room: &[String]) -> Vec<(String, Option<String>)> {
+pub fn marked_programs(entries: &[Entry], room: &[String]) -> Vec<(String, Option<Starts>)> {
     room.iter()
         .map(|id| {
-            let program = entries
+            let starts = entries
                 .iter()
                 .find(|entry| &entry.id == id)
-                .and_then(|entry| entry.program.clone());
-            (id.clone(), program)
+                .and_then(|entry| entry.starts.clone());
+            (id.clone(), starts)
         })
         .collect()
 }
@@ -590,7 +626,7 @@ mod tests {
                 ("steam", "game"),
             ]
         );
-        assert_eq!(entries[1].program.as_deref(), Some("Blender"));
+        assert_eq!(entries[1].starts, Some(Starts::Program("Blender".into())));
     }
 
     #[test]
@@ -640,7 +676,7 @@ mod tests {
         write(system.path(), "code.desktop", &app("Code", ""));
         write(user.path(), "code.desktop", &app("Code mine", ""));
         // A bad id is never read.
-        write(system.path(), "bad id;rm.desktop", &app("Bad", ""));
+        write(system.path(), "bad\nid.desktop", &app("Bad", ""));
         let entries = scan(&[user.path().to_path_buf(), system.path().to_path_buf()]);
         let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["Code mine"]);
@@ -662,9 +698,19 @@ mod tests {
             clean_name(&"é".repeat(500)).unwrap().chars().count(),
             MAX_NAME
         );
-        assert!(!valid_id("../etc/passwd"));
-        assert!(!valid_id(&"a".repeat(MAX_ID + 1)));
-        assert!(valid_id("org.signal.Signal"));
+        for bad in [
+            "",
+            "../etc/passwd",
+            " a",
+            "a\n",
+            "a\u{202e}b",
+            &"a".repeat(129),
+        ] {
+            assert!(!valid_app_id(bad), "{bad:?}");
+        }
+        for good in ["org.signal.Signal", "Garry's Mod", "Empire: Total War"] {
+            assert!(valid_app_id(good), "{good}");
+        }
     }
 
     #[test]
@@ -688,7 +734,7 @@ mod tests {
                 id: "brave".into(),
                 name: "Brave".into(),
                 category: "network",
-                program: None,
+                starts: None,
             }],
             open: None,
         };
@@ -742,8 +788,12 @@ mod tests {
             "0::/user.slice/user@1000.service/app.slice/app-flatpak-org.signal.Signal-77.scope\n",
         );
         write(proc.path(), "self/cgroup", "0::/app-gnome-steam-1.scope\n");
-        let marked =
-            |id: &str, program: Option<&str>| vec![(id.to_owned(), program.map(str::to_owned))];
+        let marked = |id: &str, program: Option<&str>| {
+            vec![(
+                id.to_owned(),
+                program.map(|name| Starts::Program(name.to_owned())),
+            )]
+        };
         assert_eq!(
             open_now(proc.path(), &marked("brave-browser", None), &nobody).as_deref(),
             Some("brave-browser")
@@ -768,6 +818,55 @@ mod tests {
             Some("x")
         );
         assert_eq!(open_now(proc.path(), &[], &nobody), None);
+    }
+
+    /// The command lines are those of Steam's own log on the ASUS.
+    #[test]
+    fn a_steam_game_is_open_while_steams_process_for_it_lives() {
+        let menu = tempfile::tempdir().unwrap();
+        for (name, game) in [("Garry's Mod", "4000"), ("Hearts of Iron IV", "394360")] {
+            write(
+                menu.path(),
+                &format!("{name}.desktop"),
+                &format!(
+                    "[Desktop Entry]\nType=Application\nName={name}\nExec=steam steam://rungameid/{game}\n"
+                ),
+            );
+        }
+        let entries = scan(&[menu.path().to_path_buf()]);
+        let data = tempfile::tempdir().unwrap();
+        for entry in &entries {
+            set_room(data.path(), &entry.id, true).unwrap();
+        }
+        let marked = marked_programs(&entries, &room(data.path()));
+        assert_eq!(marked.len(), 2);
+        let proc = tempfile::tempdir().unwrap();
+        let nobody = Own {
+            pid: 1,
+            cgroup: None,
+        };
+        let open = || open_now(proc.path(), &marked, &nobody);
+        // Steam alone, in the scope of the game that opened it.
+        let steam = "0::/user.slice/app.slice/app-cosmic-Garry\\x27s\\x20Mod-9.scope\n";
+        write(proc.path(), "10/cgroup", steam);
+        write(proc.path(), "10/cmdline", "/home/x/.steam/steam\0");
+        std::os::unix::fs::symlink("/x/ubuntu12_32/steam", proc.path().join("10/exe")).unwrap();
+        assert_eq!(open(), None);
+        write(proc.path(), "20/cgroup", steam);
+        write(
+            proc.path(),
+            "20/cmdline",
+            "/x/steamrt64/reaper\0SteamLaunch\0AppId=394360\0--\0/x/_v2-entry-point\0",
+        );
+        std::os::unix::fs::symlink("/x/steamrt64/reaper", proc.path().join("20/exe")).unwrap();
+        assert_eq!(open().as_deref(), Some("Hearts of Iron IV"));
+        fs::remove_dir_all(proc.path().join("20")).unwrap();
+        assert_eq!(open(), None);
+    }
+
+    #[test]
+    fn a_name_with_spaces_is_found_by_its_scope() {
+        assert_eq!(escaped("Garry's Mod-2"), "Garry\\x27s\\x20Mod\\x2d2");
     }
 
     #[test]
@@ -799,7 +898,10 @@ mod tests {
             "700/cgroup",
             "0::/user.slice/fusion.scope2/x\n",
         );
-        let marked = vec![("blender".to_owned(), Some("blender".to_owned()))];
+        let marked = vec![(
+            "blender".to_owned(),
+            Some(Starts::Program("blender".to_owned())),
+        )];
         let own = Own {
             pid: 500,
             cgroup: Some("/user.slice/fusion.scope".to_owned()),

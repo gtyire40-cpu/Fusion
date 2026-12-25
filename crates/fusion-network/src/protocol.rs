@@ -65,6 +65,23 @@ pub const MAX_MESSAGE_BYTES: usize = 256 << 20;
 /// Fusion version of this build, shown when versions do not match.
 pub const SOFTWARE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Characters that draw nothing or turn the text around: never in a name
+/// that is shown.
+pub fn invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+}
+
+/// The id of a menu entry, as a Worker sends it and a Master takes it: its
+/// file's name without .desktop. Steam's games have spaces and apostrophes
+/// in theirs ("Garry's Mod"). One line, and never a path.
+pub fn valid_app_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id.trim() == id
+        && !id.chars().any(|c| c == '/' || invisible(c))
+}
+
 /// The versions this build speaks.
 pub fn supported() -> RangeInclusive<u32> {
     MIN_PROTOCOL..=MAX_PROTOCOL

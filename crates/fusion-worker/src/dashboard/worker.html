@@ -165,6 +165,31 @@
           <header class="win-title"><svg class="icon c-muted" aria-hidden="true"><use href="#i-gear"/></svg><h2 id="t-wk-settings" data-i18n="settings_title">Settings</h2><button type="button" class="fold" aria-controls="b-wk-settings" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
           <div class="win-body" id="b-wk-settings">
             <div class="field">
+              <label for="pref-lang" data-i18n="pref_lang">Language</label>
+              <select id="pref-lang">
+                <option value="auto" data-i18n="lang_auto">Same as this Worker</option>
+                <option value="es">Español</option>
+                <option value="en">English</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="pref-poll" data-i18n="pref_poll">Refresh</label>
+              <select id="pref-poll">
+                <option value="2000" data-i18n="poll_2">Every 2 s</option>
+                <option value="5000" data-i18n="poll_5">Every 5 s</option>
+                <option value="10000" data-i18n="poll_10">Every 10 s</option>
+                <option value="0" data-i18n="poll_off">Paused (refresh button only)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="pref-clock" data-i18n="pref_clock">Clock</label>
+              <select id="pref-clock">
+                <option value="24" data-i18n="clock_24">24 hours</option>
+                <option value="12" data-i18n="clock_12">12 hours</option>
+              </select>
+            </div>
+            <p class="legend muted" data-i18n="pref_note">These three are saved in this browser, only for this panel.</p>
+            <div class="field">
               <label for="pref-open" data-i18n="pref_open">Open Fusion from the menu</label>
               <select id="pref-open">
                 <option value="ask" data-i18n="open_ask">Ask each time</option>

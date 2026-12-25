@@ -68,7 +68,6 @@ const MAX_GENERIC: usize = 100;
 const MAX_NAME: usize = 128;
 /// Per machine, as the Worker keeps them.
 const MAX_APPS: usize = 500;
-const MAX_APP_ID: usize = 128;
 const MAX_APP_NAME: usize = 80;
 const CATEGORIES: [&str; 9] = [
     "game",
@@ -94,19 +93,11 @@ pub(crate) fn checked_apps(list: AppList) -> AppList {
         .apps
         .into_iter()
         .filter_map(|app| {
-            let id_ok = !app.id.is_empty()
-                && app.id.len() <= MAX_APP_ID
-                && app
-                    .id
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+            let id_ok = fusion_network::protocol::valid_app_id(&app.id);
             let name: String = app
                 .name
                 .chars()
-                .filter(|c| {
-                    !c.is_control()
-                        && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
-                })
+                .filter(|&c| !fusion_network::protocol::invisible(c))
                 .take(MAX_APP_NAME)
                 .collect();
             let name = name.trim().to_owned();
@@ -785,7 +776,7 @@ mod tests {
             app("ok", "a\u{202e}b\x07c", "nonsense"),
             app("ok", "Twice", "other"),
             app("blank", " \t ", "other"),
-            app(&"x".repeat(MAX_APP_ID + 1), "Long id", "other"),
+            app(&"x".repeat(129), "Long id", "other"),
             app("long", &"é".repeat(300), "game"),
         ];
         apps.extend((0..600).map(|n| app(&format!("a{n}"), "A", "other")));

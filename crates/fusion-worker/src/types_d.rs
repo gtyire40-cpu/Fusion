@@ -203,11 +203,13 @@ fn check_program(program: &Path) -> Result<(), Refused> {
     let given = name(program).unwrap_or_default();
     // A link's own name too: /usr/local/bin/tool may be python.
     let real = fs::canonicalize(program).ok().and_then(|real| name(&real));
-    // These run what their first argument says, but as /usr/bin/cp they
-    // are just cp.
+    // These run what their first argument says under any name that starts
+    // with theirs (busybox.static), but as /usr/bin/cp they are just cp.
     if crate::job_types::interpreter(&given)
         || real.is_some_and(|real| crate::job_types::interpreter(&real))
-        || ["busybox", "toybox"].contains(&given.as_str())
+        || ["busybox", "toybox"]
+            .iter()
+            .any(|name| given.starts_with(name))
     {
         return Err(Refused::new(
             "F07",
@@ -695,7 +697,9 @@ pub(crate) mod tests {
         assert_ne!(sha256, own);
         assert_eq!(code(data.path()), "on");
         let shell = data.path().join("tool");
-        symlink("/bin/sh", &shell).unwrap();
+        // Not /bin/sh: on Alpine it is busybox, which as "tool" runs nothing.
+        fs::write(data.path().join("bash"), "").unwrap();
+        symlink(data.path().join("bash"), &shell).unwrap();
         let shell = shell.to_str().unwrap();
         let shows = format!(r#", "read_only": ["{}"]"#, data.path().display());
         for (sha256, program, also, wanted) in [
@@ -723,6 +727,7 @@ pub(crate) mod tests {
             (&own, "/bin/sh", "", "F07"),
             (&own, "/usr/bin/python3.13", "", "F07"),
             (&own, "/bin/busybox", "", "F07"),
+            (&own, "/bin/busybox.static", "", "F07"),
             (&own, "/usr/bin/gawk", "", "F07"),
             (&own, "/usr/bin/lua5.4", "", "F07"),
             (&own, shell, "", "F07"),

@@ -30,13 +30,16 @@ const T = {
     done_budget: "Budget changed: it applies within a second. Running jobs go on.", done_reset: "Budget back to its options within a second.",
     apps_title: "Applications", apps_share: "The Master may", apps_off: "Off: see nothing", apps_see: "See their names",
     apps_about: "Fusion reads this machine's menu and opens nothing. With «See», the Master gets the name and kind of each application, never paths, commands or what is open. «See and activate» comes with the application check.",
-    apps_room_about: "Mark the ones that make room: while one is open, this machine takes no new jobs (what runs stays) and the Master is only told «busy». Marking a browser you keep open all day leaves this machine without work for Fusion; it makes sense for games or video editing. It is recognised by how the desktop opened it or by its program: one started from another (Steam, launchers) or through an interpreter (Python, Java…) may not be. Fusion's own jobs never count.",
+    apps_room_about: "Mark the ones that make room: while one is open, this machine takes no new jobs (what runs stays) and the Master is only told «busy». Marking a browser you keep open all day leaves this machine without work for Fusion; it makes sense for games or video editing. It is recognised by how the desktop opened it or by its program, and Steam's games by Steam: one started from another launcher (Lutris) or through an interpreter (Python, Java…) may not be. Fusion's own jobs never count.",
     apps_search: "Search", apps_none: "No application in this machine's menu.", apps_free: "None of the marked ones is open.",
     apps_busy: "Busy: {name} is open; it takes no new jobs.", apps_room: "Makes room", f_busy: "Busy for you",
     done_apps_see: "The Master sees the names of this machine's applications within 2 seconds.", done_apps_off: "This machine no longer shares its applications.",
     done_room: "Marked: while it is open, this machine takes no new jobs.", done_unroom: "Unmarked.",
     done_cache: "Local build cache emptied.", e_request: "That request is not valid.", e_origin: "Refused: the request did not come from this page.",
     e_budget_empty: "Write at least one value.",
+    pref_lang: "Language", lang_auto: "Same as this Worker", pref_poll: "Refresh", poll_2: "Every 2 s", poll_5: "Every 5 s",
+    poll_10: "Every 10 s", poll_off: "Paused (refresh button only)", pref_clock: "Clock", clock_24: "24 hours", clock_12: "12 hours",
+    pref_note: "These three are saved in this browser, only for this panel.",
     settings_title: "Settings", pref_open: "Open Fusion from the menu", open_ask: "Ask each time", open_window: "In its window (~500 MB)",
     open_browser: "In the browser (~50 MB)", done_open: "Saved: Fusion opens like that from now on.",
     open_about: "Its own window carries a browser inside and uses much more memory than a tab of your usual browser.",
@@ -68,13 +71,16 @@ const T = {
     done_budget: "Presupuesto cambiado: se aplica en un segundo. Los trabajos en marcha siguen.", done_reset: "El presupuesto vuelve a sus opciones en un segundo.",
     apps_title: "Aplicaciones", apps_share: "El Master puede", apps_off: "Apagado: no ver nada", apps_see: "Ver sus nombres",
     apps_about: "Fusion lee el menú de este equipo y no abre nada. Con «Ver», el Master recibe el nombre y la clase de cada aplicación, nunca rutas, órdenes ni qué está abierto. «Ver y activar» llegará con la prueba de aplicaciones.",
-    apps_room_about: "Marca las que hacen sitio: mientras una está abierta, este equipo no recibe trabajos nuevos (lo que está en marcha sigue) y al Master solo le llega «ocupado». Marcar un navegador que tienes abierto todo el día deja este equipo sin trabajar para Fusion; tiene sentido para juegos o edición de vídeo. Se reconoce por cómo la abrió el escritorio o por su programa: las que arrancan desde otra (Steam, lanzadores) o con un intérprete (Python, Java…) pueden no reconocerse. Los trabajos del propio Fusion nunca cuentan.",
+    apps_room_about: "Marca las que hacen sitio: mientras una está abierta, este equipo no recibe trabajos nuevos (lo que está en marcha sigue) y al Master solo le llega «ocupado». Marcar un navegador que tienes abierto todo el día deja este equipo sin trabajar para Fusion; tiene sentido para juegos o edición de vídeo. Se reconoce por cómo la abrió el escritorio o por su programa, y los juegos de Steam por Steam: las que arrancan desde otro lanzador (Lutris) o con un intérprete (Python, Java…) pueden no reconocerse. Los trabajos del propio Fusion nunca cuentan.",
     apps_search: "Buscar", apps_none: "No hay aplicaciones en el menú de este equipo.", apps_free: "Ninguna de las marcadas está abierta.",
     apps_busy: "Ocupado: {name} está abierta; no recibe trabajos nuevos.", apps_room: "Hace sitio", f_busy: "Ocupado para ti",
     done_apps_see: "El Master verá los nombres de las aplicaciones de este equipo en 2 segundos.", done_apps_off: "Este equipo ya no comparte sus aplicaciones.",
     done_room: "Marcada: mientras esté abierta, este equipo no recibe trabajos nuevos.", done_unroom: "Desmarcada.",
     done_cache: "Caché local de compilación vaciada.", e_request: "Esa petición no es válida.", e_origin: "Rechazado: la petición no venía de esta página.",
     e_budget_empty: "Escribe al menos un valor.",
+    pref_lang: "Idioma", lang_auto: "El de este Worker", pref_poll: "Actualizar", poll_2: "Cada 2 s", poll_5: "Cada 5 s",
+    poll_10: "Cada 10 s", poll_off: "En pausa (solo con el botón)", pref_clock: "Reloj", clock_24: "24 horas", clock_12: "12 horas",
+    pref_note: "Estos tres se guardan en este navegador, solo para este panel.",
     settings_title: "Ajustes", pref_open: "Abrir Fusion desde el menú", open_ask: "Preguntar cada vez", open_window: "En su ventana (~500 MB)",
     open_browser: "En el navegador (~50 MB)", done_open: "Guardado: Fusion se abre así a partir de ahora.",
     open_about: "Su propia ventana lleva un navegador dentro y usa mucha más memoria que una pestaña de tu navegador de siempre.",
@@ -86,10 +92,17 @@ const $ = (id) => document.getElementById(id);
 // The opening animation: on opening and on coming from the other panel, not on a reload.
 if (performance.getEntriesByType("navigation")[0]?.type !== "navigate") $("splash").remove();
 
-const stored = localStorage.getItem("fusion-lang");
-let prefLang = ["es", "en"].includes(stored) ? stored : "auto";
+// This panel's own preferences: the browser keeps them per address, so the
+// Master's dashboard has others.
+const pref = (key, fallback, allowed) => {
+  const value = localStorage.getItem(`fusion-${key}`);
+  return allowed.includes(value) ? value : fallback;
+};
+let prefLang = pref("lang", "auto", ["auto", "es", "en"]);
+let pollMs = Number(pref("poll", "2000", ["2000", "5000", "10000", "0"]));
+let hour12 = pref("clock", "24", ["24", "12"]) === "12";
 let lang = (navigator.language || "en").toLowerCase().startsWith("es") ? "es" : "en";
-let hour12 = localStorage.getItem("fusion-clock") === "12";
+if (prefLang !== "auto") lang = prefLang;
 let data = null;
 let lastOkMs = 0;
 let failing = false;
@@ -328,6 +341,24 @@ function translatePage() {
   }
 }
 
+$("pref-lang").value = prefLang;
+$("pref-poll").value = String(pollMs);
+$("pref-clock").value = hour12 ? "12" : "24";
+const choose = (id, apply) => $(id).addEventListener("change", (event) => {
+  localStorage.setItem(`fusion-${id.slice(5)}`, event.target.value);
+  apply(event.target.value);
+  draw();
+});
+choose("pref-lang", (value) => {
+  prefLang = value;
+  lang = value === "auto" ? (data?.lang ?? lang) : value;
+  translatePage();
+});
+choose("pref-poll", (value) => {
+  pollMs = Number(value);
+  schedule();
+});
+choose("pref-clock", (value) => { hour12 = value === "12"; });
 $("pref-open").addEventListener("change", (event) => act(event.target, `open-${event.target.value}`, {}, "done_open"));
 
 async function poll() {
@@ -421,6 +452,9 @@ $("panel-pick").addEventListener("change", (event) => {
 
 translatePage();
 poll();
-setInterval(() => {
-  if (!document.hidden) poll();
-}, 2000);
+let pollTimer = null;
+function schedule() {
+  clearInterval(pollTimer);
+  if (pollMs) pollTimer = setInterval(() => { if (!document.hidden) poll(); }, pollMs);
+}
+schedule();

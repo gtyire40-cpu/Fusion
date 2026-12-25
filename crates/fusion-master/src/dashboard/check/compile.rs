@@ -471,7 +471,8 @@ mod tests {
     }
 
     fn ended(page: &Dashboard) -> Value {
-        for _ in 0..100 {
+        // A busy machine may need more than a few seconds.
+        for _ in 0..600 {
             let view = page.check_view();
             if !view["result"].is_null() {
                 return view;

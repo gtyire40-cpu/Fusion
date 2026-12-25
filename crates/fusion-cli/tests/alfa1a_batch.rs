@@ -252,28 +252,24 @@ fn a_batch_with_a_time_starts_then_and_not_before() {
         &["--allow-unlimited", "--no-systemd-scope"],
     );
     // The next minute this machine's clock shows, at least 3 s away.
-    let clock = |format: &str, date: &str| {
-        let output = Command::new("date")
-            .args(["-d", date, format])
-            .output()
-            .expect("date");
-        String::from_utf8(output.stdout)
-            .expect("UTF-8")
-            .trim()
-            .to_owned()
-    };
-    let at = clock("+%Y-%m-%d %H:%M", "63 seconds");
-    let start: u64 = clock("+%s", &at).parse().expect("seconds");
-    let batch = submit_batch(
-        data_dir.path(),
-        &["--range", "1-2", "--at", &at, "piece", "{first}", "{last}"],
-    );
     let now = || {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
             .as_secs()
     };
+    let start = (now() + 3).div_ceil(60) * 60;
+    // `@seconds`: the only relative date BusyBox (Alpine) also reads.
+    let output = Command::new("date")
+        .args(["-d", &format!("@{start}"), "+%Y-%m-%d %H:%M"])
+        .output()
+        .expect("date");
+    let at = String::from_utf8(output.stdout).expect("UTF-8");
+    let at = at.trim();
+    let batch = submit_batch(
+        data_dir.path(),
+        &["--range", "1-2", "--at", at, "piece", "{first}", "{last}"],
+    );
     while now() < start {
         let show = fusion(data_dir.path(), &["batch", "show", &batch]);
         assert!(

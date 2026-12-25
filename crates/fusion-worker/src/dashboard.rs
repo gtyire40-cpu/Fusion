@@ -511,7 +511,7 @@ mod tests {
                     id: "steam".into(),
                     name: "Steam".into(),
                     category: "game",
-                    program: Some("steam".into()),
+                    starts: Some(crate::apps::Starts::Program("steam".into())),
                 }],
                 open: None,
             })

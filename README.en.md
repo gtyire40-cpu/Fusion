@@ -149,7 +149,7 @@ A paired Worker remembers its Master and reconnects by itself, also when it chan
 
 **Master backups.** The Master keeps a daily copy of its database (the last 7) and another before each migration. `fusion master backup` makes one now; `fusion master restore <copy>` brings it back with the Master stopped; jobs that were waiting in that copy and are not safe to run twice are not sent by themselves, as they may have run already: they stay interrupted until you use `fusion job retry`. `fusion master offsite enable <worker>` also keeps an encrypted daily copy on a Worker. Backups do not include the CA: keep `ca.pem` and `ca-key.pem` apart, and keep the key private.
 
-Worker certificates last one year and are not renewed automatically yet.
+Worker certificates last one year and are renewed automatically.
 
 ### Jobs
 

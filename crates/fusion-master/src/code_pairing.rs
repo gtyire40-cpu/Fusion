@@ -270,8 +270,11 @@ pub async fn pair_command(data_dir: &Path, ttl: Duration, require_approval: bool
                 "el código caducó antes de que lo usara un Worker"
             )),
             CodeState::Exhausted => bail!(
-                "the code was invalidated after {MAX_ATTEMPTS} attempts with a wrong code; \
-                 run `fusion master pair` again"
+                "{}",
+                fusion_i18n::t!(
+                    "the code was invalidated after {MAX_ATTEMPTS} attempts with a wrong code; run `fusion master pair` again",
+                    "el código se ha anulado tras {MAX_ATTEMPTS} intentos con un código equivocado; ejecuta otra vez `fusion master pair`"
+                )
             ),
             CodeState::Replaced => bail!(
                 "{}",

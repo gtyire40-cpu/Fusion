@@ -29,7 +29,7 @@ jobs:
   # ROADMAP 4a.2: build and test on several distributions (glibc and musl,
   # different GCC versions). See ci/distro-test.sh.
   distros:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -40,7 +40,12 @@ jobs:
           - archlinux:latest
           - opensuse/tumbleweed:latest
           - alpine:latest
-    name: distro (${{ matrix.image }})
+        # The same on real ARM64 processors, with glibc and with musl. Under
+        # another tag: one of the list above would move it here, not add it.
+        include:
+          - { image: "debian:trixie", runner: ubuntu-24.04-arm }
+          - { image: "alpine:3", runner: ubuntu-24.04-arm }
+    name: distro (${{ matrix.image }}${{ matrix.runner && ', ARM64' || '' }})
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5

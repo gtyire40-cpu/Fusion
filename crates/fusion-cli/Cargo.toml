@@ -19,6 +19,9 @@ tokio.workspace = true
 
 [dev-dependencies]
 fusion-network = { path = "../fusion-network" }
+# A certificate about to end, for a test.
+rcgen.workspace = true
+time.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
 tempfile = "3"

@@ -607,7 +607,11 @@ impl JobRegistry {
                 Some("blender" | "mpi") => {
                     if !spec.fixed_args.is_empty() || spec.files == Some(false) {
                         bail!(
-                            "job type {name:?}: an adapter builds its own command and takes files (no fixed_args, no \"files\": false)"
+                            "{}",
+                            fusion_i18n::t!(
+                                "job type {name:?}: an adapter builds its own command and takes files (no fixed_args, no \"files\": false)",
+                                "tipo de trabajo {name:?}: un adaptador prepara su propia orden y recibe archivos (sin fixed_args y sin \"files\": false)"
+                            )
                         );
                     }
                 }
@@ -881,8 +885,11 @@ impl JobRegistry {
         if let Some(max) = spec.max_timeout_secs {
             if timeout_secs > max {
                 bail!(
-                    "timeout {timeout_secs}s exceeds the {max}s allowed for {job_type:?} \
-                     (submit it with --timeout {max} or less)"
+                    "{}",
+                    fusion_i18n::t!(
+                        "timeout {timeout_secs}s exceeds the {max}s allowed for {job_type:?} (submit it with --timeout {max} or less)",
+                        "el tiempo límite de {timeout_secs} s pasa de los {max} s permitidos para {job_type:?} (envíalo con --timeout {max} o menos)"
+                    )
                 );
             }
         }

@@ -504,6 +504,7 @@ dependencies = [
  "libc",
  "memchr",
  "nix",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

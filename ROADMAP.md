@@ -58,7 +58,7 @@ Además de las fases hay un bloque transversal de **[Fiabilidad y operación](#f
 **Criterio de finalización:** un Worker no emparejado es rechazado; uno emparejado aparece «en línea» y pasa a «desconectado» si se corta la red.
 
 **Riesgos y decisiones**
-- Los certificados de Worker duran 1 año y todavía no se renuevan solos: hay que hacerlo antes de que caduquen los primeros (noviembre de 2027). La revocación ya existe.
+- Los certificados de Worker duran 1 año y se renuevan solos, con clave nueva, cuando les quedan 4 meses (30-12-2026). Probado entre el ASUS y el X280 por Wi-Fi con un certificado a una hora de caducar: el trabajo en marcha siguió, el Worker volvió a entrar tras 5 `kill -9` alrededor de la renovación, y se entiende con la versión 0.1.8 en cualquiera de los dos lados. Límites: un corte de luz justo al guardar solo está probado con archivos preparados; quien pase apagado esos 4 meses tiene que emparejarse otra vez.
 
 ---
 
@@ -259,15 +259,17 @@ Lo que queda en el ASUS y con red mala (unos 0,3 s por build) es el trabajo prop
 - [x] Dashboard web en el Master, panel en cada Worker y aplicación de escritorio `fusion-app` ([docs/dashboard.md](docs/dashboard.md)).
   - [ ] Probarlo en el móvil.
   - [x] 22-12-2026: las pantallas de `fusion-app` (elegir dónde verlo y la de espera) con el estilo del panel (VT323, ventanas en relieve), vista en el ASUS.
-  - [ ] Emparejar sin terminal: la pantalla de espera de `fusion-app` lista los Masters de la red (mDNS) y, con el código de `fusion master pair`, une el equipo como Worker y lo deja como servicio (`fusion worker join --code` y `fusion worker install`). Hecho en código el 22-12-2026; falta probarlo en un equipo limpio (X280 o T410).
+  - [ ] Emparejar sin terminal: la pantalla de espera de `fusion-app` lista los Masters de la red (mDNS) y, con el código de `fusion master pair`, une el equipo como Worker y lo deja como servicio (`fusion worker join --code` y `fusion worker install`). Hecho en código el 22-12-2026; falta probar la ventana en un equipo limpio.
+  - 30-12-2026: seguida la guía de inicio con el paquete 0.1.8 en el X280 como equipo recién instalado (otra carpeta personal y otro gestor de servicios): instalar, `fusion doctor`, buscar el Master por la red, emparejar con código, dejarlo como servicio y hacer un trabajo. Corregido lo que salió: por Wi-Fi la búsqueda a veces no encontraba a nadie, a rachas (5 de 24 en una tanda y 0 de 40 en otra), porque solo preguntaba dos veces en 3 s; ahora sigue hasta 9 s si nadie contesta (0 de 114, y en una de ellas lo encontró a los 7,9 s), y «pausado por su dueño» salía también cuando el equipo cedía solo.
 - [x] Perfiles: modo juego en el menú del escritorio (pausar y reanudar el equipo) y máximo rendimiento con `fusion worker budget`.
 - [x] Guía de ajustes con todas las opciones y valores por defecto ([docs/configuracion.md](docs/configuracion.md)).
 - [x] `fusion doctor` y tabla de problemas frecuentes.
 - [x] Guía de inicio rápido ([docs/inicio-rapido.md](docs/inicio-rapido.md)).
 - [x] Inglés y español: la CLI pregunta el idioma la primera vez (`fusion language es|en`), y la documentación está en los dos.
-  - [ ] Traducir los textos que se guardan ya escritos (motivos de elección y de rechazo, registro de un trabajo), los errores técnicos y los de clap.
+  - [x] Traducir los textos que se guardan ya escritos (motivos de elección y de rechazo, registro de un trabajo), los errores técnicos y los de clap.
     - 23-12-2026: los errores de clap salen en español (argumento inesperado, subcomando desconocido, consejos, uso; `help_es::Spanish`, con prueba). La línea de uso de la ayuda dice `[OPCIONES]` y los fallos dicen «Causado por». Traducidos también los errores de la línea de órdenes, de la red (certificados, emparejamiento) y de la búsqueda de Masters y del hardware (`fusion-discovery`). También los motivos de elección y de espera y el registro de cada trabajo: se guardan en el idioma del Master (las comparaciones en SQL aceptan los dos idiomas; `CHOOSING` sigue en inglés y se traduce al mostrarlo). Probado con un Master en español: «esperando un Worker: no hay ninguno conectado». La ayuda también dice «[por defecto: …]» y «[valores posibles: …]» en español (en inglés sigue igual). Faltan los motivos de rechazo que manda el Worker y los errores técnicos de `fusion-master`, `fusion-worker`, `fusion-build` y `fusion-resources`.
     - 23-12-2026 (mañana): traducidos los motivos de rechazo y de cancelación (los genera el Worker en su idioma; el Master decide con indicadores, no con el texto), la validación de `job-types.json`, los límites, el emparejamiento, los mensajes de conexión y los errores técnicos de esos cuatro módulos. Siguen en inglés a propósito los textos que otro programa compara: los que el Worker reconoce del Master («too many…», «invalid node name…»), el prefijo `unknown reference unit` y lo que se lee de gcc, ldd o Blender. Quedan en inglés unos pocos motivos internos que el código devuelve como texto fijo (`local_only_reason`, el vigilante de `fusion build watch`, el árbol de archivos); los dos primeros, traducidos el 23-12-2026 junto con los avisos de `fusion build`/`fusion watch` (quién reparte la compilación, cuántas unidades a la vez) y probados a mano en español; los errores del árbol de archivos son de lectura del protocolo y siguen en inglés. Después: los motivos del reparto que muestra el panel («elegido por el Master…», «esperando a un Worker…») y dos avisos del canal de trabajos; el valor de «Reintentar si» del panel («el Worker se fue»; visto en una captura) y los estados de los trabajos en `fusion job show` («Estado: sin memoria (oom_killed)»), `job list`, las estadísticas, los lotes y los servicios (la base y los guiones siguen con los nombres en inglés). Probado con un Worker en español en el T410 el 23-12-2026 (laboratorio): arranque, límites, memoria agotada («parado por el núcleo: pasó su límite de memoria de 64.0 MiB»), cancelación y parada en español; arreglados allí «Running job…»/«Compiling unit…» y «binding the Worker's panel…», que seguían en inglés. El texto del sistema operativo («Address already in use») queda como lo da el sistema.
+    - 30-12-2026: traducidos los errores del emparejamiento que aún salían en inglés (sin Master, varios Masters, sin código, código anulado) y los avisos de compilar entre equipos. Siguen en inglés, a propósito, los textos que otro programa compara y los fallos internos del protocolo.
 - [ ] **6h** Que una persona ajena al proyecto siga la guía de inicio rápido.
 
 **Entregable:** instalación y conexión de un nodo nuevo en pocos minutos.
@@ -349,6 +351,7 @@ Lo que queda en el ASUS y con red mala (unos 0,3 s por build) es el trabajo prop
 - [ ] Capacidades declaradas por el nodo y requisitos declarados por el trabajo.
 - [ ] Rechazo claro de trabajos con GPU en nodos incompatibles.
 - [ ] Pruebas en Fedora, Debian, Arch y ARM64.
+  - 30-12-2026: el código entero compila para ARM64 sin avisos y las pruebas de GitHub corren también en procesadores ARM64 (Debian con glibc y Alpine con musl). Corregida la lectura de lo que ya está en memoria en equipos con páginas de más de 4 KiB. Falta la prueba en un equipo ARM físico.
 - [ ] Matriz de compatibilidad publicada.
 
 **Entregable:** trabajos con GPU en nodos compatibles y matriz de plataformas soportadas.

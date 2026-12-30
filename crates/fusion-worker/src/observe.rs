@@ -800,12 +800,16 @@ fn private_bytes(statm: &[u8]) -> u64 {
         .skip(1)
         .map_while(|pages| pages.parse::<u64>().ok());
     let (resident, shared) = (pages.next().unwrap_or(0), pages.next().unwrap_or(0));
-    let page = nix::unistd::sysconf(nix::unistd::SysconfVar::PAGE_SIZE)
+    resident.saturating_sub(shared) * page_size()
+}
+
+/// Of memory: 4 KiB on x86, up to 64 KiB on ARM.
+pub(crate) fn page_size() -> u64 {
+    nix::unistd::sysconf(nix::unistd::SysconfVar::PAGE_SIZE)
         .ok()
         .flatten()
         .and_then(|page| u64::try_from(page).ok())
-        .unwrap_or(4096);
-    resident.saturating_sub(shared) * page
+        .unwrap_or(4096)
 }
 
 /// Starts watching the application asked in a thread of its own, until it

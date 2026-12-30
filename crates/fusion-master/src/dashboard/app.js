@@ -17,7 +17,7 @@ const T = {
     prio_low: "low", prio_normal: "normal", prio_high: "high", frozen: "frozen (a higher-priority job took its place)",
     cancel_asked: "cancel requested", none_running: "No job is running.", none_queued: "The queue is empty.", queue_more: "And {n} more waiting.",
     queue_since: "waiting {ago}", queue_for: "for {node}", queue_next: "not before {at}", queue_next_day: "not before {at}", queue_choosing: "the Master is choosing a Worker",
-    queue_paused: "{node} is paused by its owner", queue_drained: "{node} is drained", unchosen: "not chosen yet",
+    queue_paused: "{node} is paused by its owner or while its programs use the CPU", queue_drained: "{node} is drained", unchosen: "not chosen yet",
     no_lanes: "No job ran in the last 30 minutes.", lanes_legend: "Each row is a machine; each block a job, from start to end. Hover a block to see which.",
     lane_label: "Jobs over the last 30 minutes, by machine",
     s_ended: "Ended", s_rate: "Per minute", s_wait: "Time in the queue", s_wait_v: "median {median}, 95 % {p95}, longest {max}",
@@ -78,7 +78,7 @@ const T = {
     bn_step_start: "starting", bn_s_int1: "integers on 1 thread", bn_s_intn: "integers on all threads", bn_s_float1: "floating point on 1 thread", bn_s_floatn: "floating point on all threads",
     bn_s_memory: "memory copy", bn_s_latency: "memory latency", bn_s_sha256: "SHA-256", bn_s_zstd: "zstd compression", bn_s_disk: "disk write", bn_results: "Latest results",
     bn_m_offline: "not connected", bn_m_old: "does not have the test (older Worker: update it)", bn_m_never: "no test yet",
-    bn_m_queued: "waiting: {why}", bn_why_paused: "the machine is paused by its owner", bn_why_drained: "the machine is drained",
+    bn_m_queued: "waiting: {why}", bn_why_paused: "the machine is paused by its owner or while its programs use the CPU", bn_why_drained: "the machine is drained",
     bn_why_busy: "another job is running there", bn_why_turn: "its turn", bn_m_sent: "sent, starting…",
     bn_m_running: "running for {s}: {step}",
     bn_m_done: "finished at {time}, in {took}", bn_m_failed: "failed ({state}): {why}",
@@ -177,7 +177,7 @@ const T = {
     ad_revoked_about: "Forgetting deletes its jobs and records; its identity stays refused.",
     ad_drain: "Drain", ad_undrain: "Let it work", ad_build_allow: "Allow builds", ad_build_deny: "No builds", ad_test: "Test speed",
     ad_note: "Nickname and note", ad_revoke: "Revoke", ad_forget: "Forget", ad_forgotten: "forgotten, still refused", ad_none: "Nothing yet.",
-    ad_s_online: "connected", ad_s_offline: "not connected, seen {ago} ago", ad_s_paused: "paused by its owner", ad_s_drained: "drained",
+    ad_s_online: "connected", ad_s_offline: "not connected, seen {ago} ago", ad_s_paused: "paused by its owner or while its programs use the CPU", ad_s_drained: "drained",
     ad_s_running: "{n} job(s) running", ad_v_same: "same as the Master", ad_v_other: "the Master has {v}", ad_v_unknown: "unknown (older Worker)",
     ad_d_offline: "no data while it is not connected", ad_d_compile: "compiles, {n} at a time", ad_d_no_compile: "does not compile: {why}",
     ad_d_freeze: "can freeze jobs", ad_d_no_freeze: "cannot freeze jobs (no cgroups)", ad_d_budget: "budget changeable from here",
@@ -249,6 +249,7 @@ const T = {
     app_on: "On in {node}: {what}",
     app_acc_on: "Switched on",
     app_acc_off: "Switched off: press «Choose»",
+    app_acc_unshared: "Switched off: to choose, its machine has to share its applications",
     app_at: "Installed: {names}",
     app_help_now: "Helping: {names}",
     app_help_none: "None helps yet",
@@ -446,7 +447,7 @@ const T = {
     prio_low: "baja", prio_normal: "normal", prio_high: "alta", frozen: "congelado (le quitó el sitio uno de más prioridad)",
     cancel_asked: "cancelación pedida", none_running: "No hay ningún trabajo en marcha.", none_queued: "La cola está vacía.", queue_more: "Y {n} más esperando.",
     queue_since: "esperando {ago}", queue_for: "para {node}", queue_next: "no antes de las {at}", queue_next_day: "no antes del {at}", queue_choosing: "el Master está eligiendo un Worker",
-    queue_paused: "{node} está en pausa por su dueño", queue_drained: "{node} está drenado", unchosen: "sin elegir todavía",
+    queue_paused: "{node} está pausado por su dueño o mientras sus programas usan la CPU", queue_drained: "{node} está drenado", unchosen: "sin elegir todavía",
     no_lanes: "Ningún trabajo corrió en los últimos 30 minutos.", lanes_legend: "Cada fila es un equipo; cada bloque, un trabajo de principio a fin. Pasa el ratón por un bloque para ver cuál.",
     lane_label: "Trabajos de los últimos 30 minutos, por equipo",
     s_ended: "Terminados", s_rate: "Por minuto", s_wait: "Tiempo en cola", s_wait_v: "mediana {median}, 95 % {p95}, máximo {max}",
@@ -507,7 +508,7 @@ const T = {
     bn_step_start: "arrancando", bn_s_int1: "enteros en 1 hilo", bn_s_intn: "enteros en todos los hilos", bn_s_float1: "coma flotante en 1 hilo", bn_s_floatn: "coma flotante en todos los hilos",
     bn_s_memory: "copia de memoria", bn_s_latency: "latencia de memoria", bn_s_sha256: "SHA-256", bn_s_zstd: "compresión zstd", bn_s_disk: "escritura en disco", bn_results: "Últimos resultados",
     bn_m_offline: "no está conectado", bn_m_old: "no tiene la prueba (Worker antiguo: actualízalo)", bn_m_never: "todavía sin pruebas",
-    bn_m_queued: "esperando: {why}", bn_why_paused: "el equipo está en pausa por su dueño", bn_why_drained: "el equipo está drenado",
+    bn_m_queued: "esperando: {why}", bn_why_paused: "el equipo está pausado por su dueño o mientras sus programas usan la CPU", bn_why_drained: "el equipo está drenado",
     bn_why_busy: "hay otro trabajo en marcha ahí", bn_why_turn: "su turno", bn_m_sent: "enviada, arrancando…",
     bn_m_running: "ejecutándose desde hace {s}: {step}",
     bn_m_done: "terminada a las {time}, en {took}", bn_m_failed: "falló ({state}): {why}",
@@ -606,7 +607,7 @@ const T = {
     ad_revoked_about: "Olvidar borra sus trabajos y sus registros; su identidad sigue rechazada.",
     ad_drain: "Drenar", ad_undrain: "Dejar trabajar", ad_build_allow: "Permitir builds", ad_build_deny: "Quitar builds", ad_test: "Probar rendimiento",
     ad_note: "Apodo y nota", ad_revoke: "Revocar", ad_forget: "Olvidar", ad_forgotten: "olvidado, sigue rechazado", ad_none: "Nada todavía.",
-    ad_s_online: "conectado", ad_s_offline: "desconectado, visto hace {ago}", ad_s_paused: "pausado por su dueño", ad_s_drained: "drenado",
+    ad_s_online: "conectado", ad_s_offline: "desconectado, visto hace {ago}", ad_s_paused: "pausado por su dueño o mientras sus programas usan la CPU", ad_s_drained: "drenado",
     ad_s_running: "{n} trabajo(s) en marcha", ad_v_same: "igual que el Master", ad_v_other: "el Master tiene {v}", ad_v_unknown: "desconocida (Worker antiguo)",
     ad_d_offline: "sin datos mientras no está conectado", ad_d_compile: "compila, {n} a la vez", ad_d_no_compile: "no compila: {why}",
     ad_d_freeze: "puede congelar trabajos", ad_d_no_freeze: "no puede congelar trabajos (sin cgroups)", ad_d_budget: "presupuesto cambiable desde aquí",
@@ -678,6 +679,7 @@ const T = {
     app_on: "Encendido en {node}: {what}",
     app_acc_on: "Encendido",
     app_acc_off: "Apagado: pulsa «Elegir»",
+    app_acc_unshared: "Apagado: para elegir, su equipo tiene que compartir sus aplicaciones",
     app_at: "Instalada: {names}",
     app_help_now: "Ayudan: {names}",
     app_help_none: "Todavía no ayuda ninguno",
@@ -3060,7 +3062,7 @@ function appDoes(app, data, label) {
   const td = el("td"), line = (text, look = "apps-note muted") => td.append(el("span", look, text));
   const kind = appKind(app);
   line(t(app.id === "mpi" ? "app_mpi" : app.known ? `app_answer_${app.answer}` : { game: "app_can_game", app: "app_can_app" }[kind] ?? "app_can_little"), "apps-does");
-  if (app.id in data.accelerate) line(t(data.accelerate[app.id] ? "app_acc_on" : "app_acc_off"), data.accelerate[app.id] ? "apps-note state-ok" : "apps-note muted");
+  if (app.id in data.accelerate) line(t(data.accelerate[app.id] ? "app_acc_on" : app.menu ? "app_acc_off" : "app_acc_unshared"), data.accelerate[app.id] ? "apps-note state-ok" : "apps-note muted");
   for (const [node, keys] of Object.entries(app.on)) {
     line(t("app_on", { node: label(node), what: techNames(keys) }), "apps-note state-ok");
     td.lastChild.append(" ", ...keys.map((key) => techArt(key, true)));

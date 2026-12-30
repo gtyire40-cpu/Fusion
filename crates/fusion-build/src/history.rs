@@ -200,10 +200,12 @@ pub fn deps_from_preprocessed(code: &[u8], cwd: &Path) -> Vec<PathBuf> {
 pub fn marked_files(code: &[u8]) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut names = Vec::new();
-    for line in code.split(|byte| *byte == b'\n') {
-        let Some(rest) = line.strip_prefix(b"# ") else {
-            continue;
-        };
+    // Few lines are markers: searched for, not looked at line by line.
+    let first = code.starts_with(b"# ").then_some(2);
+    let others = memchr::memmem::find_iter(code, b"\n# ").map(|at| at + 3);
+    for start in first.into_iter().chain(others) {
+        let rest = &code[start..];
+        let rest = &rest[..memchr::memchr(b'\n', rest).unwrap_or(rest.len())];
         let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
         if digits == 0 {
             continue;
@@ -321,6 +323,10 @@ mod tests {
                 PathBuf::from("/p/inc/my \"h\".h"),
             ]
         );
+        // Only at the start of a line, whole, and also in the last one.
+        let code = b"int a; # 1 \"no.h\"\n\n# 2 \"cut\n# x \"no.h\"\n# 7 \"last.h\"";
+        assert_eq!(marked_files(code), ["last.h"]);
+        assert!(marked_files(b"").is_empty());
     }
 
     #[test]

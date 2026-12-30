@@ -707,7 +707,7 @@ fn read_file(path: &Path, budget: &mut u64) -> Option<(bool, String)> {
     *budget = budget.checked_sub(data.len() as u64)?;
     Some((
         uses_time_macros(&data),
-        compiler::hex(&Sha256::digest(&data)),
+        compiler::hex(compiler::sha256(&data).as_ref()),
     ))
 }
 
@@ -847,6 +847,8 @@ fn compiler_dirs(
     }
     let output = Command::new(compiler)
         .args(["-x", language, "-E", "-v", "-"])
+        // Its words are read below: in English, whatever the user's language.
+        .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -1107,6 +1109,27 @@ mod tests {
             ]
         );
         assert!(parse_search_dirs("no list").is_none());
+    }
+
+    #[test]
+    fn a_compiler_that_speaks_another_language_is_understood() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gcc = dir.path().join("gcc");
+        // What GCC 16 says with LANG=es_ES.UTF-8 and its translations.
+        let script = "#!/bin/sh\nif [ \"$LC_ALL\" = C ]; then\n\
+            printf '#include <...> search starts here:\\n /usr/include\\nEnd of search list.\\n' >&2\n\
+            else\n\
+            printf 'la búsqueda de #include <...> inicia aquí:\\n /usr/include\\nFin de la lista de búsqueda.\\n' >&2\n\
+            fi\n";
+        fs::write(&gcc, script).expect("gcc");
+        fs::set_permissions(&gcc, fs::Permissions::from_mode(0o700)).expect("chmod");
+        let unit =
+            crate::invocation::classify_str(["-c", "a.c", "-o", "a.o"].map(String::from).to_vec())
+                .expect("unit");
+        // More than once: a script just written may be busy for a moment.
+        let dirs = (0..20).find_map(|_| compiler_dirs(dir.path(), &gcc, "id", &unit));
+        assert_eq!(dirs.expect("dirs"), [PathBuf::from("/usr/include")]);
     }
 
     #[test]

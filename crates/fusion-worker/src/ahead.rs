@@ -102,7 +102,7 @@ fn joined(mut parts: Parts) -> Parts {
 fn in_memory(path: &Path) -> Option<Parts> {
     let file = fs::File::open(path).ok()?;
     let bytes = file.metadata().ok()?.len();
-    let page = 4096;
+    let page = crate::observe::page_size();
     let mut parts = Vec::new();
     for (at, here) in resident(&file, bytes, page)?.into_iter().enumerate() {
         if here {

@@ -609,7 +609,7 @@ fn store_preprocessed(
             identity,
             unit,
             color,
-            &Sha256::digest(&preprocessed.stdout),
+            compiler::sha256(&preprocessed.stdout).as_ref(),
         )
     } else {
         key(name, identity, unit, color, &preprocessed.stdout)
@@ -842,7 +842,13 @@ fn compile_distributed(
         ));
     }
     let code = preprocessed.stdout;
-    let key = distributed_key(name, &identity, unit, color, &Sha256::digest(&code))?;
+    let key = distributed_key(
+        name,
+        &identity,
+        unit,
+        color,
+        compiler::sha256(&code).as_ref(),
+    )?;
     if let Some(direct_key) = &direct_key {
         direct::remember(
             cache.root(),

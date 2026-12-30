@@ -149,7 +149,9 @@ pub fn master_identity(
     })?;
     let mut server_params = CertificateParams::default();
     server_params.subject_alt_names = names;
-    set_validity(&mut server_params, 365);
+    // Made again, with a new key that is never stored, at every start: as long
+    // as the CA, so a Master that is never restarted does not lose its Workers.
+    set_validity(&mut server_params, 365 * 10);
     server_params.is_ca = IsCa::NoCa;
     server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     let server_cert = server_params
@@ -389,6 +391,31 @@ fn set_validity(params: &mut CertificateParams, days: i64) {
     params.not_after = now + time::Duration::days(days);
 }
 
+/// Until when a certificate is valid, and since when to ask for another.
+#[derive(Debug, Clone)]
+pub struct Validity {
+    /// With a third of its life left (four months of a year), so a machine
+    /// that is off for weeks still has time.
+    pub renew_from_ms: i64,
+    pub ends_ms: i64,
+    /// The day it ends, to show it.
+    pub ends: String,
+}
+
+pub fn certificate_validity(certificate_pem: &str) -> Result<Validity> {
+    let (_, pem) = x509_parser::pem::parse_x509_pem(certificate_pem.as_bytes())
+        .context("parsing the certificate PEM")?;
+    let certificate = pem.parse_x509().context("parsing the certificate")?;
+    let validity = certificate.validity();
+    let ends = validity.not_after.timestamp();
+    let life = ends - validity.not_before.timestamp();
+    Ok(Validity {
+        renew_from_ms: (ends - life / 3) * 1000,
+        ends_ms: ends * 1000,
+        ends: validity.not_after.to_datetime().date().to_string(),
+    })
+}
+
 pub fn ca_fingerprint(ca_pem: &str) -> Result<String> {
     let (_, parsed) = x509_parser::pem::parse_x509_pem(ca_pem.as_bytes()).map_err(|error| {
         anyhow::anyhow!(
@@ -484,6 +511,11 @@ mod tests {
                 .value
                 .client_auth
         );
+        let validity = certificate_validity(&certificate_pem)?;
+        let now = time::OffsetDateTime::now_utc().unix_timestamp() * 1000;
+        let days = |ms: i64| (ms - now) as f64 / 86_400_000.0;
+        assert_eq!(days(validity.ends_ms).round(), 365.0);
+        assert_eq!(days(validity.renew_from_ms).round(), 243.0);
         verify_fingerprint(&identity.ca_pem, &ca_fingerprint(&identity.ca_pem)?)?;
         assert!(verify_fingerprint(&identity.ca_pem, "00").is_err());
         Ok(())

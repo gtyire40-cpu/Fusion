@@ -31,6 +31,18 @@ service NodeService {
   // Master forwards a frame only between two Workers of the same run; it
   // arrives with node_id set to the Worker that sent it.
   rpc PeerLink(stream PeerFrame) returns (stream PeerFrame);
+  // Another certificate for this Worker before its own ends, for the same
+  // node_id. Masters from before answer UNIMPLEMENTED: it asks again later.
+  rpc RenewCertificate(RenewRequest) returns (RenewReply);
+}
+
+message RenewRequest {
+  // Signed with a new key: the old one goes with its certificate.
+  string csr_pem = 1;
+}
+
+message RenewReply {
+  string certificate_pem = 1;
 }
 
 message PeerFrame {

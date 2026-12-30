@@ -24,7 +24,7 @@ Principles:
 - The Master has its own CA (self-signed, 10 years), kept in its data folder.
 - Its TLS certificate always carries the fixed name **`fusion-master`**, plus `--advertise-host` (if given) and all its local non-loopback IPs.
 - Workers connect with the name `fusion-master`. Security does not depend on the name: only a certificate signed by **its** CA, which the Worker already stored, is valid. Two clusters using the same name is not a problem.
-- Each Worker's certificate (`CN = node_id`, client authentication only) lasts 1 year.
+- Each Worker's certificate (`CN = node_id`, client authentication only) lasts 1 year and is renewed by itself: with 4 months left the Worker asks for another, with a new key, over the connection it already has, uses it once and only then replaces the old one. Jobs go on. A revoked Worker cannot renew.
 
 ## 2. mDNS announcement and search
 
@@ -100,4 +100,4 @@ A 6-digit code cannot be used as a key directly: whoever watches one exchange wo
 | Several interfaces (Ethernet + Wi-Fi, docker, VPN) | It may use the wrong interface | Preference order and `--mdns-interface` |
 | Fake mDNS announcements | A Worker tries to connect to an impostor | TLS with the stored CA refuses it; while pairing, the impostor only gets one try |
 | The code is stored in clear in the Master's database | Whoever reads the database can pair while the code lasts | The database is in the Master's private folder, which already holds the CA key. Short life and one use |
-| Worker certificates last 1 year and are not renewed automatically | The node stops connecting after a year | Pair it again |
+| A Worker is off (or without its Master, or with a Master from before renewals) for the last 4 months of its certificate | It ends: the Master refuses it and the Worker says so | Pair it again as a new Worker |

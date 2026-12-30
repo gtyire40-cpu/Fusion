@@ -746,8 +746,11 @@ impl BuildApi {
                 }
                 if !packed_base.is_empty() && bases.first_success() {
                     println!(
-                        "Units for {node_name} now go compressed against an earlier unit (most \
-                         of each is the same headers as the last one)."
+                        "{}",
+                        fusion_i18n::t!(
+                            "Units for {node_name} now go compressed against an earlier unit (most of each is the same headers as the last one).",
+                            "Las unidades para {node_name} van ahora comprimidas contra otra anterior (casi todo son las mismas cabeceras que en la última)."
+                        )
                     );
                 }
             }
@@ -975,8 +978,11 @@ pub fn set_build_permission(data_dir: &Path, node: &str, allowed: bool) -> Resul
             )
         );
         println!(
-            "Its share runs on that machine; the rest goes to the Workers that accept \
-             compilation units. Undo with `fusion nodes deny-build {node_name}`."
+            "{}",
+            fusion_i18n::t!(
+                "Its share runs on that machine; the rest goes to the Workers that accept compilation units. Undo with `fusion nodes deny-build {node_name}`.",
+                "Su parte se compila en ese equipo; el resto va a los Workers que aceptan unidades de compilación. Para deshacerlo: `fusion nodes deny-build {node_name}`."
+            )
         );
     } else if !changed {
         println!(
@@ -988,7 +994,11 @@ pub fn set_build_permission(data_dir: &Path, node: &str, allowed: bool) -> Resul
         );
     } else {
         println!(
-            "{node_name} ({node_id}) may no longer launch builds (its units in flight finish)."
+            "{}",
+            fusion_i18n::t!(
+                "{node_name} ({node_id}) may no longer launch builds (its units in flight finish).",
+                "{node_name} ({node_id}) ya no puede lanzar compilaciones (las unidades en curso terminan)."
+            )
         );
     }
     Ok(())
@@ -1215,8 +1225,11 @@ impl RemoteBuildService for RemoteBuildServer {
             request.unit = Some(unit);
             if bases.first_reference() {
                 println!(
-                    "Units from {name} now arrive compressed against an earlier unit (most of \
-                     each is the same headers as the last one)."
+                    "{}",
+                    fusion_i18n::t!(
+                        "Units from {name} now arrive compressed against an earlier unit (most of each is the same headers as the last one).",
+                        "Las unidades de {name} llegan ahora comprimidas contra otra anterior (casi todo son las mismas cabeceras que en la última)."
+                    )
                 );
             }
         }

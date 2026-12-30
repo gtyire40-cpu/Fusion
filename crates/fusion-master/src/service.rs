@@ -123,11 +123,23 @@ pub fn parse(text: &str) -> Result<Template> {
         )
     })?;
     if template.roles.contains_key("main") {
-        bail!("no role may be called main: it is the name of the template's main program");
+        bail!(
+            "{}",
+            fusion_i18n::t!(
+                "no role may be called main: it is the name of the template's main program",
+                "ningún rol se puede llamar main: es el nombre del programa principal de la plantilla"
+            )
+        );
     }
     if let Some(mut main) = template.main.take() {
         if main.count != 1 {
-            bail!("main has one member: no count");
+            bail!(
+                "{}",
+                fusion_i18n::t!(
+                    "main has one member: no count",
+                    "main tiene un solo miembro: no lleva count"
+                )
+            );
         }
         main.critical = true;
         template.roles.insert("main".to_owned(), main);
@@ -139,7 +151,10 @@ pub fn parse(text: &str) -> Result<Template> {
         ));
     }
     if template.roles.is_empty() {
-        bail!("the template has no roles");
+        bail!(
+            "{}",
+            fusion_i18n::t!("the template has no roles", "la plantilla no tiene roles")
+        );
     }
     if !template.group && (template.restart > 0 || template.group_wait_secs.is_some()) {
         bail!(fusion_i18n::t!(
@@ -331,7 +346,13 @@ pub async fn run(
     files: &[(PathBuf, String)],
 ) -> Result<i32> {
     if !parse(text)?.roles.contains_key("main") {
-        bail!("the template has no main: use fusion service start");
+        bail!(
+            "{}",
+            fusion_i18n::t!(
+                "the template has no main: use fusion service start",
+                "la plantilla no tiene main: usa fusion service start"
+            )
+        );
     }
     let id = start(data_dir, text, args, files)?;
     let main: String = open_database(data_dir)?.query_row(

@@ -24,7 +24,7 @@ Principios:
 - El Master tiene su propia CA (autofirmada, 10 años), guardada en su carpeta de datos.
 - Su certificado TLS lleva siempre el nombre fijo **`fusion-master`**, más `--advertise-host` (si se indica) y todas sus IPs locales que no son de loopback.
 - Los Workers conectan con el nombre `fusion-master`. La seguridad no depende del nombre: solo vale un certificado firmado por **su** CA, que el Worker ya tiene guardada. Que dos clústeres usen el mismo nombre no es un problema.
-- El certificado de cada Worker (`CN = node_id`, solo autenticación de cliente) dura 1 año.
+- El certificado de cada Worker (`CN = node_id`, solo autenticación de cliente) dura 1 año y se renueva solo: cuando le quedan 4 meses, el Worker pide otro, con una clave nueva, por la conexión que ya tiene, lo usa una vez y entonces sustituye al anterior. Los trabajos siguen. Un Worker revocado no puede renovar.
 
 ## 2. Anuncio y búsqueda por mDNS
 
@@ -100,4 +100,4 @@ Un código de 6 dígitos no puede usarse como clave directa: quien observe un in
 | Varias interfaces (Ethernet + Wi-Fi, docker, VPN) | Puede usar la interfaz equivocada | Orden de preferencia y `--mdns-interface` |
 | Anuncios mDNS falsos | Un Worker intenta conectar a un impostor | El TLS con la CA guardada lo rechaza; al emparejar, el impostor solo consigue un intento |
 | El código se guarda en claro en la base del Master | Quien lea la base puede emparejar mientras el código dure | La base está en la carpeta privada del Master, que ya guarda la clave de la CA. Vida corta y un solo uso |
-| Los certificados de Worker duran 1 año y no se renuevan solos | El nodo deja de conectar al año | Volver a emparejarlo |
+| Un Worker pasa apagado (o sin su Master, o con un Master anterior a la renovación) los 4 últimos meses de su certificado | Caduca: el Master lo rechaza y el Worker lo dice | Emparejarlo otra vez como Worker nuevo |

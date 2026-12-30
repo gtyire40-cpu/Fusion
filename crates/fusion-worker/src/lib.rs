@@ -36,6 +36,7 @@ pub mod net;
 mod observe;
 pub mod owner;
 mod prefer;
+mod renewal;
 pub mod sandbox;
 pub mod shaders;
 pub mod types_d;
@@ -71,7 +72,7 @@ use fusion_proto::v1::{
     CpuCapabilities as ProtoCpuCapabilities, HeartbeatRequest, JobBudget, JobSupport,
     MasterJobCommand, MemoryCapabilities as ProtoMemoryCapabilities,
     NetworkInterface as ProtoNetworkInterface, NodeCapabilities as ProtoNodeCapabilities,
-    NodeRegister, PairingRequest, PairingState, PairingStatusRequest, ResourceUpdate,
+    NodeRegister, PairingRequest, PairingState, PairingStatusRequest, RenewRequest, ResourceUpdate,
     ToolchainRequest, WorkerJobEvent, code_pairing_service_client::CodePairingServiceClient,
     job_service_client::JobServiceClient, master_job_command::Command,
     node_service_client::NodeServiceClient, pairing_service_client::PairingServiceClient,
@@ -569,8 +570,11 @@ pub async fn run(command: WorkerCommand) -> Result<()> {
         } => {
             if nix::unistd::geteuid().is_root() && !allow_root {
                 bail!(
-                    "refusing to run the Worker as root: jobs would run with full privileges. \
-                     Run it as an unprivileged user (or pass --allow-root)"
+                    "{}",
+                    fusion_i18n::t!(
+                        "refusing to run the Worker as root: jobs would run with full privileges. Run it as an unprivileged user (or pass --allow-root)",
+                        "el Worker no se ejecuta como root: los trabajos tendrían todos los permisos. Ejecútalo con un usuario normal (o usa --allow-root)"
+                    )
                 );
             }
             // Absolute: the sandbox mounts job folders by path, and a relative
@@ -772,9 +776,11 @@ async fn browse_masters(
 fn select_master(masters: Vec<DiscoveredMaster>, wanted: Option<&str>) -> Result<DiscoveredMaster> {
     if masters.is_empty() {
         bail!(
-            "no Fusion Master found on the local network. Check that `fusion master start` is \
-             running there, that UDP port 5353 is allowed, or pass its IP address: \
-             fusion worker join <IP>"
+            "{}",
+            fusion_i18n::t!(
+                "no Fusion Master found on the local network. Check that `fusion master start` is running there, that UDP port 5353 is allowed, or pass its IP address: fusion worker join <IP>",
+                "no se ha encontrado ningún Master de Fusion en la red local. Comprueba que `fusion master start` está en marcha allí y que se permite el puerto UDP 5353, o da su dirección IP: fusion worker join <IP>"
+            )
         );
     }
     let names = |masters: &[DiscoveredMaster]| {
@@ -794,9 +800,12 @@ fn select_master(masters: Vec<DiscoveredMaster>, wanted: Option<&str>) -> Result
                 .collect();
             if found.is_empty() {
                 bail!(
-                    "no Master named {name:?} was found (found: {}); run `fusion worker \
-                     discover` to see their names",
-                    names(&masters)
+                    "{}",
+                    fusion_i18n::t!(
+                        "no Master named {name:?} was found (found: {}); run `fusion worker discover` to see their names",
+                        "no se ha encontrado ningún Master llamado {name:?} (encontrados: {}); `fusion worker discover` muestra sus nombres",
+                        names(&masters)
+                    )
                 );
             }
             found
@@ -808,14 +817,20 @@ fn select_master(masters: Vec<DiscoveredMaster>, wanted: Option<&str>) -> Result
     match usable.len() {
         1 => Ok(usable.remove(0)),
         0 => bail!(
-            "found {} but it announced no address this machine can use; pass its IP address: \
-             fusion worker join <IP>",
-            names(&unusable)
+            "{}",
+            fusion_i18n::t!(
+                "found {} but it announced no address this machine can use; pass its IP address: fusion worker join <IP>",
+                "se ha encontrado {}, pero no anuncia ninguna dirección que este equipo pueda usar; da su dirección IP: fusion worker join <IP>",
+                names(&unusable)
+            )
         ),
         _ => bail!(
-            "several Fusion Masters were found: {}. Choose one with --master <NAME> or pass \
-             its IP address",
-            names(&usable)
+            "{}",
+            fusion_i18n::t!(
+                "several Fusion Masters were found: {}. Choose one with --master <NAME> or pass its IP address",
+                "hay varios Masters de Fusion: {}. Elige uno con --master <NOMBRE> o da su dirección IP",
+                names(&usable)
+            )
         ),
     }
 }
@@ -904,20 +919,7 @@ async fn legacy_identity(
         let worker_dir = options
             .data_dir
             .join(format!("worker-{}", identity.node_id));
-        let certificate_pem =
-            fs::read_to_string(worker_dir.join("worker-cert.pem")).with_context(|| {
-                fusion_i18n::t!(
-                    "reading saved Worker certificate",
-                    "leyendo el certificado guardado del Worker"
-                )
-            })?;
-        let private_key_pem =
-            fs::read_to_string(worker_dir.join("worker-key.pem")).with_context(|| {
-                fusion_i18n::t!(
-                    "reading saved Worker private key",
-                    "leyendo la clave privada guardada del Worker"
-                )
-            })?;
+        let (certificate_pem, private_key_pem) = renewal::load(&worker_dir)?;
         let id = &identity.node_id;
         say!(
             "{}",
@@ -1071,20 +1073,7 @@ async fn saved_or_code_identity(options: &JoinOptions) -> Result<Resolved> {
                 "la CA guardada del Master no corresponde a la identidad guardada del Worker"
             )
         })?;
-        let certificate_pem =
-            fs::read_to_string(worker_dir.join("worker-cert.pem")).with_context(|| {
-                fusion_i18n::t!(
-                    "reading saved Worker certificate",
-                    "leyendo el certificado guardado del Worker"
-                )
-            })?;
-        let private_key_pem =
-            fs::read_to_string(worker_dir.join("worker-key.pem")).with_context(|| {
-                fusion_i18n::t!(
-                    "reading saved Worker private key",
-                    "leyendo la clave privada guardada del Worker"
-                )
-            })?;
+        let (certificate_pem, private_key_pem) = renewal::load(&worker_dir)?;
         let id = &identity.node_id;
         say!(
             "{}",
@@ -1120,8 +1109,11 @@ async fn code_pairing_identity(options: &JoinOptions) -> Result<Resolved> {
             },
         ),
         None if !options.mdns => bail!(
-            "this Worker is not paired yet: pass the Master IP address \
-             (fusion worker join <IP>) or allow mDNS discovery (remove --no-mdns)"
+            "{}",
+            fusion_i18n::t!(
+                "this Worker is not paired yet: pass the Master IP address (fusion worker join <IP>) or allow mDNS discovery (remove --no-mdns)",
+                "este Worker aún no está emparejado: da la dirección IP del Master (fusion worker join <IP>) o deja que lo busque en la red (quita --no-mdns)"
+            )
         ),
         None => {
             say!(
@@ -1176,9 +1168,12 @@ async fn code_pairing_identity(options: &JoinOptions) -> Result<Resolved> {
     }
     let Some((pairing_address, channel)) = connected else {
         bail!(
-            "could not reach the Master's code pairing service (port {code_port}); is \
-             `fusion master start` running and the port allowed?\n  {}",
-            failures.join("\n  ")
+            "{}",
+            fusion_i18n::t!(
+                "could not reach the Master's code pairing service (port {code_port}); is `fusion master start` running and the port allowed?\n  {}",
+                "no se llega al servicio de emparejamiento del Master (puerto {code_port}); ¿está `fusion master start` en marcha y el puerto permitido?\n  {}",
+                failures.join("\n  ")
+            )
         );
     };
     let mut client = CodePairingServiceClient::new(channel);
@@ -1314,10 +1309,7 @@ async fn prompt_for_code() -> Result<String> {
             )
         })?;
         if line.trim().is_empty() {
-            bail!(
-                "no pairing code given. Run `fusion master pair` on the Master and type the \
-                 code here, pass it with --code, or use --fingerprint for manual approval"
-            );
+            bail!("{}", fusion_i18n::t!("no pairing code given. Run `fusion master pair` on the Master and type the code here, pass it with --code, or use --fingerprint for manual approval", "falta el código de emparejamiento. Ejecuta `fusion master pair` en el Master y escribe aquí el código, pásalo con --code, o usa --fingerprint para aprobarlo a mano"));
         }
         Ok(line.trim().to_owned())
     })
@@ -2314,6 +2306,8 @@ async fn join(options: JoinOptions) -> Result<()> {
         mdns: options.mdns,
         node_port: options.node_port,
         ca_pem,
+        validity: fusion_network::certificate_validity(&certificate_pem)?,
+        renewal_tried: None,
         certificate_pem,
         private_key_pem,
         node_id,
@@ -2368,6 +2362,16 @@ async fn join(options: JoinOptions) -> Result<()> {
                 ))
                 .await;
             return Err(error);
+        }
+        if executor::now_unix_ms() > session.validity.ends_ms {
+            let (ends, node_id) = (&session.validity.ends, &session.node_id);
+            say_err!(
+                "{}",
+                t!(
+                    "This Worker's certificate ended on {ends}, so its Master refuses it. Pair it again as a new Worker (move its worker-identity.json and worker-{node_id} directory aside first).",
+                    "El certificado de este Worker caducó el {ends} y su Master lo rechaza. Emparéjalo otra vez como Worker nuevo (antes aparta su worker-identity.json y la carpeta worker-{node_id})."
+                )
+            );
         }
         if connected_once {
             let seconds = RECONNECT_DELAY.as_secs();
@@ -2477,6 +2481,9 @@ struct Session {
     data_dir: PathBuf,
     probe: HardwareProbe,
     pending_identity_save: Option<WorkerIdentity>,
+    /// Of `certificate_pem`, and when another was last asked for.
+    validity: fusion_network::Validity,
+    renewal_tried: Option<Instant>,
     protocol: WorkerProtocol,
     /// Whether this Worker accepts compilation units, told to the Master.
     compile: CompileSupport,
@@ -3009,6 +3016,99 @@ impl Session {
         )
     }
 
+    /// Changes this Worker's certificate for a new one, with a new key, when
+    /// its end is near. A failure only waits for the next try.
+    async fn renew_if_due(
+        &mut self,
+        master_now_ms: i64,
+        node_client: &mut NodeServiceClient<Channel>,
+        master_addr: SocketAddr,
+        heartbeat: HeartbeatRequest,
+    ) {
+        if master_now_ms < self.validity.renew_from_ms
+            || self
+                .renewal_tried
+                .is_some_and(|tried| tried.elapsed() < renewal::RETRY)
+        {
+            return;
+        }
+        self.renewal_tried = Some(Instant::now());
+        let ends = self.validity.ends.clone();
+        let renewed = tokio::time::timeout(
+            renewal::TIMEOUT,
+            self.renew(node_client, master_addr, heartbeat),
+        )
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|renewed| renewed);
+        match renewed {
+            Ok(()) => {
+                let ends = &self.validity.ends;
+                say!(
+                    "{}",
+                    t!(
+                        "This Worker's certificate was renewed: valid until {ends}.",
+                        "Certificado de este Worker renovado: vale hasta el {ends}."
+                    )
+                );
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<tonic::Status>()
+                    .is_some_and(|status| status.code() == tonic::Code::Unimplemented) =>
+            {
+                say_err!(
+                    "{}",
+                    t!(
+                        "This Worker's certificate ends on {ends} and its Master is too old to renew it: update Fusion on the Master.",
+                        "El certificado de este Worker caduca el {ends} y su Master es demasiado antiguo para renovarlo: actualiza Fusion en el Master."
+                    )
+                );
+            }
+            Err(error) => say_err!(
+                "{}",
+                t!(
+                    "Could not renew this Worker's certificate (valid until {ends}); it will try again: {error:#}",
+                    "No se pudo renovar el certificado de este Worker (vale hasta el {ends}); lo volverá a intentar: {error:#}"
+                )
+            ),
+        }
+    }
+
+    async fn renew(
+        &mut self,
+        node_client: &mut NodeServiceClient<Channel>,
+        master_addr: SocketAddr,
+        heartbeat: HeartbeatRequest,
+    ) -> Result<()> {
+        let (csr_pem, private_key_pem) = create_worker_csr(&self.node_id, &self.node_name)?;
+        let certificate_pem = node_client
+            .renew_certificate(RenewRequest { csr_pem })
+            .await?
+            .into_inner()
+            .certificate_pem;
+        let validity = fusion_network::certificate_validity(&certificate_pem)?;
+        // Used once before the old one goes: the Master must take it.
+        let channel = build_channel(
+            master_addr,
+            &self.ca_pem,
+            (&certificate_pem, &private_key_pem),
+        )
+        .await?;
+        NodeServiceClient::new(channel.clone())
+            .heartbeat(heartbeat)
+            .await?;
+        let worker_dir = self.data_dir.join(format!("worker-{}", self.node_id));
+        renewal::store(&worker_dir, &certificate_pem, &private_key_pem)?;
+        self.certificate_pem = certificate_pem;
+        self.private_key_pem = private_key_pem;
+        self.validity = validity;
+        // The builds' connection opens again by itself, with the certificate
+        // it was made with. The main one ends with the session.
+        self.relay.renewed(channel);
+        Ok(())
+    }
+
     async fn serve(
         &mut self,
         node_client: &mut NodeServiceClient<Channel>,
@@ -3155,41 +3255,45 @@ impl Session {
                         (local.list(), local.open.is_some() || local.restarting)
                     };
                     let apps_new = (apps_sent.as_ref() != Some(&app_list)).then(|| app_list.clone());
-                    let answer = tokio::time::timeout(
-                        HEARTBEAT_TIMEOUT,
-                        node_client.heartbeat(HeartbeatRequest {
-                            node_id: self.node_id.clone(),
-                            paused: paused_now,
-                            budget: Some({
-                                let budget = *budget.borrow();
-                                JobBudget {
-                                    cpu_millicores: budget.cpu_millicores,
-                                    memory_max_bytes: budget.memory_max_bytes,
-                                }
-                            }),
-                            // Phase 5: a new budget changes it without
-                            // reconnecting.
-                            unit_slots: self.unit_slots(&budget),
-                            fusion_memory_bytes,
-                            fusion_cpu_millicores,
-                            jobs_memory_headroom_bytes: policy
-                                .cgroups
-                                .as_ref()
-                                .map(fusion_resources::CgroupManager::memory_headroom),
-                            apps: apps_new,
-                            busy,
+                    let request = HeartbeatRequest {
+                        node_id: self.node_id.clone(),
+                        paused: paused_now,
+                        budget: Some({
+                            let budget = *budget.borrow();
+                            JobBudget {
+                                cpu_millicores: budget.cpu_millicores,
+                                memory_max_bytes: budget.memory_max_bytes,
+                            }
                         }),
-                    )
+                        // Phase 5: a new budget changes it without
+                        // reconnecting.
+                        unit_slots: self.unit_slots(&budget),
+                        fusion_memory_bytes,
+                        fusion_cpu_millicores,
+                        jobs_memory_headroom_bytes: policy
+                            .cgroups
+                            .as_ref()
+                            .map(fusion_resources::CgroupManager::memory_headroom),
+                        apps: apps_new,
+                        busy,
+                    };
+                    // Without the applications: the same ones, sent once.
+                    let again = HeartbeatRequest { apps: None, ..request.clone() };
+                    let answer = tokio::time::timeout(HEARTBEAT_TIMEOUT, node_client.heartbeat(request))
                     .await
                     .with_context(|| fusion_i18n::t!("heartbeat to the Master timed out", "el latido al Master no tuvo respuesta a tiempo"))
                     .and_then(|answer| answer.with_context(|| fusion_i18n::t!("sending heartbeat to the Master", "enviando el latido al Master")));
                     match answer {
-                        Ok(_) => {
+                        Ok(status) => {
                             apps_sent = Some(app_list);
                             missed_heartbeats = 0;
                             self.asleep_at_contact = time_asleep();
                             master_latency_ms =
                                 Some(started.elapsed().as_secs_f64() * 1000.0);
+                            // By the Master's clock: it is the one that
+                            // refuses a certificate.
+                            let now = status.into_inner().last_seen_unix_ms;
+                            self.renew_if_due(now, node_client, master_addr, again).await;
                         }
                         // Being refused (revoked) is final at once.
                         Err(error) if is_permanent_error(&error) => return Err(error),
@@ -3452,8 +3556,11 @@ fn master_candidates(
     }
     if candidates.is_empty() && !mdns {
         bail!(
-            "this Worker does not know where its Master is yet: run it once with the Master \
-             IP address (fusion worker join <IP>), or allow mDNS discovery (remove --no-mdns)"
+            "{}",
+            fusion_i18n::t!(
+                "this Worker does not know where its Master is yet: run it once with the Master IP address (fusion worker join <IP>), or allow mDNS discovery (remove --no-mdns)",
+                "este Worker aún no sabe dónde está su Master: ejecútalo una vez con la dirección IP del Master (fusion worker join <IP>) o deja que lo busque en la red (quita --no-mdns)"
+            )
         );
     }
     Ok(candidates)

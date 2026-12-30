@@ -349,14 +349,15 @@ fn a_batch_never_mixes_two_sheets_with_the_same_name() {
             std::thread::sleep(Duration::from_millis(300));
         }
     };
-    let show = batch(&[]);
-    assert!(!show.contains("w-odd"), "{show}");
+    let done = batch(&[]);
     let jobs = fusion(master.path(), &["job", "list"]);
     let job = jobs
         .split_whitespace()
         .find(|word| word.len() == 36 && word.matches('-').count() == 4)
         .expect("a job ID");
     let show = fusion(master.path(), &["job", "show", job]);
+    // With why the others got nothing.
+    assert!(!done.contains("w-odd"), "{done}\n{show}");
     assert!(show.contains("w-odd: F14: "), "{show}");
     assert!(show.contains("Requirements: sheet "), "{show}");
     // Asked for by name, it does the whole batch with its own.

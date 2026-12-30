@@ -237,16 +237,8 @@ impl Planner {
                 Client::Node { id, .. } => self.prepare_remote(request, id, key)?,
             };
             match client {
-                Client::Here => println!(
-                    "Distributed builds with compiler package {}: this machine takes \
-                     {local_seconds:.2} s for the calibration unit.",
-                    short(&setup.toolchain_id)
-                ),
-                Client::Node { name, .. } => println!(
-                    "Builds from {name} with compiler package {}: it takes {local_seconds:.2} s \
-                     for the calibration unit and compiles {local_slots} at once.",
-                    short(&setup.toolchain_id)
-                ),
+                Client::Here => println!("{}", fusion_i18n::t!("Distributed builds with compiler package {}: this machine takes {local_seconds:.2} s for the calibration unit.", "Compilación repartida con el paquete de compilador {}: este equipo tarda {local_seconds:.2} s en la unidad de calibración.", short(&setup.toolchain_id))),
+                Client::Node { name, .. } => println!("{}", fusion_i18n::t!("Builds from {name} with compiler package {}: it takes {local_seconds:.2} s for the calibration unit and compiles {local_slots} at once.", "Compilaciones de {name} con el paquete de compilador {}: tarda {local_seconds:.2} s en la unidad de calibración y compila {local_slots} a la vez.", short(&setup.toolchain_id))),
             }
             self.start_scheduler(&setup, local_seconds, local_slots)
                 .await;
@@ -736,13 +728,18 @@ impl Planner {
             };
             match client {
                 Client::Here => println!(
-                    "No other machine can take units of the builds of this machine right now: \
-                     they compile here ({what})."
+                    "{}",
+                    fusion_i18n::t!(
+                        "No other machine can take units of the builds of this machine right now: they compile here ({what}).",
+                        "Ningún otro equipo puede coger ahora unidades de las compilaciones de este: se compilan aquí ({what})."
+                    )
                 ),
                 Client::Node { name, .. } => println!(
-                    "No other machine can take units of the builds of {name} right now: they \
-                     compile there ({what}; this machine helps only with a Worker of its own, \
-                     started with its own --data-dir)."
+                    "{}",
+                    fusion_i18n::t!(
+                        "No other machine can take units of the builds of {name} right now: they compile there ({what}; this machine helps only with a Worker of its own, started with its own --data-dir).",
+                        "Ningún otro equipo puede coger ahora unidades de las compilaciones de {name}: se compilan allí ({what}; este equipo solo ayuda con un Worker propio, arrancado con su propio --data-dir)."
+                    )
                 ),
             }
         }
@@ -1706,7 +1703,7 @@ fn unit_of(request: &fusion_build::cc::PlaceRequest<'_>) -> Result<CompileUnit> 
         toolchain_id: String::new(),
         args: request.args.clone(),
         cxx: request.cxx,
-        source_zstd: zstd::encode_all(request.source, 1)?,
+        source_zstd: zstd::bulk::compress(request.source, 1)?,
         source_size: request.source.len() as u64,
         source_base: String::new(),
         keep_as_base: false,

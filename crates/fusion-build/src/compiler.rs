@@ -134,14 +134,22 @@ pub fn identity(cache: &Cache, compiler: &Path) -> Result<String> {
     memo_key.update(meta.ino().to_le_bytes());
     memo_key.update(meta.dev().to_le_bytes());
     let memo_dir = cache.root().join("compilers");
-    let memo = memo_dir.join(hex(&memo_key.finalize()));
-    if let Ok(known) = fs::read_to_string(&memo) {
-        let known = known.trim();
-        if known.len() == 64 {
-            return Ok(known.to_owned());
-        }
+    let memo_name = hex(&memo_key.finalize());
+    let memo = memo_dir.join(&memo_name);
+    let known = || {
+        let known = fs::read_to_string(&memo).ok()?;
+        Some(known.trim().to_owned()).filter(|known| known.len() == 64)
+    };
+    if let Some(known) = known() {
+        return Ok(known);
     }
 
+    // A build starts many at once: one reads the compiler (tens of MB), the
+    // others wait for its answer. Without the lock, each one reads it.
+    let _reading = cache.compiling(&memo_name).ok();
+    if let Some(known) = known() {
+        return Ok(known);
+    }
     let id = identity_uncached(&real)?;
     if Cache::create_private_dir(&memo_dir).is_ok() {
         let _ = write_atomically(&memo, id.as_bytes(), Some(0o600));
@@ -152,7 +160,7 @@ pub fn identity(cache: &Cache, compiler: &Path) -> Result<String> {
 /// The identity of the compiler at `real` (a canonical path), computed
 /// from its files without the memo.
 pub fn identity_uncached(real: &Path) -> Result<String> {
-    let mut hash = Sha256::new();
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
     hash_file(&mut hash, real)?;
     for program in ["cc1", "cc1plus"] {
         if let Some(path) = gcc_program(real, program) {
@@ -160,7 +168,13 @@ pub fn identity_uncached(real: &Path) -> Result<String> {
             hash_file(&mut hash, &path)?;
         }
     }
-    Ok(hex(&hash.finalize()))
+    Ok(hex(hash.finish().as_ref()))
+}
+
+/// SHA-256 of `data`. For large data: each unit's code is about 1 MB, and
+/// hashing it was the largest part of what Fusion spends on it.
+pub(crate) fn sha256(data: &[u8]) -> ring::digest::Digest {
+    ring::digest::digest(&ring::digest::SHA256, data)
 }
 
 /// Where GCC keeps one of its programs, if this compiler is GCC and has it
@@ -176,7 +190,7 @@ fn gcc_program(compiler: &Path, program: &str) -> Option<PathBuf> {
     (path.is_absolute() && path.is_file()).then_some(path)
 }
 
-fn hash_file(hash: &mut Sha256, path: &Path) -> Result<()> {
+fn hash_file(hash: &mut ring::digest::Context, path: &Path) -> Result<()> {
     let mut file = fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
     let mut buffer = vec![0; 1 << 20];
     loop {
@@ -282,5 +296,38 @@ mod tests {
         // A different compiler (new content, new size) is a new identity.
         fs::write(&compiler, b"#!/bin/sh\nexit 0\n# version 2\n").expect("write");
         assert_ne!(identity(&cache, &compiler).expect("changed"), first);
+    }
+
+    /// The keys of the cache and what other machines answer depend on it.
+    #[test]
+    fn the_fast_sha256_is_sha256() {
+        for size in [0, 1, 63, 64, 1_000_003] {
+            let data: Vec<u8> = (0..size).map(|at| (at % 251) as u8).collect();
+            assert_eq!(sha256(&data).as_ref(), &Sha256::digest(&data)[..]);
+        }
+    }
+
+    #[test]
+    fn many_at_once_read_the_compiler_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = Cache::open(dir.path().join("cache"));
+        let compiler = dir.path().join("fake-cc");
+        let runs = dir.path().join("runs");
+        // Reading it asks it twice: where cc1 is, and where cc1plus is.
+        let script = format!("#!/bin/sh\necho run >> '{}'\nsleep 0.1\n", runs.display());
+        fs::write(&compiler, script).expect("write");
+        fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700)).expect("chmod");
+        let ids: Vec<String> = std::thread::scope(|scope| {
+            let all: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| identity(&cache, &compiler).expect("identity")))
+                .collect();
+            all.into_iter()
+                .map(|one| one.join().expect("thread"))
+                .collect()
+        });
+        assert!(ids.iter().all(|id| *id == ids[0]));
+        let runs = fs::read_to_string(&runs).expect("runs");
+        assert!(runs.lines().count() <= 2, "{runs}");
     }
 }

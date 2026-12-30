@@ -149,7 +149,7 @@ Un Worker emparejado recuerda su Master y se reconecta solo, también si cambia 
 
 **Copias del Master.** El Master guarda una copia diaria de su base de datos (las 7 últimas) y otra antes de cada migración. `fusion master backup` hace una ahora; `fusion master restore <copia>` la recupera con el Master parado; los trabajos que esperaban en esa copia y no se pueden repetir no se envían solos, porque quizá ya se hicieron: quedan interrumpidos hasta que uses `fusion job retry`. `fusion master offsite enable <worker>` guarda además cada día una copia cifrada en un Worker. Las copias no incluyen la CA: guarda aparte `ca.pem` y `ca-key.pem`, y mantén privada la clave.
 
-Los certificados de los Workers duran un año y todavía no se renuevan solos.
+Los certificados de los Workers duran un año y se renuevan solos.
 
 ### Trabajos
 

@@ -35,7 +35,7 @@ use fusion_network::{
 };
 use fusion_proto::v1::{
     HeartbeatRequest, NodeRegister, NodeStatus, PairingRequest, PairingResponse, PairingState,
-    PairingStatusRequest, PairingStatusResponse,
+    PairingStatusRequest, PairingStatusResponse, RenewReply, RenewRequest,
     code_pairing_service_server::CodePairingServiceServer,
     job_service_server::JobServiceServer,
     node_service_server::{NodeService, NodeServiceServer},
@@ -425,7 +425,10 @@ pub fn list_nodes(data_dir: &Path) -> Result<()> {
             t!("offline", "desconectado")
         };
         if !revoked && online && paused {
-            status.push_str(&t!(", paused by its owner", ", pausado por su dueño"));
+            status.push_str(&t!(
+                ", paused by its owner or while its programs use the CPU",
+                ", pausado por su dueño o mientras sus programas usan la CPU"
+            ));
         }
         if !revoked && drained {
             status.push_str(&match running {
@@ -876,8 +879,11 @@ pub(crate) fn forget(data_dir: &Path, node: &str) -> Result<Forgotten> {
     let (node_id, node_name) = resolve_known_node(&connection, node)?;
     if !is_revoked(&connection, &node_id)? {
         bail!(
-            "{node_name} ({node_id}) is not revoked, so it is not forgotten. If that Worker \
-             must go, run `fusion master revoke {node_id}` first and then forget it"
+            "{}",
+            fusion_i18n::t!(
+                "{node_name} ({node_id}) is not revoked, so it is not forgotten. If that Worker must go, run `fusion master revoke {node_id}` first and then forget it",
+                "{node_name} ({node_id}) no está revocado, así que no se olvida. Si ese Worker tiene que irse, ejecuta antes `fusion master revoke {node_id}` y luego olvídalo"
+            )
         );
     }
     let transaction = connection.unchecked_transaction()?;
@@ -1921,6 +1927,45 @@ impl NodeService for NodeApi {
         }
     }
 
+    async fn renew_certificate(
+        &self,
+        request: Request<RenewRequest>,
+    ) -> Result<Response<RenewReply>, Status> {
+        let node_id = peer_node_id(&request)?;
+        let csr_pem = request.into_inner().csr_pem;
+        blocking(|| {
+            let connection = open_database(&self.data_dir)
+                .map_err(|error| Status::internal(format!("opening node database: {error}")))?;
+            reject_revoked(&connection, &node_id)?;
+            // Only for one that was let in, and always with its own node_id:
+            // what the request says of itself is not read.
+            let node_name: String = connection
+                .query_row(
+                    "SELECT node_name FROM pairing_requests WHERE node_id = ?1 AND state = 2",
+                    [&node_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| Status::internal(format!("checking worker pairing: {error}")))?
+                .ok_or_else(|| {
+                    Status::permission_denied(fusion_i18n::t!(
+                        "worker has not been approved",
+                        "el Worker no ha sido aprobado"
+                    ))
+                })?;
+            let certificate_pem = sign_worker_csr(&self.data_dir, &node_id, &csr_pem)
+                .map_err(|error| Status::invalid_argument(format!("{error:#}")))?;
+            println!(
+                "{}",
+                t!(
+                    "Renewed the certificate of {node_name} ({node_id}).",
+                    "Renovado el certificado de {node_name} ({node_id})."
+                )
+            );
+            Ok(Response::new(RenewReply { certificate_pem }))
+        })
+    }
+
     async fn register(
         &self,
         request: Request<NodeRegister>,
@@ -2707,8 +2752,8 @@ pub(crate) fn hold_reason(drained: bool, paused: bool, busy: bool) -> Option<Str
             "drenado (fusion nodes undrain para volver a usarlo)"
         )),
         (false, true, _) => Some(fusion_i18n::t!(
-            "paused by its owner",
-            "pausado por su dueño"
+            "paused by its owner or while its programs use the CPU",
+            "pausado por su dueño o mientras sus programas usan la CPU"
         )),
         (false, false, true) => Some(fusion_i18n::t!(
             "busy: its owner is using it",

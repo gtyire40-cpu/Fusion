@@ -55,14 +55,13 @@ pub fn install(role: Role, options: Vec<String>, print: bool) -> Result<()> {
     };
     if let Some(data_dir) = unpaired {
         bail!(t!(
-            "this Worker has not paired yet ({}): run `fusion worker join {}` once, approve it on the Master, stop it with Ctrl+C and then install it",
-            "este Worker aún no está emparejado ({}): ejecuta una vez `fusion worker join {}`, apruébalo en el Master, páralo con Ctrl+C y luego instálalo",
+            "this Worker has not paired yet ({}): run `{}` once, type the code that `fusion master pair` shows on the Master, stop it with Ctrl+C and then install it",
+            "este Worker aún no está emparejado ({}): ejecuta una vez `{}`, escribe el código que muestra `fusion master pair` en el Master, páralo con Ctrl+C y luego instálalo",
             data_dir.display(),
-            options
-                .args
-                .iter()
+            ["fusion", "worker", "join"]
+                .into_iter()
+                .chain(options.args.iter().map(String::as_str))
                 .filter(|a| *a != "--no-systemd-scope")
-                .cloned()
                 .collect::<Vec<_>>()
                 .join(" ")
         ));

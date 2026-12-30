@@ -146,6 +146,8 @@ fn which(name: &str) -> Option<PathBuf> {
 fn shared_libraries(binary: &Path) -> Result<Vec<PathBuf>> {
     let output = Command::new("ldd")
         .arg(binary)
+        // Its words are read below: in English, whatever the user's language.
+        .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .output()
         .with_context(|| {

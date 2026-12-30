@@ -398,7 +398,9 @@ fn host_label() -> String {
 }
 
 /// Listens for Masters for up to `timeout`. With `wanted_ca`, returns as
-/// soon as a Master with that CA fingerprint answers.
+/// soon as a Master with that CA fingerprint answers. Without it, while no
+/// Master answers, for up to three times as long: Wi-Fi loses a question or
+/// its answer now and then, and they are asked again after 1, 3 and 7 s.
 pub fn browse(timeout: Duration, wanted_ca: Option<&str>) -> Result<Vec<DiscoveredMaster>> {
     let daemon = ServiceDaemon::new().with_context(|| {
         fusion_i18n::t!("starting the mDNS service", "arrancando el servicio mDNS")
@@ -417,8 +419,17 @@ pub fn browse(timeout: Duration, wanted_ca: Option<&str>) -> Result<Vec<Discover
     };
     let interface_types = interface_types();
     let mut deadline = Instant::now() + timeout;
+    let patience = if wanted_ca.is_none() {
+        deadline + timeout * 2
+    } else {
+        deadline
+    };
     let mut found: BTreeMap<String, DiscoveredMaster> = BTreeMap::new();
-    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+    loop {
+        let until = if found.is_empty() { patience } else { deadline };
+        let Some(left) = until.checked_duration_since(Instant::now()) else {
+            break;
+        };
         let Ok(event) = receiver.recv_timeout(left) else {
             break;
         };
@@ -447,9 +458,12 @@ pub fn browse(timeout: Duration, wanted_ca: Option<&str>) -> Result<Vec<Discover
                 found.insert(key, master);
             }
         }
+        // Its other addresses come in further answers: wait a moment.
+        let grace = Instant::now() + GRACE_AFTER_MATCH;
         if done {
-            // Its other addresses come in further answers: wait a moment.
-            deadline = deadline.min(Instant::now() + GRACE_AFTER_MATCH);
+            deadline = deadline.min(grace);
+        } else if deadline < Instant::now() {
+            deadline = grace;
         }
     }
     let _ = daemon.stop_browse(SERVICE_TYPE);

@@ -319,6 +319,13 @@ impl Relay {
         };
     }
 
+    /// The same Master, with this Worker's new certificate: units in flight
+    /// end over the old connection.
+    pub(crate) fn renewed(&self, channel: Channel) {
+        let bases = self.0.link.lock().expect("link lock").bases.is_some();
+        self.connected(channel, if bases { protocol::SOURCE_BASES } else { 0 });
+    }
+
     fn bases(&self) -> Option<(Arc<fusion_build::delta::Sender>, Arc<Mutex<Costs>>)> {
         let link = self.0.link.lock().expect("link lock");
         link.bases

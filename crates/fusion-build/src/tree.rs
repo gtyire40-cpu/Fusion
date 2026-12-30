@@ -33,7 +33,7 @@
 //!   from.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     ffi::OsString,
     fs,
     path::{Component, Path, PathBuf},
@@ -345,7 +345,7 @@ pub fn gather(
             .iter()
             .filter_map(|path| path.parent().map(history::normalize)),
     );
-    let sent: BTreeSet<PathBuf> = files.iter().map(|path| history::normalize(path)).collect();
+    let sent: HashSet<PathBuf> = files.iter().map(|path| history::normalize(path)).collect();
     let base: BTreeSet<PathBuf> = dirs.iter().map(|dir| history::normalize(dir)).collect();
     check(&contents, command_names, &base, &sent)?;
     let existing_dirs = search
@@ -386,7 +386,7 @@ fn check(
     contents: &[(String, Vec<u8>)],
     command_names: &[String],
     base: &BTreeSet<PathBuf>,
-    sent: &BTreeSet<PathBuf>,
+    sent: &HashSet<PathBuf>,
 ) -> Result<(), String> {
     // Most units name the same headers from many files: each path is
     // looked at once.
@@ -415,10 +415,17 @@ fn check(
         let dotted = name
             .components()
             .any(|part| !matches!(part, Component::Normal(_)));
+        // The directories are plain already: with a plain name, so is the
+        // whole path (thousands of them per unit).
+        let plain = history::normalize(name);
         let mut any_sent = false;
         let mut unsent = None;
         for dir in dirs {
-            let candidate = history::normalize(&dir.join(name));
+            let candidate = if dotted {
+                history::normalize(&dir.join(name))
+            } else {
+                dir.join(&plain)
+            };
             if dotted {
                 let as_named = dir.join(name);
                 let named_exists = fs::symlink_metadata(&as_named).is_ok();
@@ -455,7 +462,11 @@ fn check(
         .map(|name| (PathBuf::from(name), None, false))
         .collect();
     for (path, content) in contents {
-        let next_to = Path::new(path).parent().map(history::normalize);
+        // One already in `base` adds nothing: the same lookups once.
+        let next_to = Path::new(path)
+            .parent()
+            .map(history::normalize)
+            .filter(|dir| !base.contains(dir));
         let (names, macro_named) = include_names(content);
         if macro_named {
             computed.insert(next_to.clone());
@@ -529,12 +540,18 @@ fn check(
 pub fn include_names(code: &[u8]) -> (Vec<(String, bool)>, bool) {
     let mut names = Vec::new();
     let mut computed = false;
-    for line in code.split(|byte| *byte == b'\n') {
-        let line = line.trim_ascii_start();
-        let Some(rest) = line.strip_prefix(b"#") else {
+    for hash in memchr::memchr_iter(b'#', code) {
+        // Only blanks may come before it in its line.
+        let mut before = code[..hash].iter().rev();
+        if before
+            .find(|byte| **byte == b'\n' || !byte.is_ascii_whitespace())
+            .is_some_and(|byte| *byte != b'\n')
+        {
             continue;
-        };
-        let rest = rest.trim_ascii_start();
+        }
+        let rest = &code[hash + 1..];
+        let rest = rest.split(|byte| *byte == b'\n').next();
+        let rest = rest.unwrap_or_default().trim_ascii_start();
         let rest = ["include_next", "include", "import"]
             .iter()
             .find_map(|word| rest.strip_prefix(word.as_bytes()));
@@ -756,6 +773,12 @@ mod tests {
         );
         assert!(include_names(b"#include HEADER\n").1);
         assert!(include_names(b"#include <unterminated\n").1);
+        // Only the first thing in its line counts, and lines end at `\r\n`
+        // or at the end of the file as well.
+        let code = b"x #include \"no.h\"\n# #include \"no.h\"\n\n\t\x0c#include \"a.h\" #include \"no.h\"\r\n\
+                     #\n#include\n #include <b.h>";
+        let names = vec![("a.h".to_owned(), true), ("b.h".to_owned(), false)];
+        assert_eq!(include_names(code), (names, true));
     }
 
     #[test]

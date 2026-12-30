@@ -193,9 +193,12 @@ impl Watcher {
                     self.watched.insert(dir.clone());
                 }
                 Err(nix::errno::Errno::ENOSPC) => bail!(
-                    "the system allows no more inotify watches ({} directories here). Raise \
-                     the limit, for example: sudo sysctl fs.inotify.max_user_watches=524288",
-                    wanted.len()
+                    "{}",
+                    fusion_i18n::t!(
+                        "the system allows no more inotify watches ({} directories here). Raise the limit, for example: sudo sysctl fs.inotify.max_user_watches=524288",
+                        "el sistema no deja vigilar más carpetas con inotify ({} aquí). Sube el límite, por ejemplo: sudo sysctl fs.inotify.max_user_watches=524288",
+                        wanted.len()
+                    )
                 ),
                 // Gone since the build: nothing to watch there.
                 Err(nix::errno::Errno::ENOENT) => {}

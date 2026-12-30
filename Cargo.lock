@@ -536,6 +536,7 @@ dependencies = [
  "libc",
  "memchr",
  "nix",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
@@ -556,9 +557,11 @@ dependencies = [
  "fusion-network",
  "fusion-resources",
  "fusion-worker",
+ "rcgen",
  "rusqlite",
  "serde_json",
  "tempfile",
+ "time",
  "tokio",
 ]
 

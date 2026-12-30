@@ -203,11 +203,13 @@ impl CgroupManager {
             .collect();
         if !others.is_empty() {
             bail!(
-                "the Worker's cgroup {} also contains other processes ({} more); \
-                 start the Worker in its own scope, e.g. \
-                 `systemd-run --user --scope -p Delegate=yes fusion worker join ...`",
-                own.display(),
-                others.len()
+                "{}",
+                fusion_i18n::t!(
+                    "the Worker's cgroup {} also contains other processes ({} more); start the Worker in its own scope, e.g. `systemd-run --user --scope -p Delegate=yes fusion worker join ...`",
+                    "el cgroup del Worker {} tiene también otros procesos ({} más); arráncalo en su propio scope, por ejemplo `systemd-run --user --scope -p Delegate=yes fusion worker join ...`",
+                    own.display(),
+                    others.len()
+                )
             );
         }
 

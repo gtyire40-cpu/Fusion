@@ -356,8 +356,13 @@ pub fn look(binary: &Path, broken: bool) -> Look {
         .stdin(Stdio::null())
         .output()
         .map_err(|error| error.to_string())?;
-    serde_json::from_slice(&output.stdout)
-        .unwrap_or_else(|_| Err(String::from_utf8_lossy(&output.stderr).trim().to_owned()))
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+        // systemd-run can fail without a word.
+        Err(match String::from_utf8_lossy(&output.stderr).trim() {
+            "" => format!("systemd-run: {}", output.status),
+            said => said.to_owned(),
+        })
+    })
 }
 
 /// The other side of [`look`], inside the scope: prints its answer.

@@ -37,7 +37,7 @@ Principles:
 - Options: `--no-mdns`, and `--mdns-interface <name>` (repeatable) to limit it, for example to leave out `docker0`.
 
 **Worker:**
-- Searches for about 3 s and groups addresses by instance, CA and port (two announcements with the same name and a different CA are not mixed).
+- Searches for about 3 s (up to 9 if none answers) and groups addresses by instance, CA and port (two announcements with the same name and a different CA are not mixed).
 - Remembers the addresses that worked. Tries each address for at most 4 s, and at most 8 addresses per announcement, so a fake announcement cannot block reconnection.
 - Order: Ethernet before Wi-Fi; within each interface, IPv4, then global IPv6 and last link-local IPv6.
 - `fusion worker discover` lists the visible Masters.

@@ -37,7 +37,7 @@ Principios:
 - Opciones: `--no-mdns`, y `--mdns-interface <nombre>` (repetible) para limitarlo, por ejemplo para dejar fuera `docker0`.
 
 **Worker:**
-- Busca durante unos 3 s y agrupa las direcciones por instancia, CA y puerto (dos anuncios con el mismo nombre y distinta CA no se mezclan).
+- Busca durante unos 3 s (hasta 9 si no contesta ninguno) y agrupa las direcciones por instancia, CA y puerto (dos anuncios con el mismo nombre y distinta CA no se mezclan).
 - Recuerda las direcciones que funcionaron. Prueba cada dirección como mucho 4 s, y como mucho 8 direcciones por anuncio, para que un anuncio falso no bloquee la reconexión.
 - Orden: Ethernet antes que Wi-Fi; dentro de cada interfaz, IPv4, luego IPv6 global y por último IPv6 de enlace local.
 - `fusion worker discover` lista los Masters visibles.

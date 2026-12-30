@@ -686,8 +686,8 @@ impl Executor {
         // placed elsewhere (a job waits, frozen, until it resumes).
         if submit.compile.is_some() && *self.paused.borrow() {
             return Err(fusion_i18n::t!(
-                "the Worker is paused by its owner",
-                "su dueño ha pausado el Worker"
+                "the Worker is paused by its owner or while its programs use the CPU",
+                "el Worker está pausado por su dueño o mientras sus programas usan la CPU"
             ));
         }
         if self.running.len() >= MAX_CONCURRENT_JOBS {

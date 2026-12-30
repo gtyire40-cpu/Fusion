@@ -5,7 +5,7 @@ mod common;
 
 use std::{
     fs,
-    io::Read,
+    io::BufReader,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -149,11 +149,7 @@ fn an_ended_certificate_says_what_to_do() {
             .spawn()
             .expect("start Worker"),
     );
-    std::thread::sleep(Duration::from_secs(5));
-    again.0.kill().expect("stop Worker");
-    let mut said = String::new();
-    let mut stderr = again.0.stderr.take().expect("stderr");
-    stderr.read_to_string(&mut said).expect("read stderr");
-    assert!(said.contains("certificate ended on"), "{said}");
+    let mut stderr = BufReader::new(again.0.stderr.take().expect("stderr"));
+    let said = read_until(&mut stderr, "certificate ended on");
     assert!(said.contains("Pair it again as a new Worker"), "{said}");
 }

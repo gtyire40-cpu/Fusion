@@ -251,7 +251,7 @@ The Worker panel serves `GET /api/v1/worker`, `GET /api/v1/worker/cache`, `GET /
 
 ## 8. Mobile
 
-Below 960 px wide, the sidebar moves to the top, cards go to one column and tables to stacked rows. Everything can be tapped with a finger (44 px minimum) and used with a keyboard (visible focus, AA contrast). It still has to be tried on a real phone.
+Below 960 px wide, the sidebar moves to the top, cards go to one column and tables to stacked rows. Everything can be tapped with a finger (44 px minimum) and used with a keyboard (visible focus, AA contrast). Tried on 2026-12-31 on an Android phone with Chrome (392 px wide, upright and turned), including dragging the budget. An iPhone is still to be tried. The page only listens on its own machine: that trial used a temporary door that is not part of Fusion.
 
 ## 9. Desktop app (`fusion-app`)
 

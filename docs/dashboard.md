@@ -251,7 +251,7 @@ El panel del Worker sirve `GET /api/v1/worker`, `GET /api/v1/worker/cache`, `GET
 
 ## 8. Móvil
 
-Por debajo de 960 px de ancho, la barra lateral pasa arriba, las tarjetas a una columna y las tablas a filas apiladas. Todo se puede tocar con el dedo (mínimo 44 px) y usar con teclado (foco visible, contraste AA). Falta probarlo en un móvil de verdad.
+Por debajo de 960 px de ancho, la barra lateral pasa arriba, las tarjetas a una columna y las tablas a filas apiladas. Todo se puede tocar con el dedo (mínimo 44 px) y usar con teclado (foco visible, contraste AA). Probado el 31-12-2026 en un Android con Chrome (392 px de ancho, de pie y girado), incluido arrastrar el presupuesto. Falta probarlo en un iPhone. El panel solo escucha en su propio equipo: para esa prueba se usó una puerta temporal, que no forma parte de Fusion.
 
 ## 9. Aplicación de escritorio (`fusion-app`)
 

@@ -18,7 +18,7 @@ const T = {
     cancel_asked: "cancel requested", none_running: "No job is running.", none_queued: "The queue is empty.", queue_more: "And {n} more waiting.",
     queue_since: "waiting {ago}", queue_for: "for {node}", queue_next: "not before {at}", queue_next_day: "not before {at}", queue_choosing: "the Master is choosing a Worker",
     queue_paused: "{node} is paused by its owner or while its programs use the CPU", queue_drained: "{node} is drained", unchosen: "not chosen yet",
-    no_lanes: "No job ran in the last 30 minutes.", lanes_legend: "Each row is a machine; each block a job, from start to end. Hover a block to see which.",
+    no_lanes: "No job ran in the last 30 minutes.", lanes_legend: "Each row is a machine; each block a job, from start to end. Hover a block, or look at History, to see which.",
     lane_label: "Jobs over the last 30 minutes, by machine",
     s_ended: "Ended", s_rate: "Per minute", s_wait: "Time in the queue", s_wait_v: "median {median}, 95 % {p95}, longest {max}",
     s_none_started: "no job started", s_worker: "{name}: {jobs} jobs, used {used} of {reserved} reserved CPUs",
@@ -448,7 +448,7 @@ const T = {
     cancel_asked: "cancelación pedida", none_running: "No hay ningún trabajo en marcha.", none_queued: "La cola está vacía.", queue_more: "Y {n} más esperando.",
     queue_since: "esperando {ago}", queue_for: "para {node}", queue_next: "no antes de las {at}", queue_next_day: "no antes del {at}", queue_choosing: "el Master está eligiendo un Worker",
     queue_paused: "{node} está pausado por su dueño o mientras sus programas usan la CPU", queue_drained: "{node} está drenado", unchosen: "sin elegir todavía",
-    no_lanes: "Ningún trabajo corrió en los últimos 30 minutos.", lanes_legend: "Cada fila es un equipo; cada bloque, un trabajo de principio a fin. Pasa el ratón por un bloque para ver cuál.",
+    no_lanes: "Ningún trabajo corrió en los últimos 30 minutos.", lanes_legend: "Cada fila es un equipo; cada bloque, un trabajo de principio a fin. Pasa el ratón por un bloque, o mira el Historial, para ver cuál.",
     lane_label: "Trabajos de los últimos 30 minutos, por equipo",
     s_ended: "Terminados", s_rate: "Por minuto", s_wait: "Tiempo en cola", s_wait_v: "mediana {median}, 95 % {p95}, máximo {max}",
     s_none_started: "no empezó ningún trabajo", s_worker: "{name}: {jobs} trabajos, usó {used} de {reserved} CPUs reservadas",
@@ -1117,16 +1117,31 @@ function budgetSlider(box, node, kind) {
     held = false;
     if (!sending && !range.matches(":hover")) budgetEditing = false;
   }, 0));
-  range.addEventListener("input", () => {
-    budgetEditing = true;
+  let last = range.value;
+  const show = () => {
     const v = Number(range.value);
-    box.classList.add("editing");
     box.style.setProperty("--budget", `${(v / capacity) * 100}%`);
     tip.textContent = `Fusion ${text(v)}`;
     range.setAttribute("aria-valuetext", text(v));
+  };
+  range.addEventListener("input", () => {
+    budgetEditing = true;
+    box.classList.add("editing");
+    show();
+  });
+  // The finger was scrolling the page: the browser had already moved the mark
+  // when it touched, and still sends "change" after this. Put it back.
+  range.addEventListener("pointercancel", () => {
+    range.value = last;
+    show();
+    box.classList.remove("editing");
+    held = false;
+    if (!sending) budgetEditing = false;
   });
   range.addEventListener("change", async () => {
-    const v = Number(range.value);
+    if (range.value === last) return;
+    last = range.value;
+    const v = Number(last);
     const asked = {
       cpu_millicores: cpu ? Math.round(v * 1000) : node.budget.cpu_millicores,
       memory_bytes: cpu ? node.budget.memory_bytes : Math.round(v * GIB),
@@ -2679,7 +2694,7 @@ function drawQueue(data) {
 
 // Drawn before its page was open it has no width yet; and a phone turns.
 let lanesDrawn = null;
-new ResizeObserver(() => lanesDrawn && lanesDrawn.wide !== $("j-lanes").clientWidth && drawLanes(lanesDrawn.data)).observe($("j-lanes"));
+new ResizeObserver(() => requestAnimationFrame(() => lanesDrawn && lanesDrawn.wide !== $("j-lanes").clientWidth && drawLanes(lanesDrawn.data))).observe($("j-lanes"));
 
 function drawLanes(data) {
   const box = $("j-lanes");

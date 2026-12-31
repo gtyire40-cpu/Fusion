@@ -221,7 +221,7 @@ h1 { font-size: var(--text-xl); font-weight: 400; }
 .bar-budget { position: absolute; top: -3px; bottom: -3px; left: var(--budget); width: 3px; margin-left: -1px; background: var(--color-ink); }
 /* A machine whose Worker lets the Master change its budget: the mark is a slider's thumb. */
 .bar.editable .bar-budget { display: none; }
-.bar-range { position: absolute; inset: -8px 0; width: 100%; height: calc(100% + 16px); margin: 0; background: transparent; appearance: none; -webkit-appearance: none; cursor: ew-resize; touch-action: none; }
+.bar-range { position: absolute; inset: -8px 0; width: 100%; height: calc(100% + 16px); margin: 0; background: transparent; appearance: none; -webkit-appearance: none; cursor: ew-resize; touch-action: pan-y; }
 .bar-range::-webkit-slider-runnable-track { background: transparent; height: 100%; }
 .bar-range::-moz-range-track { background: transparent; height: 100%; }
 .bar-range::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; box-sizing: border-box; width: 21px; height: 32px; background: var(--color-ink); background-clip: padding-box; border: 0 solid transparent; border-inline-width: 9px; cursor: ew-resize; }
@@ -691,3 +691,18 @@ body:not([data-estado="completo"]):not([data-estado="error"]) .view-full { displ
   .wk-state, .wk-budget, .wk-cache, .wk-start { grid-column: span 12; }
 }
 .r-tools .btn { white-space: nowrap; }
+@media (max-width: 40rem) {
+  .r-tools .btn { white-space: normal; text-align: left; }
+  .r-tools .field { grid-template-columns: auto minmax(0, 1fr); max-width: 100%; }
+  .r-tools .field input[type="text"] { max-width: 100%; }
+}
+/* A finger needs 44 px, at any width: tablets too */
+@media (pointer: coarse) {
+  .fold, .tool { min-width: 44px; min-height: 44px; }
+  .brand { min-height: 44px; align-content: center; }
+  .skip { min-height: 44px; }
+  .mg-more summary { min-height: 44px; padding-block: var(--space-xs); }
+  .mg-check > label, .l-follow > label, .mg-cause { min-height: 44px; display: flex; align-items: center; }
+  a.id { padding-block: 12px; }
+  .bar-range { inset: calc(50% - 22px) 0 auto; height: 44px; }
+}

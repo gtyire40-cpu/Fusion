@@ -257,7 +257,7 @@ Lo que queda en el ASUS y con red mala (unos 0,3 s por build) es el trabajo prop
 **Tareas**
 - [x] **6a** Paquetes (`.deb` y `.tar.gz` con `install.sh`) y servicios de usuario de systemd (`fusion master|worker install`).
 - [x] Dashboard web en el Master, panel en cada Worker y aplicación de escritorio `fusion-app` ([docs/dashboard.md](docs/dashboard.md)).
-  - [ ] Probarlo en el móvil.
+  - [x] Probarlo en el móvil: 31-12-2026, Android con Chrome, 392 px. Arreglado: bajar la página con el dedo sobre una barra cambiaba el presupuesto del equipo; botones de menos de 44 px; la tabla de red de un equipo se salía por la derecha, y a 360 px también el botón de hacer copia y el campo «Compilador» (estos tres, comprobados después en un móvil simulado). Sin probar en iPhone. Abrir el panel desde el móvil en el uso normal sigue sin existir.
   - [x] 22-12-2026: las pantallas de `fusion-app` (elegir dónde verlo y la de espera) con el estilo del panel (VT323, ventanas en relieve), vista en el ASUS.
   - [ ] Emparejar sin terminal: la pantalla de espera de `fusion-app` lista los Masters de la red (mDNS) y, con el código de `fusion master pair`, une el equipo como Worker y lo deja como servicio (`fusion worker join --code` y `fusion worker install`). Hecho en código el 22-12-2026; falta probar la ventana en un equipo limpio.
   - 30-12-2026: seguida la guía de inicio con el paquete 0.1.8 en el X280 como equipo recién instalado (otra carpeta personal y otro gestor de servicios): instalar, `fusion doctor`, buscar el Master por la red, emparejar con código, dejarlo como servicio y hacer un trabajo. Corregido lo que salió: por Wi-Fi la búsqueda a veces no encontraba a nadie, a rachas (5 de 24 en una tanda y 0 de 40 en otra), porque solo preguntaba dos veces en 3 s; ahora sigue hasta 9 s si nadie contesta (0 de 114, y en una de ellas lo encontró a los 7,9 s), y «pausado por su dueño» salía también cuando el equipo cedía solo.
@@ -351,7 +351,7 @@ Lo que queda en el ASUS y con red mala (unos 0,3 s por build) es el trabajo prop
 - [ ] Capacidades declaradas por el nodo y requisitos declarados por el trabajo.
 - [ ] Rechazo claro de trabajos con GPU en nodos incompatibles.
 - [ ] Pruebas en Fedora, Debian, Arch y ARM64.
-  - 30-12-2026: el código entero compila para ARM64 sin avisos y las pruebas de GitHub corren también en procesadores ARM64 (Debian con glibc y Alpine con musl). Corregida la lectura de lo que ya está en memoria en equipos con páginas de más de 4 KiB. Falta la prueba en un equipo ARM físico.
+  - 30-12-2026: el código entero compila para ARM64 sin avisos y las pruebas de GitHub corren también en procesadores ARM64 (Debian con glibc y Alpine con musl); pasaron las dos ese día. Corregida la lectura de lo que ya está en memoria en equipos con páginas de más de 4 KiB. Falta la prueba en un equipo ARM físico.
 - [ ] Matriz de compatibilidad publicada.
 
 **Entregable:** trabajos con GPU en nodos compatibles y matriz de plataformas soportadas.

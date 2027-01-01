@@ -1266,6 +1266,8 @@ impl JobRegistry {
     pub fn report(data_dir: &Path) -> Result<(Option<PathBuf>, Vec<TypeReport>)> {
         let path = data_dir.join(JOB_TYPES_FILE);
         let (file, mut registry) = Self::own(data_dir)?;
+        // As the Worker starts: also the Blender ticked in the panel.
+        registry.add_ticked(data_dir);
         let unused = registry.add_sheets(data_dir);
         let sandbox = registry
             .types
@@ -2133,6 +2135,11 @@ mod tests {
         // No file: the defaults, all ready.
         fs::remove_file(dir.path().join(JOB_TYPES_FILE)).expect("remove");
         assert!(print_report(dir.path()).is_ok());
+        // The Blender ticked in the panel is listed, ready or off, as the Worker would have it.
+        fs::write(dir.path().join(crate::helps::HELPS_FILE), "blender\n").expect("tick");
+        let (_, reports) = JobRegistry::report(dir.path()).expect("report");
+        let name = fusion_build::blender::RENDER_TYPE;
+        assert!(reports.iter().any(|report| report.name == name), "{reports:?}");
     }
 
     /// A1: Blender does not read OMP_NUM_THREADS; its adapter is told by

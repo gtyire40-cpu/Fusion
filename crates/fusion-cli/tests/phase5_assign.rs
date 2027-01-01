@@ -68,6 +68,17 @@ fn the_master_chooses_a_worker_that_runs_the_job_and_has_room() {
         &flags,
     );
 
+    // Both known to the Master, types and all: each ran a job. "Job channel
+    // open" alone left the second one out of a placement now and then.
+    for node in ["e2e-a", "e2e-b"] {
+        let out = fusion(
+            data_dir.path(),
+            &["job", "submit", "--node", node, "echo", "ready"],
+        );
+        let job = out.split_whitespace().nth(1).expect("job ID").to_owned();
+        wait_for_state(data_dir.path(), &job, "completed");
+    }
+
     // The only Worker that runs the type.
     let only_a = submit_anywhere(data_dir.path(), &["only-a"]);
     let show = wait_for_state(data_dir.path(), &only_a, "completed");

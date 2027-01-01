@@ -97,7 +97,7 @@ const T = {
     r_disk_title: "Disk", r_disk_text: "Fusion does not measure the machines’ disks yet: the Workers do not report them.",
     r_none: "No machine sends this.", r_fusion: "Fusion {v}", r_chart: "{what}, last {span}: {values}",
     r_usage_title: "What each job type uses", col_measured: "Jobs measured", col_cores: "Cores", col_peak: "Most memory", col_advice: "Advice",
-    r_usage_note: "Last 30 days. A job sent without --memory holds a whole machine, however little it uses. The advice leaves room over the most memory seen; a job that goes over its limit is stopped.",
+    r_usage_note: "Last 30 days. A job sent without --memory holds a whole machine, however little it uses. The advice leaves room over the most memory seen; a job that goes over its limit is stopped. With --cpus auto --memory auto, Fusion sets them by itself and repeats without a limit the job that needs more.",
     r_usage_none: "No job measured yet: Fusion measures the ones that last at least 0.2 s on machines that can limit them.",
     r_adv_whole: "It uses the whole machine: leave it as it is", r_adv_ok: "It already asks for what it needs", r_adv_few: "Few jobs to tell yet: {n} of {of}", r_adv_free: "It leaves CPU free, but there is no CPU limit to compare with",
     r_adv_fit: "{n} at once on your machines, instead of {now}", r_adv_try: "Send it with these limits so several fit at once", r_adv_same: "On the machines connected now, no more would fit at once",
@@ -145,7 +145,7 @@ const T = {
     waiting: "waiting for a Worker", none_waiting: "none waiting",
     units_on: "on {names}", units_machines: "on {n} machines", units_none: "none right now",
     no_data: "no data", cpu_pct: "CPU {pct} %", cpu_unknown: "CPU no data",
-    st_online: "connected", st_paused: "paused", st_drained: "drained", st_offline: "disconnected",
+    st_online: "connected", st_paused: "paused", st_drained: "drained", st_wrong: "not compiling: returned a wrong object", st_offline: "disconnected",
     busy: "units: {units}, jobs: {jobs}",
     ev_queued: "queued", ev_dispatched: "sent", ev_running: "running", ev_completed: "finished",
     ev_failed: "failed", ev_oom_killed: "out of memory", ev_cancelled: "cancelled", ev_timed_out: "timed out",
@@ -175,9 +175,9 @@ const T = {
     ad_drain_all: "Drain every machine", ad_undrain_all: "Let every machine work", ad_backup: "Back up the database now",
     ad_nodes_about: "Draining stops new work and lets the machine finish what it has. Revoking refuses it for good; to use it again, pair it as a new machine.",
     ad_revoked_about: "Forgetting deletes its jobs and records; its identity stays refused.",
-    ad_drain: "Drain", ad_undrain: "Let it work", ad_build_allow: "Allow builds", ad_build_deny: "No builds", ad_test: "Test speed",
+    ad_drain: "Drain", ad_undrain: "Let it work", ad_compile_in: "Let it compile again", ad_build_allow: "Allow builds", ad_build_deny: "No builds", ad_test: "Test speed",
     ad_note: "Nickname and note", ad_revoke: "Revoke", ad_forget: "Forget", ad_forgotten: "forgotten, still refused", ad_none: "Nothing yet.",
-    ad_s_online: "connected", ad_s_offline: "not connected, seen {ago} ago", ad_s_paused: "paused by its owner or while its programs use the CPU", ad_s_drained: "drained",
+    ad_s_online: "connected", ad_s_offline: "not connected, seen {ago} ago", ad_s_paused: "paused by its owner or while its programs use the CPU", ad_s_drained: "drained", ad_s_wrong: "left out of compiling: it returned a wrong object",
     ad_s_running: "{n} job(s) running", ad_v_same: "same as the Master", ad_v_other: "the Master has {v}", ad_v_unknown: "unknown (older Worker)",
     ad_d_offline: "no data while it is not connected", ad_d_compile: "compiles, {n} at a time", ad_d_no_compile: "does not compile: {why}",
     ad_d_freeze: "can freeze jobs", ad_d_no_freeze: "cannot freeze jobs (no cgroups)", ad_d_budget: "budget changeable from here",
@@ -194,7 +194,7 @@ const T = {
     ad_done_approve: "{name} approved: it connects within a few seconds.", ad_done_note: "Nickname and note of {name} saved.",
     ad_done_all: "{n} machine(s) changed.", ad_done_test: "Speed test started: see Benchmarks.",
     ad_log_code: "Code created ({d})", ad_log_code_cancel: "Code cancelled", ad_log_approve: "Approved {name}", ad_log_reject: "Rejected {name}",
-    ad_log_drain: "Drained {name}", ad_log_undrain: "{name} works again", ad_log_drain_all: "Drained every machine ({d})",
+    ad_log_drain: "Drained {name}", ad_log_undrain: "{name} works again", ad_log_compile_out: "{name} left out of compiling: wrong object ({d})", ad_log_compile_in: "{name} compiles again", ad_log_drain_all: "Drained every machine ({d})",
     ad_log_undrain_all: "Every machine works again ({d})", ad_log_build_allow: "{name} may launch builds", ad_log_build_deny: "{name} may no longer launch builds",
     ad_log_revoke: "Revoked {name} ({d} job(s) cancelled)", ad_log_forget: "Forgot {name}", ad_log_note: "Nickname and note of {name}",
     ad_log_backup: "Backup {d}", ad_log_benchmark: "Speed test on {name}",
@@ -209,6 +209,7 @@ const T = {
     ad_discover_this: "this Master", ad_discover_ports: "node port {n}, code port {c}; CA starts with {ca}", ad_discover_found: "{n} Master(s) found.",
     ad_submit_title: "Queue a job", ad_j_type: "Job type", ad_j_node: "Machine", ad_j_args: "Arguments, one per line", ad_j_timeout: "Time limit (s)",
     ad_j_prio: "Priority", ad_j_retries: "Retries", ad_j_retry_on: "Retry when", ad_j_more: "Limits and requirements (optional)",
+    ad_j_fit: "Fusion sets the limits: what jobs of this type really use, so several fit at once. The first ones measure it.",
     ad_j_cpus: "CPU limit (cores)", ad_j_mem: "Memory limit (MiB)", ad_j_mincpus: "At least this many CPUs", ad_j_minmem: "At least this much free memory (MiB)",
     ad_j_send: "Queue it", ad_j_auto: "Let the Master choose", ad_j_no_types: "No connected Worker announces job types.",
     ad_j_max: "This type allows at most {t} s; empty, it gets that.", ad_j_nolimit: "Empty, the limit is 3600 s.",
@@ -527,7 +528,7 @@ const T = {
     r_disk_title: "Disco", r_disk_text: "Fusion aún no mide el disco de los equipos: los Workers no lo mandan.",
     r_none: "Ningún equipo manda este dato.", r_fusion: "Fusion {v}", r_chart: "{what}, últimos {span}: {values}",
     r_usage_title: "Lo que usa cada tipo de trabajo", col_measured: "Trabajos medidos", col_cores: "Núcleos", col_peak: "Más memoria", col_advice: "Consejo",
-    r_usage_note: "Últimos 30 días. Un trabajo enviado sin --memory ocupa un equipo entero, aunque use poco. El consejo deja margen sobre la mayor memoria vista; un trabajo que pasa de su límite se corta.",
+    r_usage_note: "Últimos 30 días. Un trabajo enviado sin --memory ocupa un equipo entero, aunque use poco. El consejo deja margen sobre la mayor memoria vista; un trabajo que pasa de su límite se corta. Con --cpus auto --memory auto, Fusion los pone solo y repite sin límite el que necesite más.",
     r_usage_none: "Aún no hay trabajos medidos: Fusion mide los que duran al menos 0,2 s en equipos que pueden limitarlos.",
     r_adv_whole: "Usa el equipo entero: déjalo como está", r_adv_ok: "Ya pide lo que necesita", r_adv_few: "Aún hay pocos para saberlo: {n} de {of}", r_adv_free: "Deja CPU libre, pero no hay límite de CPU con que comparar",
     r_adv_fit: "{n} a la vez en tus equipos, en vez de {now}", r_adv_try: "Envíalo con estos límites para que quepan varios a la vez", r_adv_same: "En los equipos conectados ahora no cabrían más a la vez",
@@ -575,7 +576,7 @@ const T = {
     waiting: "esperando a un Worker", none_waiting: "ninguno esperando",
     units_on: "en {names}", units_machines: "en {n} equipos", units_none: "ninguna ahora",
     no_data: "sin datos", cpu_pct: "CPU {pct} %", cpu_unknown: "CPU sin datos",
-    st_online: "conectado", st_paused: "en pausa", st_drained: "drenado", st_offline: "desconectado",
+    st_online: "conectado", st_paused: "en pausa", st_drained: "drenado", st_wrong: "sin compilar: devolvió un objeto malo", st_offline: "desconectado",
     busy: "unidades: {units}, trabajos: {jobs}",
     ev_queued: "en cola", ev_dispatched: "enviado", ev_running: "en marcha", ev_completed: "terminado",
     ev_failed: "fallido", ev_oom_killed: "sin memoria", ev_cancelled: "cancelado", ev_timed_out: "tiempo agotado",
@@ -605,9 +606,9 @@ const T = {
     ad_drain_all: "Drenar todos los equipos", ad_undrain_all: "Dejar trabajar a todos", ad_backup: "Hacer copia de la base de datos ahora",
     ad_nodes_about: "Drenar para el trabajo nuevo y deja que el equipo termine lo que tiene. Revocar lo rechaza para siempre; para volver a usarlo, emparéjalo como equipo nuevo.",
     ad_revoked_about: "Olvidar borra sus trabajos y sus registros; su identidad sigue rechazada.",
-    ad_drain: "Drenar", ad_undrain: "Dejar trabajar", ad_build_allow: "Permitir builds", ad_build_deny: "Quitar builds", ad_test: "Probar rendimiento",
+    ad_drain: "Drenar", ad_undrain: "Dejar trabajar", ad_compile_in: "Dejar que vuelva a compilar", ad_build_allow: "Permitir builds", ad_build_deny: "Quitar builds", ad_test: "Probar rendimiento",
     ad_note: "Apodo y nota", ad_revoke: "Revocar", ad_forget: "Olvidar", ad_forgotten: "olvidado, sigue rechazado", ad_none: "Nada todavía.",
-    ad_s_online: "conectado", ad_s_offline: "desconectado, visto hace {ago}", ad_s_paused: "pausado por su dueño o mientras sus programas usan la CPU", ad_s_drained: "drenado",
+    ad_s_online: "conectado", ad_s_offline: "desconectado, visto hace {ago}", ad_s_paused: "pausado por su dueño o mientras sus programas usan la CPU", ad_s_drained: "drenado", ad_s_wrong: "apartado de compilar: devolvió un objeto malo",
     ad_s_running: "{n} trabajo(s) en marcha", ad_v_same: "igual que el Master", ad_v_other: "el Master tiene {v}", ad_v_unknown: "desconocida (Worker antiguo)",
     ad_d_offline: "sin datos mientras no está conectado", ad_d_compile: "compila, {n} a la vez", ad_d_no_compile: "no compila: {why}",
     ad_d_freeze: "puede congelar trabajos", ad_d_no_freeze: "no puede congelar trabajos (sin cgroups)", ad_d_budget: "presupuesto cambiable desde aquí",
@@ -624,7 +625,7 @@ const T = {
     ad_done_approve: "{name} aprobado: se conecta en unos segundos.", ad_done_note: "Apodo y nota de {name} guardados.",
     ad_done_all: "{n} equipo(s) cambiados.", ad_done_test: "Prueba lanzada: mírala en Pruebas de rendimiento.",
     ad_log_code: "Código creado ({d})", ad_log_code_cancel: "Código cancelado", ad_log_approve: "{name} aprobado", ad_log_reject: "{name} rechazado",
-    ad_log_drain: "{name} drenado", ad_log_undrain: "{name} vuelve a trabajar", ad_log_drain_all: "Todos los equipos drenados ({d})",
+    ad_log_drain: "{name} drenado", ad_log_undrain: "{name} vuelve a trabajar", ad_log_compile_out: "{name} apartado de compilar: objeto malo ({d})", ad_log_compile_in: "{name} vuelve a compilar", ad_log_drain_all: "Todos los equipos drenados ({d})",
     ad_log_undrain_all: "Todos los equipos vuelven a trabajar ({d})", ad_log_build_allow: "{name} puede lanzar builds", ad_log_build_deny: "{name} ya no puede lanzar builds",
     ad_log_revoke: "{name} revocado ({d} trabajo(s) cancelados)", ad_log_forget: "{name} olvidado", ad_log_note: "Apodo y nota de {name}",
     ad_log_backup: "Copia {d}", ad_log_benchmark: "Prueba de rendimiento en {name}",
@@ -639,6 +640,7 @@ const T = {
     ad_discover_this: "este Master", ad_discover_ports: "puerto de nodos {n}, puerto de códigos {c}; la CA empieza por {ca}", ad_discover_found: "{n} Master(s) encontrado(s).",
     ad_submit_title: "Poner un trabajo en cola", ad_j_type: "Tipo de trabajo", ad_j_node: "Equipo", ad_j_args: "Argumentos, uno por línea", ad_j_timeout: "Tiempo máximo (s)",
     ad_j_prio: "Prioridad", ad_j_retries: "Reintentos", ad_j_retry_on: "Reintentar si", ad_j_more: "Límites y requisitos (opcional)",
+    ad_j_fit: "Fusion pone los límites: lo que usan de verdad los trabajos de este tipo, para que quepan varios a la vez. Los primeros lo miden.",
     ad_j_cpus: "Límite de CPU (núcleos)", ad_j_mem: "Límite de memoria (MiB)", ad_j_mincpus: "Al menos estas CPU", ad_j_minmem: "Al menos esta memoria libre (MiB)",
     ad_j_send: "Ponerlo en cola", ad_j_auto: "Que elija el Master", ad_j_no_types: "Ningún Worker conectado anuncia tipos de trabajo.",
     ad_j_max: "Este tipo permite como mucho {t} s; vacío, se usa eso.", ad_j_nolimit: "Vacío, el máximo es 3600 s.",
@@ -1069,6 +1071,7 @@ function status(node) {
   if (node.state !== "online") return { key: "st_offline", cls: "bad" };
   if (node.paused) return { key: "st_paused", cls: "warn" };
   if (node.drained) return { key: "st_drained", cls: "warn" };
+  if (node.wrong_objects) return { key: "st_wrong", cls: "warn" };
   return { key: "st_online", cls: "ok" };
 }
 
@@ -1845,8 +1848,9 @@ function nodeState(node) {
   const parts = [node.state === "online" ? t("ad_s_online") : t("ad_s_offline", { ago: span(adminData.now_ms - node.last_seen_ms) })];
   if (node.paused) parts.push(t("ad_s_paused"));
   if (node.drained) parts.push(t("ad_s_drained"));
+  if (node.wrong_objects) parts.push(t("ad_s_wrong"));
   if (node.jobs_running) parts.push(t("ad_s_running", { n: num(node.jobs_running) }));
-  const cell = el("td", node.state !== "online" ? "bad" : node.drained || node.paused ? "no" : "yes", parts.join(", "));
+  const cell = el("td", node.state !== "online" || node.wrong_objects ? "bad" : node.drained || node.paused ? "no" : "yes", parts.join(", "));
   return cell;
 }
 
@@ -1892,6 +1896,11 @@ function nodeActions(node) {
       (reply) => `${t("ad_log_revoke", { name, d: num(reply.cancelled ?? 0) })}.${reply.backup ? ` ${t("ad_backup_made", { file: reply.backup })}` : ""}`);
   });
   const buttons = [drain, build, test, note, revoke];
+  if (node.wrong_objects) {
+    const back = iconButton("i-refresh", t("ad_compile_in"));
+    back.addEventListener("click", () => run(back, "compile-in", { node: id }, () => t("ad_log_compile_in", { name })));
+    buttons.push(back);
+  }
   for (const [i, button] of buttons.entries()) button.dataset.focus = `${i}:${id}`;
   const box = el("div", "mg-acts");
   box.append(...buttons);
@@ -1900,7 +1909,7 @@ function nodeActions(node) {
   return cell;
 }
 
-const LOG_ICONS = { code: "i-key", "code-cancel": "i-cross", approve: "i-check", reject: "i-cross", drain: "i-tap", undrain: "i-play",
+const LOG_ICONS = { code: "i-key", "code-cancel": "i-cross", approve: "i-check", reject: "i-cross", drain: "i-tap", undrain: "i-play", "compile-out": "i-ban", "compile-in": "i-refresh",
   "drain-all": "i-tap", "undrain-all": "i-play", "build-allow": "i-hammer", "build-deny": "i-hammer", revoke: "i-ban", forget: "i-trash",
   note: "i-tag", backup: "i-floppy", benchmark: "i-stopwatch", "job-submit": "i-send", "job-cancel": "i-cross", "job-retry": "i-refresh",
   "cache-clear": "i-archive", "toolchain-pack": "i-cube", "toolchain-remove": "i-trash" };
@@ -1938,6 +1947,11 @@ function drawTabs(data) {
   count("mg-count-jobs", data.jobs.filter((job) => ["queued", "dispatched", "running"].includes(job.state)).length);
 }
 
+// With Fusion's limits nobody types them.
+function fitLimits() {
+  for (const id of ["mg-j-cpus", "mg-j-mem"]) $(id).disabled = $("mg-j-fit").checked;
+}
+
 function drawJobForm(data) {
   const types = data.job_types;
   fillSelect("mg-j-type", types.map((type) => [type.name, type.name]));
@@ -1960,6 +1974,7 @@ function drawJobForm(data) {
   $("mg-j-hint").textContent = hints.join(" ");
   $("mg-j-timeout").max = type?.max_timeout_secs || "";
   $("mg-j-send").disabled = !type;
+  fitLimits();
 }
 
 function drawMgJobs(data) {
@@ -2159,6 +2174,7 @@ $("mg-new").addEventListener("click", () => {
   run($("mg-new"), "code", { ttl_secs: ttl, approval: $("mg-approval").checked }, () => t("ad_done_code", { min: num(ttl / 60) }));
 });
 $("mg-j-type").addEventListener("change", () => adminData && drawJobForm(adminData));
+$("mg-j-fit").addEventListener("change", fitLimits);
 $("mg-lf-action").addEventListener("change", () => adminData && drawAdmin(adminData));
 $("mg-lf-node").addEventListener("change", () => adminData && drawAdmin(adminData));
 $("mg-j-send").addEventListener("click", () => {
@@ -2179,7 +2195,8 @@ $("mg-j-send").addEventListener("click", () => {
       args: args === "" ? [] : args.replace(/\n$/, "").split("\n"),
       timeout_secs: number("mg-j-timeout"), priority: Number($("mg-j-prio").value), retries: number("mg-j-retries"),
       retry_on: [...document.querySelectorAll("#mg-j-causes input:checked")].map((box) => box.value),
-      cpu_millicores: number("mg-j-cpus", 1000), memory_mib: number("mg-j-mem"),
+      auto_limits: $("mg-j-fit").checked,
+      cpu_millicores: $("mg-j-cpus").disabled ? 0 : number("mg-j-cpus", 1000), memory_mib: $("mg-j-mem").disabled ? 0 : number("mg-j-mem"),
       min_cpus: number("mg-j-mincpus"), min_memory_mib: number("mg-j-minmem"),
     };
   } catch (error) {
@@ -2448,7 +2465,7 @@ function drawTopology(data) {
     const [x, y] = topoPos[node.id] ?? [home[0] - 250 * Math.cos(angle), home[1] + 150 * Math.sin(angle) + 30];
     const st = status(node);
     const active = node.state === "online" && (node.units_in_flight > 0 || node.jobs_running > 0);
-    const kind = node.state !== "online" ? "down" : st.cls === "warn" ? "paused" : active ? "busy" : "idle";
+    const kind = node.state !== "online" ? "down" : st.cls === "warn" && st.key !== "st_wrong" ? "paused" : active ? "busy" : "idle";
     if (kind === "busy") links.append(svg("line", { class: "link link-busy-glow", "data-id": node.id, x1: mx, y1: my, x2: x, y2: y }));
     const line = (cls) => svg("line", { class: `link ${cls}`, "data-id": node.id, x1: mx, y1: my, x2: x, y2: y, pathLength: 100 });
     links.append(svg("line", { class: `link link-${kind}`, "data-id": node.id, x1: mx, y1: my, x2: x, y2: y }));
@@ -2883,7 +2900,7 @@ const seenText = (node) => node.state === "online" ? t("ago", { ago: span(last.m
   : !node.last_seen_ms ? t("never") : new Date(node.last_seen_ms).toLocaleString(lang, { dateStyle: "short", timeStyle: "short", hour12 });
 const tempText = (node) => node.fresh && node.hardware?.cpu?.temperature_celsius != null
   ? `${num(node.hardware.cpu.temperature_celsius)} °C` : t("no_data");
-const compileText = (node) => !node.compile ? t("no_data")
+const compileText = (node) => !node.compile ? t("no_data") : node.wrong_objects ? t("compile_no")
   : node.compile.available ? t("compile_yes", { slots: node.compile.slots }) : t("compile_no");
 
 function useBars(node) {

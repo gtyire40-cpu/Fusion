@@ -4,7 +4,7 @@
 
 Aprovechar mejor los núcleos disponibles, en un equipo y entre Workers, también con aplicaciones Linux que usan uno o pocos hilos, sin modificar su código fuente cuando sea posible.
 
-**Estado:** en diseño e investigación. Están hechos y probados el prototipo A1 (hilos desde los límites del trabajo) y `--per auto` en los lotes (granularidad adaptativa, sección 6); el resto no está implementado. Forma parte de la [arquitectura computacional](arquitectura-computacional.md), con la [caché computacional](cache-computacional.md) y el [cálculo anticipado](computo-predictivo.md). Ninguna parte se da por terminada sin una prueba en los equipos reales.
+**Estado:** en diseño e investigación. Están hechos y probados el prototipo A1 (hilos desde los límites del trabajo) `--per auto` en los lotes (granularidad adaptativa, sección 6) y los [límites automáticos](planificador.md#límites-automáticos) (`--cpus auto`, `--memory auto`); el resto no está implementado. Forma parte de la [arquitectura computacional](arquitectura-computacional.md), con la [caché computacional](cache-computacional.md) y el [cálculo anticipado](computo-predictivo.md). Ninguna parte se da por terminada sin una prueba en los equipos reales.
 
 | Marca | Significa |
 | --- | --- |

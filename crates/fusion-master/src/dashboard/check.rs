@@ -172,6 +172,8 @@ impl Dashboard {
                     priority: 1,
                     memory_max_bytes: None,
                     cpu_millicores: None,
+                    auto_memory: false,
+                    auto_cpu: false,
                     pids_max: None,
                     min_cpus: None,
                     min_memory_bytes: None,

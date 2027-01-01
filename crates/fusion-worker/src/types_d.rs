@@ -39,6 +39,10 @@ pub struct Approval {
     pub max_timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_only: Vec<PathBuf>,
+    /// It sees only its program, its libraries and `read_only` (see
+    /// crate::closed_root).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed_root: bool,
 }
 
 /// A sheet of `types.d/`: its job type, or why it is off.
@@ -60,13 +64,7 @@ pub fn found(data_dir: &Path) -> Vec<Found> {
             }];
         }
     };
-    let mut names: Vec<String> = entries
-        .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| !name.starts_with('.') && !name.ends_with(LOCAL))
-        .filter_map(|name| name.strip_suffix(".json").map(str::to_owned))
-        .collect();
-    names.sort();
+    let names = sheet_names(entries);
     let folder = own_folder(&dir);
     names
         .into_iter()
@@ -75,6 +73,91 @@ pub fn found(data_dir: &Path) -> Vec<Found> {
             name,
         })
         .collect()
+}
+
+/// The names of the sheets in `types.d/`, in order: a file `<name>.json`
+/// that is not hidden and is not an authorisation.
+fn sheet_names(entries: fs::ReadDir) -> Vec<String> {
+    let mut names: Vec<String> = entries
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| !name.starts_with('.') && !name.ends_with(LOCAL))
+        .filter_map(|name| name.strip_suffix(".json").map(str::to_owned))
+        .collect();
+    names.sort();
+    names
+}
+
+/// A sheet of `types.d/` as the owner's panel shows it.
+pub struct OnFile {
+    pub name: String,
+    /// This machine authorised these exact bytes.
+    pub authorised: bool,
+    /// Its command, as the sheet writes it. A sheet never says which
+    /// program runs it: that is what its owner authorises here.
+    pub command: Vec<String>,
+    /// Why it cannot be read at all.
+    pub unreadable: Option<String>,
+}
+
+/// The sheets in `types.d/` for the panel, authorised or not ([`found`]
+/// gives nothing about one it cannot use yet).
+pub fn on_file(data_dir: &Path) -> Vec<OnFile> {
+    let dir = data_dir.join(DIR);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    sheet_names(entries)
+        .into_iter()
+        .map(|name| {
+            let read = read_own(&dir.join(format!("{name}.json")))
+                .and_then(|bytes| sheet::read(&bytes))
+                .map_err(|why| why.to_string());
+            let authorised = fs::symlink_metadata(dir.join(format!("{name}{LOCAL}"))).is_ok();
+            match read {
+                Ok(sheet) => OnFile {
+                    command: sheet.command,
+                    name,
+                    authorised,
+                    unreadable: None,
+                },
+                Err(why) => OnFile {
+                    name,
+                    authorised,
+                    command: Vec::new(),
+                    unreadable: Some(why),
+                },
+            }
+        })
+        .collect()
+}
+
+/// A sheet of `types.d/` checked with what the owner allows it, to show
+/// ([`Ready::describe`]) and then install. `name`: as [`on_file`] gives it.
+pub fn ready_on_file(
+    data_dir: &Path,
+    name: &str,
+    program: PathBuf,
+    max_timeout_secs: Option<u64>,
+    read_only: Vec<PathBuf>,
+    closed_root: bool,
+) -> Result<Ready> {
+    if !on_file(data_dir).iter().any(|one| one.name == name) {
+        bail!("e_request");
+    }
+    let bytes = read_own(&data_dir.join(DIR).join(format!("{name}.json")))
+        .map_err(|why| anyhow::anyhow!("{why}"))?;
+    let taken = crate::job_types::own_names(data_dir)?;
+    Ready::check(
+        data_dir,
+        &taken,
+        bytes,
+        program,
+        max_timeout_secs,
+        read_only,
+        closed_root,
+    )
+    .map_err(|why| anyhow::anyhow!("{why}"))
 }
 
 fn load(data_dir: &Path, dir: &Path, name: &str) -> Result<JobTypeSpec, Refused> {
@@ -187,6 +270,8 @@ fn spec(data_dir: &Path, sheet: Sheet, approval: &Approval) -> Result<JobTypeSpe
         sandbox: Some(true),
         read_only: approval.read_only.clone(),
         cacheable: sheet.cacheable,
+        closed_root: Some(approval.closed_root).filter(|closed| *closed),
+        predict: None,
         hardware_sensitive: sheet.hardware_sensitive,
         comparator: sheet.comparator.clone(),
         inner_threads: sheet.inner_threads,
@@ -257,6 +342,7 @@ pub fn version(bwrap: &Path, data_dir: &Path, spec: &JobTypeSpec) -> Result<Stri
             "1",
             "1",
             &spec.read_only,
+            crate::job_types::closed_root(spec)?.as_ref(),
         );
         args.push(called.into_os_string());
         args.extend(sheet.version.args.iter().map(Into::into));
@@ -366,6 +452,7 @@ impl Ready {
         program: PathBuf,
         max_timeout_secs: Option<u64>,
         read_only: Vec<PathBuf>,
+        closed_root: bool,
     ) -> Result<Self, Refused> {
         let sheet = sheet::read(&bytes)?;
         if taken.contains(&sheet.name) {
@@ -383,6 +470,7 @@ impl Ready {
             program,
             max_timeout_secs,
             read_only,
+            closed_root,
         };
         let spec = spec(data_dir, sheet, &approval)?;
         let bwrap = crate::sandbox::probe().map_err(|why| Refused::new("F12", why))?;
@@ -450,6 +538,12 @@ impl Ready {
         for shown in &self.approval.read_only {
             text.push(t!("It can read {}", "Puede leer {}", shown.display()));
         }
+        if self.approval.closed_root {
+            text.push(t!(
+                "It sees nothing else of the system: only its program and the libraries it uses.",
+                "No ve nada más del sistema: solo su programa y las bibliotecas que usa."
+            ));
+        }
         text.push(t!(
             "It runs in the sandbox: no network and none of your files.",
             "Corre en la caja: sin red y sin tus archivos."
@@ -497,6 +591,7 @@ pub fn add_command(
     program: PathBuf,
     max_timeout_secs: Option<u64>,
     read_only: Vec<PathBuf>,
+    closed_root: bool,
     yes: bool,
 ) -> Result<()> {
     if !yes && !std::io::stdin().is_terminal() {
@@ -516,6 +611,7 @@ pub fn add_command(
         program,
         max_timeout_secs,
         read_only,
+        closed_root,
     )?;
     println!("{}", ready.describe());
     let name = &ready.sheet.name;
@@ -871,6 +967,7 @@ pub(crate) mod tests {
                 program: "/bin/ls".into(),
                 max_timeout_secs: Some(60),
                 read_only: Vec::new(),
+                closed_root: false,
             },
             version: "1".to_owned(),
             bytes: text.as_bytes().to_vec(),

@@ -186,6 +186,7 @@ pub fn submit_batch(
             )
         );
     }
+    jobs::say_fit(data_dir, &options)?;
     let inputs = jobs::store_inputs(data_dir, &options.files)?;
     let batch_id = uuid::Uuid::new_v4().to_string();
     // All the pieces or none: a batch is never left half queued.

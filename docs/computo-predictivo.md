@@ -4,7 +4,7 @@
 
 Usar la CPU que nadie usa en los Workers para calcular por adelantado lo que probablemente se va a pedir, y servirlo al instante solo si la petición es exactamente el mismo cálculo.
 
-**Estado:** en diseño; no hay nada implementado. La fase 0 (medir los equipos y la red) está cerrada (20-12-2026): las cuatro condiciones se cumplen, con el vigilante que congela lo especulativo. La fase 1 (prototipo) empieza cuando la fase 0 cumpla las [cuatro condiciones](#condiciones-para-empezar-la-fase-1). Seguimiento en el [ROADMAP](../ROADMAP.md#investigación-cálculo-anticipado-predictive-compute).
+**Estado:** la fase 0 (medir los equipos y la red) está cerrada (20-12-2026): las [cuatro condiciones](#condiciones-para-empezar-la-fase-1) se cumplen, con el vigilante que congela lo especulativo. El prototipo de la fase 1 y la [fase 2](#fase-2-historial) están programados y medidos solo en parte. Seguimiento en el [ROADMAP](../ROADMAP.md#investigación-cálculo-anticipado-predictive-compute).
 
 **Almacén de resultados:** el almacén que describe este documento (clave, tablas, confirmación y disputas) es el mismo que el de la [caché computacional](cache-computacional.md) (FCC): se construye una sola vez y lo comparten. Este documento produce resultados; FCC los identifica, valida, guarda y sirve. Ver la [sección 15](#15-integración-con-el-almacén-unificado-fcc) y la [arquitectura computacional](arquitectura-computacional.md).
 
@@ -95,7 +95,7 @@ Reglas:
 4. Las dos ejecuciones de una confirmación tienen el mismo E: en otro Worker con ese E o, si no lo hay, en el mismo Worker más tarde. Se registra cuál de los dos casos fue.
 5. Las claves de entornos distintos nunca se unen, aunque den la misma salida.
 
-**Tipos admitidos:** programa ELF con sandbox, sin carpetas `read_only`, marcado `cacheable: true` y que pase la calificación (sección 9). Ejemplos: una carga sintética y herramientas de un solo binario como `xz` o `zstd`. No se admiten scripts, Python, Blender ni programas que carguen módulos en marcha (`dlopen`), porque su clave no cubriría lo que de verdad se ejecuta.
+**Tipos admitidos:** programa ELF con sandbox, marcado `cacheable: true` y que pase la calificación (sección 9). Ejemplos: una carga sintética y herramientas de un solo binario como `xz` o `zstd`. Python y otros programas que cargan módulos en marcha (`dlopen`) entran con la [raíz cerrada](tipos-de-trabajo.md#51-raíz-cerrada-closed_root-true), que pone sus carpetas (`read_only`) en la clave; sin ella no se admiten, porque su clave no cubriría lo que de verdad se ejecuta. Los scripts, solo como archivo de su intérprete.
 
 ## 4. Estados y flujos
 
@@ -360,11 +360,36 @@ T3 (peticiones al azar entre 200 archivos) en el Worker de laboratorio del ASUS,
 
 1. **Fase 0: medir, sin tocar el código.** E0, elegir la carga real, comprobar los requisitos y RAPL del X280, repetir allí la medida de CPU ociosa, comparar el E de los dos equipos, piloto de E2 y una búsqueda bibliográfica antes de afirmar nada nuevo.
 2. **Fase 1: prototipo.** Secciones 3–10, con las pruebas P1–P29 y los experimentos E1–E8.
-3. **Fase 2: historial.** Predecir lo que suele venir después de cada trabajo, como ya hace `history.rs` con la compilación.
+3. **Fase 2: historial** (programada el 31-12-2026, ver abajo). Predecir lo que suele venir después de cada trabajo, como ya hace `history.rs` con la compilación.
 4. **Fase 3: API desde otros equipos** y primer adaptador.
 5. **Fase 4 (opcional): predicción por contexto**, solo si las fases 2 y 3 se quedan cortas.
 
 La computación heterogénea CPU/GPU es una línea aparte, con su propio informe.
+
+### Fase 2: historial
+
+El Master crea él solo las pistas que en la fase 1 había que enviar a mano (`--speculative`), en los tipos cuyo dueño pone `"predict": true` ([tipos de trabajo](tipos-de-trabajo.md)). Está en [foresee.rs](../crates/fusion-master/src/jobs/foresee.rs). Repetir una petición idéntica ya lo resuelve la caché, salvo la primera vez (hay que confirmar el resultado); esto adelanta peticiones **nuevas** y esa confirmación, con cuatro reglas:
+
+| Regla | Cuándo | Qué adelanta |
+| --- | --- | --- |
+| `step` | Las 3 últimas peticiones del mismo tipo y archivos solo se diferencian en números que avanzan lo mismo (3, 4, 5; `o/03.png`, `o/04.png`…) | Las 2 siguientes |
+| `follow` | Con cada uno de los 3 últimos archivos, después de este trabajo vino otro sobre el mismo archivo o sobre su resultado | Ese otro trabajo, en cuanto acaba este con un archivo nuevo |
+| `again` | Se pidió 3 veces o más en 7 días y su resultado ya no vale (se actualizó el programa o sus archivos) | Lo mismo, otra vez (hasta 8 por tipo) |
+| `repeat` | Una petición acaba de dar el primer resultado de su receta (sin confirmar: pedirla otra vez la ejecutaría de nuevo), y en ese tipo ya se repitieron al menos 3 peticiones distintas entre sus 200 últimas del día | Lo mismo una vez más, que lo confirma: la siguiente vez sale al momento. Plazo de 15 minutos. No mira los trozos de un lote |
+
+- **Son pistas como las demás:** prioridad por debajo de la baja, una por Worker, solo en sitio libre; se cancelan si hace falta el sitio o si pasa su plazo (de 1 minuto a 2 horas según el ritmo de las peticiones; 24 horas en `again`, 15 minutos en `repeat`).
+- **Nada con batería:** en un equipo que gasta batería no se adelanta nada, tampoco lo enviado con `--speculative`, y lo que estaba en marcha se para al desenchufarlo. Los Workers 0.1.8 y anteriores no lo dicen.
+- **Freno propio:** cada regla y tipo se para con menos del 60 % de aciertos desde 5 puntuadas (las enviadas a mano, desde 20), y se suelta sola si vuelve a acertar.
+- **Una mala predicción solo gasta CPU libre:** la petición usa una pista solo si su clave es exactamente la misma.
+- **Coste de acertar:** cada pista se ejecuta dos veces, porque un resultado se entrega cuando dos ejecuciones coinciden.
+- **Qué no mira:** los trozos de un lote, los trabajos de una red privada ni los servicios.
+- **Medido en el ASUS (31-12-2026, 16 hilos, enchufado, Worker en el mismo equipo), regla `step`:** peticiones de 0,8 s de cálculo que avanzan de 5 en 5, una cada 3,5 s, 10 puntuadas por modo. La espera mediana baja de 0,89 a 0,05 s, con 9 de 10 ya hechas al pedirlas. La CPU gastada sube de 12,8 a 28,2 s (2,2 veces): dos ejecuciones por pista y las dos últimas, que nadie pidió. Con límites automáticos, 6 por modo: de 0,91 a 0,05 s, las 6 ya hechas (8,0 y 17,4 s de CPU).
+- **`follow`, el mismo día:** una miniatura detrás de cada foto, 6 por modo: de 0,54 a 0,09 s de mediana, con 4 de 6 ya hechas y las mismas miniaturas (6,9 y 13,1 s de CPU). Las dos primeras no se sirvieron porque un tipo necesita 3 resultados confirmados antes de reutilizar ninguno.
+- **Al azar,** 12 por modo: no adelanta nada, espera lo mismo (0,91 y 0,90 s) y no gasta CPU de más.
+- **`again`, una sola vez (orientativo):** al cambiar un archivo que usaba el programa, Fusion recalculó solo la petición habitual a los 100 s, y 50 s después se sirvió en 0,07 s en vez de 0,94 s.
+- **Otra vez el 31-12-2026 por la tarde, mismo equipo, 5 rondas alternas** (`target/rm/tres/tres.py`, valores de cada ronda en `target/rm/tres/resumen-20261231-tarde.txt`), con la regla del plan (se acepta si la mejora mediana pasa de 2 veces el mayor RSD). `step`: de 0,93 a 0,05 s (19 veces), 14 de 15 ya hechas, RSD 1,0 % y 17,0 %: **aceptado**. CPU de 25 a 55 s (2,2 veces). `again`, 5 peticiones habituales: tras el primer cambio, las 5 servidas en 0,03–0,07 s en vez de 0,91–0,93 s; tras un segundo cambio 4 minutos después, **ninguna**, porque la regla no volvía a intentar la misma petición en una hora. Por eso, en conjunto, **no concluyente**. Todas las respuestas, con el archivo nuevo.
+- **Arreglado ese mismo día y medido esa noche** (abajo): `again` ya no se salta un cambio nuevo (solo cuenta como intentada una pista de esa misma versión; la que falla sigue sin repetirse cada minuto); lanza hasta 8 por tipo a la vez, como dice la tabla (antes 4, y la quinta esperaba un minuto más); y el Master mira en cuanto un Worker dice que algo cambió, y el Worker mira cada 20 s, no cada minuto. En la medida, Fusion tardó 120 s en notar el cambio. Medido la noche del 31-12-2026, mismo equipo, 3 cambios seguidos: Fusion los notó a los 17, 25 y 6 s y tenía lo habitual recalculado a los 26, 34 y 15 s; la petición habitual pasó de 0,93 a 0,05 s (20 veces), **aceptado**, y todas las respuestas eran del archivo nuevo. Valores de cada ronda en `target/rm/tres/crudo-20261231-211100.csv`. Límite: un solo equipo; el bloque anterior dejó el ASUS a 90 °C y este empezó a 57 °C.
+- **Falta** medir en otro equipo.
 
 ### La fórmula de E1, cambiada (24-12-2026)
 

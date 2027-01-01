@@ -261,11 +261,11 @@ enum JobCommand {
         /// Not before this time: HH:MM (the next time the clock shows it) or "YYYY-MM-DD HH:MM". It waits in the queue without taking a Worker.
         #[arg(long, value_name = "TIME", conflicts_with = "speculative")]
         at: Option<String>,
-        /// Memory limit for the job (e.g. 512M, 2G). Default: the Worker budget.
-        #[arg(long, value_name = "SIZE")]
+        /// Memory limit for the job (e.g. 512M, 2G), or auto: what the jobs of its type used, so several fit at once (one that needs more runs again without it), or all: the Worker budget. Default: auto.
+        #[arg(long, value_name = "SIZE|auto|all")]
         memory: Option<String>,
-        /// CPU limit for the job in cores (e.g. 1.5). Default: the Worker budget.
-        #[arg(long, value_name = "CPUS")]
+        /// CPU limit for the job in cores (e.g. 1.5), or auto: what the jobs of its type used, so several fit at once, or all: the Worker budget. Default: auto.
+        #[arg(long, value_name = "CPUS|auto|all")]
         cpus: Option<String>,
         /// Maximum number of processes for the job. Default: the Worker budget.
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
@@ -401,11 +401,11 @@ enum TypeCommand {
         /// Only on this Worker. Default: the Master chooses.
         #[arg(long, value_name = "NODE")]
         node: Option<String>,
-        /// Memory limit of each piece (e.g. 512M, 2G). Default: the Worker budget.
-        #[arg(long, value_name = "SIZE")]
+        /// Memory limit of each piece (e.g. 512M, 2G), or auto: what its pieces use, or all: the Worker budget. Default: auto.
+        #[arg(long, value_name = "SIZE|auto|all")]
         memory: Option<String>,
-        /// CPU limit of each piece in cores (e.g. 1.5). Default: the Worker budget.
-        #[arg(long, value_name = "CPUS")]
+        /// CPU limit of each piece in cores (e.g. 1.5), or auto: what its pieces use, or all: the Worker budget. Default: auto.
+        #[arg(long, value_name = "CPUS|auto|all")]
         cpus: Option<String>,
         /// Seconds each piece may take.
         #[arg(long, value_name = "SECONDS")]
@@ -573,6 +573,14 @@ enum NodesCommand {
     /// Send a node no new jobs or compilation units; it finishes what it
     /// has (for example, to update it). `fusion nodes list` says when it is done.
     Drain {
+        /// Node ID or name.
+        node: String,
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
+    /// Let a node that returned a wrong object compile again (check the
+    /// machine first: its memory, its overclocking).
+    AllowCompile {
         /// Node ID or name.
         node: String,
         #[arg(long)]
@@ -840,6 +848,9 @@ async fn run() -> Result<()> {
         Command::Nodes {
             command: NodesCommand::Drain { node, data_dir },
         } => fusion_master::set_drained(&fusion_master::resolve_data_dir(data_dir)?, &node, true),
+        Command::Nodes {
+            command: NodesCommand::AllowCompile { node, data_dir },
+        } => fusion_master::allow_compile(&fusion_master::resolve_data_dir(data_dir)?, &node),
         Command::Nodes {
             command: NodesCommand::Undrain { node, data_dir },
         } => fusion_master::set_drained(&fusion_master::resolve_data_dir(data_dir)?, &node, false),
@@ -1123,6 +1134,71 @@ async fn run() -> Result<()> {
     }
 }
 
+/// `--memory` and `--cpus` as a job keeps them.
+struct Limits {
+    auto_memory: bool,
+    auto_cpu: bool,
+    memory_max_bytes: Option<u64>,
+    cpu_millicores: Option<u32>,
+}
+
+/// What is not given is `auto`, said on stderr so nobody is surprised;
+/// `auto` never costs a job its result (no measures, no limits; short of
+/// memory, it runs again without it). `all`: the whole Worker, as without
+/// them before. Only one given used to leave the other at the whole Worker,
+/// and then the jobs ran one at a time however small they were.
+fn limits(memory: Option<&str>, cpus: Option<&str>) -> Result<Limits> {
+    if memory.is_none() || cpus.is_none() {
+        let which = match (memory, cpus) {
+            (None, None) => "--cpus --memory",
+            (None, _) => "--memory",
+            _ => "--cpus",
+        };
+        eprintln!(
+            "{}",
+            fusion_i18n::t!(
+                "limits: auto for {which} (not given; all gives it the whole Worker)",
+                "límites: auto en {which} (no se puso; all da el Worker entero)"
+            )
+        );
+    }
+    let (memory, cpus) = (memory.unwrap_or("auto"), cpus.unwrap_or("auto"));
+    Ok(Limits {
+        auto_memory: memory == "auto",
+        auto_cpu: cpus == "auto",
+        memory_max_bytes: chosen(memory)
+            .map(fusion_resources::parse_size)
+            .transpose()?,
+        cpu_millicores: chosen(cpus).map(fusion_resources::parse_cpus).transpose()?,
+    })
+}
+
+/// A number for `--memory` or `--cpus`, not a word.
+fn chosen(asked: &str) -> Option<&str> {
+    (!matches!(asked, "auto" | "all")).then_some(asked)
+}
+
+#[test]
+fn a_limit_not_given_is_auto_and_all_is_the_whole_worker() {
+    let auto = limits(None, None).unwrap();
+    assert!(auto.auto_memory && auto.auto_cpu);
+    assert_eq!((auto.memory_max_bytes, auto.cpu_millicores), (None, None));
+    let all = limits(Some("all"), Some("all")).unwrap();
+    assert!(!all.auto_memory && !all.auto_cpu);
+    assert_eq!((all.memory_max_bytes, all.cpu_millicores), (None, None));
+    // Only one given: the other is auto too.
+    let cpus = limits(None, Some("2")).unwrap();
+    assert!(cpus.auto_memory && !cpus.auto_cpu);
+    assert_eq!(
+        (cpus.memory_max_bytes, cpus.cpu_millicores),
+        (None, Some(2000))
+    );
+    let memory = limits(Some("1G"), None).unwrap();
+    assert!(!memory.auto_memory && memory.auto_cpu);
+    assert_eq!(memory.memory_max_bytes, Some(1 << 30));
+    assert!(limits(Some("auto"), Some("x")).is_err());
+}
+
 /// `90`, `90s`, `10m` or `1h`, in seconds.
 fn parse_secs(text: &str) -> Result<u64> {
     let text = text.trim();
@@ -1168,42 +1244,46 @@ fn run_type_command(command: TypeCommand) -> anyhow::Result<()> {
             timeout,
             retries,
             data_dir,
-        } => sheets::run(
-            &resolve_data_dir(data_dir)?,
-            sheets::Run {
-                sheet,
-                inputs,
-                values,
-                per,
-                out,
-                options: jobs::SubmitOptions {
-                    node,
-                    job_type: String::new(),
-                    args: Vec::new(),
-                    timeout_secs: timeout,
-                    retries,
-                    retry_on: Vec::new(),
-                    priority: 0,
-                    memory_max_bytes: memory
-                        .as_deref()
-                        .map(fusion_resources::parse_size)
-                        .transpose()?,
-                    cpu_millicores: cpus
-                        .as_deref()
-                        .map(fusion_resources::parse_cpus)
-                        .transpose()?,
-                    pids_max: None,
-                    min_cpus: None,
-                    min_memory_bytes: None,
-                    architectures: Vec::new(),
-                    files: Vec::new(),
-                    type_version: None,
-                    network: None,
-                    useful_for_secs: None,
-                    not_before_ms: at.as_deref().map(jobs::parse_at).transpose()?,
+        } => {
+            let Limits {
+                auto_memory,
+                auto_cpu,
+                memory_max_bytes,
+                cpu_millicores,
+            } = limits(memory.as_deref(), cpus.as_deref())?;
+            sheets::run(
+                &resolve_data_dir(data_dir)?,
+                sheets::Run {
+                    sheet,
+                    inputs,
+                    values,
+                    per,
+                    out,
+                    options: jobs::SubmitOptions {
+                        node,
+                        job_type: String::new(),
+                        args: Vec::new(),
+                        timeout_secs: timeout,
+                        retries,
+                        retry_on: Vec::new(),
+                        priority: 0,
+                        auto_memory,
+                        auto_cpu,
+                        memory_max_bytes,
+                        cpu_millicores,
+                        pids_max: None,
+                        min_cpus: None,
+                        min_memory_bytes: None,
+                        architectures: Vec::new(),
+                        files: Vec::new(),
+                        type_version: None,
+                        network: None,
+                        useful_for_secs: None,
+                        not_before_ms: at.as_deref().map(jobs::parse_at).transpose()?,
+                    },
                 },
-            },
-        ),
+            )
+        }
         TypeCommand::Collect {
             batch,
             out,
@@ -1239,6 +1319,12 @@ async fn run_job_command(command: JobCommand) -> Result<()> {
             data_dir,
         } => {
             let data_dir = resolve_data_dir(data_dir)?;
+            let Limits {
+                auto_memory,
+                auto_cpu,
+                memory_max_bytes,
+                cpu_millicores,
+            } = limits(memory.as_deref(), cpus.as_deref())?;
             let options = jobs::SubmitOptions {
                 node,
                 job_type,
@@ -1253,14 +1339,10 @@ async fn run_job_command(command: JobCommand) -> Result<()> {
                     "high" => 1,
                     _ => 0,
                 },
-                memory_max_bytes: memory
-                    .as_deref()
-                    .map(fusion_resources::parse_size)
-                    .transpose()?,
-                cpu_millicores: cpus
-                    .as_deref()
-                    .map(fusion_resources::parse_cpus)
-                    .transpose()?,
+                auto_memory,
+                auto_cpu,
+                memory_max_bytes,
+                cpu_millicores,
                 pids_max: pids,
                 min_cpus,
                 min_memory_bytes: min_memory

@@ -12,6 +12,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::closed_root::ClosedRoot;
+
 /// Where the job's in/ is seen inside the sandbox.
 pub const INPUT: &str = "/tmp/job/in";
 /// Where the job's out/ is seen inside the sandbox.
@@ -84,6 +86,7 @@ pub fn sandbox_args(
     threads: &str,
     library_threads: &str,
     read_only: &[PathBuf],
+    root: Option<&ClosedRoot>,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = [
         "--unshare-all",
@@ -105,9 +108,6 @@ pub fn sandbox_args(
         "--setenv",
         "FUSION_JOB_ID",
         job_id,
-        "--ro-bind",
-        "/",
-        "/",
     ]
     .iter()
     .map(OsString::from)
@@ -116,6 +116,33 @@ pub fn sandbox_args(
         let value = thread_value(var, threads, library_threads);
         args.extend(["--setenv".into(), (*var).into(), value.into()]);
     }
+    match root {
+        Some(root) => {
+            args.extend(["--unsetenv".into(), "FUSION_JOB_ID".into()]);
+            args.extend(root.args());
+            args.extend(["--tmpfs".into(), "/tmp".into()]);
+        }
+        None => whole_system(&mut args, program, work_dir, read_only),
+    }
+    for (flag, from, to) in [
+        ("--ro-bind", work_dir.join("in"), PathBuf::from(INPUT)),
+        ("--bind", work_dir.join("out"), PathBuf::from(OUTPUT)),
+    ] {
+        args.extend([flag.into(), from.into(), to.into()]);
+    }
+    args.extend(
+        [
+            "--dev", "/dev", "--proc", "/proc", "--chdir", "/tmp/job", "--",
+        ]
+        .iter()
+        .map(OsString::from),
+    );
+    args
+}
+
+/// The system read-only, without the owner's folders.
+fn whole_system(args: &mut Vec<OsString>, program: &Path, work_dir: &Path, read_only: &[PathBuf]) {
+    args.extend(["--ro-bind", "/", "/"].map(OsString::from));
     let mut tmpfs = |path: &Path| {
         args.push("--tmpfs".into());
         args.push(path.as_os_str().to_owned());
@@ -139,7 +166,7 @@ pub fn sandbox_args(
             || HIDDEN.iter().any(|hidden| is(Path::new(hidden)))
             || install.parent() == Some(homes)
             || install.parent() == Some(&real(homes))
-            || keepers().iter().any(|own| own.starts_with(install))
+            || own_folders().iter().any(|own| own.starts_with(install))
             || data.is_some_and(is);
         let shown = if broad { program } else { install };
         args.extend(["--ro-bind".into(), shown.into(), shown.into()]);
@@ -154,26 +181,12 @@ pub fn sandbox_args(
     let own = data
         .map(real)
         .into_iter()
-        .chain(keepers().into_iter().skip(1));
+        .chain(own_folders().into_iter().skip(1));
     for own in own.collect::<std::collections::BTreeSet<_>>() {
         if own.is_dir() && shows.iter().any(|shown| own.starts_with(shown)) {
             args.extend(["--tmpfs".into(), own.into()]);
         }
     }
-    for (flag, from, to) in [
-        ("--ro-bind", work_dir.join("in"), PathBuf::from(INPUT)),
-        ("--bind", work_dir.join("out"), PathBuf::from(OUTPUT)),
-    ] {
-        args.extend([flag.into(), from.into(), to.into()]);
-    }
-    args.extend(
-        [
-            "--dev", "/dev", "--proc", "/proc", "--chdir", "/tmp/job", "--",
-        ]
-        .iter()
-        .map(OsString::from),
-    );
-    args
 }
 
 /// [`sandbox_args`] for `program` as it was given, which may be a link, and
@@ -185,6 +198,7 @@ pub fn wrap(
     threads: &str,
     library_threads: &str,
     read_only: &[PathBuf],
+    root: Option<&ClosedRoot>,
 ) -> (Vec<OsString>, PathBuf) {
     let real = std::fs::canonicalize(program).unwrap_or_else(|_| program.into());
     // Fusion's own binary is mounted by join_network: no folder of
@@ -198,11 +212,15 @@ pub fn wrap(
         threads,
         library_threads,
         read_only,
+        root,
     );
     // Called by its own name: a multi-call program (busybox as
     // /bin/sh) acts on it. In a hidden folder the real file is
     // mounted there (bubblewrap cannot mount on a visible link).
     let called = called_as(program, &real);
+    if root.is_some() {
+        return (wrapped, called);
+    }
     // A link inside a read_only folder (a venv's python) already
     // shows, and bubblewrap cannot mount through it.
     let shown = read_only.iter().any(|folder| called.starts_with(folder));
@@ -224,7 +242,7 @@ fn real(path: &Path) -> PathBuf {
 
 /// The home first and, usually in it, the folders with Fusion's keys: the
 /// Master's and the releases'. By real path.
-fn keepers() -> Vec<PathBuf> {
+pub(crate) fn own_folders() -> Vec<PathBuf> {
     [
         // First, also when there is none.
         std::env::var_os("HOME")
@@ -254,7 +272,7 @@ pub(crate) fn emptied(data: Option<&Path>) -> Vec<PathBuf> {
         .map(PathBuf::from)
         .filter(|path| path.is_dir())
         .collect();
-    let mut more = keepers();
+    let mut more = own_folders();
     // The home of a system user may be / or /usr/sbin.
     let me = nix::unistd::geteuid().as_raw();
     if !std::fs::metadata(&more[0]).is_ok_and(|seen| seen.uid() == me) {
@@ -340,7 +358,7 @@ mod tests {
         ] {
             let program = folder.join("app");
             let job = Path::new("/srv/fusion/jobs/1");
-            let args = sandbox_args(&program, job, "1", "1", "1", &[]);
+            let args = sandbox_args(&program, job, "1", "1", "1", &[], None);
             let shows = |path: &Path| {
                 args.windows(2)
                     .any(|two| two == ["--ro-bind".as_ref(), path.as_os_str()])
@@ -359,7 +377,15 @@ mod tests {
         std::fs::create_dir(&data).expect("data");
         let job = data.join("jobs/1");
         let shows = [shown.clone()];
-        let args = sandbox_args(Path::new("/usr/bin/true"), &job, "1", "1", "1", &shows);
+        let args = sandbox_args(
+            Path::new("/usr/bin/true"),
+            &job,
+            "1",
+            "1",
+            "1",
+            &shows,
+            None,
+        );
         let at = |flag: &str, path: &Path| {
             args.windows(2)
                 .rposition(|two| two == [flag.as_ref(), path.as_os_str()])
@@ -376,6 +402,7 @@ mod tests {
             "2",
             "1",
             &[PathBuf::from("/home/ana/venv")],
+            None,
         );
         let text: Vec<String> = args
             .iter()
@@ -420,6 +447,7 @@ mod tests {
                 "1",
                 "1",
                 &[],
+                None,
             )
             .iter()
             .map(|arg| arg.to_string_lossy().into_owned())

@@ -68,7 +68,7 @@ The dependencies the build asks for (`-MD`, `-MMD`, `-MF`, `-MT`, `-MQ`, `-MP`) 
 It is the SHA-256 of:
 
 1. Fusion's format version.
-2. **The compiler:** the executable's content (and `cc1`/`cc1plus` for GCC). Computed once and remembered by path, size, date and inode.
+2. **The compiler:** the executable's content (and `cc1`, `cc1plus` and the assembler `as` for GCC: systems update `as` on its own, and another version writes other objects). Computed once and remembered by path, size, date and inode.
 3. **The options**, in order, except those that do not change the `.o` (`-o`, the source, the dependency ones).
 4. **The preprocessed code:** it includes every expanded header, so any change in any header changes the fingerprint. `__DATE__` and `__TIME__` are expanded.
 5. **The working directory**, if there is debug info (`-g`).
@@ -184,7 +184,11 @@ Nodes negotiate the protocol version; an old one never receives what it does not
 - **Send or compile here:** before sending, the building machine's Worker estimates when the unit would arrive. If it would take longer than compiling on the machine, it compiles there (and every 5 s sends one anyway to keep measuring). A window limits units in flight (64 to 256). What compiles on the machine waits for a turn: as many as threads (one fewer on the Master's machine).
 - **Who can help:** a Worker on the Master's machine does not receive units from the Master's own builds. Each Worker announces how many units it compiles at once.
 - **Shared cache on the Master** (`shared-cache/`, 2 GiB): keeps Workers' results with a fingerprint it computes itself, so no client can poison it. A unit any machine already compiled comes back at once.
-- **Sample check:** 1 in 32 units that come from another machine or from the Master's cache is also compiled on the building machine and the objects are compared (`FUSION_VERIFY=N` changes the ratio; `0`, never; `1`, all). If they differ, this machine's is used, the build summary says so, and the Master notes it in its log and deletes that object from its shared cache.
+- **Sample check:** 1 in 32 units that come from another machine or from the Master's cache is also compiled on the building machine and the objects are compared (`FUSION_VERIFY=N` changes the ratio; `0`, never; `1`, all). If they differ, this machine's is used and the Master **leaves out of compiling** the one that returned the wrong one: it gets no more units (it still gets jobs), those it was compiling are refused, and everything it made is deleted from the shared cache; this machine deletes from its own what it received from it unchecked.
+  - **Before it gets work:** the object of each Worker's calibration unit is compared with the Master's, once since the Master starts and again when it is let back. A machine that always fails is out without having received a single unit of a build. Only for the Master's own builds: it has nothing to compare another machine's compiler with. Tested on 31-12-2026 with the X280 broken on purpose: left out at its calibration, 0 units for it and Git built right the first time, two builds in a row. Still to be repeated with a healthy X280, to see that it is not left out.
+  - **What to do:** the build summary says so and counts how many objects of that machine went in unchecked. If there are any, delete what was compiled (`make clean`) and build again. To let the machine back, "Manage machines" in the dashboard or `fusion nodes allow-compile <node>` on the Master; it is saved and survives restarts.
+  - **So a healthy machine is not blamed:** before saying anything, the unit is compiled here again. If this machine does not repeat its own object (with `-flto`, GCC writes random names), nobody is blamed. With `-mtune=native` nothing is compared, because each machine orders the code for its CPU.
+  - **Limit:** it finds faulty machines; it does not guarantee each object. A machine that fails sometimes, or always but in a build launched from another machine, gets objects in before the first notice (about 31 on average if it always fails), and with `-flto` or `-mtune=native` it is not found. A machine allowed to launch builds can also get another one left out.
 - **`Capacity`:** how many units the machine and its helpers can compile at once; `fusion build` passes it in `$FUSION_JOBS`.
 
 ## 5. The same compiler on every node

@@ -81,12 +81,8 @@ pub fn is_gcc(compiler: &Path) -> bool {
         })
 }
 
-fn query(compiler: &Path, option: &str) -> Result<String> {
-    let output = Command::new(compiler)
-        .arg(option)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
+pub(crate) fn query(compiler: &Path, option: &str) -> Result<String> {
+    let output = ask(compiler, option)
         .with_context(|| format!("running {} {option}", compiler.display()))?;
     ensure!(
         output.status.success(),
@@ -100,16 +96,42 @@ fn query(compiler: &Path, option: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-/// Where GCC runs `program` from: an absolute path, or the name searched in
-/// `PATH` (as GCC does for `as` on most distributions).
+/// Runs `compiler option` for its answer. A program just written (being
+/// installed, or by another thread's fork still holding it open) cannot be
+/// run for a moment: tried again a few times.
+pub(crate) fn ask(compiler: &Path, option: &str) -> std::io::Result<std::process::Output> {
+    let mut tries = 0;
+    loop {
+        let output = Command::new(compiler)
+            .arg(option)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+        match output {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 20 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            output => return output,
+        }
+    }
+}
+
+/// Where GCC runs `program` from.
 fn gcc_program(compiler: &Path, program: &str) -> Result<Option<PathBuf>> {
     let answer = query(compiler, &format!("-print-prog-name={program}"))?;
-    let path = PathBuf::from(&answer);
+    Ok(program_file(&answer))
+}
+
+/// The file of GCC's answer about a program: an absolute path, or the name
+/// searched in `PATH` (as GCC does for `as` on most distributions).
+pub(crate) fn program_file(answer: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(answer);
     if path.is_absolute() {
         let path = normalize(&path);
-        return Ok(path.is_file().then_some(path));
+        return path.is_file().then_some(path);
     }
-    Ok(which(&answer))
+    which(answer)
 }
 
 /// `path` without `.` and `..` segments, resolved by text (GCC answers

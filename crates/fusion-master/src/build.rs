@@ -105,6 +105,12 @@ pub struct UnitHub {
     /// Nodes that take no new units now, and why (drained or paused, Phase
     /// 5c), as the job dispatcher reads them every half second.
     held: Mutex<HashMap<String, String>>,
+    /// Nodes caught returning a wrong object: no units until their owner
+    /// lets them back (`nodes.wrong_objects` in the database).
+    wrong: Mutex<std::collections::HashSet<String>>,
+    /// Held while `wrong` is read from the database or written to it, so an
+    /// older reading never undoes a node just left out.
+    wrong_order: Mutex<()>,
     /// Phase 6 dashboard: units each Worker answered since the Master
     /// started (kept in memory only).
     units: Mutex<HashMap<String, UnitCounts>>,
@@ -423,6 +429,38 @@ impl UnitHub {
     /// Why `node_id` takes no new units now, if it does not.
     pub(crate) fn held(&self, node_id: &str) -> Option<String> {
         self.held.lock().expect("held lock").get(node_id).cloned()
+    }
+
+    /// Whether `node_id` was caught returning a wrong object.
+    pub(crate) fn wrong(&self, node_id: &str) -> bool {
+        self.wrong.lock().expect("wrong lock").contains(node_id)
+    }
+
+    /// Whether `node_id` takes new units now.
+    pub(crate) fn takes_units(&self, node_id: &str) -> bool {
+        self.held(node_id).is_none() && !self.wrong(node_id)
+    }
+
+    /// Reads again the nodes left out (the job dispatcher, with `held`).
+    pub(crate) fn refresh_wrong(&self, connection: &rusqlite::Connection) -> rusqlite::Result<()> {
+        let _order = self.wrong_order.lock().expect("wrong order lock");
+        let nodes = connection
+            .prepare_cached("SELECT node_id FROM nodes WHERE wrong_objects = 1")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        *self.wrong.lock().expect("wrong lock") = nodes;
+        Ok(())
+    }
+
+    /// Leaves `node_id` out of compiling. Returns whether it was not yet.
+    pub(crate) fn leave_out(&self, data_dir: &Path, node_id: &str) -> Result<bool> {
+        let _order = self.wrong_order.lock().expect("wrong order lock");
+        // In memory first: at once, whatever the database takes.
+        self.wrong
+            .lock()
+            .expect("wrong lock")
+            .insert(node_id.to_owned());
+        crate::set_wrong_objects(&open_database(data_dir)?, node_id, true)
     }
 
     /// Counts how a unit sent to `node_id` ended.

@@ -18,6 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::closed_root::ClosedRoot;
 use fusion_resources::{CgroupManager, Controllers, Limits};
 use nix::{
     errno::Errno,
@@ -614,7 +615,28 @@ pub fn own_keyring(command: &mut Command) {
 /// with `binary` (this Fusion) inside. An error is why it could not look:
 /// a sandbox that cannot be checked is not used either.
 pub fn inspect(binary: &Path, bwrap: &Path, args: &[OsString]) -> Result<Vec<Finding>, String> {
-    run(binary, bwrap, args, None)
+    let whole = |three: &[OsString]| three[0] == "--ro-bind" && three[2] == "/";
+    if args.windows(3).any(whole) {
+        return run(binary, bwrap, args, None);
+    }
+    // A closed root does not have the libraries this binary needs (none when
+    // it is static, as the released ones): only to be able to look.
+    let end = args.iter().position(|arg| arg == "--");
+    let mut args = args[..end.unwrap_or(args.len())].to_vec();
+    args.extend(own_libraries(binary)?);
+    run(binary, bwrap, &args, None)
+}
+
+/// The mounts of the libraries of `binary`, always this Fusion.
+fn own_libraries(binary: &Path) -> Result<Vec<OsString>, String> {
+    static OWN: std::sync::OnceLock<Result<Vec<OsString>, String>> = std::sync::OnceLock::new();
+    OWN.get_or_init(|| {
+        crate::job_types::libraries(binary)
+            .and_then(|own| ClosedRoot::only(&own))
+            .map(|root| root.mounts())
+            .map_err(|error| format!("{error:#}"))
+    })
+    .clone()
 }
 
 fn run(
@@ -1031,8 +1053,15 @@ pub fn check(
                 fusion_build::remote::SANDBOX_WORK.into(),
             )
         } else {
-            let args =
-                crate::sandbox::sandbox_args(Path::new("/"), job.path(), "check", "1", "1", &[]);
+            let args = crate::sandbox::sandbox_args(
+                Path::new("/"),
+                job.path(),
+                "check",
+                "1",
+                "1",
+                &[],
+                None,
+            );
             (
                 args,
                 vec!["/usr".into(), "/etc".into(), crate::sandbox::INPUT.into()],

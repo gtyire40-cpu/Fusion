@@ -125,6 +125,17 @@
             <p class="legend muted" data-i18n="jobs_about">The last 20 jobs since the Worker started, with the end of their output. Compilation units are not listed.</p>
           </div>
         </section>
+        <section class="win wk-types" aria-labelledby="t-wk-types">
+          <header class="win-title"><svg class="icon c-use" aria-hidden="true"><use href="#i-play"/></svg><h2 id="t-wk-types" data-i18n="types_title">Job types</h2><button type="button" class="fold" aria-controls="b-wk-types" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
+          <div class="win-body" id="b-wk-types">
+            <p class="muted" id="wk-types-where" data-i18n="types_loading">Reading them…</p>
+            <div class="scroll-x"><table class="mg-table">
+              <thead><tr><th scope="col" data-i18n="col_type">Type</th><th scope="col" data-i18n="col_result">Result</th><th scope="col"><span class="visually-hidden" data-i18n="type_allow">Authorise…</span></th></tr></thead>
+              <tbody id="wk-types-list"></tbody>
+            </table></div>
+            <p class="legend muted" data-i18n="types_about">What this machine can do.</p>
+          </div>
+        </section>
         <section class="win wk-cache" aria-labelledby="t-wk-cache">
           <header class="win-title"><svg class="icon c-queue" aria-hidden="true"><use href="#i-database"/></svg><h2 id="t-wk-cache" data-i18n="cache_title">Local build cache</h2><button type="button" class="fold" aria-controls="b-wk-cache" aria-expanded="true"><svg aria-hidden="true"><use href="#i-fold"/></svg></button></header>
           <div class="win-body" id="b-wk-cache">

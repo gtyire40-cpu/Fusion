@@ -553,6 +553,13 @@ pub fn run(data_dir: &Path, run: Run) -> Result<()> {
         .map(|text| pair(text).map(|(name, file)| (name, PathBuf::from(file))))
         .collect::<Result<Vec<_>>>()?;
     let inputs = inputs_of(&sheet, given)?;
+    jobs::say_fit(
+        data_dir,
+        &SubmitOptions {
+            job_type: sheet.name.clone(),
+            ..run.options.clone()
+        },
+    )?;
     let queued = submit(
         data_dir,
         Request {
@@ -890,6 +897,8 @@ mod tests {
                     priority: 0,
                     memory_max_bytes: None,
                     cpu_millicores: None,
+                    auto_memory: false,
+                    auto_cpu: false,
                     pids_max: None,
                     min_cpus: None,
                     min_memory_bytes: None,

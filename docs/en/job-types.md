@@ -47,7 +47,9 @@ The Worker reads the file when it starts: restart it after changing it. First, c
 | `files` | `true`: it receives files in `in/` (read-only) and returns what it leaves in `out/`. |
 | `sandbox` | `true`: it runs in a bubblewrap sandbox (section 5). `false`: no sandbox, with access to everything your user has. Always say it: see the warning in section 5. |
 | `read_only` | With `sandbox`: folders shown inside the sandbox, read-only and at the same path (for example a Python environment in your home). Up to 16; never one that holds the Worker's data. |
-| `cacheable` | `true`: the Master may reuse its result for the same request on a Worker with the same environment, once two runs gave the same output (see [Predictive Compute](predictive-compute.md)). Only for an ELF program with `sandbox` and `files` set to `true`, without adapter or `read_only`. The files in `out/` are reused, not the console output. |
+| `cacheable` | `true`: the Master may reuse its result for the same request on a Worker with the same environment, once two runs gave the same output (see [Predictive Compute](predictive-compute.md)). Only for an ELF program with `sandbox` and `files` set to `true`, without adapter and, except with `closed_root`, without `read_only`. The files in `out/` are reused, not the console output. |
+| `predict` | `true`: the Master may compute ahead, in this machine's free room, what the history says will be asked for ([predictive compute](predictive-compute.md#phase-2-history)). Only with `cacheable`. |
+| `closed_root` | `true`: inside the sandbox it sees only its program, the libraries it uses and the `read_only` folders, not the rest of the system. With `cacheable`, all of that joins the result's key (section 5.1). Workers 0.1.8 and earlier do not know this field and turn off a type that has it. |
 | `hardware_sensitive` | With `cacheable`: its result depends on the CPU; only Workers with the same CPU model and flags share results. |
 | `inner_threads` | Threads for the libraries the program uses (`OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`), at most the job's; 1 or more. For a program that already starts one process per CPU (a Python `multiprocessing.Pool`): without it, each process would start as many threads as the job has CPUs (on the T410, 5 times slower). `FUSION_THREADS` and `{threads}` keep the job's; `nproc` reads `OMP_NUM_THREADS`, so inside the job it says that number. With `cacheable`, it is part of its environment. Workers of 0.1.6 and earlier do not start with this key. |
 | `comparator` | With `cacheable`: how the Master compares two results. `"png-pixels-1"`: two PNG files count as equal when their decoded pixels are exactly equal, even if the compression, filters, interlacing, text (`tEXt`, `zTXt`, `iTXt`) or date (`tIME`) differ; for example, the date and render time Blender writes into each PNG. The PNG's other chunks (gamma, colour profile, physical size...) do count, so two different programs writing the same pixels do not give the same result (each writes its own chunks). No tolerance: one different value is another result. A file that is not a correct PNG, and any other file, is compared byte for byte. The Master always decides, and the stored files are never changed. `"png-pixels-2"`: the same, but text counts too, except a closed list of keys that change on every run (Blender's `Date`, `RenderTime` and Cycles times, the standard `Creation Time`, ImageMagick's `date:*`); `tIME` still does not count. Text that may mean something (XMP, generator parameters, Blender's `Frame` or `Camera`) is compared; compressed text (`zTXt`, or compressed `iTXt`) by its compressed bytes, never inflated (the same program and libraries give the same bytes). The delivered file is one run's, with that run's dates, which nobody confirmed. `png-pixels-1` keeps its rules, because stored results depend on them. Workers of 0.1.6 and earlier do not know `png-pixels-2` and refuse a type that asks for it. Without `comparator`: byte for byte. |
@@ -89,6 +91,35 @@ Its install folder is visible read-only (only the file, if the program sits loos
 
 Use it whenever the program receives other people's files or is not fully trusted. Do not use it if the program needs the network or files of the machine outside its install folder.
 
+### 5.1 Closed root (`"closed_root": true`)
+
+Without it, a job sees the whole system read-only. That is enough for security, but not for reusing results: a result's key counts the program and its libraries, not a font in `/usr/share/fonts` or a setting in `/etc`. If one of those changes, the kept result would still be delivered. With the closed root, what is not in the key is not in the sandbox.
+
+```json
+{
+  "label": {
+    "program": "/usr/bin/convert",
+    "allow_args": true,
+    "files": true, "sandbox": true, "cacheable": true, "closed_root": true,
+    "read_only": ["/etc/ImageMagick-6", "/usr/lib/x86_64-linux-gnu/ImageMagick-6.9.12", "/usr/share/fonts/truetype/dejavu"]
+  },
+  "compute": {
+    "program": "/usr/bin/python3",
+    "fixed_args": ["/opt/compute/compute.py"], "allow_args": true,
+    "files": true, "sandbox": true, "cacheable": true, "closed_root": true,
+    "read_only": ["/usr/lib/python3.12", "/opt/compute"]
+  }
+}
+```
+
+- **What it sees:** the program, its libraries, what you put in `read_only` (folders or files), the libraries that the programs and modules in there need, and the `C.UTF-8` locale. Also `/proc` and `/dev`, which are still the machine's: if the result depends on the CPU, add `hardware_sensitive` too.
+- **What it fixes:** `TZ=UTC0`, `PYTHONHASHSEED=0` and `SOURCE_DATE_EPOCH=315532800` (1-1-1980), and it removes `FUSION_JOB_ID`. So a program that did not repeat itself because of the date or chance can be reused.
+- **If something it sees changes** (an update, a file of yours), the Worker notices before each job and every 20 seconds, computes the key again and tells the Master. Nothing has to be restarted. Until then, the Master may still deliver an earlier result.
+- **If something is missing,** the program fails or, with some odd ones, hangs: always give a `--timeout`. To know which files it uses: `strace -f -e trace=file program …`, and put their folders in `read_only`.
+- **Cost:** when it starts, the Worker reads everything the type sees in full. On the X280, 6.5 s for four types (Python, ImageMagick, ffmpeg and gcc). Each job takes as long as without it, except programs with hundreds of libraries (ffmpeg, +0.1 s). Do not add folders that change by themselves.
+- **Program:** it must be ELF. For a script, put its interpreter in `program` and the script in `fixed_args`. It does not work with `adapter` or in a private network.
+- **With a sheet,** it is chosen when authorising it: `fusion worker types add sheet.json --program … --read-only … --closed-root`.
+
 ## 6. Sending jobs (on the Master)
 
 One job:
@@ -122,7 +153,7 @@ Each free Worker takes the next piece, and a piece whose Worker goes away is ret
 - Fusion checks that each file is the one the Worker sent, not that the Worker computed it right.
 
 **Several pieces at once on a Worker:**
-- A piece without `--cpus` or `--memory` takes the Worker's whole budget, so each Worker does one at a time.
+- A piece without `--cpus` or without `--memory` gets `auto` for what is missing (from the version after 0.1.8): the first ones take the whole Worker and the rest only what those used, so several fit. With `--cpus all --memory all`, the whole Worker and one at a time, as before.
 - With what a piece needs (for example `--cpus 1 --memory 256M`), each Worker does as many at once as fit. A Worker without cgroups (`--allow-unlimited`) does not take them, because it cannot apply those limits.
 - With `"sandbox": true`, input files are not copied for each piece: the piece sees the cached one, read-only. Without the sandbox they are copied, and with many pieces and big files the copies can hold the disk back for seconds.
 
@@ -154,7 +185,7 @@ ffmpeg -f concat -safe 0 -i list.txt -c copy joined.mp4
 
 **`--per auto`:** if you do not know how many numbers to put in each piece, Fusion chooses: pieces of about 3 s going by how long the last batches of the same type took, but never fewer than 4 pieces per thread of the connected Workers. The first time, without history, it goes one at a time. It always says what it chose and why. With units of 10 ms, on the ASUS and the T410, a batch of 2000 took 2.3 s instead of 35 s. If each number takes seconds, it chooses 1, as without `--per`.
 
-**Memory:** without `--memory`, each job reserves the Worker's whole memory budget, so a Worker does only one piece at a time. For small single-threaded pieces, ask for `--cpus 1 --memory 256M` (or what the program needs): then several fit on each Worker at once.
+**Memory:** with `--memory all`, each job reserves the Worker's whole memory budget, so a Worker does only one piece at a time. If you do not know how much it needs, leave it out (it is `auto`) and Fusion measures it ([scheduler](scheduler.md#automatic-limits)). If you do, for small single-threaded pieces ask for `--cpus 1 --memory 256M` (or what the program needs): then several fit on each Worker at once.
 
 ## 8. Sheets: split and join without scripts (format on trial)
 
@@ -192,6 +223,8 @@ fusion worker types add video-shrink.json --program /usr/bin/ffmpeg
 
 It shows the exact command and asks before installing. It takes no shells or interpreters (`sh`, `python`, `awk`…): they would run whatever the Master sent. The program always runs in the sandbox. If one byte of the sheet changes later, that type is off the next time the Worker starts. `fusion worker types remove video-shrink` takes it away, also when it restarts.
 
+**Without a terminal on that machine**, the same from its own panel (`http://127.0.0.1:50056/`), under **Job types**: it lists what that machine can do and, for every sheet in its `types.d` folder, whether it is authorised here or why it will not work. "Authorise…" asks for the program's path, the longest a job may take, the folders it may read and whether it sees nothing else of the system; then it shows the whole command and the fingerprint, as the terminal does, and installs only if you say yes. "Remove" takes the sheet and its authorisation away. The sheet's file has to be put in `types.d` from the machine itself: the panel uploads nothing.
+
 **On the Master**, with that same file:
 
 ```bash
@@ -200,7 +233,7 @@ fusion type list
 fusion type run video-shrink --input "video=my videos/" --set height=720 --out small
 ```
 
-Also from the page, in **Applications → Application library → Your data sheets** (there once one is kept): it shows which machines have each sheet, asks for the values, counts the pieces of each machine and saves the result. The paths are those of the Master's machine, and are typed. One sheet at a time, without CPU or memory limits; for the rest, the terminal. If the Master restarts midway, the batch goes on and `fusion type collect` collects it.
+Also from the page, in **Applications → Application library → Your data sheets** (there once one is kept): it shows which machines have each sheet, asks for the values, counts the pieces of each machine and saves the result. The paths are those of the Master's machine, and are typed. One sheet at a time, with [automatic limits](scheduler.md#automatic-limits); to set others, the terminal. If the Master restarts midway, the batch goes on and `fusion type collect` collects it.
 
 - `--input NAME=FILE` can be repeated. A folder stands for the files right in it: hidden files, subfolders and files that do not end as the sheet asks do not count. Names may have letters, numbers, spaces and `. _ - ( ) & +`; with any other sign (a comma, for example) they have to be renamed.
 - A name is always the last sheet imported with it. The file can be given too (`fusion type run video-shrink.json …`): that one is used, without changing what the name means.
@@ -209,7 +242,7 @@ Also from the page, in **Applications → Application library → Your data shee
 - `--out` has to be a new name: Fusion never writes over anything.
 - `--per N`, only if the sheet splits by numbers (`range`): how many go in each piece. Without it Fusion chooses. `--cpus`, `--memory`, `--node`, `--at`, `--timeout` and `--retries` are as in `fusion job submit`.
 - Ctrl+C stops waiting, but the batch goes on. With `--no-wait`, instead of `--out`, it does not wait at all. Then join it with `fusion type collect <batch> small`.
-- **Many small files:** add `--cpus 1 --memory 512M` (or what the program uses), if your machines apply limits (section 5): if none does, the batch keeps waiting. Without limits each machine does only one piece at a time (with `--node` it is sent them all). Compressing 48 texts of 3 MB between two machines took 37 s instead of 59–77 s.
+- **Many small files:** giving no limits is already `--cpus auto --memory auto`. `--cpus 1 --memory 512M` (what the program uses) also works if your machines apply limits (section 5): if none does, with fixed numbers the batch keeps waiting. With `--cpus all --memory all` each machine does only one piece at a time (with `--node` it is sent them all); giving nothing is already `auto`. Compressing 48 texts of 3 MB between two machines took 37 s instead of 59–77 s.
 - Only a whole batch is joined. If a piece is missing, it says which one and writes nothing.
 
 **The keys of a sheet:**
@@ -227,7 +260,7 @@ Also from the page, in **Applications → Application library → Your data shee
 | `requires_limits` | Optional: `cpu`, `memory`, `processes`. The Worker offers it only if it really enforces those limits. |
 | `cacheable` | Optional: `true` if the program always gives the same bytes for the same input. Pieces that a machine already did twice with the same result are delivered without repeating them (and the type needs 3 confirmed results first). So adding one video to the folder computes only that one. Changing the sheet, the program or its libraries starts from zero. |
 
-A batch uses one sheet only. `fusion type run` always uses the Master's: a machine with another one of the same name does not work on it, and `fusion job show` says why. With `fusion job submit --range`, the one most machines have does the work.
+A batch uses one sheet only. `fusion type run` always uses the Master's: a machine with another one of the same name does not work on it, and `fusion job show` says why. With `fusion job submit --range`, the one most machines have does the work. If they tie (two machines, one each), the batch waits a few seconds before choosing, in case another machine connects and settles it; `fusion job show` says so meanwhile. After that, it picks one and goes on.
 
 ## 9. Limits to know
 

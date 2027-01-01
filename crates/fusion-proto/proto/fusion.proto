@@ -237,6 +237,9 @@ message JobTypeInfo {
   bool sandbox_unsaid = 10;
   // Phase 7b: the SHA-256 of the data sheet it comes from (empty: from none).
   string sheet = 11;
+  // Predictive Compute 2: the Master may compute ahead, in its free room,
+  // what the history says will be asked for next (`predict`).
+  bool predict = 12;
 }
 
 message CompileSupport {
@@ -469,6 +472,8 @@ message HeartbeatRequest {
   // Protocol 9: an application its owner marked is open, so it takes no
   // new jobs or units (what runs stays). Never which one. Absent: false.
   bool busy = 9;
+  // Predictive Compute: it runs on battery: nothing is computed ahead there.
+  bool on_battery = 10;
 }
 
 // What a Worker's owner lets the Master see of its applications.
@@ -743,6 +748,10 @@ message JobSubmit {
   // Worker with another one starts nothing. Empty: any. Older Workers, which
   // have no sheets, ignore it.
   string sheet = 16;
+  // FCC: the environment (JobTypeInfo.environment) its result would be kept
+  // for. A Worker where it just changed starts nothing. Empty: any. Older
+  // Workers ignore it.
+  string environment = 17;
 }
 
 // Minimum hardware a job needs, unlike JobLimits (the most it may use).
@@ -880,6 +889,9 @@ message JobComplete {
   // waiting (the median of samples every 2 s; 0: unknown, as from Workers
   // from before).
   uint32 busy_threads = 11;
+  // FCC: something its result depends on changed on the Worker while it ran:
+  // it is good, but not kept for another request.
+  bool environment_changed = 12;
 }
 
 enum JobFailureKind {

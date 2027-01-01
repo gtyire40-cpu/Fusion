@@ -78,7 +78,7 @@ A sidebar with the Master's name and status, and nine sections. Each view has it
 
 A 15 min, 1 h or 2 h window. CPU and memory charts (one line per machine: solid the whole machine, dotted what Fusion uses, dashed the budget), temperature and load. A machine that sent nothing leaves a gap, never a zero. GPU and Disk: "Fusion does not measure this yet".
 
-**What each job type uses:** the cores and memory that the jobs of the last 30 days really used, and advice. A job sent without `--memory` holds a whole machine however little it uses; when a type leaves more than half of the CPU free, the panel proposes `--cpus` and `--memory` and how many would fit at once. It is only advice: Fusion changes nothing by itself. Jobs under 0.2 s and those on machines without limits are not measured.
+**What each job type uses:** the cores and memory that the jobs of the last 30 days really used, and advice. A job sent without `--memory` holds a whole machine however little it uses; when a type leaves more than half of the CPU free, the panel proposes `--cpus` and `--memory` and how many would fit at once. It is only advice: Fusion changes nothing by itself, except for jobs sent with `--cpus auto --memory auto` or, from the command line, without one of them ([scheduler](scheduler.md#automatic-limits)). Jobs under 0.2 s and those on machines without limits are not measured.
 
 ### 4.4 Jobs
 
@@ -121,9 +121,9 @@ This screen only shows: changes are in "Manage machines".
 
 Six tabs (`#/admin/<tab>`) and a line at the top with the result of the last action.
 
-- **Machines:** one row per machine with nickname and note, status, version against the Master's and what it can do (compile, freeze jobs, change its budget, benchmark, start builds). Actions: drain or let work, allow or remove builds, benchmark it, nickname and note, revoke. At the top: drain all, let all work and back up the database.
+- **Machines:** one row per machine with nickname and note, status, version against the Master's and what it can do (compile, freeze jobs, change its budget, benchmark, start builds). If a machine returned a wrong object while compiling, its status says so and a button to let it compile again appears. Actions: drain or let work, allow or remove builds, benchmark it, nickname and note, revoke. At the top: drain all, let all work and back up the database.
 - **Pair:** make a code (1 to 60 min, with "I approve it afterwards" if wanted), with the commands for the new machine ready to copy; pending requests with Approve and Reject; recent codes; and **Masters on the network** (like `fusion worker discover`).
-- **Jobs:** queue a job with the same as `fusion job submit`, and the running, queued and recent jobs with Cancel and Retry.
+- **Jobs:** queue a job with the same as `fusion job submit`, and the running, queued and recent jobs with Cancel and Retry. The "Fusion sets the limits" box is `--cpus auto --memory auto` and comes ticked, as on the command line without limits (from the version after 0.1.8); it also works with a machine chosen by hand. Unticked, the limits are typed or the job gets the whole Worker.
 - **Compilation and cache:** shared and local cache with Empty it; compiler packages with Remove and Pack it (`fusion toolchain pack`); which machines can start builds.
 - **Backups:** make a backup now and see them all. Restoring is not done from the page (the Master must be stopped): it shows the exact `fusion master restore` command.
 - **Log:** what was done from the page (the last 60 actions; 500 are kept). The CLI does not write here.
@@ -199,6 +199,7 @@ Its windows, in the same style:
 - **Status:** name, ID, which Master it is connected to and since when, whether it is paused and the version. **Pause** and **Resume** buttons (like `fusion worker pause|resume`).
 - **Budget for jobs:** the current one, its options', what was set and the machine's size. Changed here (like `fusion worker budget`). Says whether the Master can also change it.
 - **Its latest jobs:** the last 20 since it started, with the end of their output. Lost when the Worker restarts.
+- **Job types:** what this machine can do, as `fusion worker types` reports it: each type with "ready" or "WON'T WORK" and why. For every sheet in its `types.d` folder, **Authorise…** asks for the program's path, the longest a job may take, the folders it may read and whether it sees nothing else of the system; it shows the whole command and the fingerprint before installing it, as the terminal does. **Remove** takes the sheet and its authorisation away. The Worker has to be restarted to offer what is new. The panel uploads no files: a sheet is put in `types.d` from the machine itself.
 - **Local compilation cache:** where it is, how much it holds, and Empty it.
 - **What this machine helps with:** two checkboxes, **Help with Blender** and **Help compiling** (C and C++). When one is ticked, Fusion first checks that it can work here (the program and the sandbox); if not, it says why and does not tick it. The Worker ends what it is doing, taking no new jobs, and starts again by itself to apply it. Unticking undoes it. Only the owner ticks it, on their machine: the Master sees who helps but cannot switch it on. What is already in `job-types.json` or in the start options wins, and is taken away there. Flatpak's and Snap's Blender do not work: they cannot run in the sandbox.
 - **Applications:** what the Master may do with them: **Off: see nothing** (to begin with), **See their names** or **See and use them**. With the last one, whoever runs the Master can open one of the list, watch it and choose what is ticked here; they cannot start anything else nor see windows or files. Below, the same four things of section 4.10 are chosen for each application, and **On** says which are really in place. To go first, Fusion moves the application and what it opened to a systemd group of its own if it has none (Steam's games, what a terminal starts) and gives it ten times the processor share (`CPUWeight`). It all ends when it closes, when unticked or when the Worker stops. If the Worker is killed outright, the power setting comes back by itself and the processor share lasts until the application closes.
@@ -223,7 +224,7 @@ Returns JSON. A value that does not exist is `null`, never `0`.
 | `POST /api/v1/benchmarks` | Runs the benchmark on the free Workers |
 | `GET /api/v1/admin` | Manage machines data |
 | `GET /api/v1/admin/caches` | What the shared and local caches hold |
-| `POST /api/v1/admin/{action}` | `code`, `code-cancel`, `approve`, `reject`, `drain`, `build`, `drain-all`, `revoke`, `forget`, `note`, `backup`, `benchmark`, `job-submit`, `job-cancel`, `job-retry`, `cache-clear`, `toolchain-pack`, `toolchain-remove`, `discover`, `app-check`, `app-check-stop`, `app-check-enough`, `app-look`, `app-use`, `accelerate`, `app-render`, `app-render-stop`, `app-sheet`, `app-sheet-stop` |
+| `POST /api/v1/admin/{action}` | `code`, `code-cancel`, `approve`, `reject`, `drain`, `build`, `compile-in`, `drain-all`, `revoke`, `forget`, `note`, `backup`, `benchmark`, `job-submit`, `job-cancel`, `job-retry`, `cache-clear`, `toolchain-pack`, `toolchain-remove`, `discover`, `app-check`, `app-check-stop`, `app-check-enough`, `app-look`, `app-use`, `accelerate`, `app-render`, `app-render-stop`, `app-sheet`, `app-sheet-stop` |
 | `POST /api/v1/nodes/{id}/budget` | New budget for a Worker that allows it |
 | `GET /api/v1/apps` | Application library, detected applications and data sheets |
 | `GET /api/v1/apps/check` | The check of an application under way, or the last one: each machine, how it goes and whether the frames match |
@@ -237,7 +238,7 @@ Returns JSON. A value that does not exist is `null`, never `0`.
 | `GET /api/v1/reuse` | Results reused and guesses computed ahead, per job type |
 | `GET /api/v1/panels` | Whether this machine's Worker panel is running |
 
-The Worker panel serves `GET /api/v1/worker`, `GET /api/v1/worker/cache`, `GET /api/v1/panels` and `POST /api/v1/worker/{action}` (`pause`, `resume`, `budget`, `budget-reset`, `cache-clear`, `help`, `unhelp`, `apps-off`, `apps-see`, `apps-use`, and `room`, `prefer`, `ahead`, `shaders` with their opposites `unroom`, `unprefer`, `unahead`, `unshaders`).
+The Worker panel serves `GET /api/v1/worker`, `GET /api/v1/worker/cache`, `GET /api/v1/worker/types`, `GET /api/v1/panels` and `POST /api/v1/worker/{action}` (`pause`, `resume`, `budget`, `budget-reset`, `cache-clear`, `type-look`, `type-allow`, `type-remove`, `help`, `unhelp`, `apps-off`, `apps-see`, `apps-use`, and `room`, `prefer`, `ahead`, `shaders` with their opposites `unroom`, `unprefer`, `unahead`, `unshaders`).
 
 ## 7. Security
 

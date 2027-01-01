@@ -7,6 +7,9 @@
 //! compiles exactly that in its sandbox, with a fixed environment, so the
 //! object and the messages follow from it alone; a node cannot store an
 //! object under the key of another unit.
+//!
+//! Each entry says which Worker made it (the first line of its messages):
+//! one caught returning a wrong object loses all of its own.
 
 use std::{
     path::Path,
@@ -24,7 +27,7 @@ const TRIM_EVERY: u64 = 256;
 /// Largest object or messages kept for a unit.
 const MAX_OBJECT_BYTES: u64 = 256 << 20;
 /// Changes when what the key covers changes.
-const KEY_VERSION: &str = "fusion-shared-unit-1";
+const KEY_VERSION: &str = "fusion-shared-unit-2";
 /// The name results from the cache are reported with.
 pub const FROM_CACHE: &str = "the Master's cache";
 
@@ -94,12 +97,24 @@ impl SharedCache {
             .map(|usage| (usage.entries, usage.bytes))
     }
 
-    /// The result of a unit compiled before, ready to send.
-    pub fn lookup(&self, key: &str) -> Option<UnitResult> {
-        let entry = self.cache.get(key).ok().flatten()?;
+    /// Forgets every unit the Worker `maker` made; returns how many.
+    // shortcut: opens every entry (2 GiB at most); fine for something that
+    // happens once per broken machine.
+    pub fn forget_maker(&self, maker: &str) -> Result<u64, String> {
+        self.cache
+            .remove_starting(format!("{maker}\n").as_bytes())
+            .map_err(|error| format!("{error:#}"))
+    }
+
+    /// The result of a unit compiled before, ready to send, and the ID of
+    /// the Worker that made it (empty: the Master's machine).
+    pub fn lookup(&self, key: &str) -> Option<(UnitResult, String)> {
+        let mut entry = self.cache.get(key).ok().flatten()?;
+        let line = entry.stderr.iter().position(|byte| *byte == b'\n')?;
+        let maker = String::from_utf8(entry.stderr.drain(..=line).take(line).collect()).ok()?;
         let object_zstd = zstd::encode_all(&entry.object[..], 1).ok()?;
         self.hits.fetch_add(1, Ordering::Relaxed);
-        Some(UnitResult {
+        let result = UnitResult {
             node_id: FROM_CACHE.to_owned(),
             error: String::new(),
             exit_code: 0,
@@ -108,12 +123,13 @@ impl SharedCache {
             run_millis: 0,
             from_cache: true,
             tree: None,
-        })
+        };
+        Some((result, maker))
     }
 
-    /// Keeps a unit a Worker compiled well (failures are not kept: they
-    /// cost nothing to repeat and may have been the Worker's).
-    pub fn store(&self, key: &str, result: &UnitResult) {
+    /// Keeps a unit the Worker `maker` compiled well (failures are not kept:
+    /// they cost nothing to repeat and may have been the Worker's).
+    pub fn store(&self, key: &str, result: &UnitResult, maker: &str) {
         if !result.error.is_empty() || result.exit_code != 0 || result.from_cache {
             return;
         }
@@ -127,7 +143,7 @@ impl SharedCache {
             return;
         }
         let entry = Entry {
-            stderr: result.diagnostics.clone(),
+            stderr: [maker.as_bytes(), b"\n", &result.diagnostics].concat(),
             object,
         };
         if self.cache.put(key, &entry).is_err() {
@@ -175,8 +191,9 @@ mod tests {
         let cache = SharedCache::open(dir.path());
         let key = SharedCache::key(&unit("int a;", &["-O2"])).expect("key");
         assert!(cache.lookup(&key).is_none());
-        cache.store(&key, &compiled(b"OBJECT"));
-        let result = cache.lookup(&key).expect("hit");
+        cache.store(&key, &compiled(b"OBJECT"), "w-id");
+        let (result, maker) = cache.lookup(&key).expect("hit");
+        assert_eq!(maker, "w-id");
         assert!(result.from_cache && result.error.is_empty() && result.exit_code == 0);
         assert_eq!(result.diagnostics, b"warning: x");
         assert_eq!(
@@ -189,6 +206,23 @@ mod tests {
             ..unit("int a;", &["-O2"])
         };
         assert_eq!(SharedCache::key(&again).expect("key"), key);
+    }
+
+    #[test]
+    fn a_worker_loses_all_it_made_and_nobody_else_does() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = SharedCache::open(dir.path());
+        let made = [("int a;", "bad"), ("int b;", "bad"), ("int c;", "bad2")];
+        let keys = made.map(|(source, maker)| {
+            let key = SharedCache::key(&unit(source, &[])).expect("key");
+            cache.store(&key, &compiled(b"OBJECT"), maker);
+            key
+        });
+        assert_eq!(cache.forget_maker("bad"), Ok(2));
+        assert_eq!(
+            keys.map(|key| cache.lookup(&key).is_some()),
+            [false, false, true]
+        );
     }
 
     #[test]
@@ -232,6 +266,7 @@ mod tests {
                 exit_code: 1,
                 ..compiled(b"")
             },
+            "w-id",
         );
         cache.store(
             &key,
@@ -239,6 +274,7 @@ mod tests {
                 error: "the Worker could not".to_owned(),
                 ..compiled(b"x")
             },
+            "w-id",
         );
         cache.store(
             &key,
@@ -246,6 +282,7 @@ mod tests {
                 from_cache: true,
                 ..compiled(b"x")
             },
+            "w-id",
         );
         assert!(cache.lookup(&key).is_none());
         // A unit whose source is not what it says has no key.

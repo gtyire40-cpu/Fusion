@@ -17,7 +17,10 @@ use fusion_build::sheet::{self, Limit, Refused, Sheet};
 use fusion_resources::CgroupManager;
 use tokio::sync::watch;
 
-use crate::isolation::{Enforceable, Finding};
+use crate::{
+    closed_root::ClosedRoot,
+    isolation::{Enforceable, Finding},
+};
 
 pub const JOB_TYPES_FILE: &str = "job-types.json";
 const MAX_ARGS: usize = 256;
@@ -73,9 +76,18 @@ pub struct JobTypeSpec {
     pub read_only: Vec<PathBuf>,
     /// Predictive Compute 1a: its results may be reused for the same
     /// request on a Worker with the same environment. Only an ELF program
-    /// with `"sandbox": true`, `"files": true`, no adapter and no read_only.
+    /// with `"sandbox": true`, `"files": true`, no adapter and, without a
+    /// closed root, no read_only.
     #[serde(default)]
     pub cacheable: Option<bool>,
+    /// FCC: its sandbox shows only the program, its libraries and read_only,
+    /// all of it in the environment (see crate::closed_root).
+    #[serde(default)]
+    pub closed_root: Option<bool>,
+    /// Predictive Compute 2: the Master may compute ahead, in this machine's
+    /// free room, what its history says will be asked for next.
+    #[serde(default)]
+    pub predict: Option<bool>,
     /// Its result depends on the CPU: the CPU model and flags join its
     /// environment, so only identical CPUs share results.
     #[serde(default)]
@@ -103,6 +115,11 @@ pub struct JobTypeSpec {
 }
 
 impl JobTypeSpec {
+    /// What it depends on here is read and watched.
+    fn surrounded(&self) -> bool {
+        self.cacheable == Some(true) || self.closed_root == Some(true)
+    }
+
     /// It runs inside bubblewrap.
     fn sandboxed(&self) -> bool {
         self.sandbox == Some(true) || self.adapter.is_some()
@@ -120,8 +137,8 @@ impl JobTypeSpec {
 #[derive(Clone, Debug)]
 pub struct JobRegistry {
     types: BTreeMap<String, JobTypeSpec>,
-    /// The cacheable types' program SHA-256 and environment E (hex).
-    environments: BTreeMap<String, (String, String)>,
+    /// Of the cacheable types and those with a closed root.
+    surroundings: Arc<Mutex<BTreeMap<String, Surroundings>>>,
     /// bubblewrap, for the types that run in a sandbox.
     bwrap: Option<PathBuf>,
     /// Block 5: types left out as they were read, and why (a key, a
@@ -136,6 +153,18 @@ pub struct JobRegistry {
     unchecked: Arc<Mutex<BTreeMap<Option<String>, u32>>>,
     /// The limits this Worker really applies (see `limits_checked`).
     enforceable: Arc<Mutex<Enforceable>>,
+}
+
+/// What a type's results depend on in this machine, as it was last read.
+#[derive(Clone, Debug, Default)]
+struct Surroundings {
+    program_sha256: String,
+    /// E, in hex. Empty: its results are not reused.
+    environment: String,
+    closed_root: Option<Arc<ClosedRoot>>,
+    libraries: Vec<PathBuf>,
+    /// How its files were on disk just before reading them.
+    stamp: [u8; 32],
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -364,15 +393,34 @@ impl JobRegistry {
     }
 
     /// Computes each cacheable type's environment; one that cannot have it
-    /// runs, but its results are never reused, with a warning.
+    /// runs, but its results are never reused, with a warning. One whose
+    /// closed root cannot be made is off: it does not run with more in view.
     fn prepare_environments(&mut self) {
+        let mut off = Vec::new();
         for (name, spec) in &self.types {
-            if spec.cacheable != Some(true) {
+            if !spec.surrounded() {
                 continue;
             }
-            match environment(spec) {
+            match surroundings(spec) {
                 Ok(found) => {
-                    self.environments.insert(name.clone(), found);
+                    self.surroundings
+                        .lock()
+                        .expect("surroundings lock")
+                        .insert(name.clone(), found);
+                }
+                Err(error) if spec.closed_root == Some(true) => {
+                    let why = fusion_i18n::t!(
+                        "its closed root cannot be made: {error:#}",
+                        "no se puede preparar su raíz cerrada: {error:#}"
+                    );
+                    eprintln!(
+                        "{}",
+                        fusion_i18n::t!(
+                            "WARNING: job type {name:?} is off: {why}",
+                            "AVISO: el tipo de trabajo {name:?} queda apagado: {why}"
+                        )
+                    );
+                    off.push((name.clone(), why));
                 }
                 Err(error) => eprintln!(
                     "{}",
@@ -383,6 +431,93 @@ impl JobRegistry {
                 ),
             }
         }
+        for (name, why) in off {
+            self.types.remove(&name);
+            self.off.insert(name, why);
+        }
+    }
+
+    /// The closed root its sandbox shows, if it has one.
+    pub fn closed_root(&self, job_type: &str) -> Option<Arc<ClosedRoot>> {
+        self.surroundings
+            .lock()
+            .expect("surroundings lock")
+            .get(job_type)?
+            .closed_root
+            .clone()
+    }
+
+    /// Looks whether something a type's results depend on changed on disk (a
+    /// system update) and, if so, reads it again and has the Master told.
+    /// Reads files: not from async code. An error: it cannot be read now.
+    pub fn refresh(&self, job_type: &str) -> Result<bool> {
+        let known = |all: &BTreeMap<String, Surroundings>| all.get(job_type).cloned();
+        let Some(before) = known(&self.surroundings.lock().expect("surroundings lock")) else {
+            return Ok(false);
+        };
+        let Some(spec) = self.types.get(job_type) else {
+            return Ok(false);
+        };
+        let now = stamp(
+            &spec.program,
+            &before.libraries,
+            before.closed_root.as_deref(),
+        );
+        if now.is_ok_and(|now| now == before.stamp) {
+            return Ok(false);
+        }
+        let now = match surroundings(spec) {
+            // As when the Worker starts: it runs, not reused.
+            Err(_) if spec.closed_root != Some(true) => Surroundings::default(),
+            now => now?,
+        };
+        let changed = now.environment != before.environment;
+        self.surroundings
+            .lock()
+            .expect("surroundings lock")
+            .insert(job_type.to_owned(), now);
+        if changed {
+            eprintln!(
+                "{}",
+                fusion_i18n::t!(
+                    "The program of job type {job_type:?} or something it uses changed on this machine: earlier results are not reused here.",
+                    "El programa del tipo de trabajo {job_type:?} o algo que usa ha cambiado en este equipo: aquí no se reutilizan los resultados anteriores."
+                )
+            );
+            self.lost.send_modify(|_| {});
+        }
+        Ok(changed)
+    }
+
+    /// [`refresh`](Self::refresh) for every type: the Master delivers a kept
+    /// result without asking this Worker, so it has to know in time.
+    pub fn refresh_all(&self) {
+        let names: Vec<String> = {
+            let all = self.surroundings.lock().expect("surroundings lock");
+            all.keys().cloned().collect()
+        };
+        for name in names {
+            if let Err(error) = self.refresh(&name) {
+                self.checked(Some(&name), false, &Err(format!("{error:#}")));
+            }
+        }
+    }
+
+    /// The Master counts on another environment than the one here now (it
+    /// changed after the Master last knew): the result would be kept as if
+    /// the old one had made it. Reads files, as [`refresh`](Self::refresh).
+    pub fn other_environment(&self, job_type: &str, counted_on: &str) -> Option<String> {
+        if let Err(error) = self.refresh(job_type) {
+            return Some(format!("{error:#}"));
+        }
+        let all = self.surroundings.lock().expect("surroundings lock");
+        let here = all.get(job_type).map_or("", |one| one.environment.as_str());
+        (!counted_on.is_empty() && counted_on != here).then(|| {
+            fusion_i18n::t!(
+                "the program of {job_type:?} or something it uses just changed on that Worker",
+                "el programa de {job_type:?} o algo que usa acaba de cambiar en ese Worker"
+            )
+        })
     }
 
     /// The Blender its owner ticked in the panel, unless job-types.json has
@@ -426,6 +561,8 @@ impl JobRegistry {
                 sandbox: None,
                 read_only: Vec::new(),
                 cacheable: None,
+                closed_root: None,
+                predict: None,
                 hardware_sensitive: None,
                 comparator: None,
                 inner_threads: None,
@@ -451,6 +588,8 @@ impl JobRegistry {
                     sandbox: None,
                     read_only: Vec::new(),
                     cacheable: None,
+                    closed_root: None,
+                    predict: None,
                     hardware_sensitive: None,
                     comparator: None,
                     inner_threads: None,
@@ -461,7 +600,7 @@ impl JobRegistry {
         }
         Self {
             types,
-            environments: BTreeMap::new(),
+            surroundings: Arc::default(),
             bwrap: None,
             off: BTreeMap::new(),
             unsaid: BTreeSet::new(),
@@ -550,11 +689,19 @@ impl JobRegistry {
                 && (spec.sandbox != Some(true)
                     || spec.files != Some(true)
                     || spec.adapter.is_some()
-                    || !spec.read_only.is_empty())
+                    || (!spec.read_only.is_empty() && spec.closed_root != Some(true)))
             {
                 bail!(fusion_i18n::t!(
-                    "job type {name:?}: \"cacheable\" needs \"sandbox\": true and \"files\": true, without adapter or read_only",
-                    "tipo de trabajo {name:?}: \"cacheable\" necesita \"sandbox\": true y \"files\": true, sin adapter ni read_only"
+                    "job type {name:?}: \"cacheable\" needs \"sandbox\": true and \"files\": true, without adapter; read_only only with \"closed_root\": true",
+                    "tipo de trabajo {name:?}: \"cacheable\" necesita \"sandbox\": true y \"files\": true, sin adapter; read_only, solo con \"closed_root\": true"
+                ));
+            }
+            if spec.closed_root == Some(true)
+                && (spec.sandbox != Some(true) || spec.adapter.is_some())
+            {
+                bail!(fusion_i18n::t!(
+                    "job type {name:?}: \"closed_root\" needs \"sandbox\": true, without adapter",
+                    "tipo de trabajo {name:?}: \"closed_root\" necesita \"sandbox\": true, sin adapter"
                 ));
             }
             match spec.comparator.as_deref() {
@@ -568,6 +715,12 @@ impl JobRegistry {
                 }
                 // Unknown ones were turned off above.
                 Some(_) => {}
+            }
+            if spec.predict.is_some() && spec.cacheable != Some(true) {
+                bail!(fusion_i18n::t!(
+                    "job type {name:?}: \"predict\" is for a \"cacheable\" type",
+                    "tipo de trabajo {name:?}: \"predict\" es para un tipo \"cacheable\""
+                ));
             }
             if spec.hardware_sensitive.is_some() && spec.cacheable != Some(true) {
                 bail!(fusion_i18n::t!(
@@ -626,7 +779,7 @@ impl JobRegistry {
             .collect();
         Ok(Self {
             types,
-            environments: BTreeMap::new(),
+            surroundings: Arc::default(),
             bwrap: None,
             off,
             unsaid,
@@ -808,14 +961,18 @@ impl JobRegistry {
     /// Master to choose this Worker.
     pub fn announced(&self) -> Vec<fusion_proto::v1::JobTypeInfo> {
         let lost = self.lost.borrow();
+        let surroundings = self.surroundings.lock().expect("surroundings lock");
         self.types
             .iter()
             .filter(|(name, _)| !lost.contains_key(&Some((*name).clone())))
             // Offered again as soon as the limit it demands is applied.
             .filter(|(name, _)| self.missing_limit(name).is_none())
             .map(|(name, spec)| {
-                let (program_sha256, environment) =
-                    self.environments.get(name).cloned().unwrap_or_default();
+                let Surroundings {
+                    program_sha256,
+                    environment,
+                    ..
+                } = surroundings.get(name).cloned().unwrap_or_default();
                 fusion_proto::v1::JobTypeInfo {
                     name: name.clone(),
                     max_timeout_secs: spec.max_timeout_secs.unwrap_or(0),
@@ -823,6 +980,7 @@ impl JobRegistry {
                     files: spec.files == Some(true) || spec.adapter.is_some(),
                     version: spec.version.clone().unwrap_or_default(),
                     cacheable: !environment.is_empty(),
+                    predict: spec.predict == Some(true) && !environment.is_empty(),
                     program_sha256,
                     comparator: if environment.is_empty() {
                         String::new()
@@ -1184,6 +1342,27 @@ impl JobRegistry {
                     Err(error) => report.problems.push(format!("{error:#}")),
                 }
             }
+            if spec.surrounded() && report.problems.is_empty() {
+                match surroundings(spec) {
+                    Ok(_) if spec.closed_root == Some(true) => report
+                        .notes
+                        .push(fusion_i18n::t!("closed root", "raíz cerrada")),
+                    Ok(_) => report.warnings.push(fusion_i18n::t!(
+                        "it is cacheable and sees the whole system: a kept result does not notice a change in a font, a setting or a helper program (\"closed_root\": true does)",
+                        "es cacheable y ve todo el sistema: un resultado guardado no se entera si cambia una letra, un ajuste o un programa auxiliar (con \"closed_root\": true, sí)"
+                    )),
+                    Err(error) if spec.closed_root == Some(true) => {
+                        report.problems.push(fusion_i18n::t!(
+                            "its closed root cannot be made: {error:#}",
+                            "no se puede preparar su raíz cerrada: {error:#}"
+                        ));
+                    }
+                    Err(error) => report.warnings.push(fusion_i18n::t!(
+                        "its results are not reused: {error:#}",
+                        "sus resultados no se reutilizan: {error:#}"
+                    )),
+                }
+            }
             if let Some(sheet) = &spec.sheet {
                 report
                     .notes
@@ -1366,11 +1545,11 @@ fn validate_argument(argument: &str) -> Result<()> {
 /// Predictive Compute 1a: the program's SHA-256 and the environment E of a
 /// cacheable type, both in hex. E covers the program, every library the
 /// loader resolves for it, its fixed_args, the architecture and, if
-/// `hardware_sensitive`, the CPU model and flags.
-// shortcut: computed when the Worker starts; a library updated while it runs keeps the old E until it restarts (a changed output then shows as a dispute and stops reuse).
-fn environment(spec: &JobTypeSpec) -> Result<(String, String)> {
+/// `hardware_sensitive`, the CPU model and flags. With a closed root, also
+/// everything else it shows.
+fn environment(spec: &JobTypeSpec, root: Option<&ClosedRoot>) -> Result<(String, String)> {
     use sha2::{Digest, Sha256};
-    if spec.sheet.is_some() && !spec.read_only.is_empty() {
+    if spec.sheet.is_some() && !spec.read_only.is_empty() && root.is_none() {
         bail!(fusion_i18n::t!(
             "its authorisation has read_only folders, which may change",
             "su autorización lleva carpetas read_only, que pueden cambiar"
@@ -1431,7 +1610,64 @@ fn environment(spec: &JobTypeSpec) -> Result<(String, String)> {
             key_field(&mut hash, wanted, line.as_bytes());
         }
     }
+    if let Some(root) = root {
+        key_field(&mut hash, "closed_root", &root.fingerprint()?);
+    }
     Ok((program_sha256, hex(&hash.finalize())))
+}
+
+fn surroundings(spec: &JobTypeSpec) -> Result<Surroundings> {
+    let libraries = libraries(&spec.program)?;
+    let closed_root = closed_root(spec)?;
+    // Before reading them: a change meanwhile is noticed the next time.
+    let stamp = stamp(&spec.program, &libraries, closed_root.as_ref())?;
+    let (program_sha256, environment) = if spec.cacheable == Some(true) {
+        environment(spec, closed_root.as_ref())?
+    } else {
+        Default::default()
+    };
+    Ok(Surroundings {
+        program_sha256,
+        environment,
+        closed_root: closed_root.map(Arc::new),
+        libraries,
+        stamp,
+    })
+}
+
+/// The closed root of a type that asks for it, made now.
+pub fn closed_root(spec: &JobTypeSpec) -> Result<Option<ClosedRoot>> {
+    if spec.closed_root != Some(true) {
+        return Ok(None);
+    }
+    if !crate::closed_root::elf(&spec.program)? {
+        bail!(fusion_i18n::t!(
+            "{} is a script: put its interpreter as the program and the script in fixed_args",
+            "{} es un script: pon su intérprete como programa y el script en fixed_args",
+            spec.program.display()
+        ));
+    }
+    ClosedRoot::new(&spec.program, &libraries(&spec.program)?, &spec.read_only).map(Some)
+}
+
+fn stamp(program: &Path, libraries: &[PathBuf], root: Option<&ClosedRoot>) -> Result<[u8; 32]> {
+    use sha2::Digest;
+    let mut hash = sha2::Sha256::new();
+    // The loader's list too: a new library somewhere else changes only that.
+    // Not there with musl.
+    let loader = Path::new("/etc/ld.so.cache");
+    let files = libraries.iter().map(PathBuf::as_path);
+    for file in files
+        .chain([program])
+        .chain(loader.exists().then_some(loader))
+    {
+        let seen = fs::metadata(file).with_context(|| format!("looking at {}", file.display()))?;
+        crate::closed_root::stamp(&mut hash, file, &seen);
+    }
+    if let Some(root) = root {
+        root.stamp(&mut hash)?;
+    }
+    Ok(hash.finalize().into())
 }
 
 /// A field of a key: its name and value, each after its length.
@@ -1444,7 +1680,7 @@ fn key_field(hash: &mut sha2::Sha256, name: &str, value: &[u8]) {
 }
 
 /// The libraries the loader resolves for a program (none if static).
-fn libraries(program: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn libraries(program: &Path) -> Result<Vec<PathBuf>> {
     let output = std::process::Command::new("ldd")
         .arg(program)
         .env("LC_ALL", "C")
@@ -1461,8 +1697,32 @@ fn libraries(program: &Path) -> Result<Vec<PathBuf>> {
     if !output.status.success() || text.contains("not found") {
         bail!("ldd {}: {}", program.display(), text.trim());
     }
+    Ok(resolved(&text))
+}
+
+/// The libraries of many files at once: programs and modules, whatever each
+/// is. What the loader does not find is left out: a plugin may not need it.
+pub(crate) fn libraries_of(files: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for some in files.chunks(200) {
+        let output = std::process::Command::new("ldd")
+            .args(some)
+            .env("LC_ALL", "C")
+            .output()
+            .context("running ldd")?;
+        found.extend(resolved(&String::from_utf8_lossy(&output.stdout)));
+    }
+    found.sort();
+    found.dedup();
+    Ok(found)
+}
+
+/// The paths in what ldd says.
+fn resolved(text: &str) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = text
         .lines()
+        // Before the libraries of each file, its name and a colon.
+        .filter(|line| line.starts_with(char::is_whitespace))
         .filter_map(|line| {
             let line = line.trim();
             let path = line
@@ -1474,7 +1734,7 @@ fn libraries(program: &Path) -> Result<Vec<PathBuf>> {
         .collect();
     found.sort();
     found.dedup();
-    Ok(found)
+    found
 }
 
 #[cfg(test)]
@@ -1572,27 +1832,33 @@ mod tests {
         assert!(
             JobRegistry::from_json(r#"{"x": {"program": "/bin/sh", "inner_threads": 0}}"#).is_err()
         );
-        let plain = environment(&cacheable("/bin/sh", &[])).unwrap().1;
+        let plain = environment(&cacheable("/bin/sh", &[]), None).unwrap().1;
         let mut inner = cacheable("/bin/sh", &[]);
         inner.inner_threads = Some(1);
-        assert_ne!(environment(&inner).unwrap().1, plain);
+        assert_ne!(environment(&inner, None).unwrap().1, plain);
     }
 
     #[test]
     fn a_cacheable_type_s_environment_covers_program_libraries_and_fixed_args() {
-        let (program, plain) = environment(&cacheable("/bin/sh", &[])).unwrap();
+        let (program, plain) = environment(&cacheable("/bin/sh", &[]), None).unwrap();
         assert_eq!(program.len(), 64);
-        assert_eq!(environment(&cacheable("/bin/sh", &[])).unwrap().1, plain);
-        assert_ne!(
-            environment(&cacheable("/bin/sh", &["-e"])).unwrap().1,
+        assert_eq!(
+            environment(&cacheable("/bin/sh", &[]), None).unwrap().1,
             plain
         );
-        assert_ne!(environment(&cacheable("/bin/ls", &[])).unwrap().1, plain);
+        assert_ne!(
+            environment(&cacheable("/bin/sh", &["-e"]), None).unwrap().1,
+            plain
+        );
+        assert_ne!(
+            environment(&cacheable("/bin/ls", &[]), None).unwrap().1,
+            plain
+        );
         // P4: what the loader resolves is part of it.
         assert!(!libraries(Path::new("/bin/sh")).unwrap().is_empty());
         let mut sensitive = cacheable("/bin/sh", &[]);
         sensitive.hardware_sensitive = Some(true);
-        assert_ne!(environment(&sensitive).unwrap().1, plain);
+        assert_ne!(environment(&sensitive, None).unwrap().1, plain);
     }
 
     /// Computed before sheets existed: the results a Master already keeps
@@ -1606,9 +1872,55 @@ mod tests {
         let mut spec = cacheable(program.to_str().unwrap(), &["-x", "1"]);
         spec.inner_threads = Some(2);
         assert_eq!(
-            environment(&spec).unwrap().1,
+            environment(&spec, None).unwrap().1,
             "3c8cf1bbde0374d73e23afa33535f2fad021823baeaeffce6a53fea8cc707b21"
         );
+    }
+
+    /// What it shows is in its environment, which follows it while the
+    /// Worker runs; without one, a type with folders is not cacheable.
+    #[test]
+    fn a_closed_root_s_folders_are_part_of_the_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = fs::canonicalize(dir.path()).unwrap();
+        let data = folder.join("data");
+        fs::write(&data, "1").unwrap();
+        let with = |more: &str| {
+            JobRegistry::from_json(&format!(
+                r#"{{"x": {{"program": "/bin/sh", "sandbox": true, "files": true, {more}
+                           "read_only": ["{}"]}}}}"#,
+                folder.display()
+            ))
+        };
+        assert!(with(r#""cacheable": true,"#).is_err());
+        assert!(with(r#""adapter": "blender", "closed_root": true,"#).is_err());
+        let mut registry = with(r#""cacheable": true, "closed_root": true,"#).unwrap();
+        registry.prepare_environments();
+        let now = || registry.announced().remove(0).environment;
+        let first = now();
+        assert_eq!(first.len(), 64);
+        assert!(registry.closed_root("x").is_some());
+        assert!(!registry.refresh("x").unwrap() && now() == first);
+        assert_eq!(registry.other_environment("x", &first), None);
+        let mut lost = registry.lost();
+        lost.mark_unchanged();
+        fs::write(&data, "2").unwrap();
+        // The Master counted on what is gone: not run, and it is told.
+        assert!(registry.other_environment("x", &first).is_some());
+        assert!(lost.has_changed().unwrap() && lost.borrow().is_empty());
+        let second = now();
+        assert!(second.len() == 64 && second != first);
+        assert_eq!(registry.other_environment("x", &second), None);
+        // As before, and written again: the same environment.
+        fs::write(&data, "1").unwrap();
+        assert!(registry.refresh("x").unwrap() && now() == first);
+        // Not there: it cannot run, however open the system is.
+        fs::remove_dir_all(&folder).unwrap();
+        assert!(registry.refresh("x").is_err());
+        assert!(registry.other_environment("x", &first).is_some());
+        let mut gone = with(r#""closed_root": true,"#).unwrap();
+        gone.prepare_environments();
+        assert!(gone.off.contains_key("x") && gone.announced().is_empty());
     }
 
     #[test]
@@ -1621,7 +1933,7 @@ mod tests {
             r#""cacheable": true, "inner_threads": 1,"#,
         );
         let mut registry = JobRegistry::with_sheets(data.path());
-        let e = |spec: &JobTypeSpec| environment(spec).unwrap().1;
+        let e = |spec: &JobTypeSpec| environment(spec, None).unwrap().1;
         let (a, mut b) = (registry.types["a"].clone(), registry.types["b"].clone());
         // The same program and nothing else different but the sheet.
         b.inner_threads = None;
@@ -1739,12 +2051,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("run.sh");
         fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
-        let error = environment(&cacheable(script.to_str().unwrap(), &[])).unwrap_err();
+        let error = environment(&cacheable(script.to_str().unwrap(), &[]), None).unwrap_err();
         assert!(format!("{error:#}").contains("not an ELF"));
         for json in [
             r#"{"x": {"program": "/bin/sh", "files": true, "cacheable": true}}"#,
             r#"{"x": {"program": "/bin/sh", "sandbox": true, "cacheable": true}}"#,
             r#"{"x": {"program": "/bin/sh", "hardware_sensitive": true}}"#,
+            r#"{"x": {"program": "/bin/sh", "predict": true}}"#,
             r#"{"x": {"program": "/bin/sh", "comparator": "png-pixels-1"}}"#,
             r#"{"x": {"program": "/bin/sh", "comparator": "png-pixels-2"}}"#,
         ] {
@@ -1755,7 +2068,7 @@ mod tests {
                       "comparator": "png-pixels-1"},
                 "y": {"program": "/bin/sh", "sandbox": true, "files": true},
                 "z": {"program": "/bin/sh", "sandbox": true, "files": true, "cacheable": true,
-                      "comparator": "png-pixels-2"}}"#,
+                      "predict": true, "comparator": "png-pixels-2"}}"#,
         )
         .unwrap();
         registry.prepare_environments();
@@ -1765,6 +2078,9 @@ mod tests {
         assert_eq!(announced[0].comparator, "png-pixels-1");
         assert_eq!(announced[1].comparator, "");
         assert_eq!(announced[2].comparator, "png-pixels-2");
+        assert!(!announced[0].predict && announced[2].predict);
+        // It is about when it runs, not what it gives: the same results.
+        assert_eq!(announced[0].environment, announced[2].environment);
     }
 
     #[test]

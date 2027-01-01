@@ -39,6 +39,9 @@ pub struct Summary {
     /// and those whose objects differed, per node.
     pub verified: u64,
     pub mismatches: std::collections::BTreeMap<String, u64>,
+    /// Units each node compiled, also those from the Master's cache, that
+    /// were not checked (its checks take from here).
+    pub unchecked: std::collections::BTreeMap<String, i64>,
 }
 
 impl Summary {
@@ -46,6 +49,15 @@ impl Summary {
         let mut summary = Self::default();
         for line in log.lines() {
             let (kind, detail) = line.split_once('\t').unwrap_or((line, ""));
+            let (node, change) = match kind {
+                "remote" => (detail.split('\t').next(), 1),
+                "shared" => (detail.split('\t').nth(1), 1),
+                "verified" | "mismatch" => (detail.split('\t').next(), -1),
+                _ => (None, 0),
+            };
+            if let Some(node) = node {
+                *summary.unchecked.entry(node.to_owned()).or_default() += change;
+            }
             match kind {
                 "hit" => summary.hits += 1,
                 "miss" => summary.misses += 1,
@@ -179,6 +191,23 @@ impl Summary {
                 "; otras llamadas al compilador hechas como siempre (enlazado, comprobaciones): {}",
                 self.passthrough
             ));
+        }
+        for node in self.mismatches.keys() {
+            text.push_str(&fusion_i18n::t!(
+                "\nfusion: {node} returned a wrong object. The Master gives it no more units to compile until \
+                 you let it back: \"Manage machines\" in the dashboard, or `fusion nodes allow-compile {node}` there.",
+                "\nfusion: {node} devolvió un objeto malo. El Master no le da más unidades que compilar hasta \
+                 que lo readmitas: «Administrar equipos» en el panel, o allí `fusion nodes allow-compile {node}`."
+            ));
+            let unchecked = self.unchecked.get(node).copied().unwrap_or(0);
+            if unchecked > 0 {
+                text.push_str(&fusion_i18n::t!(
+                    "\nfusion: this build also has {unchecked} object(s) of {node} that nobody checked: delete what \
+                     it compiled (for example, `make clean`) and build again.",
+                    "\nfusion: este build lleva además {unchecked} objeto(s) de {node} sin comprobar: borra lo \
+                     compilado (por ejemplo, `make clean`) y repite el build."
+                ));
+            }
         }
         if self.alone > 0 && remote == 0 {
             text.push_str(&fusion_i18n::t!(
@@ -482,6 +511,11 @@ pub async fn run(
     // are reported, never turned into a failed build.
     match (cache_root, max_cache_bytes()) {
         (Ok(root), Ok(max)) => {
+            // Again now that every compiler ended: what these nodes sent
+            // after they were caught.
+            for node in summary.mismatches.keys() {
+                let _ = Cache::open(root.clone()).forget_received(node);
+            }
             if let Err(error) = Cache::open(root).trim(max) {
                 eprintln!(
                     "{}",
@@ -571,6 +605,7 @@ mod tests {
                 trees_unusable: 0,
                 verified: 0,
                 mismatches: Default::default(),
+                unchecked: Default::default(),
             }
         );
         let report = summary.report().expect("report");
@@ -620,6 +655,20 @@ mod tests {
         .expect("report");
         assert!(
             report.contains("; 2 checked by compiling them here too, DIFFERENT objects: 1 from x"),
+            "{report}"
+        );
+        // Everything of the node that failed was checked: nothing to repeat.
+        assert!(report.contains("x returned a wrong object"), "{report}");
+        assert!(!report.contains("build again"), "{report}");
+        // Not here: one of its objects came straight, another from the
+        // Master's cache; those of the other nodes do not count.
+        let report = Summary::parse(
+            "remote\tx\ta.c\nmismatch\tx\ta.c\nremote\tx\tb.c\nshared\tc.c\tx\nremote\tt410\td.c\n",
+        )
+        .report()
+        .expect("report");
+        assert!(
+            report.contains("2 object(s) of x that nobody checked"),
             "{report}"
         );
         let report = Summary::parse("miss\t5\ta.c\nremote\tt410\tb.c\nremote\tt410\tc.c\n")

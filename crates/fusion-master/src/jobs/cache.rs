@@ -2,13 +2,12 @@
 
 use super::*;
 
-/// FCM: measured jobs of a type before the dashboard advises limits for it.
-const ADVISED: i64 = 3;
-
 const HINT_WINDOW: i64 = 40;
 
 /// ...once at least this many are scored.
 const HINT_SCORED_MIN: i64 = 20;
+/// The same for hints the Master makes by itself (see jobs/foresee.rs).
+const FORESEEN_SCORED_MIN: i64 = 5;
 
 /// R2: remembers which jobs just sent run a type that their Worker says is
 /// not idempotent, so a failure never sends them again by itself.
@@ -102,7 +101,8 @@ pub(super) fn result_holder(
 }
 
 /// Predictive Compute 1b: speculative jobs whose `--useful-for` ended,
-/// and that no real request took over, are cancelled.
+/// and that no real request took over, are cancelled; and those on a Worker
+/// that now runs on battery.
 pub(super) fn expire_speculative(connection: &Connection) -> Result<()> {
     let now = now_unix_ms()?;
     connection.execute(
@@ -122,6 +122,18 @@ pub(super) fn expire_speculative(connection: &Connection) -> Result<()> {
         ),
         [now],
     )?;
+    connection.execute(
+        &format!(
+            "UPDATE jobs SET cancel_requested = 1, preempted = 0,
+                    message = 'speculative: its Worker runs on battery now',
+                    finished_ms = CASE WHEN state = 'queued' THEN ?1 END,
+                    state = CASE WHEN state = 'queued' THEN 'cancelled' ELSE state END
+             WHERE priority = {SPECULATIVE} AND cancel_requested = 0 AND node_id != ''
+               AND state IN ('queued', 'dispatched', 'running')
+               AND node_id IN (SELECT node_id FROM nodes WHERE on_battery = 1)"
+        ),
+        [now],
+    )?;
     Ok(())
 }
 
@@ -135,27 +147,41 @@ pub(super) fn reusable(info: &fusion_proto::v1::JobTypeInfo) -> bool {
 }
 
 /// Predictive Compute, hint brake: `(hits, scored)` when the type's hints
-/// should not run.
+/// of a rule (`None`: those somebody sent) should not run.
 pub(super) fn hint_brake(
     connection: &Connection,
     job_type: &str,
+    rule: Option<&str>,
     now: i64,
 ) -> Result<Option<(i64, i64)>> {
-    Ok(Some(hint_score(connection, job_type, now)?).filter(|score| braked(*score)))
+    Ok(Some(hint_score(connection, job_type, rule, now)?).filter(|score| braked(rule, *score)))
 }
 
-pub(super) fn braked((hits, scored): (i64, i64)) -> bool {
-    scored >= HINT_SCORED_MIN && hits * 100 < scored * HINT_HIT_PERCENT
+/// A rule of the Master's own is stopped sooner than what somebody asked for.
+pub(super) fn braked(rule: Option<&str>, (hits, scored): (i64, i64)) -> bool {
+    let min = if rule.is_some() {
+        FORESEEN_SCORED_MIN
+    } else {
+        HINT_SCORED_MIN
+    };
+    scored >= min && hits * 100 < scored * HINT_HIT_PERCENT
 }
 
-/// `(hits, scored)` of a type's last hints. A hint is used (a hit) when a request with its recipe
-/// (type, arguments, input files, CPU limit, asked version) came within
-/// its --useful-for; later is the cache's luck, not a prediction. Scored:
-/// hit, or past its time. Hints the brake stopped are scored too, so it
-/// lets go by itself once requests match them again: no CPU spent on probes.
-fn hint_score(connection: &Connection, job_type: &str, now: i64) -> Result<(i64, i64)> {
+/// `(hits, scored)` of a type's last hints of one rule. A hint is used (a
+/// hit) when a request with its recipe (type, arguments, input files, CPU
+/// limit unless both left it to Fusion, asked version) came within its
+/// --useful-for; later is the cache's luck, not a prediction. Scored: hit,
+/// or past its time. Hints the brake stopped are scored too, so it lets go
+/// by itself once requests match them again: no CPU spent on probes.
+pub(super) fn hint_score(
+    connection: &Connection,
+    job_type: &str,
+    rule: Option<&str>,
+    now: i64,
+) -> Result<(i64, i64)> {
     Ok(connection.query_row(
-        "SELECT COALESCE(SUM(hit), 0), COUNT(*) FROM (
+        &format!(
+            "SELECT COALESCE(SUM(hit), 0), COUNT(*) FROM (
              SELECT hit FROM (
                  SELECT hint.created_ms, hint.hint_until_ms,
                         EXISTS (SELECT 1 FROM jobs AS request
@@ -165,14 +191,17 @@ fn hint_score(connection: &Connection, job_type: &str, now: i64) -> Result<(i64,
                                   AND request.hint_until_ms IS NULL
                                   AND request.args_json = hint.args_json
                                   AND request.inputs_json IS hint.inputs_json
-                                  AND request.cpu_millicores IS hint.cpu_millicores
+                                  AND (request.cpu_millicores IS hint.cpu_millicores
+                                       OR request.auto_limits & hint.auto_limits & {AUTO_CPU})
                                   AND request.req_type_version IS hint.req_type_version) AS hit
                  FROM jobs AS hint
                  WHERE hint.job_type = ?1 AND hint.hint_until_ms > 0
+                   AND hint.hint_rule IS ?4
                  ORDER BY hint.created_ms DESC LIMIT 200)
              WHERE hit OR hint_until_ms < ?2
-             ORDER BY created_ms DESC LIMIT ?3)",
-        params![job_type, now, HINT_WINDOW],
+             ORDER BY created_ms DESC LIMIT ?3)"
+        ),
+        params![job_type, now, HINT_WINDOW, rule],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?)
 }
@@ -200,13 +229,8 @@ pub(crate) fn usage_by_type(connection: &Connection, now: i64) -> Result<Vec<ser
         // Unknown without a CPU limit: then it says nothing of the machine.
         let share: Option<f64> = row.get(6)?;
         let whole = share.is_some_and(|share| share > 0.5);
-        // CPUs: a single thread with a helper (a pipe) measures 1.01-1.1 and
-        // needs one. Memory: half more than the most seen, up to the next power of two.
-        let memory = (peak.max(1) as u64 / 2 * 3)
-            .next_power_of_two()
-            .max(64 << 20);
         let advice = (jobs >= ADVISED && unasked > 0 && share.is_some() && !whole).then(
-            || serde_json::json!({ "cpus": (most - 0.25).ceil().max(1.0), "memory_bytes": memory }),
+            || serde_json::json!({ "cpus": cpus_for(most), "memory_bytes": memory_for(peak) }),
         );
         Ok(serde_json::json!({
             "type": row.get::<_, String>(0)?, "jobs": jobs, "needed": ADVISED,
@@ -253,15 +277,18 @@ pub(crate) fn reuse_overview(connection: &Connection, now: i64) -> Result<Vec<se
         entry["saved_ms"] = (row.get::<_, f64>(2)?.round() as i64).into();
     }
     let hinted = connection
-        .prepare("SELECT DISTINCT job_type FROM jobs WHERE hint_until_ms > 0")?
-        .query_map([], |row| row.get::<_, String>(0))?
+        .prepare("SELECT DISTINCT job_type, hint_rule FROM jobs WHERE hint_until_ms > 0")?
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for job_type in hinted {
-        let (hits, scored) = hint_score(connection, &job_type, now)?;
+    for (job_type, rule) in hinted {
+        let rule = rule.as_deref();
+        let (hits, scored) = hint_score(connection, &job_type, rule, now)?;
         let entry = types.entry(job_type).or_insert_with(blank);
-        entry["hits"] = hits.into();
-        entry["hints"] = scored.into();
-        entry["braked"] = braked((hits, scored)).into();
+        entry["hits"] = (entry["hits"].as_i64().unwrap_or(0) + hits).into();
+        entry["hints"] = (entry["hints"].as_i64().unwrap_or(0) + scored).into();
+        entry["braked"] = (entry["braked"] == true || braked(rule, (hits, scored))).into();
     }
     Ok(types
         .into_iter()
@@ -322,20 +349,22 @@ pub(super) fn result_key(
 /// is cacheable there, its key. A confirmed result of that key, with its
 /// files still stored, completes the job at once and its command is not
 /// sent (rule 2: this Worker, connected and chosen for it, has that E).
-/// Otherwise the key goes with the job, for [`record_result`].
+/// Otherwise the key goes with the job, for [`record_result`]. `true`:
+/// some were completed so; more of them may wait for the next round.
 pub(super) fn use_results(
     connection: &Connection,
     commands: &mut Vec<MasterJobCommand>,
     types: &[fusion_proto::v1::JobTypeInfo],
-) -> Result<()> {
+) -> Result<bool> {
     let store = connection
         .path()
         .and_then(|path| Path::new(path).parent())
         .map(artifact_store);
     let now = now_unix_ms()?;
     let mut served = Vec::new();
-    for command in commands.iter() {
-        let Some(Command::Submit(submit)) = &command.command else {
+    let mut reused = false;
+    for command in commands.iter_mut() {
+        let Some(Command::Submit(submit)) = &mut command.command else {
             continue;
         };
         let Some(info) = types
@@ -480,6 +509,7 @@ pub(super) fn use_results(
                 )?;
                 cancel_twins(connection, &submit.job_id)?;
                 served.push(submit.job_id.clone());
+                reused = true;
                 continue;
             }
         }
@@ -488,11 +518,12 @@ pub(super) fn use_results(
              WHERE job_id = ?1",
             params![submit.job_id, key, info.program_sha256, info.comparator],
         )?;
+        submit.environment.clone_from(&info.environment);
     }
     commands.retain(|command| {
         !matches!(&command.command, Some(Command::Submit(submit)) if served.contains(&submit.job_id))
     });
-    Ok(())
+    Ok(reused)
 }
 
 /// Predictive Compute 1a: a job with a result key that completed, run by
@@ -706,12 +737,18 @@ pub(crate) fn result_origin(connection: &Connection, job_id: &str) -> Result<Opt
     let origin = if ran_here {
         match stored.as_deref() {
             Some("confirmed") => {
-                let runs: i64 = connection.query_row(
-                    "SELECT COUNT(*) FROM executions WHERE key = ?1
+                let (runs, machines): (i64, i64) = connection.query_row(
+                    "SELECT COUNT(*), COUNT(DISTINCT node_id) FROM executions WHERE key = ?1
                        AND output_sha256 = (SELECT output_sha256 FROM results WHERE key = ?1)",
                     [&key],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;
+                // One that always fails the same way agrees with itself.
+                let on = if machines > 1 {
+                    t!("on {machines} machines", "en {machines} equipos")
+                } else {
+                    t!("all on the same machine", "todas en el mismo equipo")
+                };
                 let how = if comparator.is_empty() {
                     String::new()
                 } else if comparator == crate::png_pixels::NAME_2 {
@@ -726,8 +763,8 @@ pub(crate) fn result_origin(connection: &Connection, job_id: &str) -> Result<Opt
                     )
                 };
                 t!(
-                    "computed here; confirmed: {runs} runs of the same request gave the same output{how} (key {short})",
-                    "calculado aquí; confirmado: {runs} ejecuciones de la misma petición dieron la misma salida{how} (clave {short})"
+                    "computed here; confirmed: {runs} runs of the same request, {on}, gave the same output{how} (key {short})",
+                    "calculado aquí; confirmado: {runs} ejecuciones de la misma petición, {on}, dieron la misma salida{how} (clave {short})"
                 )
             }
             Some("unconfirmed") => t!(

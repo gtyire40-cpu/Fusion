@@ -140,8 +140,8 @@ fn es(en: &str) -> Option<&'static str> {
             "Aprobar la petición de emparejamiento de un Worker"
         }
         "Arguments for the job type" => "Argumentos para el tipo de trabajo",
-        "CPU limit for the job in cores (e.g. 1.5). Default: the Worker budget" => {
-            "Límite de CPU del trabajo, en núcleos (por ejemplo 1.5). Por defecto: el presupuesto del Worker"
+        "CPU limit for the job in cores (e.g. 1.5), or auto: what the jobs of its type used, so several fit at once, or all: the Worker budget. Default: auto" => {
+            "Límite de CPU del trabajo, en núcleos (por ejemplo 1.5), o auto: lo que usaron los trabajos de su tipo, para que quepan varios a la vez, o all: el presupuesto del Worker. Por defecto: auto"
         }
         "CPU weight of the Worker's systemd scope against the rest of the machine (1-10000; desktop programs have 100): with the CPU busy, the owner's programs get 100 parts for every one of these of the Worker" => {
             "Peso de CPU del scope de systemd del Worker frente al resto del equipo (1-10000; los programas del escritorio tienen 100): con la CPU ocupada, los programas del dueño reciben 100 partes por cada una de estas del Worker"
@@ -220,6 +220,9 @@ fn es(en: &str) -> Option<&'static str> {
         "Keep printing output until the job ends" => {
             "Seguir mostrando la salida hasta que termine el trabajo"
         }
+        "Let a node that returned a wrong object compile again (check the machine first: its memory, its overclocking)" => {
+            "Dejar que un nodo que devolvió un objeto malo vuelva a compilar (revisa antes el equipo: la memoria, el overclocking)"
+        }
         "Let a drained node take jobs and compilation units again" => {
             "Dejar que un nodo drenado vuelva a recibir trabajos y unidades de compilación"
         }
@@ -258,8 +261,8 @@ fn es(en: &str) -> Option<&'static str> {
         "Maximum run time in seconds. Default: 3600, or the job type's maximum on the Worker if lower" => {
             "Tiempo máximo de ejecución, en segundos. Por defecto: 3600, o el máximo del tipo de trabajo en el Worker si es menor"
         }
-        "Memory limit for the job (e.g. 512M, 2G). Default: the Worker budget" => {
-            "Límite de memoria del trabajo (por ejemplo 512M, 2G). Por defecto: el presupuesto del Worker"
+        "Memory limit for the job (e.g. 512M, 2G), or auto: what the jobs of its type used, so several fit at once (one that needs more runs again without it), or all: the Worker budget. Default: auto" => {
+            "Límite de memoria del trabajo (por ejemplo 512M, 2G), o auto: lo que usaron los trabajos de su tipo, para que quepan varios a la vez (uno que necesite más se repite sin él), o all: el presupuesto del Worker. Por defecto: auto"
         }
         "Node ID or name" => "ID o nombre del nodo",
         "Package a compiler (GCC) so Workers can compile with exactly it" => {
@@ -492,6 +495,9 @@ fn es(en: &str) -> Option<&'static str> {
         "A folder it can read, besides the system's. Repeat it for more" => {
             "Una carpeta que puede leer, además de las del sistema. Repítelo para más"
         }
+        "Show it nothing else of the system: only its program, the libraries it uses and the --read-only folders. If its sheet is cacheable, its results also depend on what is in those folders" => {
+            "No enseñarle nada más del sistema: solo su programa, las bibliotecas que usa y las carpetas de --read-only. Si su ficha es cacheable, sus resultados también dependen de lo que hay en esas carpetas"
+        }
         "Authorise it without asking" => "Autorizarla sin preguntar",
         "Remove a sheet and its authorisation from this machine" => {
             "Quitar una ficha y su autorización de este equipo"
@@ -536,11 +542,11 @@ fn es(en: &str) -> Option<&'static str> {
         "Only on this Worker. Default: the Master chooses" => {
             "Solo en este Worker. Por defecto: elige el Master"
         }
-        "Memory limit of each piece (e.g. 512M, 2G). Default: the Worker budget" => {
-            "Límite de memoria de cada trozo (p. ej. 512M, 2G). Por defecto: lo que presta el Worker"
+        "Memory limit of each piece (e.g. 512M, 2G), or auto: what its pieces use, or all: the Worker budget. Default: auto" => {
+            "Límite de memoria de cada trozo (por ejemplo 512M, 2G), o auto: lo que usan sus trozos, o all: el presupuesto del Worker. Por defecto: auto"
         }
-        "CPU limit of each piece in cores (e.g. 1.5). Default: the Worker budget" => {
-            "Límite de CPU de cada trozo en núcleos (p. ej. 1.5). Por defecto: lo que presta el Worker"
+        "CPU limit of each piece in cores (e.g. 1.5), or auto: what its pieces use, or all: the Worker budget. Default: auto" => {
+            "Límite de CPU de cada trozo, en núcleos (por ejemplo 1.5), o auto: lo que usan sus trozos, o all: el presupuesto del Worker. Por defecto: auto"
         }
         "Join the results of a finished batch of a sheet" => {
             "Une los resultados de un lote terminado de una ficha"

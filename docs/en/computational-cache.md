@@ -4,7 +4,7 @@
 
 One store for the results of whole jobs: identify a computation, validate its result, keep it and reuse it when exactly the same computation is asked for again.
 
-**Status (23-12-2026):** the minimal store is built and tested in the lab on the real machines, as phases 1a–1c of [predictive compute](predictive-compute.md): key K = H(R, E), confirmation by two runs, quarantine and qualification of each type (section 13). The PNG comparator `png-pixels-1` (section 4.4) and each result's provenance in `fusion job show` and the dashboard are built and tested on the ASUS. The rest is missing: portable environment and closed root. It is part of the [computational architecture](computational-architecture.md), with the [core manager](core-manager.md) and [predictive compute](predictive-compute.md). No part counts as done without a test on the real machines.
+**Status (23-12-2026):** the minimal store is built and tested in the lab on the real machines, as phases 1a–1c of [predictive compute](predictive-compute.md): key K = H(R, E), confirmation by two runs, quarantine and qualification of each type (section 13). The PNG comparator `png-pixels-1` (section 4.4) is tested on the ASUS and the X280; each result's provenance in `fusion job show` and the dashboard, on the ASUS. The rest is missing: portable environment and closed root. It is part of the [computational architecture](computational-architecture.md), with the [core manager](core-manager.md) and [predictive compute](predictive-compute.md). No part counts as done without a test on the real machines.
 
 **How to read this document:**
 
@@ -33,7 +33,7 @@ Everything in this table is **[Fact]**: it is in today's code.
 | Store by key with atomic writes, trimming by last use (over the maximum, down to 90 %) and a lock while computing | [cache.rs](../../crates/fusion-build/src/cache.rs) | The local store |
 | Job files by SHA-256: inputs are downloaded once, resumed if cut, and only used if their content matches their SHA-256 | [artifacts.rs](../../crates/fusion-worker/src/artifacts.rs) | Integrity of the bytes |
 | Outputs uploaded to the Master by SHA-256 (`outputs_json`) and cleanup of files no job needs | `jobs.rs` | A result's bytes are already stored once |
-| Sample check of compilation (1 in 32) and notice to the Master, which deletes the object | [cc.rs](../../crates/fusion-build/src/cc.rs), [placement.rs](../../crates/fusion-master/src/placement.rs) | A validation precedent. The notice is only tested locally; on the machines it is still pending |
+| Sample check of compilation (1 in 32) and notice to the Master, which deletes the object | [cc.rs](../../crates/fusion-build/src/cc.rs), [placement.rs](../../crates/fusion-master/src/placement.rs) | A validation precedent. The notice is tested with a real machine made faulty on purpose (31-12-2026), but the normal sampling found only 3 of 76 bad objects. Since then, the first one leaves the machine out and everything it made is forgotten |
 | Sandbox with bubblewrap, no network, clean environment, and `/home`, `/root`, `/run`, `/tmp`, `/var`, `/mnt`, `/media`, `/srv` and the energy counters hidden | [sandbox.rs](../../crates/fusion-worker/src/sandbox.rs) | The isolation identity relies on (with its limits, section 5) |
 | `program_sha256`, the type's version and `idempotent` | `job-types.json`, `JobStart` | Part of the identity |
 | Compiler package with a fingerprint (`toolchain_id`) that runs the same on any Worker | `toolchain.rs` | The precedent of a portable environment (section 4.3) |
@@ -119,7 +119,7 @@ The same as in predictive compute: key version, type, declared type version, `fi
 - **By default, binary equality:** same SHA-256 for each output file.
 - **[Proposal] Semantic equivalence** (for example gzip against pigz, or a PNG with a date in its metadata): only with a comparator declared by the type's owner. The comparator's version is part of the key.
 - **Risk:** a buggy comparator accepts bad results. That is why it is never the default.
-- **[Done, tested on the ASUS, 23-12-2026]** A first comparator, `png-pixels-1`: two PNG files are the same result when their decoded pixels are exactly equal, even if the compression, filters, interlacing, text or date differ. The Master computes it on its stored files, without changing them; a broken file is compared byte for byte. On the ASUS, two Blender renders that used to end in dispute are confirmed, and the fourth request comes from the cache in 0 s. Known and accepted limit: two different programs (for example, Blender and ImageMagick) writing the same pixels do not give the same digest, because each writes its own ancillary chunks (colour profile, `pHYs`...), which do count as a precaution; within one job type it does not matter, because both runs use the same program. The X280 test is still needed to close the prototype. Field `comparator` in [job types](job-types.md).
+- **[Done, tested on the ASUS and the X280, 23-12-2026]** A first comparator, `png-pixels-1`: two PNG files are the same result when their decoded pixels are exactly equal, even if the compression, filters, interlacing, text or date differ. The Master computes it on its stored files, without changing them; a broken file is compared byte for byte. On the ASUS, two Blender renders that used to end in dispute are confirmed, and the fourth request comes from the cache in 0 s. Known and accepted limit: two different programs (for example, Blender and ImageMagick) writing the same pixels do not give the same digest, because each writes its own ancillary chunks (colour profile, `pHYs`...), which do count as a precaution; within one job type it does not matter, because both runs use the same program. The same day, with the X280 rendering: two frames, each rendered twice with different bytes, were confirmed, and the next request came from the cache in 0 s. Field `comparator` in [job types](job-types.md).
 
 ### 4.5 Key
 
@@ -158,13 +158,14 @@ Following *Build Systems à la Carte* (Mokhov, Mitchell and Peyton Jones), FCC u
 1. `cacheable: true` in `job-types.json`, an ELF program and the sandbox on.
 2. **Closed root:** only the hashed package (program, libraries and declared data) and `in/` are mounted, instead of `/`. If the program does not work that way, it is not cacheable.
    - **[Fact] X4:** xz, zstd, gcc, ffmpeg, Python and Blender work that way on all three machines. But the root must be the **whole package**: one taken from a single run does not work for another input (gcc needs other headers and Python other modules).
+   - **[Done, 31-12-2026]** Built as `"closed_root": true` ([job types](job-types.md#51-closed-root-closed_root-true)), optional for now: a `cacheable` type without it still sees all of `/`, and `fusion worker types` says so. The gap was real: on the X280, with the same key, changing a system font gave another image in ImageMagick and ffmpeg. With the closed root, Python, ImageMagick, ffmpeg and gcc are reused in 0.07 s, and when the font or a data table changes they are computed again without restarting the Worker.
    - **[Fact]** A missing file can hang the program with no error (Blender): running in a closed root needs a time limit.
 3. No `FUSION_JOB_ID` in its environment; threads set by Fusion (and part of R); time zone, `SOURCE_DATE_EPOCH` and `PYTHONHASHSEED` fixed.
-4. No `dlopen` of modules outside the package and no `read_only` folders.
+4. No `dlopen` of modules outside the package, and `read_only` folders only with a closed root (they join E).
 5. **Qualification:** predictive compute's (10 runs with 3 different inputs on at least 2 Workers, all equal), varying threads, affinity and time on purpose.
 6. Anything that does not meet all of this always runs: it is never served from the cache.
 
-With these conditions Blender, Python and Ray stay out for now, as predictive compute already said.
+With the closed root, Python is in. Blender through its adapter and Ray stay out for now.
 
 ### 5.3 Read manifest (research)
 
@@ -268,15 +269,19 @@ Status on 23-12-2026. What is **[Fact]** is in the code, with automated tests, a
 | `jobs.rs` | Confirmation by two runs; if they differ, dispute and quarantine of the type until a new version; a type is only reused with 3 confirmed results (qualification) | **[Fact]** |
 | `clean_files()` | Keeps the files of results used in the last 7 days; a result unused for that long is deleted | **[Fact]** (no quota of its own in bytes) |
 | `job-types.json` | `cacheable` and `hardware_sensitive` | **[Fact]** |
-| `job-types.json` | `comparator`: today `png-pixels-1` (section 4.4) | **[Done]** on the ASUS; X280 pending |
+| `job-types.json` | `comparator`: today `png-pixels-1` (section 4.4) | **[Done]**, tested on the ASUS and the X280 |
 | `JobTypeInfo` | Each type's E fingerprint: the program's SHA-256, the program's name, the libraries the loader resolves, fixed arguments and architecture (plus the CPU if `hardware_sensitive`) | **[Fact]** |
-| `sandbox.rs` | Closed root for cacheable types | **[Proposal]** |
+| `closed_root.rs` | Closed root for cacheable types that ask for it | **[Done]**, tested on the X280 |
 | Portable environment | A fingerprinted package that travels to each Worker (section 4.3) | **[Proposal]** |
-| Dashboard and `fusion job show` | Where the result came from: computed here, confirmed, reused from which job and Worker, or disputed | **[Done]**, tested on the ASUS |
+| Dashboard and `fusion job show` | Where the result came from: computed here, confirmed (and whether on the same machine or on another: a broken one that always fails the same way agrees with itself), reused from which job and Worker, or disputed | **[Done]**, tested on the ASUS |
 
 ## 14. Experiments
 
 Described in the [computational architecture](computational-architecture.md#4-experiments): X1 (repetition), X2 (determinism), X3 (key cost), X4 (leaks and closed root), X5 (environment equivalence), X10 (cache layers) and X11 (quorum cost).
+
+**Measured on the ASUS (31-12-2026, 16 threads, plugged in, one Worker on the same machine, 5 rounds; `target/rm/tres/tres.py`).** A 0.9 s Python computation with a closed root. A single repeated request: from 0.93 to 0.07 s (14 times), **accepted** by the plan's rule. A repeated batch of 24 pieces: from 21.3 to 0.39 s, and with 1 new piece of 24, 1.35 s; both **accepted**, and the CPU from 19 s to nothing. Limit: that batch without limits runs one piece at a time, so the gain against computing it well spread would be smaller (measured at night: well spread with `auto`, from 2.65 to 0.31 s, 8.6 times, **accepted**; the repeated batch against the batch without limits, 104 times, came out **inconclusive** because 0.2 s varies a lot from round to round, RSD 66 %). Confirming costs the same as computing: the second time, 21.1 s. 231 keys and a single output per key.
+
+**X1 measured (01-01-2027) on a backup copy of the database of a Fusion in use (320 jobs from 30-11 to 31-12-2026, almost all tests).** Where the real spending is is `blender-render`: 53 jobs and 5.15 CPU hours. 88 % of that CPU (4.5 h, 21 runs) repeated a recipe already done: the same scene by its hash and the same frames. Many were measurements made on purpose, so it is nobody's normal use, but it says what is there. No repetition gave the same bytes, so with binary equality nothing would have been reused. With the pixels (`png-pixels-1`, decoded separately on 264 of the 266 PNGs, still on disk): on the same machine, the 72 groups of recipe, frame and machine with two or more runs gave exactly the same pixels; between different machines, the 48 frames made on more than one gave slightly different pixels (at most 11 of 255). That is what the key asks: reuse only in the same environment (`hardware_sensitive` puts in the CPU model and flags). In that Fusion the type kept no results (0 of 53): the Blender ticked in the panel is added without `cacheable`, without a comparator and without isolation. Limitations: a single owner, one month, and repetitions mostly from tests. Scripts in `target/rm/x1`.
 
 ## References
 

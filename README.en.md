@@ -199,6 +199,7 @@ fusion worker budget --cpus 2 --memory 4G   # without restarting the Worker
 fusion worker budget --reset
 fusion worker pause                         # freezes the jobs; resume goes on
 fusion nodes drain <node>                   # on the Master: sends it nothing new (undrain gives it back)
+fusion nodes allow-compile <node>           # lets back one left out for returning a wrong object
 ```
 
 A machine can also step aside on its own while you use an application. It is set on that machine, here or in its panel, without restarting the Worker:

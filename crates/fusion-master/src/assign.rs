@@ -410,9 +410,13 @@ pub(crate) fn sheet_name(sheet: &str) -> String {
 
 /// The sheet a batch uses from its first piece on: the one most Workers
 /// that can take it have (empty: their type is set by hand), so that one
-/// odd Worker does not get it all. A sheet wins a tie. `None`: no Worker
-/// can take it, or only the Blender adapter, which does not tie a render.
-pub(crate) fn batch_sheet(job: &Wanted, workers: &[Candidate]) -> Option<String> {
+/// odd Worker does not get it all. A sheet wins a tie with a type set by
+/// hand. `None`: no Worker can take it, or only the Blender adapter, which
+/// does not tie a render. With it, whether the choice is clear: `false`
+/// when two sheets have the same number of Workers, and then the one that
+/// sorts last (see [`crate::jobs::TIE_WAIT_MS`]: the Master waits a moment
+/// for more Workers before it ties the batch).
+pub(crate) fn batch_sheet(job: &Wanted, workers: &[Candidate]) -> (Option<String>, bool) {
     let mut count = std::collections::BTreeMap::new();
     for worker in workers.iter().filter(|worker| able(job, worker)) {
         let types = worker.jobs.iter().flat_map(|jobs| &jobs.types);
@@ -423,8 +427,19 @@ pub(crate) fn batch_sheet(job: &Wanted, workers: &[Candidate]) -> Option<String>
     if job.job_type == fusion_build::blender::RENDER_TYPE {
         count.remove("");
     }
-    let most = count.into_iter().max_by_key(|(_, workers)| *workers)?;
-    Some(most.0.to_owned())
+    let Some(most) = count.values().max().copied() else {
+        return (None, true);
+    };
+    let mut first: Vec<&str> = count
+        .into_iter()
+        .filter(|(_, workers)| *workers == most)
+        .map(|(sheet, _)| sheet)
+        .collect();
+    if first.len() > 1 {
+        first.retain(|sheet| !sheet.is_empty());
+    }
+    let clear = first.len() == 1;
+    (first.last().map(|sheet| (*sheet).to_owned()), clear)
 }
 
 /// `Err`: it can never take the job as things are. `Ok(None)`: not now,
@@ -1209,31 +1224,37 @@ mod tests {
             one
         };
         let chosen = |workers: &[Candidate]| batch_sheet(&job("x"), workers);
-        assert_eq!(chosen(&[]), None);
-        assert_eq!(chosen(&[with("a", "other", "s1")]), None);
-        assert_eq!(chosen(&[with("a", "x", "")]).as_deref(), Some(""));
+        let clear = |sheet: &str| (Some(sheet.to_owned()), true);
+        assert_eq!(chosen(&[]), (None, true));
+        assert_eq!(chosen(&[with("a", "other", "s1")]), (None, true));
+        assert_eq!(chosen(&[with("a", "x", "")]), clear(""));
         // The odd one does not decide, whatever its name.
         let mut most = vec![
             with("a", "x", "s9"),
             with("b", "x", "s1"),
             with("c", "x", "s1"),
         ];
-        assert_eq!(chosen(&most).as_deref(), Some("s1"));
-        // One that takes no work does not count; a tie goes to a sheet.
+        assert_eq!(chosen(&most), clear("s1"));
+        // One that takes no work does not count. Then two sheets tie: not a
+        // clear choice (the Master waits a moment before tying the batch).
         most[2].held = Some("paused".to_owned());
-        assert_eq!(chosen(&most).as_deref(), Some("s9"));
+        assert_eq!(chosen(&most), (Some("s9".to_owned()), false));
+        // A sheet wins a tie with a type set by hand, with no wait.
         let tie = [with("a", "x", ""), with("b", "x", "s1")];
-        assert_eq!(chosen(&tie).as_deref(), Some("s1"));
+        assert_eq!(chosen(&tie), clear("s1"));
+        let three = [
+            with("a", "x", ""),
+            with("b", "x", "s1"),
+            with("c", "x", "s2"),
+        ];
+        assert_eq!(chosen(&three), (Some("s2".to_owned()), false));
         // The Blender adapter ties nothing, however many there are.
         let kind = fusion_build::blender::RENDER_TYPE;
         let render = |workers: &[Candidate]| batch_sheet(&job(kind), workers);
         let adapters = [with("a", kind, ""), with("b", kind, "")];
-        assert_eq!(render(&adapters), None);
+        assert_eq!(render(&adapters), (None, true));
         let [a, b] = adapters;
-        assert_eq!(
-            render(&[a, b, with("c", kind, "s1")]).as_deref(),
-            Some("s1")
-        );
+        assert_eq!(render(&[a, b, with("c", kind, "s1")]), clear("s1"));
     }
 
     #[test]

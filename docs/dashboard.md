@@ -78,7 +78,7 @@ Barra lateral con el nombre del Master y su estado, y nueve secciones. Cada vist
 
 Ventana de 15 min, 1 h o 2 h. Gráficas de CPU y memoria (una línea por equipo: continua el equipo entero, punteada lo que usa Fusion, discontinua el presupuesto), temperatura y carga. Un equipo que no mandó nada deja un hueco, nunca un cero. GPU y Disco: «Fusion aún no mide esto».
 
-**Lo que usa cada tipo de trabajo:** núcleos y memoria que usaron de verdad los trabajos de los últimos 30 días, y un consejo. Un trabajo enviado sin `--memory` ocupa un equipo entero aunque use poco; si el tipo deja libre más de la mitad de la CPU, el panel propone `--cpus` y `--memory` y cuántos cabrían a la vez. Es solo un consejo: Fusion no cambia nada por su cuenta. Los trabajos de menos de 0,2 s y los de equipos sin límites no se miden.
+**Lo que usa cada tipo de trabajo:** núcleos y memoria que usaron de verdad los trabajos de los últimos 30 días, y un consejo. Un trabajo enviado sin `--memory` ocupa un equipo entero aunque use poco; si el tipo deja libre más de la mitad de la CPU, el panel propone `--cpus` y `--memory` y cuántos cabrían a la vez. Es solo un consejo: Fusion no cambia nada por su cuenta, salvo en los trabajos enviados con `--cpus auto --memory auto` o, desde la línea de comandos, sin alguno de los dos ([planificador](planificador.md#límites-automáticos)). Los trabajos de menos de 0,2 s y los de equipos sin límites no se miden.
 
 ### 4.4 Trabajos
 
@@ -121,9 +121,9 @@ Esta pantalla solo mira: los cambios están en «Administrar equipos».
 
 Seis pestañas (`#/admin/<pestaña>`) y una línea arriba con el resultado de la última acción.
 
-- **Equipos:** una fila por equipo con apodo y nota, estado, versión frente a la del Master y qué puede hacer (compilar, congelar trabajos, cambiar su presupuesto, prueba de rendimiento, lanzar builds). Acciones: drenar o dejar trabajar, permitir o quitar builds, probar su rendimiento, apodo y nota, revocar. Arriba: drenar todos, dejar trabajar a todos y copia de la base de datos.
+- **Equipos:** una fila por equipo con apodo y nota, estado, versión frente a la del Master y qué puede hacer (compilar, congelar trabajos, cambiar su presupuesto, prueba de rendimiento, lanzar builds). Si un equipo devolvió un objeto malo al compilar, su estado lo dice y aparece el botón para dejar que vuelva a compilar. Acciones: drenar o dejar trabajar, permitir o quitar builds, probar su rendimiento, apodo y nota, revocar. Arriba: drenar todos, dejar trabajar a todos y copia de la base de datos.
 - **Emparejar:** crear un código (1 a 60 min, con «Lo apruebo yo después» si se quiere), con los comandos para el equipo nuevo listos para copiar; peticiones pendientes con Aprobar y Rechazar; códigos recientes; y **Masters en la red** (como `fusion worker discover`).
-- **Trabajos:** poner un trabajo en cola con lo mismo que `fusion job submit`, y los trabajos en marcha, en cola y recientes con Cancelar y Reintentar.
+- **Trabajos:** poner un trabajo en cola con lo mismo que `fusion job submit`, y los trabajos en marcha, en cola y recientes con Cancelar y Reintentar. La casilla «Fusion pone los límites» es `--cpus auto --memory auto` y viene marcada, como en la línea de comandos sin límites (desde la versión siguiente a la 0.1.8); también vale con un equipo elegido a mano. Desmarcada, se escriben los límites o el trabajo tiene el Worker entero.
 - **Compilación y caché:** caché compartida y local con Vaciarla; paquetes de compilador con Quitar y Empaquetarlo (`fusion toolchain pack`); qué equipos pueden lanzar builds.
 - **Copias:** hacer una copia ahora y ver todas. Restaurar no se hace desde la página (el Master tiene que estar parado): enseña el comando `fusion master restore` exacto.
 - **Registro:** lo que se ha hecho desde la página (las últimas 60 acciones; se guardan 500). La CLI no escribe aquí.
@@ -199,6 +199,7 @@ Sus ventanas, con el mismo estilo:
 - **Estado:** nombre, ID, a qué Master está conectado y desde cuándo, si está en pausa y la versión. Botones **Pausar** y **Reanudar** (como `fusion worker pause|resume`).
 - **Presupuesto para trabajos:** el de ahora, el de sus opciones, lo fijado y el tamaño del equipo. Se cambia aquí (como `fusion worker budget`). Dice si el Master también puede cambiarlo.
 - **Sus últimos trabajos:** los 20 últimos desde que arrancó, con el final de su salida. Se pierden al reiniciar el Worker.
+- **Tipos de trabajo:** lo que este equipo sabe hacer, como lo cuenta `fusion worker types`: cada tipo con «listo» o «NO FUNCIONA» y por qué. De cada ficha de su carpeta `types.d`, **Autorizar…** pide la ruta del programa, el tiempo máximo, las carpetas que puede leer y si no se le enseña nada más del sistema; enseña la orden entera y la huella antes de instalarla, igual que el terminal. **Quitar** saca la ficha y su autorización. Hay que reiniciar el Worker para que ofrezca lo nuevo. El panel no sube archivos: la ficha se deja en `types.d` desde el equipo.
 - **Caché local de compilación:** dónde está, cuánto guarda, y Vaciarla.
 - **Con qué ayuda este equipo:** dos casillas, **Ayudar con Blender** y **Ayudar a compilar** (C y C++). Al marcar una, Fusion comprueba antes que aquí puede funcionar (el programa y la caja) y, si no, dice por qué y no la marca. El Worker termina lo que esté haciendo, sin recibir trabajos nuevos, y se rearranca solo para aplicarlo. Al desmarcarla, se deshace. Solo la marca el dueño, en su equipo: el Master ve quién ayuda, pero no puede activarla. Lo que ya esté en `job-types.json` o en las opciones de arranque manda y se quita allí. El Blender de Flatpak o de Snap no sirve: no se puede ejecutar en la caja.
 - **Aplicaciones:** qué puede hacer el Master con ellas: **Apagado: no ver nada** (de fábrica), **Ver sus nombres** o **Verlas y usarlas**. Con lo último, quien lleva el Master puede abrir una de la lista, observarla y elegir lo que se marca aquí; no puede arrancar otra cosa ni ver ventanas o archivos. Debajo se eligen las mismas cuatro cosas de la sección 4.10 para cada aplicación, y **Encendido** dice cuáles están puestas de verdad. Para ir por delante, Fusion mueve la aplicación y lo que haya abierto a un grupo propio de systemd si no lo tiene (los juegos de Steam, lo lanzado desde un terminal) y le da diez veces más parte del procesador (`CPUWeight`). Todo termina al cerrarla, al desmarcarla o al parar el Worker. Si el Worker muere de golpe, el ajuste de energía vuelve solo y la parte del procesador dura hasta que se cierre la aplicación.
@@ -223,7 +224,7 @@ Devuelve JSON. Un dato que no existe va como `null`, nunca como `0`.
 | `POST /api/v1/benchmarks` | Lanza la prueba en los Workers libres |
 | `GET /api/v1/admin` | Datos de Administrar equipos |
 | `GET /api/v1/admin/caches` | Qué guardan la caché compartida y la local |
-| `POST /api/v1/admin/{acción}` | `code`, `code-cancel`, `approve`, `reject`, `drain`, `build`, `drain-all`, `revoke`, `forget`, `note`, `backup`, `benchmark`, `job-submit`, `job-cancel`, `job-retry`, `cache-clear`, `toolchain-pack`, `toolchain-remove`, `discover`, `app-check`, `app-check-stop`, `app-check-enough`, `app-look`, `app-use`, `accelerate`, `app-render`, `app-render-stop`, `app-sheet`, `app-sheet-stop` |
+| `POST /api/v1/admin/{acción}` | `code`, `code-cancel`, `approve`, `reject`, `drain`, `build`, `compile-in`, `drain-all`, `revoke`, `forget`, `note`, `backup`, `benchmark`, `job-submit`, `job-cancel`, `job-retry`, `cache-clear`, `toolchain-pack`, `toolchain-remove`, `discover`, `app-check`, `app-check-stop`, `app-check-enough`, `app-look`, `app-use`, `accelerate`, `app-render`, `app-render-stop`, `app-sheet`, `app-sheet-stop` |
 | `POST /api/v1/nodes/{id}/budget` | Nuevo presupuesto para un Worker que lo permite |
 | `GET /api/v1/apps` | Biblioteca de aplicaciones, aplicaciones detectadas y fichas |
 | `GET /api/v1/apps/check` | La prueba de una aplicación en marcha, o la última: cada equipo, cómo va y si los fotogramas coinciden |
@@ -237,7 +238,7 @@ Devuelve JSON. Un dato que no existe va como `null`, nunca como `0`.
 | `GET /api/v1/reuse` | Resultados reutilizados y cálculos adelantados, por tipo de trabajo |
 | `GET /api/v1/panels` | Si el panel del Worker de este equipo está en marcha |
 
-El panel del Worker sirve `GET /api/v1/worker`, `GET /api/v1/worker/cache`, `GET /api/v1/panels` y `POST /api/v1/worker/{acción}` (`pause`, `resume`, `budget`, `budget-reset`, `cache-clear`, `help`, `unhelp`, `apps-off`, `apps-see`, `apps-use`, y `room`, `prefer`, `ahead`, `shaders` con sus contrarias `unroom`, `unprefer`, `unahead`, `unshaders`).
+El panel del Worker sirve `GET /api/v1/worker`, `GET /api/v1/worker/cache`, `GET /api/v1/worker/types`, `GET /api/v1/panels` y `POST /api/v1/worker/{acción}` (`pause`, `resume`, `budget`, `budget-reset`, `cache-clear`, `type-look`, `type-allow`, `type-remove`, `help`, `unhelp`, `apps-off`, `apps-see`, `apps-use`, y `room`, `prefer`, `ahead`, `shaders` con sus contrarias `unroom`, `unprefer`, `unahead`, `unshaders`).
 
 ## 7. Seguridad
 

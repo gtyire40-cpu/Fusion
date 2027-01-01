@@ -331,6 +331,32 @@ fn a_batch_never_mixes_two_sheets_with_the_same_name() {
             &FLAGS,
         ));
     }
+    // Every Worker runs one of its own first: a batch is tied to a sheet with
+    // the Workers the Master has at that moment, and with only two of these
+    // three there is no majority (one each), so which sheet wins would be
+    // whichever fingerprint sorts last. Single jobs are tied to no sheet.
+    for name in names {
+        let output = fusion(
+            master.path(),
+            &[
+                "job", "submit", "--node", name, "--file", input, "numbers", "a.dat", "1", "1",
+                "right",
+            ],
+        );
+        let job = output
+            .split_whitespace()
+            .find(|word| word.len() == 36 && word.matches('-').count() == 4)
+            .unwrap_or_else(|| panic!("a job ID in {output}"));
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            let show = fusion(master.path(), &["job", "show", job]);
+            if show.contains("State: completed") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{name} never ran it:\n{show}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
     let batch = |extra: &[&str]| {
         let mut args = vec!["job", "submit", "--range", "1-12", "--per", "1"];
         args.extend(extra);
@@ -350,15 +376,17 @@ fn a_batch_never_mixes_two_sheets_with_the_same_name() {
         }
     };
     let done = batch(&[]);
+    // A piece of this batch: Fusion may have queued the next one ahead of
+    // time (predictive compute), and that one has no Worker yet.
+    assert!(!done.contains("w-odd"), "{done}");
+    // With why it got nothing.
     let jobs = fusion(master.path(), &["job", "list"]);
-    let job = jobs
+    let show = jobs
         .split_whitespace()
-        .find(|word| word.len() == 36 && word.matches('-').count() == 4)
-        .expect("a job ID");
-    let show = fusion(master.path(), &["job", "show", job]);
-    // With why the others got nothing.
-    assert!(!done.contains("w-odd"), "{done}\n{show}");
-    assert!(show.contains("w-odd: F14: "), "{show}");
+        .filter(|word| word.len() == 36 && word.matches('-').count() == 4)
+        .map(|job| fusion(master.path(), &["job", "show", job]))
+        .find(|show| show.contains("w-odd: F14: "))
+        .unwrap_or_else(|| panic!("no piece says why w-odd got nothing:\n{jobs}"));
     assert!(show.contains("Requirements: sheet "), "{show}");
     // Asked for by name, it does the whole batch with its own.
     let show = batch(&["--node", "w-odd"]);

@@ -979,18 +979,23 @@ fn units_compiled_once_come_from_the_masters_cache() {
         "first: {first}\nsecond: {second}"
     );
 
-    // A wrong object in the Master's cache: the sample check of every unit
-    // finds it, uses this machine's, and the Master forgets the wrong one.
+    // Wrong objects of the Worker in the Master's cache: the sample check
+    // finds one and uses this machine's; the Master forgets all of that
+    // Worker's and gives it no more units.
     let shared = fusion_build::cache::Cache::open(data_dir.path().join("shared-cache"));
     let keys: Vec<String> = walk_entries(&data_dir.path().join("shared-cache"));
     assert!(!keys.is_empty());
-    let bad = fusion_build::cache::Entry {
-        stderr: Vec::new(),
-        object: b"not an object".to_vec(),
-    };
+    let mut poisoned = 0;
     for key in &keys {
-        shared.put(key, &bad).expect("poison");
+        let mut entry = shared.get(key).expect("entry").expect("entry");
+        // Its first line says who made it (nobody: a copy made here).
+        if entry.stderr.first() != Some(&b'\n') {
+            entry.object = b"not an object".to_vec();
+            shared.put(key, &entry).expect("poison");
+            poisoned += 1;
+        }
     }
+    assert!(poisoned > 0);
     for name in &names {
         let _ = fs::remove_file(project_dir.path().join(format!("{name}.o")));
     }
@@ -1010,23 +1015,22 @@ fn units_compiled_once_come_from_the_masters_cache() {
             "{object}: the wrong object was used"
         );
     }
-    let left = keys
+    assert!(
+        third.contains("e2e-builder returned a wrong object"),
+        "{third}"
+    );
+    let left = walk_entries(&data_dir.path().join("shared-cache"))
         .iter()
-        .filter(|key| {
-            shared
-                .get(key)
-                .ok()
-                .flatten()
-                .is_some_and(|entry| entry.object == bad.object)
-        })
+        .filter_map(|key| shared.get(key).ok().flatten())
+        .filter(|entry| entry.stderr.first() != Some(&b'\n'))
         .count();
-    let replaced = third
-        .split("DIFFERENT objects: ")
-        .nth(1)
-        .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
-        .and_then(|count| count.parse::<usize>().ok())
-        .expect("how many differed");
-    assert_eq!(left, keys.len() - replaced, "{third}");
+    assert_eq!(left, 0, "{third}");
+    let nodes = || common::fusion(data_dir.path(), &["nodes", "list"]);
+    assert!(nodes().contains("left out of compiling"), "{}", nodes());
+    let fourth = build();
+    assert!(!fourth.contains(" on e2e-builder"), "{fourth}");
+    common::fusion(data_dir.path(), &["nodes", "allow-compile", "e2e-builder"]);
+    assert!(!nodes().contains("left out of compiling"), "{}", nodes());
 }
 
 /// The keys of a cache's entries (`v1/xx/<key>.entry`).

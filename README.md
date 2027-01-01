@@ -199,6 +199,7 @@ fusion worker budget --cpus 2 --memory 4G   # sin reiniciar el Worker
 fusion worker budget --reset
 fusion worker pause                         # congela los trabajos; resume los reanuda
 fusion nodes drain <nodo>                   # en el Master: no le manda nada nuevo (undrain lo devuelve)
+fusion nodes allow-compile <nodo>           # readmite a uno apartado por devolver un objeto malo
 ```
 
 Un equipo también puede apartarse solo mientras usas una aplicación. Se hace en ese equipo, aquí o en su panel, y no necesita reiniciar el Worker:

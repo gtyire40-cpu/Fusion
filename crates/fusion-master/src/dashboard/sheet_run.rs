@@ -293,7 +293,8 @@ pub(super) fn sheet_file(data_dir: &Path, sha256: &str) -> Option<Vec<u8>> {
         .ok()
 }
 
-/// As `fusion type run` without options: three tries per piece.
+/// As `fusion type run --memory auto --cpus auto`: three tries per piece, and
+/// as many at once as fit.
 fn options() -> SubmitOptions {
     SubmitOptions {
         node: None,
@@ -305,6 +306,8 @@ fn options() -> SubmitOptions {
         priority: 0,
         memory_max_bytes: None,
         cpu_millicores: None,
+        auto_memory: true,
+        auto_cpu: true,
         pids_max: None,
         min_cpus: None,
         min_memory_bytes: None,

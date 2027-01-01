@@ -511,6 +511,9 @@ fn record_event_in(
         Event::Accept(accept) if accept.accepted => {}
         // Phase 5: no memory there now; it waits again without using an
         // attempt (a --node job for the same Worker, the others for any).
+        // The limits Fusion chose go too (`auto`): a Worker that cannot
+        // apply them would send a --node job back for ever; the others get
+        // them chosen again when placed.
         Event::Accept(accept) if accept.retry_later => {
             let reason = truncate(&accept.reason, 1024);
             let attempts: i64 = connection.query_row(
@@ -525,6 +528,8 @@ fn record_event_in(
                             not_before_ms = ?2, max_attempts = max_attempts + 1, message = ?3,
                             node_id = CASE WHEN placement IS NULL THEN node_id ELSE '' END,
                             placement = CASE WHEN placement IS NULL THEN NULL ELSE '{CHOOSING}' END,
+                            memory_max_bytes = iif(COALESCE(auto_limits, 0) & {AUTO_MEMORY}, NULL, memory_max_bytes),
+                            cpu_millicores = iif(COALESCE(auto_limits, 0) & {AUTO_CPU}, NULL, cpu_millicores),
                             {GROUP_HOLD}
                      WHERE job_id = ?1 AND state IN {ACTIVE_STATES} AND cancel_requested = 0"
                 ),
@@ -701,14 +706,16 @@ fn record_event_in(
                         params![job_id, serde_json::to_string(&outputs)?],
                     )?;
                 }
-                record_result(
-                    connection,
-                    &job_id,
-                    node_id,
-                    &outputs,
-                    complete.exit_code,
-                    now,
-                )?;
+                if !complete.environment_changed {
+                    record_result(
+                        connection,
+                        &job_id,
+                        node_id,
+                        &outputs,
+                        complete.exit_code,
+                        now,
+                    )?;
+                }
                 finish("completed", Some(complete.exit_code), "")?;
                 crate::dashboard::note_app_check(connection, &job_id, now)?;
                 cancel_twins(connection, &job_id)?;
@@ -744,6 +751,7 @@ fn record_event_in(
             };
             let message = truncate(&failed.message, 1024);
             let retried = match cause {
+                Some("oom") if memory_was_short(connection, &job_id)? => true,
                 Some(cause) => requeue(connection, &job_id, cause, &format!("{state}: {message}"))?,
                 None => false,
             };
@@ -826,8 +834,9 @@ fn record_usage(
 ) -> Result<()> {
     let known = |value: u64| (value > 0).then(|| i64::try_from(value).unwrap_or(i64::MAX));
     connection.execute(
-        "UPDATE jobs SET used_cpu_usec = ?2, used_memory_peak_bytes = ?3 WHERE job_id = ?1",
-        params![job_id, known(cpu_usec), known(peak)],
+        "UPDATE jobs SET used_cpu_usec = ?2, used_memory_peak_bytes = ?3, busy_threads = ?4
+         WHERE job_id = ?1",
+        params![job_id, known(cpu_usec), known(peak), known(busy.into())],
     )?;
     let millicores: Option<i64> = connection
         .query_row(

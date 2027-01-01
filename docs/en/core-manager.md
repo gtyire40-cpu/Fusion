@@ -4,7 +4,7 @@
 
 Make better use of the available cores, on one machine and across Workers, also with Linux applications that use one or few threads, without changing their source code where possible.
 
-**Status:** in design and research. The A1 prototype (threads from the job's limits) is done and tested; the rest is not implemented. It is part of the [computational architecture](computational-architecture.md), with the [computational cache](computational-cache.md) and [predictive compute](predictive-compute.md). No part counts as done without a test on the real machines.
+**Status:** in design and research. The A1 prototype (threads from the job's limits) is done and tested, and so are `--per auto` in batches and the [automatic limits](scheduler.md#automatic-limits) (`--cpus auto`, `--memory auto`); the rest is not implemented. It is part of the [computational architecture](computational-architecture.md), with the [computational cache](computational-cache.md) and [predictive compute](predictive-compute.md). No part counts as done without a test on the real machines.
 
 | Mark | Means |
 | --- | --- |

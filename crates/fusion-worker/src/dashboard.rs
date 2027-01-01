@@ -69,15 +69,24 @@ pub struct Panel {
     pub apps: watch::Receiver<crate::apps::Local>,
 }
 
-/// The body of an action: only budget values.
+/// The body of an action: budget values, or what a sheet is allowed.
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Asked {
     cpus: String,
     memory: String,
     pids: String,
-    /// The application of `room` and `unroom`, or what `help` is with.
+    /// The application of `room` and `unroom`, what `help` is with, or the
+    /// sheet of `type-look`, `type-allow` and `type-remove`.
     id: String,
+    /// `type-look` and `type-allow`: the absolute path of its program here.
+    program: String,
+    /// Longest a job of it may take, in seconds; empty: as its sheet says.
+    seconds: String,
+    /// Folders it may read besides the system's, one per line.
+    read_only: String,
+    /// Show it nothing else of the system.
+    closed_root: bool,
 }
 
 /// The command line without a pairing code's value.
@@ -234,6 +243,35 @@ impl Panel {
         }))
     }
 
+    /// The job types of this machine, as `fusion worker types` reports
+    /// them, and the sheets of `types.d/` its owner authorises here.
+    // shortcut: looks at the sandbox and the limits (about a second); the
+    // page asks for it only when its card is open.
+    fn types(&self) -> Result<Value> {
+        let (file, reports) = JobRegistry::report(&self.data_dir)?;
+        let sheets = crate::types_d::on_file(&self.data_dir);
+        let types: Vec<Value> = reports
+            .iter()
+            .map(|report| {
+                let sheet = sheets.iter().find(|one| one.name == report.name);
+                json!({
+                    "name": report.name,
+                    "problems": report.problems,
+                    "warnings": report.warnings,
+                    "notes": report.notes,
+                    "sheet": sheet.is_some(),
+                    "authorised": sheet.is_some_and(|sheet| sheet.authorised),
+                    "command": sheet.map(|sheet| sheet.command.clone()).unwrap_or_default(),
+                    "unreadable": sheet.and_then(|sheet| sheet.unreadable.clone()),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "file": file.map(|path| path.display().to_string()),
+            "types": types,
+        }))
+    }
+
     /// `POST /api/v1/worker/<action>`: what `fusion worker` does here.
     fn act(&self, action: &str, asked: &Asked) -> Result<Value> {
         let data_dir = self.data_dir.clone();
@@ -280,6 +318,36 @@ impl Panel {
             }
             "help" | "unhelp" => crate::helps::set(&data_dir, &asked.id, action == "help")?,
             "budget-reset" => crate::set_budget_file(&data_dir, None, None, None, true)?,
+            // As `fusion worker types add`: look at it first, then allow it.
+            "type-look" | "type-allow" => {
+                let seconds = asked.seconds.trim();
+                let ready = crate::types_d::ready_on_file(
+                    &data_dir,
+                    &asked.id,
+                    PathBuf::from(asked.program.trim()),
+                    match seconds {
+                        "" => None,
+                        text => Some(text.parse::<u64>().context("seconds")?.max(1)),
+                    },
+                    asked
+                        .read_only
+                        .lines()
+                        .map(str::trim)
+                        .filter(|folder| !folder.is_empty())
+                        .map(PathBuf::from)
+                        .collect(),
+                    asked.closed_root,
+                )?;
+                if action == "type-look" {
+                    return Ok(json!({ "text": ready.describe() }));
+                }
+                ready.install(&data_dir)?;
+            }
+            "type-remove" => {
+                if !crate::types_d::remove(&data_dir, &asked.id)? {
+                    bail!("e_request");
+                }
+            }
             "cache-clear" => {
                 fusion_build::cache::Cache::open(fusion_build::cache::Cache::default_root()?)
                     .clear()?
@@ -366,6 +434,11 @@ async fn respond(
                 json!({ "here": "worker", "master": master }).to_string(),
             )
         }
+        "/api/v1/worker/types" => match tokio::task::spawn_blocking(move || panel.types()).await {
+            Ok(Ok(answer)) => reply(StatusCode::OK, "application/json", answer.to_string()),
+            Ok(Err(error)) => failure(StatusCode::INTERNAL_SERVER_ERROR, &format!("{error:#}")),
+            Err(_) => failure(StatusCode::INTERNAL_SERVER_ERROR, "the request stopped"),
+        },
         "/api/v1/worker/cache" => match tokio::task::spawn_blocking(move || panel.cache()).await {
             Ok(Ok(answer)) => reply(StatusCode::OK, "application/json", answer.to_string()),
             Ok(Err(error)) => failure(StatusCode::INTERNAL_SERVER_ERROR, &format!("{error:#}")),
@@ -529,6 +602,8 @@ pub async fn serve(listener: TcpListener, panel: Arc<Panel>) {
 
 #[cfg(test)]
 mod tests {
+    use std::{os::unix::fs::PermissionsExt as _, path::Path};
+
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -544,14 +619,12 @@ mod tests {
         answer
     }
 
-    #[tokio::test]
-    async fn the_panel_acts_only_for_this_page_and_checks_what_it_writes() {
-        let data_dir = tempfile::tempdir().unwrap();
+    fn panel_of(data_dir: &Path) -> Panel {
         let budget = fusion_resources::Budget::detect_default().unwrap();
-        let panel = Panel {
+        Panel {
             node_id: "id".into(),
             node_name: "pc".into(),
-            data_dir: data_dir.path().to_path_buf(),
+            data_dir: data_dir.to_path_buf(),
             args: vec![],
             link: Link::default(),
             paused: watch::channel(false).1,
@@ -575,7 +648,13 @@ mod tests {
                 ..Default::default()
             })
             .1,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn the_panel_acts_only_for_this_page_and_checks_what_it_writes() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let panel = panel_of(data_dir.path());
         let listener = bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(serve(listener, Arc::new(panel)));
@@ -715,5 +794,94 @@ mod tests {
                 "pc"
             ]
         );
+    }
+    /// Phase 7: its owner sees the sheets of `types.d` in the panel and
+    /// authorises them there, without a terminal on this machine.
+    #[tokio::test]
+    async fn the_panel_lists_the_sheets_and_authorises_only_one_that_is_there() {
+        const SHEET: &str = r#"{
+            "format": 1, "name": "copy", "idempotent": true,
+            "version": { "args": ["--version"], "line_starts": "ls " },
+            "params": [{ "name": "file", "kind": "input" }],
+            "command": ["{in}/{file}", "{out}/{file}.x"],
+            "outputs": { "files": 1 }, "split": { "by": "none" }, "collect": { "as": "folder" }
+        }"#;
+        let data_dir = tempfile::tempdir().unwrap();
+        let dir = data_dir.path().join(crate::types_d::DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sheet = dir.join("copy.json");
+        std::fs::write(&sheet, SHEET).unwrap();
+        std::fs::set_permissions(&sheet, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let authorisation = dir.join("copy.local.json");
+
+        let listener = bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, Arc::new(panel_of(data_dir.path()))));
+        let host = format!("Host: {address}");
+        let post = |action: &str| {
+            format!(
+                "POST /api/v1/worker/{action} HTTP/1.1\r\n{host}\r\nContent-Type: application/json"
+            )
+        };
+
+        // It is listed, as a sheet this machine has not authorised.
+        let listed = ask(
+            address,
+            &format!("GET /api/v1/worker/types HTTP/1.1\r\n{host}"),
+            "",
+        )
+        .await;
+        assert!(listed.starts_with("HTTP/1.1 200"), "{listed}");
+        assert!(
+            listed.contains(r#""name":"copy""#)
+                && listed.contains(r#""sheet":true"#)
+                && listed.contains(r#""authorised":false"#),
+            "{listed}"
+        );
+
+        // Only a sheet of that folder (e_request), and only a program, which
+        // is refused for what it is and not as an unknown sheet.
+        for (action, body, unknown) in [
+            ("type-look", r#"{"id":"nope","program":"/bin/ls"}"#, true),
+            (
+                "type-allow",
+                r#"{"id":"../copy","program":"/bin/ls"}"#,
+                true,
+            ),
+            ("type-remove", r#"{"id":"../copy"}"#, true),
+            // An interpreter runs whatever its argument says: never a sheet's.
+            ("type-look", r#"{"id":"copy","program":"/bin/sh"}"#, false),
+            // Not the absolute path of a program here.
+            ("type-look", r#"{"id":"copy","program":"ls"}"#, false),
+        ] {
+            let refused = ask(address, &post(action), body).await;
+            assert!(refused.starts_with("HTTP/1.1 400"), "{body}: {refused}");
+            assert_eq!(
+                refused.contains(r#"{"error":"e_request"}"#),
+                unknown,
+                "{body}: {refused}"
+            );
+        }
+        assert!(sheet.exists() && !authorisation.exists());
+
+        // The whole thing, where the sandbox works (it runs the program).
+        let allowed = ask(
+            address,
+            &post("type-allow"),
+            r#"{"id":"copy","program":"/bin/ls"}"#,
+        )
+        .await;
+        if crate::sandbox::probe().is_err() {
+            assert!(allowed.starts_with("HTTP/1.1 400"), "{allowed}");
+            assert!(!authorisation.exists(), "authorised without a sandbox");
+            eprintln!("skipped the rest: needs bubblewrap");
+            return;
+        }
+        assert!(allowed.starts_with("HTTP/1.1 200"), "{allowed}");
+        assert!(authorisation.exists());
+        let gone = ask(address, &post("type-remove"), r#"{"id":"copy"}"#).await;
+        assert!(gone.starts_with("HTTP/1.1 200"), "{gone}");
+        assert!(!sheet.exists() && !authorisation.exists());
     }
 }

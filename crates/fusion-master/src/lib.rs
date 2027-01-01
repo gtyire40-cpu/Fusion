@@ -391,7 +391,8 @@ pub fn list_nodes(data_dir: &Path) -> Result<()> {
                     EXISTS (SELECT 1 FROM revoked_nodes WHERE revoked_nodes.node_id = nodes.node_id),
                     drained, paused,
                     (SELECT COUNT(*) FROM jobs WHERE jobs.node_id = nodes.node_id
-                     AND jobs.state IN {})
+                     AND jobs.state IN {}),
+                    wrong_objects
              FROM nodes ORDER BY node_name, node_id",
             jobs::ACTIVE_STATES
         ),
@@ -406,6 +407,7 @@ pub fn list_nodes(data_dir: &Path) -> Result<()> {
             row.get::<_, bool>(4)?,
             row.get::<_, bool>(5)?,
             row.get::<_, i64>(6)?,
+            row.get::<_, bool>(7)?,
         ))
     })?;
     println!(
@@ -415,7 +417,7 @@ pub fn list_nodes(data_dir: &Path) -> Result<()> {
         t!("STATUS", "ESTADO")
     );
     for row in rows {
-        let (node_id, node_name, last_seen_ms, revoked, drained, paused, running) = row?;
+        let (node_id, node_name, last_seen_ms, revoked, drained, paused, running, wrong) = row?;
         let online = now.saturating_sub(last_seen_ms) <= OFFLINE_AFTER_MS;
         let mut status = if revoked {
             t!("revoked", "revocado")
@@ -438,6 +440,12 @@ pub fn list_nodes(data_dir: &Path) -> Result<()> {
                     ", drenando (quedan {n} trabajo(s))"
                 ),
             });
+        }
+        if !revoked && wrong {
+            status.push_str(&t!(
+                ", left out of compiling: it returned a wrong object (fusion nodes allow-compile)",
+                ", apartado de compilar: devolvió un objeto malo (fusion nodes allow-compile)"
+            ));
         }
         println!("{node_id:<36}  {node_name:<20}  {status}");
     }
@@ -2096,12 +2104,13 @@ impl NodeService for NodeApi {
                 .map_err(|error| Status::internal(format!("reading system clock: {error}")))?;
             connection
                 .execute(
-                    "UPDATE nodes SET last_seen_ms = ?2, paused = ?3, busy = ?4 WHERE node_id = ?1",
+                    "UPDATE nodes SET last_seen_ms = ?2, paused = ?3, busy = ?4, on_battery = ?5 WHERE node_id = ?1",
                     params![
                         heartbeat.node_id,
                         last_seen,
                         heartbeat.paused,
-                        heartbeat.busy
+                        heartbeat.busy,
+                        heartbeat.on_battery
                     ],
                 )
                 .map_err(|error| Status::internal(format!("updating heartbeat: {error}")))?;
@@ -2417,7 +2426,8 @@ fn node_status(node_id: String, node_name: String, last_seen: i64) -> NodeStatus
 /// 9: the job columns `attempt_id` (which sending of it is the current one)
 /// and `req_sheet` (Phase 7b: the data sheet its batch uses), and the table
 /// `sheets` (Phase 7c: those that batches were split with).
-const SCHEMA_VERSION: i64 = 9;
+/// 10: the node column `wrong_objects` (left out of compiling).
+const SCHEMA_VERSION: i64 = 10;
 
 fn schema_version(connection: &Connection) -> Result<i64> {
     Ok(connection.query_row("PRAGMA user_version", [], |row| row.get(0))?)
@@ -2703,7 +2713,9 @@ fn ensure_node_capability_columns(connection: &Connection) -> Result<()> {
     // Phase 5c: drained by the Master (`fusion nodes drain`) and paused by
     // its owner (`fusion worker pause`, told in each heartbeat).
     // Aplicaciones (C): an application its owner marked is open.
-    for column in ["drained", "paused", "busy"] {
+    // Predictive Compute: on battery, nothing is computed ahead there.
+    // It returned a wrong object: compiles nothing until its owner says so.
+    for column in ["drained", "paused", "busy", "wrong_objects", "on_battery"] {
         if !columns.iter().any(|existing| existing == column) {
             connection.execute(
                 &format!("ALTER TABLE nodes ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"),
@@ -2741,6 +2753,44 @@ pub(crate) fn drain_node(
         |row| row.get(0),
     )?;
     Ok((node_id, node_name, running))
+}
+
+/// Leaves a node out of compiling (it returned a wrong object) or lets it
+/// back. Returns whether that changed anything.
+pub(crate) fn set_wrong_objects(
+    connection: &Connection,
+    node_id: &str,
+    wrong: bool,
+) -> Result<bool> {
+    let changed = connection.execute(
+        "UPDATE nodes SET wrong_objects = ?2 WHERE node_id = ?1 AND wrong_objects != ?2",
+        params![node_id, wrong],
+    )?;
+    Ok(changed > 0)
+}
+
+/// `fusion nodes allow-compile`: lets a node left out compile again.
+pub fn allow_compile(data_dir: &Path, node: &str) -> Result<()> {
+    let connection = open_database(data_dir)?;
+    let (node_id, node_name) = jobs::resolve_node(&connection, node)?;
+    if set_wrong_objects(&connection, &node_id, false)? {
+        println!(
+            "{}",
+            t!(
+                "{node_name} ({node_id}) gets compilation units again within a second.",
+                "{node_name} ({node_id}) vuelve a recibir unidades de compilación en un segundo."
+            )
+        );
+    } else {
+        println!(
+            "{}",
+            t!(
+                "{node_name} ({node_id}) was not left out of compiling.",
+                "{node_name} ({node_id}) no estaba apartado de compilar."
+            )
+        );
+    }
+    Ok(())
 }
 
 /// Phase 5c: why a node takes no new jobs or units, if it does not.
@@ -2950,6 +3000,8 @@ mod tests {
                     priority: 0,
                     memory_max_bytes: None,
                     cpu_millicores: None,
+                    auto_memory: false,
+                    auto_cpu: false,
                     pids_max: None,
                     min_cpus: None,
                     min_memory_bytes: None,
@@ -3099,6 +3151,8 @@ mod tests {
                     priority: 0,
                     memory_max_bytes: None,
                     cpu_millicores: None,
+                    auto_memory: false,
+                    auto_cpu: false,
                     pids_max: None,
                     min_cpus: None,
                     min_memory_bytes: None,

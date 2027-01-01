@@ -82,7 +82,7 @@ flowchart TB
 | --- | --- |
 | Compilation's shared cache uses a Master key and already serves objects across machines | [shared_cache.rs](../../crates/fusion-master/src/shared_cache.rs) |
 | Objects from the ASUS and the T410 have the same machine code; the known differences are one debug string and one object with GCC 16.2 | [results](compilation-results.md) |
-| Compilation's sample check verifies 1 in 32 units; the notice to the Master is only tested locally | [cc.rs](../../crates/fusion-build/src/cc.rs), [ROADMAP](../../ROADMAP.md) |
+| Compilation's sample check verifies 1 in 32 units; the notice to the Master is tested with a real machine made faulty on purpose, which is now left out at the first bad object | [cc.rs](../../crates/fusion-build/src/cc.rs), [ROADMAP](../../ROADMAP.md) |
 | The sandbox mounts `/` read-only: `/etc`, `/usr` and `/opt` are readable and have no hash | [sandbox.rs](../../crates/fusion-worker/src/sandbox.rs) |
 | 24-frame render: X280 alone, 606 s; X280 + T410, 354 s (1.71×) | Tests of 18-12-2026 |
 | A normal job costs ≈ 1.35 s more than starting it directly (≈ 3 %) | Streaming render test |
@@ -562,7 +562,7 @@ In bursts (16 jobs sent at once to one Worker), units run at the same time on av
 
 | Risk | Impact | Mitigation | Status |
 | --- | --- | --- | --- |
-| A hidden input that is not in the key | A wrong result served | Closed root, qualification and quorum | **[Proposal]** |
+| A hidden input that is not in the key | A wrong result served | Closed root, qualification and quorum | **[Done]**, the closed root only in types that ask for it (`closed_root`) |
 | A deterministic bug shared by two runs | The quorum accepts it | Oracle per type and audit | **[Proposal]**; acknowledged limit |
 | Sampling mistaken for a guarantee | Unchecked results | FCC does not use sampling to serve | **[Proposal]** |
 | A buggy semantic comparator | A bad result accepted | Binary equality by default; comparator versioned and in the key | **[Proposal]** |

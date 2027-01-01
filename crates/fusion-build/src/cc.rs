@@ -926,15 +926,12 @@ fn compile_distributed(
                 log(&format!("error\t{source}"));
                 return Ok(exit_code);
             }
-            let object = if (shared || !node.is_empty()) && sampled(&key) {
-                let from = if node.is_empty() {
-                    "the Master's cache"
-                } else {
-                    &node
-                };
-                verify(compiler, &args, cxx, &code, object, from, &source, report)
+            let (object, checked) = if !node.is_empty() && comparable(&args) && sampled(&key) {
+                verify(
+                    &cache, compiler, &args, cxx, &code, object, &node, &source, report,
+                )
             } else {
-                object
+                (object, false)
             };
             cache::write_atomically(&unit.output, &object, None)
                 .with_context(|| format!("writing {}", unit.output.display()))?;
@@ -942,12 +939,10 @@ fn compile_distributed(
                 stderr: diagnostics,
                 object,
             };
-            if let Err(error) = cache.put(&key, &entry) {
-                debug(|| format!("could not store the result: {error:#}"));
-            }
+            keep(&cache, &key, &entry, &node, checked);
             // An empty node: the Master compiled a copy on this machine.
             if shared {
-                log(&format!("shared\t{source}"));
+                log(&format!("shared\t{source}\t{node}"));
             } else if node.is_empty() {
                 log(&format!("miss\t0\t{source}"));
             } else {
@@ -1072,15 +1067,39 @@ fn sampled(key: &str) -> bool {
     u64::from_le_bytes(first) % every == 0
 }
 
+/// Whether two machines give the same object with these options:
+/// `-mtune=native` orders the instructions for the CPU it runs on.
+fn comparable(args: &[String]) -> bool {
+    !args.iter().any(|arg| arg == "-mtune=native")
+}
+
+/// Stores an object another machine sent (`node`; empty: compiled here),
+/// noting who if nobody checked it. Noted after storing it: one stored
+/// while the objects of `node` are being forgotten is still on the new
+/// list, which the build goes through again at its end.
+fn keep(cache: &Cache, key: &str, entry: &Entry, node: &str, checked: bool) {
+    let stored = cache.put(key, entry).and_then(|()| {
+        if checked || node.is_empty() {
+            return Ok(());
+        }
+        cache.received(node, key)
+    });
+    if let Err(error) = stored {
+        debug(|| format!("could not store the result: {error:#}"));
+    }
+}
+
 /// Compiles `code` (preprocessed) here and compares the object with the
-/// one `from` sent. Returns the object to use: this machine's if they
-/// differ, said on the error output (objects are identical byte by byte
-/// between nodes, so a difference means a broken or dishonest node).
-/// The Master is told through `report`: it logs it and forgets the object.
-// shortcut: the node keeps getting units; bench it if a difference is ever
-// seen for real.
+/// one `from` sent. Returns the object to use and whether it is known to
+/// be good: this machine's if they differ, said on the error output
+/// (objects are identical byte by byte between nodes, so a difference
+/// means a broken or dishonest node). Before blaming anyone it compiles
+/// again: where this machine does not repeat its own object (`-flto`
+/// writes random names; or it is the one failing) nothing is said.
+/// The Master is told through `report`: it leaves that node out.
 #[allow(clippy::too_many_arguments)]
 fn verify(
+    cache: &Cache,
     compiler: &Path,
     args: &[String],
     cxx: bool,
@@ -1089,8 +1108,8 @@ fn verify(
     from: &str,
     source: &str,
     report: Option<Box<dyn Report>>,
-) -> Vec<u8> {
-    let here = (|| -> Result<Vec<u8>> {
+) -> (Vec<u8>, bool) {
+    let compile_here = || -> Result<Vec<u8>> {
         let work = tempfile::tempdir()?;
         let text = work.path().to_str().with_context(|| {
             fusion_i18n::t!(
@@ -1101,6 +1120,9 @@ fn verify(
         fs::write(work.path().join(remote::input_name(cxx)), code)?;
         let status = Command::new(compiler)
             .args(remote::compile_args(args, cxx, text))
+            // As on a Worker: with -g, a translated GCC writes translated
+            // names in the object ("<interno>" for "<built-in>").
+            .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1112,11 +1134,15 @@ fn verify(
             ));
         }
         Ok(fs::read(work.path().join(remote::OUTPUT_NAME))?)
-    })();
-    match here {
+    };
+    match compile_here() {
         Ok(here) if here == object => {
             log(&format!("verified\t{from}\t{source}"));
-            object
+            (object, true)
+        }
+        Ok(here) if !compile_here().is_ok_and(|again| again == here) => {
+            debug(|| format!("{source}: not checked: this machine does not repeat its object"));
+            (object, false)
         }
         Ok(here) => {
             eprintln!(
@@ -1130,11 +1156,14 @@ fn verify(
             if let Some(report) = report {
                 report.mismatch();
             }
-            here
+            if let Err(error) = cache.forget_received(from) {
+                debug(|| format!("could not forget the objects of {from}: {error:#}"));
+            }
+            (here, true)
         }
         Err(error) => {
             debug(|| format!("{source}: not checked: {error:#}"));
-            object
+            (object, false)
         }
     }
 }
@@ -1288,7 +1317,7 @@ fn send_tree(
         log(&format!("error\t{source}"));
         return Ok(TreeOutcome::Done(exit_code));
     }
-    let object = if sampled(direct_key) {
+    let (object, checked) = if comparable(&args) && sampled(direct_key) {
         // Preprocessed here only for the check, as a unit not sent as a tree.
         match Command::new(compiler)
             .args(remote::preprocess_args(unit))
@@ -1297,6 +1326,7 @@ fn send_tree(
             .output()
         {
             Ok(code) if code.status.success() => verify(
+                cache,
                 compiler,
                 &args,
                 remote::is_cxx(unit),
@@ -1306,10 +1336,10 @@ fn send_tree(
                 source,
                 report,
             ),
-            _ => object,
+            _ => (object, false),
         }
     } else {
-        object
+        (object, false)
     };
     if outputs && unit.dependencies.is_some() {
         if let Some(path) = direct::depfile_path(unit) {
@@ -1330,9 +1360,7 @@ fn send_tree(
         stderr: diagnostics,
         object,
     };
-    if let Err(error) = cache.put(&key, &entry) {
-        debug(|| format!("could not store the result: {error:#}"));
-    }
+    keep(cache, &key, &entry, &node, checked);
     let manifest = direct::from_states(
         cache.root(),
         &key,
@@ -1665,6 +1693,76 @@ mod tests {
 
     fn key_of(name: &str, text: &str, code: &[u8]) -> String {
         key(OsStr::new(name), "id", &unit(text), false, code).expect("key")
+    }
+
+    struct Told(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl Report for Told {
+        fn mismatch(self: Box<Self>) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Preprocessed: it says its file and directory, as real units do.
+    const CODE: &[u8] = b"# 0 \"a.c\"\n# 1 \"/src//\"\n# 1 \"a.c\"\nint f(char *a, const char *b) { __builtin_strcpy(a, b); return __builtin_printf(\"%s\", a); }\n";
+
+    /// Nobody is blamed for a difference this machine has with itself.
+    #[test]
+    fn a_node_is_blamed_only_for_an_object_this_machine_repeats() {
+        let gcc = Path::new("/usr/bin/gcc");
+        if !gcc.exists() {
+            eprintln!("skipped: needs gcc");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = Cache::open(dir.path().to_path_buf());
+        let key = "a".repeat(64);
+        let entry = Entry {
+            stderr: Vec::new(),
+            object: b"x".to_vec(),
+        };
+        let check = |args: &[&str], object: &[u8]| {
+            keep(&cache, &key, &entry, "w", false);
+            let told = std::sync::Arc::default();
+            let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            let report = Some(Box::new(Told(std::sync::Arc::clone(&told))) as Box<dyn Report>);
+            let (used, good) = verify(
+                &cache,
+                gcc,
+                &args,
+                false,
+                CODE,
+                object.to_vec(),
+                "w",
+                "a.c",
+                report,
+            );
+            let told = told.load(std::sync::atomic::Ordering::Relaxed);
+            // Blamed, and only then, its other objects are forgotten.
+            assert_eq!(cache.get(&key).expect("get").is_none(), told);
+            (used, good, told)
+        };
+        let (right, good, told) = check(&["-O2"], b"wrong");
+        assert!(good && told && right != b"wrong");
+        assert_eq!(check(&["-O2"], &right), (right.clone(), true, false));
+        // As a Worker compiles it: in C, whatever the language here is.
+        let work = tempfile::tempdir().expect("tempdir");
+        let text = work.path().to_str().expect("UTF-8");
+        fs::write(work.path().join(remote::input_name(false)), CODE).expect("source");
+        let debug = ["-O2".to_owned(), "-g".to_owned()];
+        let status = Command::new(gcc)
+            .args(remote::compile_args(&debug, false, text))
+            .env("LC_ALL", "C")
+            .status();
+        assert!(status.expect("gcc").success());
+        let object = fs::read(work.path().join(remote::OUTPUT_NAME)).expect("object");
+        assert_eq!(check(&["-O2", "-g"], &object), (object, true, false));
+        // GCC gives LTO objects random names: never the same twice.
+        let (_, good, told) = check(&["-O2", "-flto"], b"not the same");
+        assert!(!good && !told);
+        // Tuned for the CPU of each machine: not compared.
+        assert!(!comparable(&["-O2".into(), "-mtune=native".into()]));
+        assert!(comparable(&["-O2".into(), "-mtune=generic".into()]));
     }
 
     #[test]

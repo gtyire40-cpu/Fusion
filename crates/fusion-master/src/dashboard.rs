@@ -208,6 +208,8 @@ struct NodeView {
     state: &'static str,
     paused: bool,
     drained: bool,
+    /// Left out of compiling: it returned a wrong object.
+    wrong_objects: bool,
     /// Aplicaciones (C): an application its owner marked is open.
     busy: bool,
     last_seen_ms: i64,
@@ -288,7 +290,7 @@ impl Dashboard {
                     (SELECT COUNT(*) FROM jobs WHERE jobs.node_id = nodes.node_id
                      AND jobs.state IN {}),
                     (SELECT alias FROM node_notes WHERE node_notes.node_id = nodes.node_id),
-                    busy
+                    busy, wrong_objects
              FROM nodes ORDER BY node_name, node_id",
             crate::jobs::ACTIVE_STATES
         ))?;
@@ -308,6 +310,7 @@ impl Dashboard {
                 row.get::<_, i64>(9)?,
                 row.get::<_, Option<String>>(10)?,
                 row.get::<_, bool>(11)?,
+                row.get::<_, bool>(12)?,
             ))
         })?;
         let mut nodes = Vec::new();
@@ -325,6 +328,7 @@ impl Dashboard {
                 running,
                 alias,
                 busy,
+                wrong_objects,
             ) = row?;
             let online = !revoked && now.saturating_sub(last_seen_ms) <= crate::OFFLINE_AFTER_MS;
             let features = online.then(|| self.hub.features(&id)).flatten();
@@ -339,6 +343,7 @@ impl Dashboard {
                 },
                 paused: paused.unwrap_or(false),
                 drained: drained.unwrap_or(false),
+                wrong_objects,
                 busy,
                 last_seen_ms,
                 protocol,
@@ -1469,6 +1474,8 @@ impl Dashboard {
                         priority: 0,
                         memory_max_bytes: None,
                         cpu_millicores: None,
+                        auto_memory: false,
+                        auto_cpu: false,
                         pids_max: None,
                         min_cpus: None,
                         min_memory_bytes: None,
@@ -2086,6 +2093,19 @@ mod tests {
             })
             .expect("job");
         assert_eq!(state, "queued");
+        // "Fusion sets the limits" reaches the queue as both limits on auto.
+        asked(
+            "200",
+            request(
+                address,
+                &admin("job-submit", json, r#"{"type":"echo","auto_limits":true}"#),
+            )
+            .await,
+        );
+        let auto: i64 = connection
+            .query_row("SELECT MAX(auto_limits) FROM jobs", [], |row| row.get(0))
+            .expect("job");
+        assert_eq!(auto, 3);
         let many = format!(
             r#"{{"type":"echo","args":[{}]}}"#,
             vec![r#""x""#; 65].join(",")

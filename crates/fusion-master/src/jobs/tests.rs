@@ -55,6 +55,8 @@ fn options(retries: u32) -> SubmitOptions {
         priority: 0,
         memory_max_bytes: None,
         cpu_millicores: None,
+        auto_memory: false,
+        auto_cpu: false,
         pids_max: None,
         min_cpus: None,
         min_memory_bytes: None,
@@ -1093,7 +1095,8 @@ fn run_compared(
         comparator: comparator.to_owned(),
         ..Default::default()
     }];
-    use_results(connection, &mut commands, &types)?;
+    let reused = use_results(connection, &mut commands, &types)?;
+    assert_eq!(reused, commands.is_empty());
     if commands.is_empty() {
         return Ok((job_id, true));
     }
@@ -1233,6 +1236,48 @@ fn a_result_is_reused_only_once_confirmed_and_only_with_the_same_environment() -
     Ok(())
 }
 
+/// The Worker is told which environment its result would be kept for, and
+/// one that changed meanwhile is delivered but not kept.
+#[test]
+fn a_result_whose_environment_changed_meanwhile_is_not_kept() -> Result<()> {
+    let (dir, connection) = setup()?;
+    let job_id = submit(dir.path(), 0)?;
+    let mut commands = collect_commands(&connection, "node-a", "s1")?;
+    let types = [fusion_proto::v1::JobTypeInfo {
+        name: "echo".to_owned(),
+        cacheable: true,
+        program_sha256: "p".repeat(64),
+        environment: "a".repeat(64),
+        ..Default::default()
+    }];
+    use_results(&connection, &mut commands, &types)?;
+    let Some(Command::Submit(sent)) = &commands[0].command else {
+        panic!("not sent");
+    };
+    assert_eq!(sent.environment, "a".repeat(64));
+    let start = JobStart {
+        job_id: job_id.clone(),
+        program_sha256: "p".repeat(64),
+        ..JobStart::default()
+    };
+    record_event(&connection, "node-a", "s1", event(Event::Start(start)))?;
+    let complete = JobComplete {
+        job_id: job_id.clone(),
+        environment_changed: true,
+        ..JobComplete::default()
+    };
+    record_event(
+        &connection,
+        "node-a",
+        "s1",
+        event(Event::Complete(complete)),
+    )?;
+    assert_eq!(state(&connection, &job_id), "completed");
+    let kept: i64 = connection.query_row("SELECT COUNT(*) FROM results", [], |row| row.get(0))?;
+    assert_eq!(kept, 0);
+    Ok(())
+}
+
 #[test]
 fn a_cached_job_says_where_its_result_comes_from() -> Result<()> {
     // Language-neutral checks: the texts follow the Master's language.
@@ -1260,6 +1305,12 @@ fn a_cached_job_says_where_its_result_comes_from() -> Result<()> {
     );
     // The first run's text follows the result: now confirmed too.
     assert_eq!(origin(&first).unwrap(), confirmed);
+    // Confirmed by another machine is worth more, and says so.
+    let runs = |sql| connection.execute(sql, params![first, key]);
+    runs("UPDATE executions SET node_id = 'node-b' WHERE job_id = ?1 AND key = ?2")?;
+    let elsewhere = origin(&first).unwrap();
+    assert!(elsewhere.matches(" 2 ").count() == 2, "{elsewhere}");
+    runs("UPDATE executions SET node_id = 'node-a' WHERE job_id = ?1 AND key = ?2")?;
     // Another key (environment b) with two outputs: dispute.
     let (other, _) = run_cached(dir, &connection, 'b', "x")?;
     let (third, _) = run_cached(dir, &connection, 'b', "y")?;
@@ -1747,6 +1798,400 @@ fn limits_are_advised_only_for_types_that_leave_most_of_the_machine_free() -> Re
     Ok(())
 }
 
+/// A job as if it had run on a Worker for 4 s, with what it used.
+fn measured(connection: &Connection, job: &str, cpu_ms: i64, peak_mib: i64) -> Result<()> {
+    connection.execute(
+        "UPDATE jobs SET state = 'completed', started_ms = ?2 - 4000, finished_ms = ?2,
+                used_cpu_usec = ?3, used_memory_peak_bytes = ?4,
+                eff_cpu_millicores = COALESCE(cpu_millicores, 4000) WHERE job_id = ?1",
+        params![job, now_unix_ms()?, cpu_ms * 1000, peak_mib << 20],
+    )?;
+    Ok(())
+}
+
+/// Phase 7b: two Workers with one sheet each and nobody else: the batch
+/// waits a moment, so that a third one connecting a moment later decides.
+/// Measured 31-12-2026: without it, a batch sent right after three Workers
+/// started went whole to the odd one in 9 of 23 runs.
+#[test]
+fn a_batch_waits_a_moment_when_two_sheets_tie() -> Result<()> {
+    let (_dir, connection) = setup()?;
+    connection.execute(
+        "INSERT INTO nodes (node_id, node_name, protocol_version, last_seen_ms)
+         VALUES ('node-c', 'worker-c', '2', 0)",
+        [],
+    )?;
+    let with = |sheet: &str| {
+        let mut support = budget();
+        support.types[0].sheet = sheet.to_owned();
+        support
+    };
+    let sheet_of = |node: &str| with(if node == "node-a" { "s-odd" } else { "s-good" });
+    let batch = |name: &str| -> Result<Vec<String>> {
+        (1..=4)
+            .map(|n| {
+                let piece = Piece {
+                    batch_id: name,
+                    first: n,
+                    last: n,
+                    pieces: 4,
+                };
+                let options = SubmitOptions {
+                    node: None,
+                    ..options(0)
+                };
+                Ok(queue_piece(&connection, options, &[], Some(piece))?.0)
+            })
+            .collect()
+    };
+    let tied = |batch: &str| -> Option<String> {
+        connection
+            .query_row(
+                "SELECT MAX(req_sheet) FROM jobs WHERE batch_id = ?1",
+                [batch],
+                |row| row.get(0),
+            )
+            .expect("batch")
+    };
+    let two = ["node-a".to_owned(), "node-b".to_owned()];
+    let three = [
+        "node-a".to_owned(),
+        "node-b".to_owned(),
+        "node-c".to_owned(),
+    ];
+    // A clear majority does not wait at all.
+    let jobs = batch("clear")?;
+    assign_waiting(&connection, &three, |node| Some(sheet_of(node)))?;
+    assert_eq!(tied("clear").as_deref(), Some("s-good"));
+    assert!(
+        jobs.iter()
+            .any(|job| !node_of(&connection, job).0.is_empty())
+    );
+    // Their pieces end: the Workers are free again.
+    connection.execute(
+        "UPDATE jobs SET state = 'completed', node_id = 'done' WHERE batch_id = 'clear'",
+        [],
+    )?;
+
+    let jobs = batch("tie1")?;
+    assign_waiting(&connection, &two, |node| Some(sheet_of(node)))?;
+    // Nothing goes, and it says why.
+    assert!(
+        jobs.iter()
+            .all(|job| node_of(&connection, job).0.is_empty())
+    );
+    let (_, why) = node_of(&connection, &jobs[0]);
+    assert!(
+        why.as_deref()
+            .unwrap_or_default()
+            .contains("as many Workers")
+            || why
+                .as_deref()
+                .unwrap_or_default()
+                .contains("tantos Workers"),
+        "{why:?}"
+    );
+    assert_eq!(tied("tie1"), None);
+    // The third one turns up during the wait: the sheet most have wins.
+    assign_waiting(&connection, &three, |node| Some(sheet_of(node)))?;
+    assert_eq!(tied("tie1").as_deref(), Some("s-good"));
+    assert!(
+        jobs.iter()
+            .all(|job| node_of(&connection, job).0 != "node-a")
+    );
+
+    // Nobody else ever comes: after the wait it goes on, with one of them.
+    let jobs = batch("tie2")?;
+    assign_waiting(&connection, &two, |node| Some(sheet_of(node)))?;
+    assert_eq!(tied("tie2"), None);
+    connection.execute(
+        "UPDATE jobs SET created_ms = created_ms - ?2 WHERE batch_id = ?1",
+        params!["tie2", TIE_WAIT_MS + 1000],
+    )?;
+    assign_waiting(&connection, &two, |node| Some(sheet_of(node)))?;
+    assert!(tied("tie2").is_some());
+    assert!(
+        jobs.iter()
+            .any(|job| !node_of(&connection, job).0.is_empty())
+    );
+
+    Ok(())
+}
+
+/// FCM: with --node nobody chooses its Worker, so dispatch would never put
+/// a number on it: what `auto` means goes in when it is queued.
+#[test]
+fn a_job_sent_to_one_machine_also_gets_the_limits_fusion_chooses() -> Result<()> {
+    let (_dir, connection) = setup()?;
+    let auto = SubmitOptions {
+        auto_memory: true,
+        auto_cpu: true,
+        ..options(0)
+    };
+    let limits = |job: &str| -> (Option<i64>, Option<i64>) {
+        connection
+            .query_row(
+                "SELECT cpu_millicores, memory_max_bytes FROM jobs WHERE job_id = ?1",
+                [job],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("job")
+    };
+    // Nothing measured: a whole Worker, as without auto.
+    let first = queue_piece(&connection, auto.clone(), &[], None)?.0;
+    assert_eq!(limits(&first), (None, None));
+    assert_eq!(node_of(&connection, &first).0, "node-a");
+    // Three of its type that used 1.1 CPU and 100 MiB each.
+    for _ in 0..3 {
+        let job = queue_piece(&connection, options(0), &[], None)?.0;
+        measured(&connection, &job, 4400, 100)?;
+    }
+    let fit = fit(&connection, "echo", None, now_unix_ms()? + 1000)?;
+    assert!(fit.cpu_millicores.is_some() && fit.memory_bytes.is_some());
+    let job = queue_piece(&connection, auto.clone(), &[], None)?.0;
+    assert_eq!(
+        limits(&job),
+        (
+            fit.cpu_millicores.map(i64::from),
+            fit.memory_bytes.map(|bytes| bytes as i64)
+        )
+    );
+    // It still goes to the machine it was sent to, and it can still be
+    // queued again without the limit if it runs out of memory.
+    assert_eq!(node_of(&connection, &job).0, "node-a");
+    connection.execute(
+        "UPDATE jobs SET state = 'running' WHERE job_id = ?1",
+        [&job],
+    )?;
+    assert!(memory_was_short(&connection, &job)?);
+    assert_eq!(limits(&job).1, None);
+    // Without a machine of its own it would go back to the queue for anyone.
+    assert_eq!(node_of(&connection, &job).0, "node-a");
+    let chosen = queue_piece(&connection, SubmitOptions { node: None, ..auto }, &[], None)?.0;
+    connection.execute(
+        "UPDATE jobs SET state = 'running', node_id = 'node-b', memory_max_bytes = 1 << 20
+         WHERE job_id = ?1",
+        [&chosen],
+    )?;
+    assert!(memory_was_short(&connection, &chosen)?);
+    assert_eq!(node_of(&connection, &chosen).0, "");
+    Ok(())
+}
+
+#[test]
+fn a_worker_that_cannot_apply_the_limits_fusion_chose_gets_the_job_without_them() -> Result<()> {
+    let (_dir, connection) = setup()?;
+    for _ in 0..3 {
+        let job = queue_piece(&connection, options(0), &[], None)?.0;
+        measured(&connection, &job, 4400, 100)?;
+    }
+    let limits = |job: &str| -> (Option<i64>, Option<i64>) {
+        connection
+            .query_row(
+                "SELECT cpu_millicores, memory_max_bytes FROM jobs WHERE job_id = ?1",
+                [job],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("job")
+    };
+    let refuse = |job: &str| -> Result<()> {
+        assert_eq!(collect_commands(&connection, "node-a", "s1")?.len(), 1);
+        record_event(
+            &connection,
+            "node-a",
+            "s1",
+            event(Event::Accept(JobAccept {
+                job_id: job.to_owned(),
+                accepted: false,
+                reason: "a memory limit was requested but cgroups v2 unavailable".to_owned(),
+                retry_later: true,
+            })),
+        )
+    };
+    // Sent to that machine with auto: the chosen limits go, it stays there.
+    let auto = SubmitOptions {
+        auto_memory: true,
+        auto_cpu: true,
+        ..options(0)
+    };
+    let job = queue_piece(&connection, auto, &[], None)?.0;
+    assert!(limits(&job).0.is_some() && limits(&job).1.is_some());
+    refuse(&job)?;
+    assert_eq!(limits(&job), (None, None));
+    assert_eq!(node_of(&connection, &job).0, "node-a");
+    connection.execute("UPDATE jobs SET state = 'failed' WHERE job_id = ?1", [&job])?;
+    // Limits asked by hand are kept: they are not Fusion's to drop.
+    let by_hand = SubmitOptions {
+        memory_max_bytes: Some(256 << 20),
+        cpu_millicores: Some(1000),
+        ..options(0)
+    };
+    let job = queue_piece(&connection, by_hand, &[], None)?.0;
+    refuse(&job)?;
+    assert_eq!(limits(&job), (Some(1000), Some(256 << 20)));
+    Ok(())
+}
+
+#[test]
+fn auto_limits_come_from_the_first_pieces_and_never_cost_a_result() -> Result<()> {
+    let (dir, connection) = setup()?;
+    let auto = SubmitOptions {
+        node: None,
+        auto_memory: true,
+        auto_cpu: true,
+        ..options(0)
+    };
+    let batch = |name: &str| -> Result<Vec<String>> {
+        (1..=12)
+            .map(|n| {
+                let piece = Piece {
+                    batch_id: name,
+                    first: n,
+                    last: n,
+                    pieces: 12,
+                };
+                Ok(queue_piece(&connection, auto.clone(), &[], Some(piece))?.0)
+            })
+            .collect()
+    };
+    let limits = |job: &str| -> (Option<i64>, Option<i64>) {
+        connection
+            .query_row(
+                "SELECT cpu_millicores, memory_max_bytes FROM jobs WHERE job_id = ?1",
+                [job],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("job")
+    };
+    let here = ["node-a".to_owned()];
+    let assign = || assign_waiting(&connection, &here, |_| Some(budget()));
+    let placed = |jobs: &[String]| {
+        jobs.iter()
+            .filter(|job| node_of(&connection, job).0 == "node-a")
+            .count()
+    };
+
+    // Nothing is known: one at a time with the whole Worker, as without auto.
+    let jobs = batch("aaaa")?;
+    assign()?;
+    assert_eq!(placed(&jobs), 1);
+    assert_eq!(limits(&jobs[0]), (None, None));
+    let end = |job: &str| -> Result<()> {
+        measured(&connection, job, 4100, 100)?;
+        connection.execute("UPDATE jobs SET node_id = 'done' WHERE job_id = ?1", [job])?;
+        Ok(())
+    };
+    end(&jobs[0])?;
+    // The rest of the same batch get what that one used, with more room in
+    // memory until there are three; a single job of the type, nothing yet.
+    let now = now_unix_ms()?;
+    let of = |batch| fit(&connection, "echo", batch, now + 1000);
+    let alone = of(None)?;
+    assert_eq!((alone.cpu_millicores, alone.memory_bytes), (None, None));
+    assert_eq!(alone.measured, 1);
+    assert_eq!(of(Some("aaaa"))?.memory_bytes, Some(512 << 20));
+    assert_eq!(of(Some("aaaa"))?.cpu_millicores, Some(1000));
+    assign()?;
+    assert!(placed(&jobs) > 1, "several at once");
+    assert_eq!(limits(&jobs[1]), (Some(1000), Some(512 << 20)));
+    end(&jobs[1])?;
+    end(&jobs[2])?;
+    connection.execute(
+        "UPDATE jobs SET node_id = '', memory_max_bytes = NULL, cpu_millicores = NULL,
+                placement = ?1 WHERE state = 'queued'",
+        [CHOOSING],
+    )?;
+    assign()?;
+    assert_eq!(placed(&jobs), 4, "one per CPU");
+    let fitted = (Some(1000), Some(256 << 20));
+    assert_eq!(limits(&jobs[3]), fitted);
+
+    // One needs more: it runs again without that limit nor losing its only
+    // attempt, and meanwhile the others get none either.
+    let short = &jobs[3];
+    dispatched(&collect_commands(&connection, "node-a", "s1")?);
+    let oom = event(Event::Failed(fusion_proto::v1::JobFailed {
+        job_id: short.clone(),
+        kind: JobFailureKind::MemoryLimit.into(),
+        ..Default::default()
+    }));
+    record_event(&connection, "node-a", "s1", oom.clone())?;
+    assert_eq!(state(&connection, short), "queued");
+    for job in &jobs[4..11] {
+        measured(&connection, job, 4100, 100)?;
+        connection.execute("UPDATE jobs SET node_id = 'done' WHERE job_id = ?1", [job])?;
+    }
+    assign()?;
+    assert_eq!(limits(short), (Some(1000), None));
+    let now = now_unix_ms()?;
+    assert_eq!(
+        fit(&connection, "echo", Some("aaaa"), now)?.memory_bytes,
+        None
+    );
+    assert_eq!(node_of(&connection, short).0, "node-a");
+    // It says how much it takes: the next ones fit.
+    measured(&connection, short, 4100, 300)?;
+    connection.execute(
+        "UPDATE jobs SET node_id = 'done' WHERE job_id = ?1",
+        [short],
+    )?;
+    assign()?;
+    assert_eq!(limits(&jobs[11]), (Some(1000), Some(512 << 20)));
+    // With nothing left to take away, running out of memory is final.
+    connection.execute(
+        "UPDATE jobs SET memory_max_bytes = NULL WHERE job_id = ?1",
+        [&jobs[11]],
+    )?;
+    assert!(!memory_was_short(&connection, &jobs[11])?);
+    measured(&connection, &jobs[11], 4100, 100)?;
+
+    // Another batch starts from what its type used. On a Worker that cannot
+    // limit memory they run as they would without auto.
+    let next = batch("bbbb")?;
+    assign_waiting(&connection, &here, |_| {
+        Some(fusion_proto::v1::JobSupport {
+            limits_known: true,
+            limit_memory: false,
+            limit_cpu: true,
+            ..budget()
+        })
+    })?;
+    assert_eq!(placed(&next), 1);
+    assert_eq!(limits(&next[0]), (None, None));
+
+    // Held back at one CPU with four threads wanting one: it uses them all.
+    connection.execute(
+        "UPDATE jobs SET busy_threads = 4 WHERE job_id = ?1",
+        [&jobs[5]],
+    )?;
+    let now = now_unix_ms()?;
+    assert_eq!(fit(&connection, "echo", None, now)?.cpu_millicores, None);
+    connection.execute("UPDATE jobs SET busy_threads = NULL", [])?;
+    assert!(
+        fit(&connection, "echo", None, now)?
+            .cpu_millicores
+            .is_some()
+    );
+    // Not safe to run twice: no limit that may stop it.
+    assert!(fit(&connection, "echo", None, now)?.memory_bytes.is_some());
+    connection.execute(
+        "UPDATE jobs SET not_idempotent = 1 WHERE job_id = ?1",
+        [&jobs[0]],
+    )?;
+    assert_eq!(fit(&connection, "echo", None, now)?.memory_bytes, None);
+
+    // With --node the limits go in when it is queued, and one that runs out
+    // of memory still loses them, on its own machine
+    // (a_job_sent_to_one_machine_also_gets_the_limits_fusion_chooses).
+    let there = SubmitOptions {
+        node: Some("worker-a".to_owned()),
+        ..auto.clone()
+    };
+    let job = submit_job(dir.path(), there)?;
+    assert_eq!(node_of(&connection, &job).0, "node-a");
+    Ok(())
+}
+
 #[test]
 fn hints_rarely_used_in_time_stop_running_until_requests_match_them_again() -> Result<()> {
     let (dir, connection) = setup()?;
@@ -1782,7 +2227,7 @@ fn hints_rarely_used_in_time_stop_running_until_requests_match_them_again() -> R
         )?;
         Ok(())
     };
-    let brake = || hint_brake(&connection, "echo", now_unix_ms().unwrap()).unwrap();
+    let brake = || hint_brake(&connection, "echo", None, now_unix_ms().unwrap()).unwrap();
     for n in 0..20 {
         if n == 19 {
             assert_eq!(brake(), None, "19 scored: too few to brake");
@@ -1837,6 +2282,486 @@ fn hints_rarely_used_in_time_stop_running_until_requests_match_them_again() -> R
     Ok(())
 }
 
+/// The hints a rule made, oldest first: type, arguments, and the SHA-256 of
+/// their files with the name each gets.
+fn foreseen(connection: &Connection, rule: &str) -> Result<Vec<(String, String, String)>> {
+    Ok(connection
+        .prepare(
+            "SELECT job_type, args_json, COALESCE(inputs_json, '') FROM jobs
+             WHERE hint_rule = ?1 AND hint_until_ms > 0 ORDER BY created_ms, rowid",
+        )?
+        .query_map([rule], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn predictable(names: &[&str], environment: &str) -> Foreseen {
+    let types = names.iter().map(|name| fusion_proto::v1::JobTypeInfo {
+        name: (*name).to_owned(),
+        cacheable: true,
+        predict: true,
+        environment: environment.repeat(64),
+        ..Default::default()
+    });
+    let support = fusion_proto::v1::JobSupport {
+        types: types.collect(),
+        ..budget()
+    };
+    foreseen_types(&["node-a".to_owned()], &|_| Some(support.clone()))
+}
+
+#[test]
+fn requests_that_advance_by_steps_are_computed_ahead() -> Result<()> {
+    let (dir, connection) = setup()?;
+    let types = predictable(&["echo"], "a");
+    let ask = |args: &str| {
+        submit_job(
+            dir.path(),
+            SubmitOptions {
+                node: None,
+                args: args.split(' ').map(str::to_owned).collect(),
+                ..options(0)
+            },
+        )
+    };
+    let look = || foresee(&connection, &types, now_unix_ms()?);
+    // Another kind of request in between changes nothing.
+    for args in ["n=1 o/01", "x", "n=2 o/02", "y"] {
+        ask(args)?;
+        look()?;
+    }
+    assert!(
+        foreseen(&connection, "step")?.is_empty(),
+        "two are not enough"
+    );
+    ask("n=3 o/03")?;
+    look()?;
+    let args = |rule: &str| -> Result<Vec<String>> {
+        Ok(foreseen(&connection, rule)?
+            .into_iter()
+            .map(|(_, args, _)| args)
+            .collect())
+    };
+    assert_eq!(args("step")?, [r#"["n=4","o/04"]"#, r#"["n=5","o/05"]"#]);
+    // The next request adds only the one that is missing.
+    ask("n=4 o/04")?;
+    look()?;
+    look()?;
+    assert_eq!(args("step")?.len(), 3);
+    assert_eq!(args("step")?[2], r#"["n=6","o/06"]"#);
+    // Speculative, and useful for a while only.
+    let (speculative, alive): (bool, bool) = connection.query_row(
+        "SELECT MIN(priority = -2 AND node_id = ''), MIN(useful_until_ms > created_ms)
+         FROM jobs WHERE hint_rule = 'step'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert!(speculative && alive);
+    // They missed and nobody asked for them: this rule stops, and hints
+    // somebody sends do not.
+    connection.execute(
+        "UPDATE jobs SET state = 'completed', hint_until_ms = created_ms + 1 WHERE hint_rule = 'step'",
+        [],
+    )?;
+    let later = now_unix_ms()? + 1000;
+    assert_eq!(hint_brake(&connection, "echo", Some("step"), later)?, None);
+    for n in 0..3 {
+        connection.execute(
+            "INSERT INTO jobs (job_id, node_id, job_type, args_json, timeout_secs, state,
+                               created_ms, hint_until_ms, hint_rule)
+             VALUES (?1, '', 'echo', ?1, 1, 'completed', 1, 2, 'step')",
+            [format!("missed{n}")],
+        )?;
+    }
+    assert_eq!(
+        hint_brake(&connection, "echo", Some("step"), later)?.map(|(_, scored)| scored),
+        Some(6)
+    );
+    assert_eq!(hint_brake(&connection, "echo", None, later)?, None);
+    // Nobody allowed it: nothing is computed ahead, and nothing piles up.
+    let before = args("step")?.len();
+    ask("n=5 o/05")?;
+    foresee(&connection, &Foreseen::new(), now_unix_ms()?)?;
+    look()?;
+    assert_eq!(args("step")?.len(), before);
+    Ok(())
+}
+
+/// The CPUs are part of a result's key: a hint has to run with those its
+/// request will get, and that request also takes what ran without a limit.
+#[test]
+fn auto_limits_reuse_and_foresee_the_same_results() -> Result<()> {
+    let (dir, connection) = setup()?;
+    let types = predictable(&["echo"], "a");
+    let info = &types["echo"][0];
+    let ask = |args: &str| {
+        submit_job(
+            dir.path(),
+            SubmitOptions {
+                node: None,
+                auto_memory: true,
+                auto_cpu: true,
+                args: vec![args.to_owned()],
+                ..options(0)
+            },
+        )
+    };
+    let here = ["node-a".to_owned()];
+    let assign = || {
+        assign_waiting(&connection, &here, |_| {
+            Some(fusion_proto::v1::JobSupport {
+                types: vec![info.clone()],
+                ..budget()
+            })
+        })
+    };
+    let cpus = |which: &str| -> Result<Vec<Option<u32>>> {
+        Ok(connection
+            .prepare(&format!(
+                "SELECT cpu_millicores FROM jobs WHERE node_id = 'node-a' AND {which}"
+            ))?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    };
+    let done = "UPDATE jobs SET node_id = 'done', state = 'completed' WHERE node_id = 'node-a'";
+    // Three with the whole Worker, which measure the type.
+    for n in 1..=3 {
+        let job = ask(&format!("n={n}"))?;
+        foresee(&connection, &types, now_unix_ms()?)?;
+        connection.execute(
+            "UPDATE jobs SET node_id = 'node-a' WHERE job_id = ?1",
+            [&job],
+        )?;
+        measured(&connection, &job, 4100, 100)?;
+        connection.execute("UPDATE jobs SET node_id = 'done' WHERE job_id = ?1", [&job])?;
+    }
+    assert_eq!(foreseen(&connection, "step")?.len(), 2);
+    assign()?;
+    assert_eq!(cpus("hint_rule = 'step'")?, [Some(1000)], "one at a time");
+    connection.execute(done, [])?;
+    ask("n=8")?;
+    assign()?;
+    assert_eq!(cpus("hint_rule IS NULL")?, [Some(1000)], "the same");
+    connection.execute(done, [])?;
+    // The other hint never started: it counts as used all the same, or the
+    // brake would never let go.
+    ask("n=5")?;
+    assign()?;
+    connection.execute(done, [])?;
+    let later = now_unix_ms()? + 24 * 3_600_000;
+    let braked = |hits| braked(Some("step"), (hits, 5));
+    assert!(braked(2) && !braked(3));
+    assert_eq!(hint_score(&connection, "echo", Some("step"), later)?.0, 1);
+    // The result of one of the first three.
+    let result = |cpu: Option<u32>, args: &str| {
+        connection.execute(
+            "INSERT INTO results VALUES (?1, 'echo', '', 'confirmed', '', '[]', 0, 1, 1)",
+            [result_key("echo", &[args.to_owned()], &[], cpu, info)],
+        )
+    };
+    result(None, "n=2")?;
+    ask("n=2")?;
+    assign()?;
+    assert_eq!(cpus("hint_rule IS NULL")?, [None]);
+    connection.execute(done, [])?;
+    // Asked for often, and good as it is.
+    for _ in 0..2 {
+        let job = ask("n=2")?;
+        measured(&connection, &job, 4100, 100)?;
+    }
+    again(&connection, &types, now_unix_ms()?)?;
+    assert!(foreseen(&connection, "again")?.is_empty());
+    connection.execute("DELETE FROM results", [])?;
+    again(&connection, &types, now_unix_ms()?)?;
+    assert_eq!(foreseen(&connection, "again")?.len(), 1);
+    Ok(())
+}
+
+/// Two thousand that ended at once held the queue 1.5 s.
+#[test]
+fn many_requests_that_end_at_once_are_looked_at_in_turns() -> Result<()> {
+    let (_dir, connection) = setup()?;
+    let types = predictable(&["echo"], "a");
+    for i in 0..250 {
+        let state = if i < 150 { "completed" } else { "cancelled" };
+        connection.execute(
+            "INSERT INTO jobs (job_id, node_id, job_type, args_json, timeout_secs, state,
+                               created_ms, foresee)
+             VALUES (?1, 'node-a', 'echo', '[]', 60, ?2, 1, 2)",
+            params![format!("j{i}"), state],
+        )?;
+    }
+    let left = || -> Result<i64> {
+        foresee(&connection, &types, now_unix_ms()?)?;
+        Ok(connection.query_row(
+            "SELECT COUNT(*) FROM jobs WHERE foresee IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )?)
+    };
+    assert_eq!([left()?, left()?], [50, 0]);
+    Ok(())
+}
+
+#[test]
+fn the_first_result_of_a_request_is_confirmed_ahead_so_asking_again_is_served() -> Result<()> {
+    let (dir, connection) = setup()?;
+    let types = predictable(&["echo"], "a");
+    let info = &types["echo"][0];
+    let ended = |args: &str, state: &str| -> Result<()> {
+        let job = submit_job(
+            dir.path(),
+            SubmitOptions {
+                node: None,
+                args: vec![args.to_owned()],
+                ..options(0)
+            },
+        )?;
+        foresee(&connection, &types, now_unix_ms()?)?;
+        let key = result_key("echo", &[args.to_owned()], &[], None, info);
+        connection.execute(
+            "INSERT OR IGNORE INTO results VALUES (?1, 'echo', '', ?2, '', '[]', 0, 1, 1)",
+            params![key, state],
+        )?;
+        connection.execute(
+            "UPDATE jobs SET state = 'completed', result_key = ?2 WHERE job_id = ?1",
+            params![job, key],
+        )?;
+        foresee(&connection, &types, now_unix_ms()?)
+    };
+    // Nothing of this type was asked for twice yet: no sign it will be.
+    ended("w", "unconfirmed")?;
+    assert!(foreseen(&connection, "repeat")?.is_empty());
+    for args in ["a", "a", "b", "b", "c"] {
+        ended(args, "confirmed")?;
+    }
+    ended("v", "unconfirmed")?;
+    assert!(foreseen(&connection, "repeat")?.is_empty(), "two so far");
+    ended("c", "confirmed")?;
+    ended("x", "unconfirmed")?;
+    let hints = foreseen(&connection, "repeat")?;
+    assert_eq!(
+        hints,
+        [("echo".to_owned(), r#"["x"]"#.to_owned(), String::new())]
+    );
+    // Already confirmed: served as it is.
+    ended("y", "confirmed")?;
+    assert_eq!(foreseen(&connection, "repeat")?.len(), 1);
+    // Only the last 200 count: those repeated long ago no longer do.
+    let now = now_unix_ms()?;
+    for n in 0..200 {
+        connection.execute(
+            "INSERT INTO jobs (job_id, node_id, job_type, args_json, timeout_secs, state, created_ms)
+             VALUES (?1, 'done', 'echo', ?2, 60, 'completed', ?3)",
+            params![format!("new{n}"), format!(r#"["new{n}"]"#), now + n],
+        )?;
+    }
+    ended("z", "unconfirmed")?;
+    assert_eq!(foreseen(&connection, "repeat")?.len(), 1, "no longer");
+    // A type nobody computes ahead: nothing.
+    let none = predictable(&["other"], "a");
+    let job = submit_job(dir.path(), options(0))?;
+    connection.execute(
+        "UPDATE jobs SET state = 'completed', foresee = 2, result_key = ?2 WHERE job_id = ?1",
+        params![job, result_key("echo", &[], &[], None, info)],
+    )?;
+    foresee(&connection, &none, now_unix_ms()?)?;
+    assert_eq!(foreseen(&connection, "repeat")?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn what_comes_after_each_file_is_computed_ahead_for_the_next_one() -> Result<()> {
+    let (dir, connection) = setup()?;
+    let dir = dir.path();
+    let types = predictable(&["thumb", "sum"], "a");
+    let files = tempfile::tempdir()?;
+    let logo = files.path().join("logo.png");
+    fs::write(&logo, "logo")?;
+    let ask = |job_type: &str, args: &[String], files: &[&Path]| -> Result<String> {
+        let job = submit_job(
+            dir,
+            SubmitOptions {
+                node: None,
+                job_type: job_type.to_owned(),
+                args: args.to_vec(),
+                files: files
+                    .iter()
+                    .map(|file| file_argument(file.to_str().expect("UTF-8")))
+                    .collect(),
+                ..options(0)
+            },
+        )?;
+        foresee(&connection, &types, now_unix_ms()?)?;
+        Ok(job)
+    };
+    // "convert" leaves a file; "thumb" takes the same one, "sum" the result
+    // and a logo that is always the same. "convert" itself is not foreseen.
+    let convert = |name: &str| -> Result<(PathBuf, PathBuf)> {
+        let source = files.path().join(format!("{name}.jpg"));
+        let result = files.path().join(format!("{name}-big.png"));
+        fs::write(&source, name)?;
+        fs::write(&result, format!("{name} converted"))?;
+        let job = ask(
+            "convert",
+            &[format!("in/{name}.jpg"), format!("out/{name}-big.png")],
+            &[&source],
+        )?;
+        let made = store_inputs(dir, &[file_argument(result.to_str().expect("UTF-8"))])?;
+        connection.execute(
+            "UPDATE jobs SET state = 'completed', outputs_json = ?2 WHERE job_id = ?1",
+            params![job, serde_json::to_string(&made)?],
+        )?;
+        foresee(&connection, &types, now_unix_ms()?)?;
+        Ok((source, result))
+    };
+    let then = |name: &str, (source, result): &(PathBuf, PathBuf)| -> Result<[String; 2]> {
+        Ok([
+            ask(
+                "thumb",
+                &[format!("in/{name}.jpg"), "64".to_owned()],
+                &[source],
+            )?,
+            ask("sum", &[format!("out/{name}.txt")], &[result, &logo])?,
+        ])
+    };
+    for name in ["sea", "hill", "tree"] {
+        let made = convert(name)?;
+        assert!(foreseen(&connection, "follow")?.is_empty(), "{name}");
+        then(name, &made)?;
+    }
+    let made = convert("lake")?;
+    let hints = foreseen(&connection, "follow")?;
+    assert_eq!(hints.len(), 2, "{hints:?}");
+    // Exactly what is asked for next, files and all.
+    for job in then("lake", &made)? {
+        let asked: (String, String, String) = connection.query_row(
+            "SELECT job_type, args_json, inputs_json FROM jobs WHERE job_id = ?1",
+            [job],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert!(hints.contains(&asked), "{asked:?} not in {hints:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_popular_result_that_is_no_longer_good_is_computed_again() -> Result<()> {
+    let (dir, connection) = setup()?;
+    for args in ["often", "often", "often", "once"] {
+        let job = submit_job(
+            dir.path(),
+            SubmitOptions {
+                args: vec![args.to_owned()],
+                ..options(0)
+            },
+        )?;
+        measured(&connection, &job, 1, 1)?;
+    }
+    let (now, old) = (now_unix_ms()?, predictable(&["echo"], "a"));
+    let key = result_key("echo", &["often".to_owned()], &[], None, &old["echo"][0]);
+    connection.execute(
+        "INSERT INTO results VALUES (?1, 'echo', '', 'confirmed', '', '[]', 0, 1, 1)",
+        [key],
+    )?;
+    again(&connection, &old, now)?;
+    assert!(foreseen(&connection, "again")?.is_empty(), "still good");
+    // Its program was updated.
+    let new = predictable(&["echo"], "b");
+    again(&connection, &new, now)?;
+    again(&connection, &new, now)?;
+    let hints = foreseen(&connection, "again")?;
+    assert_eq!(hints.len(), 1, "once, and only the popular one");
+    assert_eq!(hints[0].1, r#"["often"]"#);
+    // It ran; minutes later the program changes again: computed again, once.
+    let key = |info| result_key("echo", &["often".to_owned()], &[], None, info);
+    connection.execute(
+        "UPDATE jobs SET state = 'completed', result_key = ?1 WHERE hint_rule = 'again'",
+        [key(&new["echo"][0])],
+    )?;
+    let newer = predictable(&["echo"], "c");
+    again(&connection, &newer, now)?;
+    again(&connection, &newer, now)?;
+    assert_eq!(
+        foreseen(&connection, "again")?.len(),
+        2,
+        "after a second change"
+    );
+    // One that fails is not sent again every minute.
+    connection.execute(
+        "UPDATE jobs SET state = 'failed', result_key = ?1
+         WHERE hint_rule = 'again' AND result_key IS NULL",
+        [key(&newer["echo"][0])],
+    )?;
+    again(&connection, &newer, now)?;
+    assert_eq!(
+        foreseen(&connection, "again")?.len(),
+        2,
+        "not after a failure"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_worker_saying_a_program_changed_is_looked_at_at_once() -> Result<()> {
+    let (dir, connection) = setup()?;
+    for _ in 0..3 {
+        let job = submit_job(
+            dir.path(),
+            SubmitOptions {
+                args: vec!["often".to_owned()],
+                ..options(0)
+            },
+        )?;
+        measured(&connection, &job, 1, 1)?;
+    }
+    let support = |environment: &str| {
+        let types = predictable(&["echo"], environment);
+        fusion_proto::v1::JobSupport {
+            types: types["echo"].clone(),
+            ..budget()
+        }
+    };
+    let key = result_key(
+        "echo",
+        &["often".to_owned()],
+        &[],
+        None,
+        &support("a").types[0],
+    );
+    connection.execute(
+        "INSERT INTO results VALUES (?1, 'echo', '', 'confirmed', '', '[]', 0, 1, 1)",
+        [key],
+    )?;
+    let node = ["node-a".to_owned()];
+    assign_waiting(&connection, &node, |_| Some(support("a")))?;
+    assert!(foreseen(&connection, "again")?.is_empty(), "still good");
+    // Moments later its Worker says the program changed: not a minute later.
+    assign_waiting(&connection, &node, |_| Some(support("b")))?;
+    assert_eq!(foreseen(&connection, "again")?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn up_to_eight_popular_results_are_computed_again_at_once() -> Result<()> {
+    let (dir, connection) = setup()?;
+    for args in 0..10 {
+        for _ in 0..3 {
+            let job = submit_job(
+                dir.path(),
+                SubmitOptions {
+                    args: vec![args.to_string()],
+                    ..options(0)
+                },
+            )?;
+            measured(&connection, &job, 1, 1)?;
+        }
+    }
+    again(&connection, &predictable(&["echo"], "b"), now_unix_ms()?)?;
+    // Not 4 now and the rest a minute later: as many as it looks for.
+    assert_eq!(foreseen(&connection, "again")?.len(), 8);
+    Ok(())
+}
+
 #[test]
 fn a_speculative_job_expires_and_is_cancelled_instead_of_frozen() -> Result<()> {
     let (dir, connection) = setup()?;
@@ -1878,6 +2803,53 @@ fn a_speculative_job_expires_and_is_cancelled_instead_of_frozen() -> Result<()> 
     )?;
     expire_speculative(&connection)?;
     assert_eq!(state(&connection, &queued), "cancelled");
+    Ok(())
+}
+
+#[test]
+fn nothing_is_computed_ahead_on_battery() -> Result<()> {
+    let (dir, connection) = setup()?;
+    let here = ["node-a".to_owned()];
+    let mut support = budget();
+    support.types[0].cacheable = true;
+    support.types[0].environment = "a".repeat(64);
+    let battery = |on: bool| {
+        connection.execute(
+            "UPDATE nodes SET on_battery = ?1 WHERE node_id = 'node-a'",
+            [on],
+        )
+    };
+    let assign = || assign_waiting(&connection, &here, |_| Some(support.clone()));
+    let ahead = submit_job(
+        dir.path(),
+        SubmitOptions {
+            node: None,
+            useful_for_secs: Some(600),
+            ..options(0)
+        },
+    )?;
+    battery(true)?;
+    assign()?;
+    let (node, why) = node_of(&connection, &ahead);
+    assert_eq!(node, "");
+    assert!(why.unwrap_or_default().contains("battery"));
+    battery(false)?;
+    assign()?;
+    assert_eq!(node_of(&connection, &ahead).0, "node-a");
+    // Unplugged halfway: it stops. What was asked for goes on.
+    let asked = submit(dir.path(), 0)?;
+    connection.execute("UPDATE jobs SET state = 'running'", [])?;
+    battery(true)?;
+    expire_speculative(&connection)?;
+    let cancelled = |job: &str| {
+        connection.query_row(
+            "SELECT cancel_requested FROM jobs WHERE job_id = ?1",
+            [job],
+            |row| row.get::<_, bool>(0),
+        )
+    };
+    assert!(cancelled(&ahead)?);
+    assert!(!cancelled(&asked)?);
     Ok(())
 }
 
@@ -2804,7 +3776,14 @@ fn a_batch_keeps_to_the_sheet_it_started_with() -> Result<()> {
             Some(with_sheet("echo", &sheet.repeat(64), 2))
         }
     };
-    // One each: the tie is settled the same way every time.
+    // One each: it waits a moment, then the tie is settled the same way
+    // every time.
+    assign_waiting(&connection, &both, at("2", "1"))?;
+    assert_eq!(sheets_of(&connection, &batch), [None]);
+    connection.execute(
+        "UPDATE jobs SET created_ms = created_ms - ?2 WHERE batch_id = ?1",
+        params![batch, TIE_WAIT_MS + 1000],
+    )?;
     assign_waiting(&connection, &both, at("2", "1"))?;
     assert_eq!(sheets_of(&connection, &batch), [Some(two.clone())]);
     let nodes = |first: i64| node_of(&connection, &job_at(&connection, &batch, first, false));
@@ -2855,7 +3834,7 @@ fn a_batch_keeps_to_the_sheet_it_started_with() -> Result<()> {
              WHERE batch_id = ?1 AND state = 'queued'",
         [&batch],
     )?;
-    copy_slow_pieces(&connection)?;
+    copy_slow_pieces(&connection, &both)?;
     let copy = job_at(&connection, &batch, 2, true);
     assign_waiting(&connection, &both, at("1", "2"))?;
     let (node, why) = node_of(&connection, &copy);
@@ -3055,7 +4034,7 @@ fn a_slow_worker_gets_no_more_pieces_and_its_last_one_is_copied() -> Result<()> 
         "{why}"
     );
     // Nothing is copied while pieces wait.
-    copy_slow_pieces(&connection)?;
+    copy_slow_pieces(&connection, &both)?;
     assert_eq!(pieces_of(&connection, &batch_id).len(), 4);
     run_on(&connection, "node-a", "sa", 2_000)?;
     record_event(&connection, "node-a", "sa", complete(&third))?;
@@ -3065,8 +4044,8 @@ fn a_slow_worker_gets_no_more_pieces_and_its_last_one_is_copied() -> Result<()> 
     record_event(&connection, "node-a", "sa", complete(&fourth))?;
     // Now node-b's piece holds the batch back: it is copied, and the
     // copy goes to node-a only, never to node-b.
-    copy_slow_pieces(&connection)?;
-    copy_slow_pieces(&connection)?;
+    copy_slow_pieces(&connection, &both)?;
+    copy_slow_pieces(&connection, &both)?;
     let slow = job_at(&connection, &batch_id, 2, false);
     let copy = job_at(&connection, &batch_id, 2, true);
     assert_eq!(pieces_of(&connection, &batch_id).len(), 5);
@@ -3365,7 +4344,7 @@ fn a_whole_batch_is_fetched_also_with_reused_copied_and_empty_pieces() -> Result
         "UPDATE jobs SET started_ms = started_ms - 60000 WHERE batch_first = 2",
         [],
     )?;
-    copy_slow_pieces(&connection)?;
+    copy_slow_pieces(&connection, &[])?;
     let copy = job_at(&connection, &batch, 2, true);
     connection.execute(
         "UPDATE jobs SET node_id = 'node-a', placement = 'chosen' WHERE job_id = ?1",
@@ -3885,6 +4864,126 @@ fn a_damaged_result_of_the_cache_is_computed_again() -> Result<()> {
     Ok(())
 }
 
+/// The last piece, sent to a Worker that died before it started, held the
+/// batch for 150 s.
+#[test]
+fn a_piece_sent_to_a_worker_that_vanished_is_copied() -> Result<()> {
+    let (dir, connection) = setup()?;
+    let batch_id = crate::batch::submit_batch(
+        dir.path(),
+        SubmitOptions {
+            node: None,
+            args: vec!["{first}".to_owned()],
+            ..options(0)
+        },
+        (1, 2),
+        Some(1),
+    )?;
+    let both = ["node-a".to_owned(), "node-b".to_owned()];
+    assign_waiting(&connection, &both, |_| Some(budget()))?;
+    collect_commands(&connection, "node-b", "sb")?;
+    run_on(&connection, "node-a", "sa", 2_000)?;
+    let first = job_at(&connection, &batch_id, 1, false);
+    record_event(&connection, "node-a", "sa", complete(&first))?;
+    let sent = job_at(&connection, &batch_id, 2, false);
+    assert_eq!(state(&connection, &sent), "dispatched");
+    let copies = |connected: &[String], silent: i64| -> Result<usize> {
+        connection.execute(
+            "UPDATE nodes SET last_seen_ms = ?1 WHERE node_id = 'node-b'",
+            [now_unix_ms()? - silent],
+        )?;
+        copy_slow_pieces(&connection, connected)?;
+        Ok(pieces_of(&connection, &batch_id).len() - 2)
+    };
+    assert_eq!(copies(&both, 60_000)?, 0, "connected: receiving its files");
+    assert_eq!(copies(&both[..1], 5_000)?, 0, "it may come back");
+    assert_eq!(copies(&both[..1], 20_000)?, 1);
+    assert_eq!(copies(&both[..1], 30_000)?, 1, "only one");
+    Ok(())
+}
+
+/// A copy left its limits to Fusion as much as the piece it copies: too
+/// little memory is not its fault either.
+#[test]
+fn the_copy_of_a_piece_with_auto_limits_has_them_too() -> Result<()> {
+    let (dir, connection) = setup()?;
+    let batch_id = crate::batch::submit_batch(
+        dir.path(),
+        SubmitOptions {
+            node: None,
+            auto_memory: true,
+            auto_cpu: true,
+            args: vec!["{first}".to_owned()],
+            ..options(0)
+        },
+        (1, 2),
+        Some(1),
+    )?;
+    let both = ["node-a".to_owned(), "node-b".to_owned()];
+    let first = job_at(&connection, &batch_id, 1, false);
+    let slow = job_at(&connection, &batch_id, 2, false);
+    measured(&connection, &first, 4100, 100)?;
+    assign_waiting(&connection, &both[1..], |_| Some(budget()))?;
+    run_on(&connection, "node-b", "sb", 60_000)?;
+    assert_eq!(state(&connection, &slow), "running");
+    copy_slow_pieces(&connection, &both)?;
+    let copy = job_at(&connection, &batch_id, 2, true);
+    assign_waiting(&connection, &both, |_| Some(budget()))?;
+    assert_eq!(node_of(&connection, &copy).0, "node-a");
+    dispatched(&collect_commands(&connection, "node-a", "sa")?);
+    let oom = event(Event::Failed(fusion_proto::v1::JobFailed {
+        job_id: copy.clone(),
+        kind: JobFailureKind::MemoryLimit.into(),
+        ..Default::default()
+    }));
+    record_event(&connection, "node-a", "sa", oom)?;
+    assert_eq!(state(&connection, &copy), "queued");
+    Ok(())
+}
+
+/// The first piece of a new type runs alone, the others share the machine:
+/// slower than that one is not stuck.
+#[test]
+fn pieces_that_share_a_worker_are_not_slow_next_to_one_that_had_it_whole() -> Result<()> {
+    let (dir, connection) = setup()?;
+    let batch_id = crate::batch::submit_batch(
+        dir.path(),
+        SubmitOptions {
+            node: None,
+            auto_cpu: true,
+            args: vec!["{first}".to_owned()],
+            ..options(0)
+        },
+        (1, 3),
+        Some(1),
+    )?;
+    let both = ["node-a".to_owned(), "node-b".to_owned()];
+    let piece = |first| job_at(&connection, &batch_id, first, false);
+    let ran = |job: &str, cpu: Option<u32>, state: &str, ms: i64| -> Result<()> {
+        connection.execute(
+            "UPDATE jobs SET node_id = 'node-b', placement = 'x', state = ?2, cpu_millicores = ?3,
+                    started_ms = ?4 - ?5, finished_ms = IIF(?2 = 'completed', ?4, NULL)
+             WHERE job_id = ?1",
+            params![job, state, cpu, now_unix_ms()?, ms],
+        )?;
+        Ok(())
+    };
+    let copies = || -> Result<usize> {
+        copy_slow_pieces(&connection, &both)?;
+        Ok(pieces_of(&connection, &batch_id).len() - 3)
+    };
+    ran(&piece(1), None, "completed", 1_000)?;
+    ran(&piece(2), Some(1000), "running", 3_000)?;
+    ran(&piece(3), Some(1000), "running", 3_000)?;
+    assert_eq!(copies()?, 0, "only the one that ran alone to compare with");
+    ran(&piece(2), Some(1000), "completed", 3_000)?;
+    ran(&piece(3), Some(1000), "running", 5_500)?;
+    assert_eq!(copies()?, 0, "as the one like it");
+    ran(&piece(3), Some(1000), "running", 6_500)?;
+    assert_eq!(copies()?, 1);
+    Ok(())
+}
+
 #[test]
 fn copies_never_preempt_skip_pinned_pieces_and_failures_do_not_look_fast() -> Result<()> {
     let (dir, connection) = setup()?;
@@ -3926,7 +5025,7 @@ fn copies_never_preempt_skip_pinned_pieces_and_failures_do_not_look_fast() -> Re
     )?;
     assign_waiting(&connection, &["node-a".to_owned()], all)?;
     run_on(&connection, "node-a", "sa", 0)?;
-    copy_slow_pieces(&connection)?;
+    copy_slow_pieces(&connection, &both)?;
     let copy = job_at(&connection, &urgent, 2, true);
     assign_waiting(&connection, &both, all)?;
     assert_eq!(node_of(&connection, &copy).0, "");
@@ -3945,7 +5044,7 @@ fn copies_never_preempt_skip_pinned_pieces_and_failures_do_not_look_fast() -> Re
     )?;
     let pinned_first = job_at(&connection, &pinned, 1, false);
     record_event(&connection, "node-b", "sb2", complete(&pinned_first))?;
-    copy_slow_pieces(&connection)?;
+    copy_slow_pieces(&connection, &both)?;
     assert_eq!(pieces_of(&connection, &pinned).len(), 2);
     // A Worker whose piece failed after 1 s is not taken as fast.
     let failing = batch((1, 3), None, 0)?;

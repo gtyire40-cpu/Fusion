@@ -43,6 +43,22 @@ pub(crate) fn ensure_schema(connection: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+/// Notes in the log that `node_id` was left out of compiling for a wrong
+/// object of `unit`.
+pub(crate) fn log_left_out(data_dir: &std::path::Path, node_id: &str, unit: &str) {
+    let noted = crate::open_database(data_dir).and_then(|connection| {
+        let name: String = connection.query_row(
+            "SELECT node_name FROM nodes WHERE node_id = ?1",
+            [node_id],
+            |row| row.get(0),
+        )?;
+        let unit: String = unit.chars().take(200).collect();
+        log(&connection, "compile-out", Some((node_id, &name)), &unit)
+    });
+    // Without the dashboard there is no log: the Master's output says it.
+    let _ = noted;
+}
+
 fn log(
     connection: &Connection,
     action: &str,
@@ -90,6 +106,8 @@ pub(super) struct Asked {
     retry_on: Vec<String>,
     cpu_millicores: u32,
     memory_mib: u64,
+    /// `--cpus auto --memory auto`.
+    auto_limits: bool,
     min_cpus: u32,
     min_memory_mib: u64,
     /// Which cache to clear: shared or local.
@@ -219,6 +237,7 @@ impl Dashboard {
                 "state": node.state,
                 "paused": node.paused,
                 "drained": node.drained,
+                "wrong_objects": node.wrong_objects,
                 "last_seen_ms": node.last_seen_ms,
                 "protocol": node.protocol,
                 "version": version,
@@ -462,6 +481,13 @@ impl Dashboard {
                 )?;
                 json!({ "ok": true, "running": running })
             }
+            "compile-in" => {
+                let (id, name) = crate::jobs::resolve_node(&connection, node)?;
+                if crate::set_wrong_objects(&connection, &id, false)? {
+                    log(&connection, "compile-in", Some((&id, &name)), "")?;
+                }
+                json!({ "ok": true })
+            }
             "drain-all" => {
                 let changed = connection.execute(
                     "UPDATE nodes SET drained = ?1 WHERE drained != ?1
@@ -577,6 +603,8 @@ impl Dashboard {
                         priority: asked.priority,
                         memory_max_bytes: mib(asked.memory_mib),
                         cpu_millicores: (asked.cpu_millicores > 0).then_some(asked.cpu_millicores),
+                        auto_memory: asked.auto_limits,
+                        auto_cpu: asked.auto_limits,
                         pids_max: None,
                         min_cpus: (asked.min_cpus > 0).then_some(asked.min_cpus),
                         min_memory_bytes: mib(asked.min_memory_mib),

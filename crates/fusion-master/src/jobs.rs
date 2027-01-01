@@ -12,6 +12,8 @@ mod cache;
 mod dispatch;
 mod events;
 mod files;
+mod fit;
+mod foresee;
 mod show;
 mod submit;
 #[cfg(test)]
@@ -21,6 +23,8 @@ pub(crate) use cache::*;
 pub use dispatch::*;
 pub use events::*;
 pub use files::*;
+pub(crate) use fit::*;
+use foresee::*;
 pub use show::*;
 pub use submit::*;
 
@@ -76,6 +80,11 @@ pub(crate) const CHOOSING: &str = "waiting for the Master to choose a Worker";
 /// it only takes free room on a Worker where its type is cacheable, never
 /// freezes or stops others, and is cancelled when its room is needed.
 pub const SPECULATIVE: i64 = -2;
+/// Phase 7b: how long a batch waits before it is tied to one of two sheets
+/// that the same number of Workers have: a Worker that connects a moment
+/// later settles it. Measured 31-12-2026: with three Workers just started,
+/// a batch sent at once went whole to the odd one in 9 of 23 runs.
+pub(crate) const TIE_WAIT_MS: i64 = 3000;
 
 /// Predictive Compute 1c: confirmed results (distinct keys, no dispute) a
 /// cacheable type and version needs before any of them is reused. A
@@ -285,6 +294,16 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
         // Predictive Compute 1b: the job running the same request that this
         // one waits for; when it completes, this one takes its result.
         ("waits_for", "TEXT"),
+        // FCM: the limits it left to Fusion (`--memory auto`, `--cpus auto`),
+        // as bits (see jobs/fit.rs; NULL: none).
+        ("auto_limits", "INTEGER"),
+        // FCM A1: threads that wanted a CPU at once (NULL: unknown).
+        ("busy_threads", "INTEGER"),
+        // Predictive Compute 2 (see jobs/foresee.rs): a request still to be
+        // looked at (1: it came, 2: it ended), and the rule that made a
+        // hint (NULL: somebody sent it).
+        ("foresee", "INTEGER"),
+        ("hint_rule", "TEXT"),
     ] {
         if !columns.iter().any(|existing| existing == column) {
             connection.execute(
@@ -322,6 +341,36 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
     // The hint brake looks for requests of a type by when they came.
     connection.execute(
         "CREATE INDEX IF NOT EXISTS jobs_by_type_created ON jobs (job_type, created_ms)",
+        [],
+    )?;
+    // FCM: whether one of a type ran out of the memory chosen for it, and
+    // the type's last measured jobs.
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS jobs_short ON jobs (job_type) WHERE auto_limits >= 4",
+        [],
+    )?;
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS jobs_measured ON jobs (job_type, finished_ms)
+         WHERE used_cpu_usec > 0",
+        [],
+    )?;
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS jobs_unlimited ON jobs (job_type, finished_ms)
+         WHERE used_cpu_usec > 0 AND cpu_millicores IS NULL",
+        [],
+    )?;
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS jobs_held_back ON jobs (job_type, finished_ms)
+         WHERE busy_threads >= 2",
+        [],
+    )?;
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS jobs_to_foresee ON jobs (foresee) WHERE foresee IS NOT NULL",
+        [],
+    )?;
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS jobs_requests ON jobs (created_ms)
+         WHERE hint_until_ms IS NULL AND batch_id IS NULL",
         [],
     )?;
     // A new batch reads its type's last pieces (see `type_factors`).
@@ -488,10 +537,13 @@ impl ConnectedWorkers {
             .map(|link| (link.session.clone(), link.commands.clone()))
     }
 
-    /// Tests: `node_id` holds a job channel (its commands go nowhere).
+    /// Tests: `node_id` holds a job channel; its commands come out here.
     #[cfg(test)]
-    pub(crate) fn connect_for_test(&self, node_id: &str) {
-        let (commands, _) = mpsc::channel(1);
+    pub(crate) fn connect_for_test(
+        &self,
+        node_id: &str,
+    ) -> mpsc::Receiver<Result<MasterJobCommand, Status>> {
+        let (commands, sent) = mpsc::channel(1);
         self.0.lock().expect("worker map lock").insert(
             node_id.to_owned(),
             WorkerLink {
@@ -499,6 +551,7 @@ impl ConnectedWorkers {
                 commands,
             },
         );
+        sent
     }
 
     /// The nodes with an open job channel now.

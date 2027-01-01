@@ -4,7 +4,7 @@
 
 Un único almacén de resultados de trabajos completos: identificar un cálculo, validar su resultado, guardarlo y reutilizarlo cuando se vuelve a pedir exactamente el mismo cálculo.
 
-**Estado (23-12-2026):** el almacén mínimo está hecho y probado en el laboratorio con los equipos reales, construido como la fase 1a–1c del [cálculo anticipado](computo-predictivo.md): clave K = H(R, E), confirmación con dos ejecuciones, cuarentena y calificación de cada tipo (sección 13). El comparador de PNG `png-pixels-1` (sección 4.4) y la procedencia de cada resultado en `fusion job show` y en el panel están programados y probados en el ASUS. Falta lo demás: entorno portátil y raíz cerrada. Forma parte de la [arquitectura computacional](arquitectura-computacional.md), junto con el [gestor de núcleos](gestor-de-nucleos.md) y el [cálculo anticipado](computo-predictivo.md). Ninguna parte se da por terminada sin una prueba en los equipos reales.
+**Estado (23-12-2026):** el almacén mínimo está hecho y probado en el laboratorio con los equipos reales, construido como la fase 1a–1c del [cálculo anticipado](computo-predictivo.md): clave K = H(R, E), confirmación con dos ejecuciones, cuarentena y calificación de cada tipo (sección 13). El comparador de PNG `png-pixels-1` (sección 4.4) está probado en el ASUS y en el X280; la procedencia de cada resultado en `fusion job show` y en el panel, en el ASUS. Falta lo demás: entorno portátil y raíz cerrada. Forma parte de la [arquitectura computacional](arquitectura-computacional.md), junto con el [gestor de núcleos](gestor-de-nucleos.md) y el [cálculo anticipado](computo-predictivo.md). Ninguna parte se da por terminada sin una prueba en los equipos reales.
 
 **Cómo leer este documento:**
 
@@ -33,7 +33,7 @@ Todo lo de esta tabla es **[Hecho]**: está en el código actual.
 | Almacén por clave con escritura atómica, recorte por último uso (al pasar del máximo, baja al 90 %) y bloqueo mientras se calcula | [cache.rs](../crates/fusion-build/src/cache.rs) | El almacén local |
 | Archivos de los trabajos por SHA-256: las entradas se descargan una vez, se reanudan si se cortan y solo se usan si su contenido coincide con su SHA-256 | [artifacts.rs](../crates/fusion-worker/src/artifacts.rs) | Integridad de los bytes |
 | Salidas subidas al Master por SHA-256 (`outputs_json`) y limpieza de los archivos que ningún trabajo necesita | `jobs.rs` | Los bytes de un resultado ya se guardan una vez |
-| Comprobación por muestreo de la compilación (1 de cada 32) y aviso al Master, que borra el objeto | [cc.rs](../crates/fusion-build/src/cc.rs), [placement.rs](../crates/fusion-master/src/placement.rs) | Un precedente de validación. El aviso solo está probado en local; en los equipos sigue pendiente |
+| Comprobación por muestreo de la compilación (1 de cada 32) y aviso al Master, que borra el objeto | [cc.rs](../crates/fusion-build/src/cc.rs), [placement.rs](../crates/fusion-master/src/placement.rs) | Un precedente de validación. El aviso está probado con un equipo real averiado a propósito (31-12-2026), pero el muestreo normal solo descubrió 3 de 76 objetos malos. Desde entonces, al primero se aparta al equipo y se olvida todo lo que hizo |
 | Sandbox con bubblewrap, sin red, con entorno limpio y `/home`, `/root`, `/run`, `/tmp`, `/var`, `/mnt`, `/media`, `/srv` y los contadores de energía ocultos | [sandbox.rs](../crates/fusion-worker/src/sandbox.rs) | El aislamiento sobre el que se apoya la identidad (con sus límites, sección 5) |
 | `program_sha256`, versión del tipo e `idempotent` | `job-types.json`, `JobStart` | Parte de la identidad |
 | Paquete del compilador con huella (`toolchain_id`) que corre igual en cualquier Worker | `toolchain.rs` | El precedente del entorno portátil (sección 4.3) |
@@ -119,7 +119,7 @@ La misma que en el cálculo anticipado: versión de la clave, tipo, versión dec
 - **Por defecto, igualdad binaria:** mismo SHA-256 de cada archivo de salida.
 - **[Propuesta] Equivalencia semántica** (por ejemplo, gzip frente a pigz, o PNG con una fecha en sus metadatos): solo con un comparador que declara el dueño del tipo. La versión del comparador entra en la clave.
 - **Riesgo:** un comparador con fallos acepta resultados malos. Por eso nunca es la opción por defecto.
-- **[Hecho, probado en el ASUS, 23-12-2026]** Primer comparador, `png-pixels-1`: dos PNG son el mismo resultado si sus píxeles decodificados son exactamente iguales, aunque cambien la compresión, los filtros, el entrelazado, el texto o la fecha. Lo calcula el Master sobre sus archivos, sin tocarlos; un archivo roto se compara byte a byte. En el ASUS, dos renders de Blender que antes quedaban en disputa quedan confirmados y la cuarta petición sale de la caché en 0 s. Límite conocido y aceptado: dos programas distintos (por ejemplo, Blender e ImageMagick) que escriben los mismos píxeles no dan la misma huella, porque cada uno pone sus propios bloques auxiliares (perfil de color, `pHYs`…), que sí cuentan por precaución; dentro de un mismo tipo de trabajo no importa, porque las dos ejecuciones usan el mismo programa. Falta la prueba con el X280 para cerrar el prototipo. Campo `comparator` en [tipos de trabajo](tipos-de-trabajo.md).
+- **[Hecho, probado en el ASUS y el X280, 23-12-2026]** Primer comparador, `png-pixels-1`: dos PNG son el mismo resultado si sus píxeles decodificados son exactamente iguales, aunque cambien la compresión, los filtros, el entrelazado, el texto o la fecha. Lo calcula el Master sobre sus archivos, sin tocarlos; un archivo roto se compara byte a byte. En el ASUS, dos renders de Blender que antes quedaban en disputa quedan confirmados y la cuarta petición sale de la caché en 0 s. Límite conocido y aceptado: dos programas distintos (por ejemplo, Blender e ImageMagick) que escriben los mismos píxeles no dan la misma huella, porque cada uno pone sus propios bloques auxiliares (perfil de color, `pHYs`…), que sí cuentan por precaución; dentro de un mismo tipo de trabajo no importa, porque las dos ejecuciones usan el mismo programa. El mismo día, con el X280 haciendo los renders: dos fotogramas, cada uno renderizado dos veces con bytes distintos, quedaron confirmados y la petición siguiente salió de la caché en 0 s. Campo `comparator` en [tipos de trabajo](tipos-de-trabajo.md).
 
 ### 4.5 Clave
 
@@ -158,13 +158,14 @@ Siguiendo *Build Systems à la Carte* (Mokhov, Mitchell y Peyton Jones), FCC usa
 1. `cacheable: true` en `job-types.json`, programa ELF y sandbox activo.
 2. **Raíz cerrada:** solo se monta el paquete con hash (programa, librerías y datos declarados) e `in/`, en lugar de `/`. Si el programa no funciona así, no es cacheable.
    - **[Hecho] X4:** xz, zstd, gcc, ffmpeg, Python y Blender funcionan así en los tres equipos. Pero la raíz tiene que ser el **paquete completo**: la sacada de una sola ejecución no sirve para otra entrada (gcc necesita otras cabeceras y Python otros módulos).
+   - **[Hecho, 31-12-2026]** Programado como `"closed_root": true` ([tipos de trabajo](tipos-de-trabajo.md#51-raíz-cerrada-closed_root-true)), por ahora opcional: un tipo `cacheable` que no lo lleve sigue viendo todo `/`, y `fusion worker types` lo avisa. El hueco era real: en el X280, con la misma clave, cambiar una letra del sistema daba otra imagen en ImageMagick y ffmpeg. Con la raíz cerrada, Python, ImageMagick, ffmpeg y gcc se reutilizan en 0,07 s, y al cambiar la letra o una tabla de datos se calculan de nuevo sin reiniciar el Worker.
    - **[Hecho]** Un archivo de menos puede colgar el programa sin error (Blender): la ejecución en raíz cerrada necesita un límite de tiempo.
 3. Sin `FUSION_JOB_ID` en su entorno; hilos fijados por Fusion (y dentro de R); zona horaria, `SOURCE_DATE_EPOCH` y `PYTHONHASHSEED` fijos.
-4. Sin `dlopen` de módulos fuera del paquete y sin carpetas `read_only`.
+4. Sin `dlopen` de módulos fuera del paquete, y carpetas `read_only` solo con raíz cerrada (entran en E).
 5. **Calificación:** la del cálculo anticipado (10 ejecuciones con 3 entradas distintas en al menos 2 Workers, todas iguales), variando a propósito los hilos, la afinidad y el momento.
 6. Lo que no cumpla todo esto se ejecuta siempre: nunca se sirve de la caché.
 
-Con estas condiciones, Blender, Python y Ray quedan fuera de momento, como ya decía el cálculo anticipado.
+Con la raíz cerrada, Python ya entra. Blender por su adaptador y Ray siguen fuera de momento.
 
 ### 5.3 Manifiesto de lecturas (investigación)
 
@@ -268,15 +269,19 @@ Estado el 23-12-2026. Lo **[Hecho]** está en el código, con pruebas automátic
 | `jobs.rs` | Confirmación con dos ejecuciones; si difieren, disputa y cuarentena del tipo hasta una versión nueva; un tipo solo se reutiliza con 3 resultados confirmados (calificación) | **[Hecho]** |
 | `clean_files()` | Conserva los archivos de los resultados usados en los últimos 7 días; un resultado sin usar en ese tiempo se borra | **[Hecho]** (sin cuota propia en bytes) |
 | `job-types.json` | `cacheable` y `hardware_sensitive` | **[Hecho]** |
-| `job-types.json` | `comparator`: hoy `png-pixels-1` (sección 4.4) | **[Hecho]** en el ASUS; falta el X280 |
+| `job-types.json` | `comparator`: hoy `png-pixels-1` (sección 4.4) | **[Hecho]**, probado en el ASUS y el X280 |
 | `JobTypeInfo` | Huella E de cada tipo: SHA-256 del programa, nombre del programa, librerías que resuelve el cargador, argumentos fijos y arquitectura (más la CPU si es `hardware_sensitive`) | **[Hecho]** |
-| `sandbox.rs` | Raíz cerrada para los tipos cacheables | **[Propuesta]** |
+| `closed_root.rs` | Raíz cerrada para los tipos cacheables que la piden | **[Hecho]**, probado en el X280 |
 | Entorno portátil | Un paquete con huella que viaja a cada Worker (sección 4.3) | **[Propuesta]** |
-| Panel y `fusion job show` | Procedencia del resultado: calculado aquí, confirmado, reutilizado de qué trabajo y Worker, o en disputa | **[Hecho]**, probado en el ASUS |
+| Panel y `fusion job show` | Procedencia del resultado: calculado aquí, confirmado (y si fue en el mismo equipo o en otro: uno averiado que falle siempre igual se da la razón a sí mismo), reutilizado de qué trabajo y Worker, o en disputa | **[Hecho]**, probado en el ASUS |
 
 ## 14. Experimentos
 
 Se describen en la [arquitectura computacional](arquitectura-computacional.md#4-experimentos): X1 (repetición), X2 (determinismo), X3 (coste de la clave), X4 (fugas y raíz cerrada), X5 (equivalencia de entornos), X10 (capas de caché) y X11 (coste del quórum).
+
+**Medido en el ASUS (31-12-2026, 16 hilos, enchufado, un Worker en el mismo equipo, 5 rondas; `target/rm/tres/tres.py`).** Un cálculo de Python de 0,9 s con raíz cerrada. Una petición suelta repetida: de 0,93 a 0,07 s (14 veces), **aceptado** por la regla del plan. Un lote de 24 trozos repetido: de 21,3 a 0,39 s, y con 1 trozo nuevo de 24, 1,35 s; los dos **aceptados**, y la CPU de 19 s a nada. Límite: ese lote sin límites corre de un trozo en uno, así que la ganancia frente a calcularlo bien repartido sería menor (medido por la noche: bien repartido con `auto`, de 2,65 a 0,31 s, 8,6 veces, **aceptado**; el lote repetido contra el lote sin límites, 104 veces, salió **no concluyente** porque 0,2 s varía mucho de una ronda a otra, RSD 66 %). Confirmar cuesta lo mismo que calcular: la segunda vez, 21,1 s. 231 claves y una sola salida por clave.
+
+**X1 medido (01-01-2027) sobre una copia de seguridad de la base de un Fusion en uso (320 trabajos del 30-11 al 31-12-2026, casi todos pruebas).** Donde de verdad se gasta es `blender-render`: 53 trabajos y 5,15 horas de CPU. El 88 % de esa CPU (4,5 h, 21 ejecuciones) repetía una receta ya hecha: la misma escena por su huella y los mismos fotogramas. Muchas eran mediciones hechas a propósito, así que no es el uso normal de nadie, pero dice lo que hay. Ninguna repetición dio los mismos bytes, así que con igualdad binaria no se habría reutilizado nada. Con los píxeles (`png-pixels-1`, decodificados aparte sobre 264 de los 266 PNG, que seguían en disco): en el mismo equipo, los 72 grupos de receta, fotograma y equipo con dos o más ejecuciones dieron exactamente los mismos píxeles; entre equipos distintos, los 48 fotogramas hechos en más de uno dieron píxeles algo distintos (como mucho 11 de 255). Es lo que pide la clave: reutilizar solo en el mismo entorno (`hardware_sensitive` mete el modelo y las banderas de la CPU). En ese Fusion el tipo no guardaba resultados (0 de 53): la Blender que se marca en el panel se da de alta sin `cacheable`, sin comparador y sin aislamiento. Limitaciones: un solo dueño, un mes, y repeticiones en su mayoría de pruebas. Guiones en `target/rm/x1`.
 
 ## Referencias
 

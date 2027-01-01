@@ -20,6 +20,8 @@ pub const DEFAULT_MAX_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 const ENTRIES: &str = "v1";
 /// Lock files of the units being compiled.
 const COMPILING: &str = "compiling";
+/// Per machine, the keys of the objects it sent and nobody checked.
+const RECEIVED: &str = "received";
 
 pub struct Cache {
     root: PathBuf,
@@ -101,6 +103,68 @@ impl Cache {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
             _ => Ok(()),
         }
+    }
+
+    /// Deletes the entries whose messages start with `start`; returns how
+    /// many.
+    pub fn remove_starting(&self, start: &[u8]) -> Result<u64> {
+        let mut removed = 0;
+        for (path, _, _) in self.list()? {
+            let mut head = vec![0; MAGIC.len() + 8 + start.len()];
+            let same = fs::File::open(&path)
+                .and_then(|mut file| file.read_exact(&mut head))
+                .is_ok()
+                && head.starts_with(MAGIC)
+                && head.ends_with(start);
+            if same && fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    fn received_path(&self, from: &str) -> PathBuf {
+        let name = crate::compiler::hex(crate::compiler::sha256(from.as_bytes()).as_ref());
+        self.root.join(RECEIVED).join(name)
+    }
+
+    /// Notes that the entry of `key` is an object `from` sent and nobody
+    /// checked, for [`Cache::forget_received`].
+    // shortcut: a line per object received, kept after the entry is trimmed
+    // (65 bytes); prune it in `trim` if these lists ever grow large.
+    pub fn received(&self, from: &str, key: &str) -> Result<()> {
+        let path = self.received_path(from);
+        Self::create_private_dir(path.parent().expect("directory"))?;
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        // One write: lines of compilers running at once never mix.
+        file.write_all(format!("{key}\n").as_bytes())?;
+        Ok(())
+    }
+
+    /// Deletes every entry noted as sent by `from` (it was caught sending a
+    /// wrong object); returns how many.
+    pub fn forget_received(&self, from: &str) -> Result<u64> {
+        let path = self.received_path(from);
+        // Taken first: what arrives meanwhile starts a new list.
+        let taken = path.with_extension(format!("{}-{}", std::process::id(), unique()));
+        match fs::rename(&path, &taken) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+            other => other?,
+        }
+        let mut removed = 0;
+        for key in fs::read_to_string(&taken)?.lines() {
+            if key.len() == 64
+                && key.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && fs::remove_file(self.entry_path(key)).is_ok()
+            {
+                removed += 1;
+            }
+        }
+        fs::remove_file(&taken)?;
+        Ok(removed)
     }
 
     pub fn put(&self, key: &str, entry: &Entry) -> Result<()> {
@@ -357,6 +421,37 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[test]
+    fn what_a_machine_sent_unchecked_is_forgotten_and_nothing_else() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = Cache::open(dir.path().to_path_buf());
+        for key in [KEY_A, KEY_B] {
+            cache.put(key, &entry(1, 10)).expect("put");
+        }
+        // Any name a machine can have; a line that is no key is ignored.
+        cache.received("../x", KEY_A).expect("note");
+        cache.received("../x", "../../etc").expect("note");
+        cache.received("t410", KEY_B).expect("note");
+        assert_eq!(cache.forget_received("../x").expect("forget"), 1);
+        assert_eq!(cache.get(KEY_A).expect("get"), None);
+        assert!(cache.get(KEY_B).expect("get").is_some());
+        assert_eq!(cache.forget_received("../x").expect("again"), 0);
+
+        cache.put(KEY_A, &entry(1, 10)).expect("put");
+        cache
+            .put(
+                KEY_B,
+                &Entry {
+                    stderr: b"w1\n".to_vec(),
+                    object: Vec::new(),
+                },
+            )
+            .expect("put");
+        assert_eq!(cache.remove_starting(b"w1\n").expect("remove"), 1);
+        assert!(cache.get(KEY_A).expect("get").is_some());
+        assert_eq!(cache.get(KEY_B).expect("get"), None);
     }
 
     #[test]

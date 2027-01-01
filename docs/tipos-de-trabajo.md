@@ -47,7 +47,9 @@ El Worker lee el archivo al arrancar: tras cambiarlo, hay que reiniciarlo. Antes
 | `files` | `true`: recibe archivos en `in/` (solo lectura) y devuelve lo que deje en `out/`. |
 | `sandbox` | `true`: corre en una caja de bubblewrap (sección 5). `false`: sin caja, con acceso a todo lo de tu usuario. Dilo siempre: ver el aviso de la sección 5. |
 | `read_only` | Con `sandbox`: carpetas que se ven dentro de la caja, en solo lectura y en la misma ruta (por ejemplo un entorno de Python en tu carpeta personal). Hasta 16; nunca una que contenga los datos del Worker. |
-| `cacheable` | `true`: el Master puede reutilizar su resultado para la misma petición en un Worker con el mismo entorno, una vez que dos ejecuciones dieron la misma salida (ver [Cálculo anticipado](computo-predictivo.md)). Solo para un programa ELF con `sandbox` y `files` a `true`, sin adaptador ni `read_only`. Se reutilizan los archivos de `out/`, no la salida de la consola. |
+| `cacheable` | `true`: el Master puede reutilizar su resultado para la misma petición en un Worker con el mismo entorno, una vez que dos ejecuciones dieron la misma salida (ver [Cálculo anticipado](computo-predictivo.md)). Solo para un programa ELF con `sandbox` y `files` a `true`, sin adaptador y, salvo con `closed_root`, sin `read_only`. Se reutilizan los archivos de `out/`, no la salida de la consola. |
+| `predict` | `true`: el Master puede calcular por adelantado, en el sitio libre de este equipo, lo que el historial dice que se va a pedir ([cálculo anticipado](computo-predictivo.md#fase-2-historial)). Solo con `cacheable`. |
+| `closed_root` | `true`: dentro de la caja solo ve su programa, las bibliotecas que usa y las carpetas de `read_only`, no el resto del sistema. Con `cacheable`, todo eso entra en la clave del resultado (sección 5.1). Los Workers 0.1.8 y anteriores no conocen este campo y apagan el tipo que lo lleve. |
 | `hardware_sensitive` | Con `cacheable`: su resultado depende de la CPU; solo comparten resultado Workers con el mismo modelo y flags de CPU. |
 | `inner_threads` | Hilos para las bibliotecas que usa el programa (`OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`), como mucho los del trabajo; 1 o más. Para un programa que ya abre un proceso por CPU (un `multiprocessing.Pool` de Python): sin esto, cada proceso abriría tantos hilos como CPUs tiene el trabajo (en el T410, 5 veces más lento). `FUSION_THREADS` y `{threads}` siguen siendo los del trabajo; `nproc` lee `OMP_NUM_THREADS`, así que dentro del trabajo dice ese número. Con `cacheable`, forma parte de su entorno. Los Workers 0.1.6 y anteriores no arrancan con esta clave. |
 | `comparator` | Con `cacheable`: cómo compara el Master dos resultados. `"png-pixels-1"`: dos PNG cuentan como iguales si sus píxeles decodificados son exactamente iguales, aunque cambien la compresión, los filtros, el entrelazado, el texto (`tEXt`, `zTXt`, `iTXt`) o la fecha (`tIME`); por ejemplo, la fecha y el tiempo de render que Blender escribe en cada PNG. Los demás bloques del PNG (gamma, perfil de color, tamaño físico…) sí cuentan, así que dos programas distintos que escriben los mismos píxeles no dan el mismo resultado (cada uno pone sus propios bloques). Sin tolerancia: un solo valor distinto ya es otro resultado. Un archivo que no es un PNG correcto, y cualquier otro archivo, se compara byte a byte. Lo decide siempre el Master, y los archivos guardados no se tocan. `"png-pixels-2"`: lo mismo, pero el texto también cuenta, salvo una lista cerrada de claves que cambian en cada ejecución (`Date`, `RenderTime` y los tiempos de Cycles de Blender, la clave estándar `Creation Time` y las `date:*` de ImageMagick); `tIME` sigue sin contar. El texto que puede tener significado (XMP, parámetros de un generador, `Frame` o `Camera` de Blender) se compara; el comprimido (`zTXt`, o `iTXt` comprimido), por sus bytes comprimidos, sin descomprimirlo (con el mismo programa y las mismas bibliotecas sale igual). El archivo entregado es el de una ejecución, con sus fechas, que nadie ha confirmado. `png-pixels-1` mantiene sus reglas, porque los resultados guardados dependen de ellas. Los Workers 0.1.6 y anteriores no conocen `png-pixels-2` y rechazan un tipo que lo pida. Sin `comparator`: byte a byte. |
@@ -89,6 +91,35 @@ Su carpeta de instalación se ve en solo lectura (si el programa está suelto en
 
 Úsala siempre que el programa reciba archivos de otros o no sea del todo de confianza. No la uses si el programa necesita red. Si necesita archivos de fuera de su carpeta de instalación, enséñaselos con `read_only`.
 
+### 5.1 Raíz cerrada (`"closed_root": true`)
+
+Sin ella, un trabajo ve todo el sistema en solo lectura. Para la seguridad basta, pero no para reutilizar resultados: la clave de un resultado cuenta el programa y sus bibliotecas, y no una letra de `/usr/share/fonts` o un ajuste de `/etc`. Si eso cambia, el resultado guardado se entregaría igual. Con la raíz cerrada, lo que no está en la clave no está en la caja.
+
+```json
+{
+  "rotulo": {
+    "program": "/usr/bin/convert",
+    "allow_args": true,
+    "files": true, "sandbox": true, "cacheable": true, "closed_root": true,
+    "read_only": ["/etc/ImageMagick-6", "/usr/lib/x86_64-linux-gnu/ImageMagick-6.9.12", "/usr/share/fonts/truetype/dejavu"]
+  },
+  "calculo": {
+    "program": "/usr/bin/python3",
+    "fixed_args": ["/opt/calculo/calculo.py"], "allow_args": true,
+    "files": true, "sandbox": true, "cacheable": true, "closed_root": true,
+    "read_only": ["/usr/lib/python3.12", "/opt/calculo"]
+  }
+}
+```
+
+- **Qué ve:** el programa, sus bibliotecas, lo que pongas en `read_only` (carpetas o archivos), las bibliotecas que necesiten los programas y módulos que haya ahí dentro, y el idioma `C.UTF-8`. Además, `/proc` y `/dev`, que siguen siendo los del equipo: si el resultado depende de la CPU, pon también `hardware_sensitive`.
+- **Qué fija:** `TZ=UTC0`, `PYTHONHASHSEED=0` y `SOURCE_DATE_EPOCH=315532800` (1-1-1980), y quita `FUSION_JOB_ID`. Así, un programa que por la fecha o el azar no se repetía puede reutilizarse.
+- **Si cambia algo** de lo que ve (una actualización, un archivo tuyo), el Worker lo nota antes de cada trabajo y cada 20 segundos, calcula la clave otra vez y avisa al Master. No hay que reiniciar. Hasta entonces, el Master aún puede entregar un resultado anterior.
+- **Si falta algo,** el programa falla o, algún programa raro, se queda esperando: pon siempre un `--timeout`. Para saber qué archivos usa: `strace -f -e trace=file programa …`, y pon sus carpetas en `read_only`.
+- **Coste:** al arrancar, el Worker lee entero todo lo que el tipo ve. En el X280, 6,5 s para cuatro tipos (Python, ImageMagick, ffmpeg y gcc). Cada trabajo tarda lo mismo que sin ella, salvo programas con cientos de bibliotecas (ffmpeg, +0,1 s). No pongas carpetas que cambien solas.
+- **Programa:** tiene que ser ELF. Para un script, pon su intérprete en `program` y el script en `fixed_args`. No vale con `adapter` ni en una red privada.
+- **Con una ficha,** se elige al autorizarla: `fusion worker types add ficha.json --program … --read-only … --closed-root`.
+
 ## 6. Enviar trabajos (en el Master)
 
 Un trabajo:
@@ -122,7 +153,7 @@ Cada Worker libre coge el siguiente trozo, y un trozo cuyo Worker se cae se rein
 - Fusion comprueba que cada archivo es el que mandó el Worker, no que el Worker lo calculara bien.
 
 **Varios trozos a la vez en un Worker:**
-- Un trozo sin `--cpus` ni `--memory` ocupa todo el presupuesto del Worker, así que cada Worker hace uno cada vez.
+- Un trozo sin `--cpus` o sin `--memory` lleva `auto` en lo que falte (desde la versión siguiente a la 0.1.8): los primeros ocupan el Worker entero y los demás solo lo que usaron esos, así que caben varios. Con `--cpus all --memory all`, el Worker entero y uno cada vez, como antes.
 - Con lo que necesita un trozo (por ejemplo `--cpus 1 --memory 256M`), cada Worker hace a la vez tantos como le quepan. Un Worker sin cgroups (`--allow-unlimited`) no los acepta, porque no puede aplicar esos límites.
 - Con `"sandbox": true`, los archivos de entrada no se copian para cada trozo: el trozo ve el de la caché, en solo lectura. Sin caja se copian, y con muchos trozos y archivos grandes las copias pueden frenar el disco durante segundos.
 
@@ -154,7 +185,7 @@ ffmpeg -f concat -safe 0 -i lista.txt -c copy junto.mp4
 
 **`--per auto`:** si no sabes cuántos números poner en cada trozo, Fusion lo elige: trozos de unos 3 s según lo que tardaron los últimos lotes del mismo tipo, pero nunca menos de 4 trozos por hilo de los Workers conectados. La primera vez, sin historial, va de 1 en 1. Siempre dice qué eligió y por qué. Con unidades de 10 ms, en el ASUS y el T410, un lote de 2000 tardó 2,3 s en lugar de 35 s. Si cada número tarda segundos, elige 1, como sin `--per`.
 
-**Memoria:** sin `--memory`, cada trabajo reserva toda la memoria del presupuesto del Worker, así que un Worker solo hace un trozo a la vez. Para trozos pequeños de un solo hilo, pide `--cpus 1 --memory 256M` (o lo que necesite el programa): así caben varios a la vez en cada Worker.
+**Memoria:** con `--memory all`, cada trabajo reserva toda la memoria del presupuesto del Worker, así que un Worker solo hace un trozo a la vez. Si no sabes cuánto necesita, no la pongas (es `auto`) y Fusion lo mide ([planificador](planificador.md#límites-automáticos)). Si lo sabes, para trozos pequeños de un solo hilo pide `--cpus 1 --memory 256M` (o lo que necesite el programa): así caben varios a la vez en cada Worker.
 
 ## 8. Fichas: partir y unir sin scripts (formato en pruebas)
 
@@ -192,6 +223,8 @@ fusion worker types add video-achica.json --program /usr/bin/ffmpeg
 
 Enseña la orden exacta y pregunta antes de instalar. No admite shells ni intérpretes (`sh`, `python`, `awk`…): ejecutarían lo que mandase el Master. El programa corre siempre en la caja. Si alguien cambia luego un solo byte de la ficha, ese tipo queda apagado la próxima vez que arranque el Worker. `fusion worker types remove video-achica` la quita, también al reiniciarlo.
 
+**Sin terminal en ese equipo**, lo mismo desde su propio panel (`http://127.0.0.1:50056/`), en **Tipos de trabajo**: lista lo que ese equipo sabe hacer y, de cada ficha de su carpeta `types.d`, si está autorizada aquí o por qué no funciona. «Autorizar…» pide la ruta del programa, el tiempo máximo, las carpetas que puede leer y si no se le enseña nada más del sistema; luego enseña la orden entera y la huella, igual que el terminal, y solo instala si dices que sí. «Quitar» saca la ficha y su autorización. El archivo de la ficha hay que dejarlo en `types.d` desde el equipo: el panel no sube nada.
+
 **En el Master**, con ese mismo archivo:
 
 ```bash
@@ -200,7 +233,7 @@ fusion type list
 fusion type run video-achica --input "video=mis vídeos/" --set height=720 --out pequeños
 ```
 
-También desde el panel, en **Aplicaciones → Biblioteca de aplicaciones → Tus fichas** (sale cuando hay alguna guardada): enseña qué equipos tienen cada ficha, pide los valores, cuenta los trozos de cada equipo y guarda el resultado. Las rutas son las del equipo del Master y se escriben a mano. Va una ficha a la vez, sin límites de CPU ni memoria; para lo demás, el terminal. Si el Master se reinicia a mitad, el lote sigue y se recoge con `fusion type collect`.
+También desde el panel, en **Aplicaciones → Biblioteca de aplicaciones → Tus fichas** (sale cuando hay alguna guardada): enseña qué equipos tienen cada ficha, pide los valores, cuenta los trozos de cada equipo y guarda el resultado. Las rutas son las del equipo del Master y se escriben a mano. Va una ficha a la vez, con [límites automáticos](planificador.md#límites-automáticos); para poner otros, el terminal. Si el Master se reinicia a mitad, el lote sigue y se recoge con `fusion type collect`.
 
 - `--input NOMBRE=ARCHIVO` se puede repetir. Una carpeta vale por los archivos que tiene justo dentro: no cuentan los ocultos, ni las subcarpetas, ni los que no acaben como pide la ficha. Los nombres pueden llevar letras, números, espacios y `. _ - ( ) & +`; con otro signo (una coma, por ejemplo), hay que cambiarles el nombre.
 - Un nombre es siempre la última ficha importada con él. También se puede dar el archivo (`fusion type run video-achica.json …`): se usa ese, sin cambiar lo que significa el nombre.
@@ -209,7 +242,7 @@ También desde el panel, en **Aplicaciones → Biblioteca de aplicaciones → Tu
 - `--out` tiene que ser un nombre nuevo: Fusion no escribe encima de nada.
 - `--per N`, solo si la ficha parte por números (`range`): cuántos van en cada trozo. Sin él, lo elige Fusion. `--cpus`, `--memory`, `--node`, `--at`, `--timeout` y `--retries` son como en `fusion job submit`.
 - Ctrl+C deja de esperar, pero el lote sigue. Con `--no-wait`, en lugar de `--out`, ni siquiera espera. Luego se recoge con `fusion type collect <lote> pequeños`.
-- **Muchos archivos pequeños:** añade `--cpus 1 --memory 512M` (o lo que gaste el programa), si tus equipos aplican límites (sección 5): si ninguno lo hace, el lote se queda esperando. Sin límites, cada equipo hace un solo trozo a la vez (con `--node` se le mandan todos). Con 48 textos de 3 MB comprimidos entre dos equipos, 37 s en vez de 59–77 s.
+- **Muchos archivos pequeños:** sin poner límites ya es `--cpus auto --memory auto`. También vale `--cpus 1 --memory 512M` (lo que gaste el programa) si tus equipos aplican límites (sección 5): si ninguno lo hace, con cantidades fijas el lote se queda esperando. Con `--cpus all --memory all`, cada equipo hace un solo trozo a la vez (con `--node` se le mandan todos); sin poner nada ya es `auto`. Con 48 textos de 3 MB comprimidos entre dos equipos, 37 s en vez de 59–77 s.
 - Solo se une un lote completo. Si falta un trozo, dice cuál, y no escribe nada.
 
 **Las claves de la ficha:**
@@ -227,7 +260,7 @@ También desde el panel, en **Aplicaciones → Biblioteca de aplicaciones → Tu
 | `requires_limits` | Opcional: `cpu`, `memory`, `processes`. El Worker solo la ofrece si aplica de verdad esos límites. |
 | `cacheable` | Opcional: `true` si el programa da siempre los mismos bytes con lo mismo. Los trozos que un equipo ya hizo dos veces igual se entregan sin repetirlos (y hace falta que ese tipo tenga ya 3 resultados confirmados). Así, al añadir un vídeo a la carpeta solo se calcula ese. Cambiar la ficha, el programa o sus bibliotecas empieza de cero. |
 
-Un lote usa una sola ficha. `fusion type run` usa siempre la del Master: un equipo con otra del mismo nombre no trabaja, y `fusion job show` dice por qué. Con `fusion job submit --range`, trabaja la que tengan más equipos.
+Un lote usa una sola ficha. `fusion type run` usa siempre la del Master: un equipo con otra del mismo nombre no trabaja, y `fusion job show` dice por qué. Con `fusion job submit --range`, trabaja la que tengan más equipos. Si empatan (dos equipos, una cada uno), el lote espera unos segundos antes de elegir, por si se conecta otro que desempate; `fusion job show` lo dice mientras tanto. Pasado ese rato, elige una y sigue.
 
 ## 9. Límites que hay que saber
 

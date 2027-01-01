@@ -574,11 +574,12 @@ fn print_job_limits(connection: &Connection, job_id: &str) -> Result<()> {
         Option<u32>,
         Option<i64>,
         Option<bool>,
+        bool,
     );
-    let (memory, cpu, pids, eff_memory, eff_cpu, eff_pids, enforced): LimitRow = connection
+    let (memory, cpu, pids, eff_memory, eff_cpu, eff_pids, enforced, auto): LimitRow = connection
         .query_row(
         "SELECT memory_max_bytes, cpu_millicores, pids_max, eff_memory_max_bytes, eff_cpu_millicores,
-                eff_pids_max, limits_enforced
+                eff_pids_max, limits_enforced, auto_limits IS NOT NULL
          FROM jobs WHERE job_id = ?1",
         [job_id],
         |row| {
@@ -590,6 +591,7 @@ fn print_job_limits(connection: &Connection, job_id: &str) -> Result<()> {
                 row.get(4)?,
                 row.get(5)?,
                 row.get(6)?,
+                row.get(7)?,
             ))
         },
     )?;
@@ -615,6 +617,15 @@ fn print_job_limits(connection: &Connection, job_id: &str) -> Result<()> {
             "Límites pedidos: memoria {m}, CPU {c}, procesos {p}"
         )
     );
+    if auto {
+        println!(
+            "{}",
+            t!(
+                "  (auto: chosen by Fusion from what jobs like this one used)",
+                "  (auto: los elige Fusion según lo que usaron trabajos como este)"
+            )
+        );
+    }
     let unlimited = t!("not limited", "sin límite");
     let (m, c, p) = (
         bytes(eff_memory, &unlimited),

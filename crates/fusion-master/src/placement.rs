@@ -77,6 +77,9 @@ struct Setup {
     /// compiles what is placed on [`LOCAL`] and never gets its own units
     /// as a Worker.
     client: Option<String>,
+    /// The compiler itself, when it is this machine's: what a Worker makes
+    /// with it can be compared here.
+    compiler: Option<PathBuf>,
 }
 
 /// A compiler's setup, done by the first unit that needs it.
@@ -91,6 +94,9 @@ struct State {
     waiters: HashMap<(String, Ticket), oneshot::Sender<bool>>,
     /// Workers being calibrated, per package.
     calibrating: HashSet<(String, String)>,
+    /// Workers whose calibration unit gave this machine's own object, per
+    /// package, since the Master started or they were let back.
+    checked: HashSet<(String, String)>,
     /// Logical CPUs and display name of each Worker seen (its slots when it
     /// does not announce them).
     workers: HashMap<String, (usize, String)>,
@@ -302,6 +308,7 @@ impl Planner {
                     arch: manifest.arch,
                     key,
                     client: None,
+                    compiler: Some(real),
                 },
                 seconds,
             ))
@@ -345,6 +352,7 @@ impl Planner {
                 arch: manifest.arch,
                 key,
                 client: Some(client.to_owned()),
+                compiler: None,
             },
             seconds,
             slots,
@@ -408,7 +416,9 @@ impl Planner {
             .collect()
     }
 
-    /// Times the calibration unit on a Worker; the hub records it.
+    /// Times the calibration unit on a Worker; the hub records it. One that
+    /// returns another object than this machine's is left out before it
+    /// gets any unit of a build.
     async fn calibrate(self: &Arc<Self>, node_id: &str, setup: &Setup) {
         let source = calibration::source();
         let unit = CompileUnit {
@@ -425,6 +435,7 @@ impl Planner {
             tree: None,
         };
         let name = self.name_of(node_id);
+        let mut objects = Vec::new();
         // Twice: the fastest counts (the first may read from a cold disk).
         for _ in 0..2 {
             let request = UnitRequest {
@@ -433,7 +444,9 @@ impl Planner {
                 timeout_secs: CALIBRATION_TIMEOUT_SECS,
             };
             match self.api.compile(request).await {
-                Ok(result) if result.error.is_empty() && result.exit_code == 0 => {}
+                Ok(result) if result.error.is_empty() && result.exit_code == 0 => {
+                    objects.push(result.object_zstd);
+                }
                 Ok(result) => {
                     let error = if result.error.is_empty() {
                         String::from_utf8_lossy(&result.diagnostics).into_owned()
@@ -463,7 +476,14 @@ impl Planner {
             }
         }
         let calibrated = self.api.hub.calibration(node_id, &setup.toolchain_id);
-        if let Some(seconds) = calibrated {
+        let wrong = match &setup.compiler {
+            Some(compiler) if !objects.is_empty() => differ(compiler, &unit, &objects).await,
+            _ => false,
+        };
+        if wrong {
+            let unit = fusion_i18n::t!("the calibration unit", "la unidad de calibración");
+            self.leave_out(node_id, &unit).await;
+        } else if let Some(seconds) = calibrated {
             println!(
                 "{}",
                 fusion_i18n::t!(
@@ -478,6 +498,8 @@ impl Planner {
             state
                 .benched
                 .insert(key.clone(), Instant::now() + BENCH_TIME);
+        } else if !wrong && setup.compiler.is_some() {
+            state.checked.insert(key.clone());
         }
         state.calibrating.remove(&key);
     }
@@ -515,12 +537,17 @@ impl Planner {
     }
 
     fn name_of(&self, node_id: &str) -> String {
-        self.state
-            .lock()
-            .expect("state lock")
-            .workers
-            .get(node_id)
-            .map_or_else(|| node_id.to_owned(), |(_, name)| name.clone())
+        let known = |state: &State| state.workers.get(node_id).map(|(_, name)| name.clone());
+        if let Some(name) = known(&self.state.lock().expect("state lock")) {
+            return name;
+        }
+        // Not connected since the Master started (an object of its in the
+        // shared cache): read once.
+        let details = crate::blocking(|| worker_details(&self.api.data_dir, node_id));
+        let name = details.1.clone();
+        let mut state = self.state.lock().expect("state lock");
+        state.workers.entry(node_id.to_owned()).or_insert(details);
+        name
     }
 
     /// Brings the scheduler of `setup` in line with the connected Workers:
@@ -539,7 +566,7 @@ impl Planner {
             .into_iter()
             // The client compiles its own share as LOCAL.
             .filter(|node| setup.client.as_ref() != Some(node))
-            .filter(|node| self.api.hub.held(node).is_none())
+            .filter(|node| self.api.hub.takes_units(node))
             .filter(|node| {
                 self.api.hub.features(node).is_some_and(|features| {
                     features.protocol >= fusion_network::protocol::COMPILE_UNITS
@@ -610,7 +637,11 @@ impl Planner {
                         .and_then(|anchors| anchors.get(node))
                         .copied()
                 });
-            match remembered.or(calibration) {
+            let checked = setup.compiler.is_none()
+                || state
+                    .checked
+                    .contains(&(node.clone(), setup.toolchain_id.clone()));
+            match remembered.or(calibration).filter(|_| checked) {
                 Some(seconds) => {
                     known.push((node.clone(), slots, Some(seconds), calibration));
                     // Remembered from before calibrations were kept: one
@@ -662,7 +693,7 @@ impl Planner {
         let mut workers = 0_u32;
         let mut trees = false;
         for node in self.api.workers.node_ids() {
-            if client == Some(node.as_str()) || self.api.hub.held(&node).is_some() {
+            if client == Some(node.as_str()) || !self.api.hub.takes_units(&node) {
                 continue;
             }
             let Some(features) = self.api.hub.features(&node) else {
@@ -715,7 +746,18 @@ impl Planner {
                 .benched
                 .iter()
                 .any(|((_, package), until)| package == toolchain && Instant::now() < *until);
-            let what = if benched {
+            let what = if self
+                .api
+                .workers
+                .node_ids()
+                .iter()
+                .any(|node| self.api.hub.wrong(node))
+            {
+                fusion_i18n::t!(
+                    "a Worker is left out because it returned a wrong object (`fusion nodes list` says which)",
+                    "un Worker está apartado porque devolvió un objeto malo (`fusion nodes list` dice cuál)"
+                )
+            } else if benched {
                 fusion_i18n::t!(
                     "the Workers that could are left out for a minute after failing units",
                     "los Workers que podían quedan fuera un minuto tras fallar unidades"
@@ -786,7 +828,7 @@ impl Planner {
             .workers
             .node_ids()
             .into_iter()
-            .filter(|node| self.api.hub.held(node).is_none())
+            .filter(|node| self.api.hub.takes_units(node))
             .collect();
         let mut state = self.state.lock().expect("state lock");
         let state = &mut *state;
@@ -927,17 +969,77 @@ impl Planner {
 
     /// The result kept for `key`: compiled before, for this node or
     /// another.
-    async fn shared_result(&self, key: Option<&String>) -> Option<UnitResult> {
+    async fn shared_result(&self, key: Option<&String>) -> Option<(UnitResult, String)> {
         let (shared, key) = (Arc::clone(&self.shared), key?.clone());
-        tokio::task::spawn_blocking(move || shared.lookup(&key))
+        let (mut result, maker) = tokio::task::spawn_blocking(move || shared.lookup(&key))
             .await
             .ok()
-            .flatten()
+            .flatten()?;
+        if self.api.hub.wrong(&maker) {
+            return None;
+        }
+        if !maker.is_empty() {
+            result.node_id = self.name_of(&maker);
+        }
+        Some((result, maker))
+    }
+
+    /// Leaves out of compiling the Worker that returned a wrong object for
+    /// `unit`, and forgets every object of its in the shared cache.
+    async fn leave_out(&self, node_id: &str, unit: &str) {
+        let (hub, shared) = (Arc::clone(&self.api.hub), Arc::clone(&self.shared));
+        let (data_dir, node, unit) = (
+            self.api.data_dir.clone(),
+            node_id.to_owned(),
+            unit.to_owned(),
+        );
+        let name = self.name_of(node_id);
+        // Let back, it is checked again first.
+        self.state
+            .lock()
+            .expect("state lock")
+            .checked
+            .retain(|(node, _)| node != node_id);
+        let done = tokio::task::spawn_blocking(move || {
+            let new = hub.leave_out(&data_dir, &node);
+            let forgotten = shared.forget_maker(&node);
+            if let Ok(true) = new {
+                crate::dashboard::admin::log_left_out(&data_dir, &node, &unit);
+            }
+            (new, forgotten)
+        })
+        .await;
+        match done {
+            Ok((Ok(true), Ok(forgotten))) => eprintln!(
+                "{}",
+                fusion_i18n::t!(
+                    "{name} is left out of compiling: it returned a wrong object. {forgotten} object(s) of its removed from the shared cache. To let it back: `fusion nodes allow-compile {name}`.",
+                    "{name} queda apartado de compilar: devolvió un objeto malo. Borrados de la caché compartida {forgotten} objeto(s) suyos. Para readmitirlo: `fusion nodes allow-compile {name}`."
+                )
+            ),
+            Ok((Ok(false), Ok(_))) | Err(_) => {}
+            Ok((Err(error), _)) => eprintln!(
+                "{}",
+                fusion_i18n::t!(
+                    "Leaving {name} out of compiling could not be saved: {error:#}",
+                    "No se pudo guardar que {name} queda apartado de compilar: {error:#}"
+                )
+            ),
+            Ok((_, Err(error))) => eprintln!(
+                "{}",
+                fusion_i18n::t!(
+                    "Removing the objects of {name} from the shared cache failed: {error}",
+                    "Falló el borrado de los objetos de {name} de la caché compartida: {error}"
+                )
+            ),
+        }
     }
 
     /// Sends a unit's result, then waits for the client to end the call:
     /// if its sample check got another object, it says so first, and the
-    /// shared cache forgets this one (`stored` first puts it there).
+    /// Worker that made it (`maker`; empty: this machine) is left out
+    /// (`stored` first puts the result in the shared cache).
+    #[allow(clippy::too_many_arguments)]
     async fn reply(
         &self,
         out: &mpsc::Sender<Result<PlaceReply, Status>>,
@@ -946,9 +1048,13 @@ impl Planner {
         shared_key: Option<&String>,
         stored: Option<tokio::task::JoinHandle<()>>,
         name: &str,
+        maker: &str,
     ) {
         let from = match result.node_id.as_str() {
-            _ if result.from_cache => fusion_i18n::t!("the shared cache", "la caché compartida"),
+            made if result.from_cache => fusion_i18n::t!(
+                "the shared cache (made by {made})",
+                "la caché compartida (lo hizo {made})"
+            ),
             "" => "this machine".to_owned(),
             node => node.to_owned(),
         };
@@ -975,6 +1081,9 @@ impl Planner {
             );
             if let Some(key) = shared_key {
                 self.shared.forget(key);
+            }
+            if !maker.is_empty() {
+                self.leave_out(maker, name).await;
             }
         }
     }
@@ -1034,10 +1143,10 @@ impl Planner {
         } else {
             self.shared_key(&unit).await
         };
-        if let Some(result) = self.shared_result(shared_key.as_ref()).await {
+        if let Some((result, maker)) = self.shared_result(shared_key.as_ref()).await {
             self.api.hub.record_launch(launcher, true);
-            let name = request_name(&request);
-            self.reply(&out, &mut inbound, result, shared_key.as_ref(), None, name)
+            let (key, name) = (shared_key.as_ref(), request_name(&request));
+            self.reply(&out, &mut inbound, result, key, None, name, &maker)
                 .await;
             return;
         }
@@ -1085,7 +1194,7 @@ impl Planner {
             .node_ids()
             .into_iter()
             .filter(|node| {
-                self.api.hub.held(node).is_some()
+                !self.api.hub.takes_units(node)
                     || (tree
                         && !self
                             .api
@@ -1173,10 +1282,10 @@ impl Planner {
                 asking = false;
                 self.learn_size(&unit);
                 shared_key = self.shared_key(&unit).await;
-                if let Some(result) = self.shared_result(shared_key.as_ref()).await {
+                if let Some((result, maker)) = self.shared_result(shared_key.as_ref()).await {
                     self.api.hub.record_launch(launcher, true);
-                    let name = request_name(&request);
-                    self.reply(&out, &mut inbound, result, shared_key.as_ref(), None, name)
+                    let (key, name) = (shared_key.as_ref(), request_name(&request));
+                    self.reply(&out, &mut inbound, result, key, None, name, &maker)
                         .await;
                     return;
                 }
@@ -1209,6 +1318,15 @@ impl Planner {
                         let Ok((ticket, on, result)) = joined else { continue };
                         on_nodes.retain(|node| *node != on);
                         let started = placed.get(&ticket).copied().unwrap_or(now);
+                        // Caught meanwhile: what it was compiling is not used.
+                        let result = if self.api.hub.wrong(&on) {
+                            Err(fusion_i18n::t!(
+                                "left out: it returned a wrong object",
+                                "apartado: devolvió un objeto malo"
+                            ))
+                        } else {
+                            result
+                        };
                         match result {
                             Ok(result) if result.error.is_empty() => {
                                 if on != LOCAL {
@@ -1233,15 +1351,21 @@ impl Planner {
                                 // Kept for the next build that has it. Started
                                 // before the reply, so a client that ends at
                                 // once and builds again finds it there.
+                                let maker = if on == LOCAL { String::new() } else { on };
                                 let keep = shared_key.clone().map(|key| {
                                     let (shared, result) =
                                         (Arc::clone(&self.shared), result.clone());
+                                    let (hub, maker) = (Arc::clone(&self.api.hub), maker.clone());
                                     tokio::task::spawn_blocking(move || {
-                                        shared.store(&key, &result);
+                                        shared.store(&key, &result, &maker);
+                                        // Caught while this was being stored.
+                                        if hub.wrong(&maker) {
+                                            shared.forget(&key);
+                                        }
                                     })
                                 });
-                                let name = request_name(&request);
-                                self.reply(&out, &mut inbound, result, shared_key.as_ref(), keep, name)
+                                let (key, name) = (shared_key.as_ref(), request_name(&request));
+                                self.reply(&out, &mut inbound, result, key, keep, name, &maker)
                                     .await;
                                 return;
                             }
@@ -1428,6 +1552,34 @@ impl Drop for TicketGuard<'_> {
     }
 }
 
+/// Whether any of a Worker's `objects` of `unit` differs from the one this
+/// machine makes. Not if this machine does not repeat its own.
+async fn differ(compiler: &Path, unit: &CompileUnit, objects: &[Vec<u8>]) -> bool {
+    use std::io::Read;
+    let here = || async {
+        let result = compile_here(compiler, unit).await.ok()?;
+        (result.exit_code == 0)
+            .then(|| zstd::decode_all(&result.object_zstd[..]).ok())
+            .flatten()
+    };
+    let Some(expected) = here().await else {
+        return false;
+    };
+    let same = |object: &Vec<u8>| {
+        let mut got = Vec::new();
+        zstd::stream::read::Decoder::new(&object[..])
+            .and_then(|decoder| {
+                // A byte more than expected is enough to tell.
+                decoder
+                    .take(expected.len() as u64 + 1)
+                    .read_to_end(&mut got)
+            })
+            .is_ok()
+            && got == expected
+    };
+    !objects.iter().all(same) && here().await.is_some_and(|again| again == expected)
+}
+
 /// A copy of a unit compiled by the Master itself, on this machine: the
 /// same command a Worker runs (and `fusion cc` when told to compile here),
 /// so the object is the same. Stopped (the compiler killed) if the attempt
@@ -1456,6 +1608,9 @@ async fn compile_here(compiler: &Path, unit: &CompileUnit) -> Result<UnitResult,
         .args(fusion_build::remote::compile_args(
             &unit.args, unit.cxx, work_text,
         ))
+        // As on a Worker: with -g, a translated GCC writes translated names
+        // in the object.
+        .env("LC_ALL", "C")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
         .output()
@@ -1879,7 +2034,36 @@ mod tests {
             arch: "x86_64".to_owned(),
             key: "t".repeat(64),
             client: None,
+            compiler: None,
         }
+    }
+
+    /// A Worker caught once stays out, also after the Master starts again,
+    /// until its owner lets it back.
+    #[tokio::test]
+    async fn a_worker_that_returned_a_wrong_object_is_out_until_let_back() {
+        let (dir, planner) = planner();
+        crate::initialize_database(dir.path()).expect("new database");
+        let connection = open_database(dir.path()).expect("database");
+        for node in ["w1", "w2"] {
+            connection
+                .execute(
+                    "INSERT INTO nodes (node_id, node_name, protocol_version, last_seen_ms)
+                     VALUES (?1, ?1, '9', 0)",
+                    [node],
+                )
+                .expect("node");
+        }
+        let hub = &planner.api.hub;
+        assert!(hub.takes_units("w1"));
+        planner.leave_out("w1", "a.c").await;
+        assert!(!hub.takes_units("w1") && hub.takes_units("w2"));
+        let restarted = crate::build::UnitHub::default();
+        restarted.refresh_wrong(&connection).expect("read");
+        assert!(!restarted.takes_units("w1") && restarted.takes_units("w2"));
+        crate::allow_compile(dir.path(), "w1").expect("let back");
+        hub.refresh_wrong(&connection).expect("read");
+        assert!(hub.takes_units("w1"));
     }
 
     #[test]
@@ -1980,6 +2164,110 @@ mod tests {
         let scheduler = &state.schedulers[&setup.toolchain_id];
         assert!(!scheduler.is_running(second));
         assert!(!scheduler.anything_waiting());
+    }
+
+    /// A Worker that always returns wrong objects never gets a unit of a
+    /// build: its calibration unit gives it away.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worker_whose_calibration_object_is_wrong_gets_no_units() {
+        use fusion_proto::v1::{JobComplete, master_job_command::Command, worker_job_event::Event};
+        let Ok(gcc) = fusion_build::compiler::resolve(std::ffi::OsStr::new("gcc")) else {
+            eprintln!("skipped: no gcc");
+            return;
+        };
+        let (dir, planner) = planner();
+        crate::initialize_database(dir.path()).expect("new database");
+        let connection = open_database(dir.path()).expect("database");
+        let setup = Setup {
+            toolchain_id: "a".repeat(64),
+            compiler: Some(gcc.clone()),
+            ..setup()
+        };
+        let store = toolchain_dir(dir.path());
+        std::fs::create_dir_all(&store).expect("store");
+        std::fs::write(store.join(format!("{}.ftc", setup.toolchain_id)), "").expect("package");
+        let mut scheduler = Scheduler::new(1000);
+        scheduler.add_node(LOCAL, 4, true);
+        planner
+            .state
+            .lock()
+            .expect("state lock")
+            .schedulers
+            .insert(setup.key.clone(), scheduler);
+        for (node, broken) in [("good", false), ("bad", true)] {
+            connection
+                .execute(
+                    "INSERT INTO nodes (node_id, node_name, protocol_version, last_seen_ms)
+                     VALUES (?1, ?1, '9', 0)",
+                    [node],
+                )
+                .expect("node");
+            planner.api.hub.set_node(
+                node,
+                fusion_network::protocol::COMPILE_UNITS,
+                Some(CompileSupport {
+                    available: true,
+                    arch: "x86_64".to_owned(),
+                    slots: 2,
+                    machine: "another machine".to_owned(),
+                    ..CompileSupport::default()
+                }),
+                None,
+            );
+            let mut commands = planner.api.workers.connect_for_test(node);
+            let (hub, gcc) = (Arc::clone(&planner.api.hub), gcc.clone());
+            tokio::spawn(async move {
+                while let Some(Ok(command)) = commands.recv().await {
+                    let Some(Command::Submit(job)) = command.command else {
+                        continue;
+                    };
+                    let unit = job.compile.expect("unit");
+                    let made = compile_here(&gcc, &unit).await.expect("compile");
+                    let mut object = zstd::decode_all(&made.object_zstd[..]).expect("object");
+                    if broken {
+                        let middle = object.len() / 2;
+                        object[middle] ^= 1;
+                    }
+                    let done = Event::Complete(JobComplete {
+                        job_id: job.job_id,
+                        object_zstd: zstd::encode_all(&object[..], 1).expect("zstd"),
+                        run_millis: 100,
+                        ..JobComplete::default()
+                    });
+                    assert!(hub.take_event(node, &done));
+                }
+            });
+        }
+        let nodes = || {
+            let mut nodes =
+                planner.state.lock().expect("state lock").schedulers[&setup.key].node_ids();
+            nodes.sort();
+            nodes
+        };
+        // Known from before the restart: still nothing until it is checked.
+        planner
+            .api
+            .hub
+            .record_calibration("bad", &setup.toolchain_id, 1.0);
+        let calibrations = planner.calibrate_new(&setup);
+        assert_eq!(calibrations.len(), 2);
+        assert_eq!(nodes(), [LOCAL]);
+        for calibration in calibrations {
+            calibration.await.expect("calibration");
+        }
+        assert_eq!(nodes(), ["good", LOCAL]);
+        assert!(planner.api.hub.wrong("bad") && !planner.api.hub.wrong("good"));
+        assert!(planner.calibrate_new(&setup).is_empty());
+        // Let back without being repaired: checked, and out again.
+        crate::allow_compile(dir.path(), "bad").expect("let back");
+        planner.api.hub.refresh_wrong(&connection).expect("read");
+        let again = planner.calibrate_new(&setup);
+        assert_eq!(again.len(), 1);
+        for calibration in again {
+            calibration.await.expect("calibration");
+        }
+        assert_eq!(nodes(), ["good", LOCAL]);
+        assert!(planner.api.hub.wrong("bad"));
     }
 
     #[test]

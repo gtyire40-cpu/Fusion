@@ -78,7 +78,7 @@ fn a_sandbox_opened_on_purpose_is_noticed() {
     for dir in ["in", "out"] {
         std::fs::create_dir_all(job.join(dir)).expect("dirs");
     }
-    let good = sandbox::sandbox_args(Path::new("/"), &job, "1", "1", "1", &[]);
+    let good = sandbox::sandbox_args(Path::new("/"), &job, "1", "1", "1", &[], None);
     let codes = |args: &[OsString]| -> Vec<String> {
         // One that cannot even be looked at is not used either.
         let found = isolation::inspect(Path::new(BINARY), &bwrap, args);
@@ -366,7 +366,7 @@ fn a_program_beside_the_workers_data_does_not_see_it() {
     // Ubuntu), it does what its own name says.
     for program in [share.join("cat"), data.join("cat")] {
         std::fs::copy("/bin/cat", &program).expect("program");
-        let args = sandbox::sandbox_args(&program, &job, "1", "1", "1", &[]);
+        let args = sandbox::sandbox_args(&program, &job, "1", "1", "1", &[], None);
         let reads = |path: &Path| {
             let output = Command::new(&bwrap)
                 .args(&args)
@@ -394,4 +394,78 @@ fn a_program_beside_the_workers_data_does_not_see_it() {
             assert!(found.iter().any(|one| one.code == "I4"), "{found:?}");
         }
     }
+}
+
+/// FCC, the closed root for real: the job sees its folder and nothing else
+/// of the system, its result is reused, and changing the folder is enough
+/// for the next one to be computed again, without restarting anything.
+#[test]
+fn a_closed_root_shows_only_what_the_result_depends_on() {
+    if bwrap().is_none() {
+        return;
+    }
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let worker_dir = tempfile::tempdir().expect("tempdir");
+    let shown = tempfile::tempdir_in("/var/tmp").expect("shown");
+    let table = shown.path().join("table");
+    std::fs::write(&table, "one\n").expect("table");
+    // Only what the shell does by itself: there is no `cat` in there.
+    let script = format!(
+        r#"read -r seen < {table:?}; echo "$1 $seen" > out/result
+           echo "id=$FUSION_JOB_ID zone=$TZ"
+           for path in /etc /usr/bin/env /usr/share /home /run/fusion; do
+               [ -e "$path" ] && echo "SEES $path"; done; true"#
+    );
+    std::fs::write(
+        worker_dir.path().join("job-types.json"),
+        serde_json::json!({ "closed": {
+            "program": "/bin/sh", "fixed_args": ["-c", script, "closed"], "allow_args": true,
+            "sandbox": true, "files": true, "cacheable": true, "closed_root": true,
+            "read_only": [shown.path()],
+        } })
+        .to_string(),
+    )
+    .expect("job types");
+    let ports = common::free_ports();
+    let (_master, _master_out, fingerprint) = start_master(data_dir.path(), ports);
+    let _worker = common::start_worker_on(
+        data_dir.path(),
+        worker_dir.path(),
+        ports,
+        &fingerprint,
+        "e2e-worker",
+        &["--allow-unlimited", "--no-systemd-scope"],
+        &format!("e2e-closed-{}", ports[1]),
+    );
+    let files = tempfile::tempdir().expect("tempdir");
+    let run = |argument: &str| {
+        let job = submit(data_dir.path(), &["closed", "--", argument]);
+        wait_for_state(data_dir.path(), &job, "completed");
+        let to = files.path().join(&job);
+        let to = to.to_str().expect("UTF-8");
+        common::fusion(data_dir.path(), &["job", "fetch", &job, to]);
+        let result = std::fs::read_to_string(Path::new(to).join("result")).expect("result");
+        let (logs, _) = common::fusion_output(data_dir.path(), &["job", "logs", &job]);
+        (result, logs)
+    };
+    // Three confirmed results of the type, two runs each, and then reused.
+    for argument in ["a", "b", "c", "a", "b", "c"] {
+        let (result, logs) = run(argument);
+        assert_eq!(result, format!("{argument} one\n"));
+        assert!(logs.contains("id= zone=UTC0"), "{logs}");
+        assert!(!logs.contains("SEES"), "{logs}");
+    }
+    let (result, logs) = run("a");
+    assert_eq!(result, "a one\n");
+    assert!(!logs.contains("zone="), "it ran again: {logs}");
+    // As an update of the system would: the Worker looks every minute, and
+    // before each job it runs. Another request makes it look now.
+    std::fs::write(&table, "two\n").expect("table");
+    assert_eq!(run("new").0, "new two\n");
+    let (result, logs) = run("a");
+    assert_eq!(result, "a two\n");
+    assert!(
+        logs.contains("zone="),
+        "an old result was delivered: {logs}"
+    );
 }

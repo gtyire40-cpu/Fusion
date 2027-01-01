@@ -1,5 +1,7 @@
 //! Which Worker gets each waiting job, and when it is sent.
 
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+
 use super::*;
 
 /// Free places a Worker's command channel needs to be sent more: one
@@ -88,7 +90,9 @@ pub async fn run_dispatcher(
                     )
                 ),
             }
-            match held_nodes(&connection, true) {
+            match held_nodes(&connection, true)
+                .and_then(|held| Ok(hub.refresh_wrong(&connection).map(|()| held)?))
+            {
                 Ok(held) => hub.set_held(held),
                 Err(error) => eprintln!(
                     "{}",
@@ -126,7 +130,7 @@ pub async fn run_dispatcher(
                     )
                 );
             }
-            if let Err(error) = copy_slow_pieces(&connection) {
+            if let Err(error) = copy_slow_pieces(&connection, &connected) {
                 eprintln!(
                     "{}",
                     fusion_i18n::t!(
@@ -203,6 +207,14 @@ pub async fn run_dispatcher(
                 if let Err(error) = keep_to_sheet(&connection, &mut commands, &types)
                     .and_then(|()| mark_not_idempotent(&connection, &mut commands, &types))
                     .and_then(|()| use_results(&connection, &mut commands, &types))
+                    // A round takes 16 jobs: with these done from the store
+                    // the rest of a batch goes now, not at the next tick
+                    // (24 pieces took 0.09-0.45 s, measured 31-12-2026).
+                    .map(|reused| {
+                        if reused {
+                            JOB_ENDED.notify_one();
+                        }
+                    })
                     .and_then(|()| requeue_if_paused(&connection, &node_id, &mut commands))
                 {
                     // Not sent without those checks: tried again the next time.
@@ -256,7 +268,7 @@ const WAITING: &str = "job_id, job_type, timeout_secs, COALESCE(timeout_default,
                     req_type_version, batch_id, copy_of IS NOT NULL,
                     (SELECT original.node_id FROM jobs AS original
                      WHERE original.job_id = jobs.copy_of AND original.state IN ('dispatched', 'running')),
-                    run_id IS NOT NULL, pids_max, req_sheet";
+                    run_id IS NOT NULL, pids_max, req_sheet, COALESCE(auto_limits, 0)";
 
 type WaitingJob = (
     String,
@@ -265,10 +277,12 @@ type WaitingJob = (
     i64,
     Option<String>,
     bool,
+    i64,
 );
 
 /// A job waiting for a Worker: its ID, what it asks for, its placement,
-/// priority, batch, and whether it is a copy of a slow piece.
+/// priority, batch, whether it is a copy of a slow piece, and the limits it
+/// left to Fusion.
 fn waiting_job(row: &rusqlite::Row) -> rusqlite::Result<WaitingJob> {
     use crate::assign::Wanted;
     let inputs = row.get::<_, Option<String>>(11)?;
@@ -337,8 +351,15 @@ fn waiting_job(row: &rusqlite::Row) -> rusqlite::Result<WaitingJob> {
         row.get::<_, i64>(10)?,
         row.get::<_, Option<String>>(13)?,
         row.get::<_, bool>(14)?,
+        row.get::<_, i64>(19)?,
     ))
 }
+
+/// When the dispatcher last looked for results to compute again.
+static LAST_AGAIN: AtomicI64 = AtomicI64::new(0);
+/// What the Workers last said of the types computed ahead (a hash of their
+/// environments): a change is looked at at once, not up to a minute later.
+static LAST_SEEN: AtomicU64 = AtomicU64::new(0);
 
 /// Phase 5a: gives the jobs sent without `--node` a Worker among the
 /// `connected` ones, by priority and then oldest first, and records why
@@ -353,6 +374,38 @@ pub(super) fn assign_waiting(
 ) -> Result<()> {
     use crate::assign::{Choice, choose, preempt};
     expire_speculative(connection)?;
+    let types = foreseen_types(connected, &support);
+    let now = now_unix_ms()?;
+    let mut guessed = foresee(connection, &types, now);
+    // Once a minute is enough to notice that a program was updated, unless
+    // a Worker already said so.
+    let seen = {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        for (name, infos) in &types {
+            name.hash(&mut hash);
+            infos
+                .iter()
+                .for_each(|info| info.environment.hash(&mut hash));
+        }
+        hash.finish()
+    };
+    if LAST_SEEN.swap(seen, Ordering::Relaxed) != seen
+        || now - LAST_AGAIN.load(Ordering::Relaxed) > 60_000
+    {
+        LAST_AGAIN.store(now, Ordering::Relaxed);
+        guessed = guessed.and_then(|()| again(connection, &types, now));
+    }
+    // A guess never holds back what was asked for.
+    if let Err(error) = guessed {
+        eprintln!(
+            "{}",
+            t!(
+                "WARNING: could not compute ahead: {error:#}",
+                "AVISO: no se pudo calcular por adelantado: {error:#}"
+            )
+        );
+    }
     // Chosen, and its Worker went or stopped taking jobs before it was sent:
     // nobody else would take it back. A member of a group waits for its whole
     // group again.
@@ -379,11 +432,13 @@ pub(super) fn assign_waiting(
         return Ok(());
     }
     let mut candidates = load_candidates(connection, connected, support)?;
+    // None on battery either.
     // shortcut: at most one speculative job per Worker; a budget S in CPU and memory if one is not enough.
     let mut speculating: HashSet<String> = connection
         .prepare_cached(
             "SELECT DISTINCT node_id FROM jobs WHERE priority = ?1 AND node_id != ''
-             AND state IN ('queued', 'dispatched', 'running')",
+             AND state IN ('queued', 'dispatched', 'running')
+             UNION SELECT node_id FROM nodes WHERE on_battery = 1",
         )?
         .query_map([SPECULATIVE], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
@@ -391,13 +446,28 @@ pub(super) fn assign_waiting(
     let mut paces: HashMap<String, BatchPace> = HashMap::new();
     // Per batch without a sheet yet: the one its first piece here chose, and
     // the batches tied to it.
-    let mut sheets: HashMap<String, Option<String>> = HashMap::new();
+    let mut sheets: HashMap<String, (Option<String>, bool)> = HashMap::new();
     let mut tied: HashSet<String> = HashSet::new();
-    // Per type: whether its hints are braked (see hint_brake).
-    let mut brakes: HashMap<String, Option<(i64, i64)>> = HashMap::new();
+    // Per type and rule: whether its hints are braked (see hint_brake).
+    type Brake = Option<(i64, i64)>;
+    let mut brakes: HashMap<(String, Option<String>), Brake> = HashMap::new();
+    // Per type and batch: the limits that fit it (see fit).
+    let mut fits: HashMap<(String, Option<String>), Fit> = HashMap::new();
     // The files each Worker had in its last jobs (so has in its cache).
     let mut has: HashMap<String, HashSet<String>> = HashMap::new();
-    for (job_id, mut wanted, placement, priority, batch_id, copy) in waiting {
+    for (job_id, mut wanted, placement, priority, batch_id, copy, auto) in waiting {
+        if auto != 0 {
+            let of = (wanted.job_type.clone(), batch_id.clone());
+            let fit = match fits.get(&of) {
+                Some(fit) => *fit,
+                None => {
+                    let found = fit(connection, &of.0, of.1.as_deref(), now)?;
+                    fits.insert(of, found);
+                    found
+                }
+            };
+            put_fit(&mut wanted, auto, fit);
+        }
         for candidate in &candidates {
             let mut bytes = 0;
             if !wanted.input_files.is_empty() && !has.contains_key(&candidate.node_id) {
@@ -415,10 +485,26 @@ pub(super) fn assign_waiting(
         }
         let untied = batch_id.as_ref().filter(|_| wanted.sheet.is_none());
         if let Some(batch_id) = untied {
-            wanted.sheet = sheets
+            let (sheet, clear) = sheets
                 .entry(batch_id.clone())
                 .or_insert_with(|| crate::assign::batch_sheet(&wanted, &candidates))
                 .clone();
+            if !clear && batch_age_ms(connection, batch_id, now)? < TIE_WAIT_MS {
+                let why = t!(
+                    "waiting: as many Workers have one sheet called {:?} as another; it waits a few seconds for more Workers before it chooses",
+                    "esperando: tantos Workers tienen una ficha llamada {:?} como otra; espera unos segundos por si llegan más antes de elegir",
+                    wanted.job_type
+                );
+                if placement.as_deref() != Some(why.as_str()) {
+                    connection.execute(
+                        "UPDATE jobs SET placement = ?2
+                         WHERE job_id = ?1 AND node_id = '' AND state = 'queued'",
+                        params![job_id, why],
+                    )?;
+                }
+                continue;
+            }
+            wanted.sheet = sheet;
         }
         if let Some(batch_id) = &batch_id {
             if !paces.contains_key(batch_id) {
@@ -443,31 +529,49 @@ pub(super) fn assign_waiting(
                 ));
             }
         }
-        if let Some((node_id, name)) = result_holder(connection, &job_id, &wanted, &candidates)? {
+        let mut holder = result_holder(connection, &job_id, &wanted, &candidates)?;
+        // The CPUs are part of what tells a result, and it left them to
+        // Fusion: the one of a run with the whole Worker is as good.
+        if holder.is_none() && auto & AUTO_CPU != 0 && wanted.cpu_millicores.is_some() {
+            let mut whole = wanted.clone();
+            whole.cpu_millicores = None;
+            holder = result_holder(connection, &job_id, &whole, &candidates)?;
+            if holder.is_some() {
+                wanted = whole;
+            }
+        }
+        if let Some((node_id, name)) = holder {
             if let (Some(batch_id), Some(sheet)) = (untied, &wanted.sheet) {
                 if tied.insert(batch_id.clone()) {
                     tie_to_sheet(connection, batch_id, sheet)?;
                 }
             }
             connection.execute(
-                "UPDATE jobs SET node_id = ?2, placement = ?3
+                "UPDATE jobs SET node_id = ?2, placement = ?3, memory_max_bytes = ?4,
+                        cpu_millicores = ?5
                  WHERE job_id = ?1 AND node_id = '' AND state = 'queued'",
                 params![
                     job_id,
                     node_id,
                     fusion_i18n::t!("chosen by the Master: {name}, which has or is computing the same result", "elegido por el Master: {name}, que tiene o está calculando el mismo resultado"
-                    )
+                    ),
+                    wanted.memory_max_bytes.map(i64::try_from).transpose()?,
+                    wanted.cpu_millicores
                 ],
             )?;
             continue;
         }
         let speculative = priority == SPECULATIVE;
         if speculative {
-            let braked = match brakes.get(&wanted.job_type) {
+            let rule: Option<String> = connection
+                .prepare_cached("SELECT hint_rule FROM jobs WHERE job_id = ?1")?
+                .query_row([&job_id], |row| row.get(0))?;
+            let of = (wanted.job_type.clone(), rule);
+            let braked = match brakes.get(&of) {
                 Some(braked) => *braked,
                 None => {
-                    let braked = hint_brake(connection, &wanted.job_type, now_unix_ms()?)?;
-                    brakes.insert(wanted.job_type.clone(), braked);
+                    let braked = hint_brake(connection, &of.0, of.1.as_deref(), now)?;
+                    brakes.insert(of, braked);
                     braked
                 }
             };
@@ -503,13 +607,24 @@ pub(super) fn assign_waiting(
         } else {
             Vec::new()
         };
-        let choice = match choose(&wanted, if speculative { &cacheable } else { &candidates }) {
+        let among = if speculative { &cacheable } else { &candidates };
+        let mut choice = choose(&wanted, among);
+        // The limits Fusion chose do not fit, but the job without them does.
+        if matches!(choice, Choice::Wait(_)) {
+            if let Some(whole) = without_chosen(&wanted, auto) {
+                let chosen = choose(&whole, among);
+                if matches!(chosen, Choice::Chosen(..)) {
+                    (choice, wanted) = (chosen, whole);
+                }
+            }
+        }
+        let choice = match choice {
             // A copy is only a spare run, and a speculative job uses only
             // free room: they never freeze or stop others.
             Choice::Wait(_) if speculative && cacheable.is_empty() => {
                 Choice::Wait(fusion_i18n::t!(
-                    "speculative: waiting for a Worker where its type is cacheable and no other speculative job runs",
-                    "especulativo: esperando un Worker donde su tipo sea cacheable y no haya otro especulativo en marcha"
+                    "speculative: waiting for a Worker, not on battery, where its type is cacheable and no other speculative job runs",
+                    "especulativo: esperando un Worker, sin gastar batería, donde su tipo sea cacheable y no haya otro especulativo en marcha"
                 ))
             }
             Choice::Wait(why) if copy || speculative => Choice::Wait(why),
@@ -566,9 +681,16 @@ pub(super) fn assign_waiting(
                     }
                 }
                 connection.execute(
-                    "UPDATE jobs SET node_id = ?2, placement = ?3
+                    "UPDATE jobs SET node_id = ?2, placement = ?3, memory_max_bytes = ?4,
+                            cpu_millicores = ?5
                      WHERE job_id = ?1 AND node_id = '' AND state = 'queued'",
-                    params![job_id, node_id, why],
+                    params![
+                        job_id,
+                        node_id,
+                        why,
+                        wanted.memory_max_bytes.map(i64::try_from).transpose()?,
+                        wanted.cpu_millicores
+                    ],
                 )?;
                 if let Some((_, left, _)) = batch_id.as_ref().and_then(|id| paces.get_mut(id)) {
                     *left = left.saturating_sub(1);
@@ -589,6 +711,14 @@ pub(super) fn assign_waiting(
         }
     }
     Ok(())
+}
+
+/// How long ago the batch was queued (its first piece).
+fn batch_age_ms(connection: &Connection, batch_id: &str, now: i64) -> Result<i64> {
+    let first: Option<i64> = connection
+        .prepare_cached("SELECT MIN(created_ms) FROM jobs WHERE batch_id = ?1")?
+        .query_row([batch_id], |row| row.get(0))?;
+    Ok(first.map_or(i64::MAX, |created| now - created))
 }
 
 /// Phase 7b: from now on every piece of the batch, its retries and its
@@ -665,10 +795,10 @@ pub(super) fn place_groups(
             .query_map([&run], |row| {
                 Ok((
                     waiting_job(row)?,
-                    row.get::<_, String>(19)?,
                     row.get::<_, String>(20)?,
-                    row.get::<_, bool>(21)?,
-                    row.get::<_, Option<i64>>(22)?,
+                    row.get::<_, String>(21)?,
+                    row.get::<_, bool>(22)?,
+                    row.get::<_, Option<i64>>(23)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -961,68 +1091,115 @@ pub(super) fn type_factors(
     Ok(factors)
 }
 
+/// How long a Worker may be gone before a piece it was sent, and never said
+/// it started, is copied: a network that blinks brings it back sooner.
+const VANISHED_MS: i64 = 15_000;
+
 /// A batch piece that runs much longer than the batch's others (twice
-/// their mean) once nothing of its batch waits: a copy is queued, for
+/// the mean of those with as many CPUs) once nothing of its batch waits: a copy is queued, for
 /// another Worker, and the first of the two to complete counts. So one
 /// slow or vanished Worker does not hold the whole batch back. Never for a
 /// piece sent with --node (placement NULL): it stays where it was sent.
-pub(super) fn copy_slow_pieces(connection: &Connection) -> Result<()> {
+///
+/// One sent to a Worker that vanished before telling that it started has no
+/// time of its own: what counts is how long that Worker has been silent.
+pub(super) fn copy_slow_pieces(connection: &Connection, connected: &[String]) -> Result<()> {
     let now = now_unix_ms()?;
-    let slow = connection
-        .prepare_cached(
-            "SELECT piece.job_id, ?1 - piece.started_ms,
-                    (SELECT AVG(done.finished_ms - done.started_ms) FROM jobs AS done
-                     WHERE done.batch_id = piece.batch_id AND done.state = 'completed')
-             FROM jobs AS piece
-             WHERE piece.batch_id IS NOT NULL AND piece.copy_of IS NULL
-               AND piece.state = 'running' AND piece.cancel_requested = 0
+    let held_back = "piece.batch_id IS NOT NULL AND piece.copy_of IS NULL
+               AND piece.cancel_requested = 0
                AND piece.placement IS NOT NULL
                AND COALESCE(piece.not_idempotent, 0) = 0
                AND NOT EXISTS (SELECT 1 FROM jobs AS twin WHERE twin.copy_of = piece.job_id)
                AND NOT EXISTS (SELECT 1 FROM jobs AS other
-                               WHERE other.batch_id = piece.batch_id AND other.state = 'queued')",
-        )?
+                               WHERE other.batch_id = piece.batch_id AND other.state = 'queued')";
+    let slow = connection
+        .prepare_cached(&format!(
+            "SELECT piece.job_id, ?1 - piece.started_ms,
+                    (SELECT AVG(done.finished_ms - done.started_ms) FROM jobs AS done
+                     WHERE done.batch_id = piece.batch_id AND done.state = 'completed'
+                       AND done.cpu_millicores IS piece.cpu_millicores),
+                    (SELECT AVG(done.finished_ms - done.started_ms) FROM jobs AS done
+                     WHERE done.batch_id = piece.batch_id AND done.state = 'completed')
+             FROM jobs AS piece WHERE piece.state = 'running' AND {held_back}"
+        ))?
         .query_map([now], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)?,
                 row.get::<_, Option<f64>>(2)?,
+                row.get::<_, Option<f64>>(3)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (job_id, running_ms, mean_ms) in slow {
-        let Some(mean_ms) = mean_ms else {
-            continue;
+    let vanished = connection
+        .prepare_cached(&format!(
+            "SELECT piece.job_id, ?1 - nodes.last_seen_ms
+             FROM jobs AS piece JOIN nodes ON nodes.node_id = piece.node_id
+             WHERE piece.state = 'dispatched' AND {held_back}
+               AND nodes.last_seen_ms < ?1 - ?2
+               AND piece.node_id NOT IN (SELECT value FROM json_each(?3))"
+        ))?
+        .query_map(
+            params![now, VANISHED_MS, serde_json::to_string(connected)?],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let slow = slow.into_iter().filter_map(|(job_id, running_ms, alike_ms, any_ms)| {
+        // The first piece with `auto` has the whole Worker and the others
+        // share it: more than twice that one is still normal.
+        let (mean_ms, times) = match alike_ms {
+            Some(alike_ms) => (alike_ms, 2.0),
+            None => (any_ms?, 5.0),
         };
-        if (running_ms as f64) <= 2.0 * mean_ms.max(500.0) {
-            continue;
-        }
+        ((running_ms as f64) > times * mean_ms.max(500.0)).then(|| {
+            let why = t!(
+                "running for {:.0} s, more than {times:.0} times the {:.1} s of this batch's other pieces",
+                "lleva {:.0} s, más de {times:.0} veces los {:.1} s de las otras piezas del lote",
+                running_ms as f64 / 1000.0,
+                mean_ms / 1000.0
+            );
+            (job_id, why)
+        })
+    });
+    let vanished = vanished.into_iter().map(|(job_id, silent_ms)| {
+        let why = t!(
+            "sent to a Worker that never said it started and has been gone for {:.0} s",
+            "enviado a un Worker que no llegó a decir que empezara y que lleva {:.0} s sin conexión",
+            silent_ms as f64 / 1000.0
+        );
+        (job_id, why)
+    });
+    for (job_id, why) in slow.chain(vanished) {
         let copy_id = uuid::Uuid::new_v4().to_string();
-        connection.execute(
+        // It may have ended since it was looked at: nothing would stop its
+        // copy then.
+        let copied = connection.execute(
             &format!(
                 "INSERT INTO jobs (job_id, node_id, job_type, args_json, timeout_secs, state,
                                    max_attempts, created_ms, memory_max_bytes, cpu_millicores,
                                    pids_max, req_min_cpus, req_min_memory_bytes,
                                    req_architectures, timeout_default, placement, priority,
                                    retry_on, inputs_json, batch_id, batch_first, batch_last,
-                                   req_type_version, req_sheet, batch_pieces, copy_of)
+                                   req_type_version, req_sheet, batch_pieces, auto_limits,
+                                   copy_of)
                  SELECT ?2, '', job_type, args_json, timeout_secs, 'queued', 1, ?3,
                         memory_max_bytes, cpu_millicores, pids_max, req_min_cpus,
                         req_min_memory_bytes, req_architectures, timeout_default, '{CHOOSING}',
                         priority, retry_on, inputs_json, batch_id, batch_first, batch_last,
-                        req_type_version, req_sheet, batch_pieces, job_id
-                 FROM jobs WHERE job_id = ?1"
+                        req_type_version, req_sheet, batch_pieces, auto_limits & 3, job_id
+                 FROM jobs WHERE job_id = ?1 AND state IN {ACTIVE_STATES}"
             ),
             params![job_id, copy_id, now],
         )?;
+        if copied == 0 {
+            continue;
+        }
         append_system_log(
             connection,
             &job_id,
             &t!(
-                "running for {:.0} s, more than twice the {:.1} s of this batch's other pieces: copy {} queued for another Worker; the first of the two to complete counts",
-                "lleva {:.0} s, más del doble de los {:.1} s de las otras piezas del lote: copia {} en cola para otro Worker; cuenta la primera de las dos que termine",
-                running_ms as f64 / 1000.0,
-                mean_ms / 1000.0,
+                "{why}: copy {} queued for another Worker; the first of the two to complete counts",
+                "{why}: copia {} en cola para otro Worker; cuenta la primera de las dos que termine",
                 copy_id.get(..8).unwrap_or(&copy_id)
             ),
         )?;
@@ -1601,6 +1778,7 @@ pub(super) fn collect_commands_for(
                 wait_for: wait_ports.split_whitespace().map(str::to_owned).collect(),
                 attempt_id: attempt_id.unwrap_or_default(),
                 sheet: String::new(),
+                environment: String::new(),
             })),
         });
     }

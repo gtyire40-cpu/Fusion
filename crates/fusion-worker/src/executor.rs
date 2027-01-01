@@ -244,6 +244,8 @@ struct PreparedJob {
     outputs: Option<u64>,
     /// Folders shown read-only in the sandbox.
     read_only: Vec<PathBuf>,
+    /// The environment the Master keeps its result for (FCC).
+    environment: String,
     /// Alfa 1b: its private network.
     network: Option<Network>,
     timeout: Duration,
@@ -895,6 +897,7 @@ impl Executor {
             sandbox: resolved.sandbox,
             outputs: resolved.outputs,
             read_only: resolved.read_only,
+            environment: submit.environment.clone(),
             network,
             timeout: Duration::from_secs(resolved.timeout_secs),
             limits,
@@ -1534,6 +1537,7 @@ async fn run_job(
         files,
         sandbox,
         read_only,
+        environment,
         network,
         timeout,
         limits,
@@ -1647,6 +1651,33 @@ async fn run_job(
                     );
                 }
             }
+            // FCC: what it runs with is what the Master counts on.
+            let (types, kind) = (Arc::clone(&registry), job_type.clone());
+            let counted_on = environment.clone();
+            let changed =
+                tokio::task::spawn_blocking(move || types.other_environment(&kind, &counted_on))
+                    .await
+                    .unwrap_or_else(|error| Some(error.to_string()));
+            if let Some(reason) = changed {
+                return Event::Accept(JobAccept {
+                    job_id: job_id.to_owned(),
+                    accepted: false,
+                    reason,
+                    retry_later: true,
+                });
+            }
+            let closed_root = registry.closed_root(&job_type);
+            if closed_root.is_some() && network.is_some() {
+                return failed(
+                    job_id,
+                    JobFailureKind::Error,
+                    fusion_i18n::t!(
+                        "{job_type:?} has a closed root, which has nothing for a private network",
+                        "{job_type:?} tiene la raíz cerrada, que no lleva nada para una red privada"
+                    ),
+                    None,
+                );
+            }
             let (mut wrapped, called) = crate::sandbox::wrap(
                 &program,
                 work_dir,
@@ -1654,6 +1685,7 @@ async fn run_job(
                 &threads,
                 &library_threads,
                 &read_only,
+                closed_root.as_deref(),
             );
             if let Some(network) = &network {
                 match join_network(network, work_dir, &mut wrapped) {
@@ -1952,12 +1984,21 @@ async fn run_job(
             (Some(0), _) => match &files {
                 // Its results count only once they are all on the Master.
                 Some((transfer, _)) => {
+                    let environment_changed = !environment.is_empty() && {
+                        let (types, kind) = (Arc::clone(&registry), job_type.clone());
+                        tokio::task::spawn_blocking(move || {
+                            types.other_environment(&kind, &environment).is_some()
+                        })
+                        .await
+                        .unwrap_or(true)
+                    };
                     match artifacts::collect(transfer, job_id, work_dir, &sent, outputs).await {
                         Ok(outputs) => Event::Complete(JobComplete {
                             job_id: job_id.to_owned(),
                             exit_code: 0,
                             finished_unix_ms: now_unix_ms(),
                             outputs,
+                            environment_changed,
                             ..JobComplete::default()
                         }),
                         Err(error) => failed(
@@ -2260,6 +2301,7 @@ mod tests {
                 wait_for: Vec::new(),
                 attempt_id: String::new(),
                 sheet: String::new(),
+                environment: String::new(),
             })),
         }
     }

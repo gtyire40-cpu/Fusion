@@ -403,7 +403,7 @@ tbody th { font-weight: 400; white-space: nowrap; font-variant-numeric: tabular-
 .mg-btn.danger:not(:disabled), .mg-btn.danger:not(:disabled) .icon, #mg-d-ok.danger:not(:disabled), #ck-stop { color: var(--color-bad); }
 .mg-btn:disabled .icon { color: var(--color-muted); }
 .c-bad { color: var(--color-bad); }
-.field.mg-check { grid-template-columns: auto minmax(0, 1fr); align-items: center; min-height: 44px; }
+.field.mg-check { grid-template-columns: auto minmax(0, 1fr); column-gap: var(--space-xs); align-items: center; min-height: 44px; }
 input[type="checkbox"] { appearance: none; flex: none; display: grid; place-content: center; width: 22px; height: 22px; margin: 0; cursor: pointer; background: var(--color-paper-2); border: var(--bevel) solid; border-color: var(--color-frame-dark) var(--color-edge-light) var(--color-edge-light) var(--color-frame-dark); }
 input[type="checkbox"]::before { content: ""; width: 14px; height: 14px; background: var(--color-use); clip-path: polygon(0 45%, 20% 45%, 20% 60%, 38% 60%, 38% 45%, 55% 45%, 55% 25%, 75% 25%, 75% 5%, 100% 5%, 100% 35%, 80% 35%, 80% 55%, 62% 55%, 62% 75%, 48% 75%, 48% 95%, 28% 95%, 28% 80%, 0 80%); transform: scale(0); transition: transform 160ms steps(4); }
 input[type="checkbox"]:checked::before { transform: scale(1); }
@@ -589,6 +589,7 @@ select { appearance: none; background-image: linear-gradient(45deg, transparent 
 select:hover, .btn:hover { background-color: var(--color-paper-3); }
 .btn { border: var(--bevel) solid; border-color: var(--color-frame) var(--color-frame-dark) var(--color-frame-dark) var(--color-frame); justify-self: start; }
 .btn:active { border-color: var(--color-frame-dark) var(--color-frame) var(--color-frame) var(--color-frame-dark); transform: translateY(1px); }
+input:not([type="checkbox"]):disabled, select:disabled { background: var(--color-paper); opacity: 0.6; }
 select:disabled, .btn:disabled { color: var(--color-muted); cursor: not-allowed; }
 option { background: var(--color-paper); color: var(--color-ink); }
 

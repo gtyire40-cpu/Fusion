@@ -6,7 +6,6 @@ use std::{
     io::Read,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
 };
 
 use anyhow::{Context, Result, bail};
@@ -119,9 +118,23 @@ fn resolve_in(name: &OsStr, path: &OsStr, masquerade: Option<&Path>) -> Result<P
     ))
 }
 
-/// SHA-256 of the compiler: its executable and, for GCC, the real
-/// compilers it runs (`cc1`, `cc1plus`). Remembered per path, size, time
-/// and inode, so it is computed once per compiler version.
+/// What tells one version of a file from another without reading it.
+fn stamp(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    Some(format!(
+        "{}:{}:{}:{}:{}",
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ino(),
+        meta.dev()
+    ))
+}
+
+/// SHA-256 of the compiler: its executable and, for GCC, the programs it
+/// runs (`cc1`, `cc1plus` and the assembler, which systems update on its
+/// own and writes other objects). Remembered per path, size, time and
+/// inode, so it is computed once per compiler version.
 pub fn identity(cache: &Cache, compiler: &Path) -> Result<String> {
     let real = fs::canonicalize(compiler)
         .with_context(|| format!("finding compiler {}", compiler.display()))?;
@@ -137,8 +150,14 @@ pub fn identity(cache: &Cache, compiler: &Path) -> Result<String> {
     let memo_name = hex(&memo_key.finalize());
     let memo = memo_dir.join(&memo_name);
     let known = || {
+        // The identity, the assembler it was computed with (as GCC names
+        // it: nothing, a path or a name in PATH) and that file's stamp.
         let known = fs::read_to_string(&memo).ok()?;
-        Some(known.trim().to_owned()).filter(|known| known.len() == 64)
+        let mut lines = known.lines();
+        let (id, assembler, was) = (lines.next()?, lines.next()?, lines.next()?);
+        let same = assembler.is_empty()
+            || crate::toolchain::program_file(assembler).and_then(|file| stamp(&file))? == was;
+        Some(id.to_owned()).filter(|id| same && id.len() == 64)
     };
     if let Some(known) = known() {
         return Ok(known);
@@ -150,9 +169,13 @@ pub fn identity(cache: &Cache, compiler: &Path) -> Result<String> {
     if let Some(known) = known() {
         return Ok(known);
     }
-    let id = identity_uncached(&real)?;
-    if Cache::create_private_dir(&memo_dir).is_ok() {
-        let _ = write_atomically(&memo, id.as_bytes(), Some(0o600));
+    let (id, assembler, sure) = identity_of(&real)?;
+    // Not remembered when the compiler did not answer: "no assembler" would
+    // stay for good, and an assembler updated later would go unnoticed.
+    if sure && Cache::create_private_dir(&memo_dir).is_ok() {
+        let was = crate::toolchain::program_file(&assembler).and_then(|file| stamp(&file));
+        let text = format!("{id}\n{assembler}\n{}\n", was.unwrap_or_default());
+        let _ = write_atomically(&memo, text.as_bytes(), Some(0o600));
     }
     Ok(id)
 }
@@ -160,15 +183,37 @@ pub fn identity(cache: &Cache, compiler: &Path) -> Result<String> {
 /// The identity of the compiler at `real` (a canonical path), computed
 /// from its files without the memo.
 pub fn identity_uncached(real: &Path) -> Result<String> {
+    Ok(identity_of(real)?.0)
+}
+
+/// The identity, GCC's name for its assembler (empty: not GCC) and whether
+/// the compiler answered every question.
+fn identity_of(real: &Path) -> Result<(String, String, bool)> {
+    let (mut assembler, mut sure) = (String::new(), true);
     let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
     hash_file(&mut hash, real)?;
     for program in ["cc1", "cc1plus"] {
-        if let Some(path) = gcc_program(real, program) {
-            hash.update(program.as_bytes());
+        match gcc_program(real, program) {
+            Some(Some(path)) => {
+                hash.update(program.as_bytes());
+                hash_file(&mut hash, &path)?;
+                assembler = "as".to_owned();
+            }
+            Some(None) => {}
+            None => sure = false,
+        }
+    }
+    if !assembler.is_empty() {
+        match crate::toolchain::query(real, "-print-prog-name=as") {
+            Ok(answer) => assembler = answer,
+            Err(_) => (assembler, sure) = (String::new(), false),
+        }
+        if let Some(path) = crate::toolchain::program_file(&assembler) {
+            hash.update(b"as");
             hash_file(&mut hash, &path)?;
         }
     }
-    Ok(hex(hash.finish().as_ref()))
+    Ok((hex(hash.finish().as_ref()), assembler, sure))
 }
 
 /// SHA-256 of `data`. For large data: each unit's code is about 1 MB, and
@@ -178,16 +223,12 @@ pub(crate) fn sha256(data: &[u8]) -> ring::digest::Digest {
 }
 
 /// Where GCC keeps one of its programs, if this compiler is GCC and has it
-/// (clang answers with the bare name, which is skipped).
-fn gcc_program(compiler: &Path, program: &str) -> Option<PathBuf> {
-    let output = Command::new(compiler)
-        .arg(format!("-print-prog-name={program}"))
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    let path = PathBuf::from(String::from_utf8(output.stdout).ok()?.trim());
-    (path.is_absolute() && path.is_file()).then_some(path)
+/// (clang answers with the bare name, which is skipped). `None`: it could
+/// not be run.
+fn gcc_program(compiler: &Path, program: &str) -> Option<Option<PathBuf>> {
+    let output = crate::toolchain::ask(compiler, &format!("-print-prog-name={program}")).ok()?;
+    let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    Some((path.is_absolute() && path.is_file()).then_some(path))
 }
 
 fn hash_file(hash: &mut ring::digest::Context, path: &Path) -> Result<()> {
@@ -296,6 +337,59 @@ mod tests {
         // A different compiler (new content, new size) is a new identity.
         fs::write(&compiler, b"#!/bin/sh\nexit 0\n# version 2\n").expect("write");
         assert_ne!(identity(&cache, &compiler).expect("changed"), first);
+    }
+
+    /// Systems update the assembler alone, and another one writes other
+    /// objects: remembered as the same compiler, the objects of every
+    /// Worker (with the old one in its package) would look wrong.
+    #[test]
+    fn the_identity_changes_with_the_assembler_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = Cache::open(dir.path().join("cache"));
+        let at = |name: &str| dir.path().join(name);
+        let compiler = at("fake-gcc");
+        for name in ["cc1", "as"] {
+            fs::write(at(name), name).expect("write");
+        }
+        let script = format!(
+            "#!/bin/sh\necho \"{}/${{1#-print-prog-name=}}\"\n",
+            dir.path().display()
+        );
+        fs::write(&compiler, script).expect("write");
+        fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700)).expect("chmod");
+        let first = identity(&cache, &compiler).expect("identity");
+        assert_eq!(identity(&cache, &compiler).expect("again"), first);
+        fs::write(at("as"), "another as").expect("write");
+        let second = identity(&cache, &compiler).expect("changed");
+        assert_ne!(second, first);
+        assert_eq!(second, identity_uncached(&compiler).expect("uncached"));
+    }
+
+    /// A compiler that did not answer once (busy, being installed) is not
+    /// remembered without its assembler.
+    #[test]
+    fn a_compiler_that_did_not_answer_is_asked_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = Cache::open(dir.path().join("cache"));
+        let at = |name: &str| dir.path().join(name);
+        for name in ["cc1", "as"] {
+            fs::write(at(name), name).expect("write");
+        }
+        let script = format!(
+            "#!/bin/sh\nd=\"{}\"\n[ \"$1\" = -print-prog-name=as ] && [ -e \"$d/broken\" ] && exit 1\necho \"$d/${{1#-print-prog-name=}}\"\n",
+            dir.path().display()
+        );
+        let compiler = at("fake-gcc");
+        fs::write(&compiler, script).expect("write");
+        fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700)).expect("chmod");
+        fs::write(at("broken"), "").expect("write");
+        let without = identity(&cache, &compiler).expect("identity");
+        fs::remove_file(at("broken")).expect("remove");
+        let with = identity(&cache, &compiler).expect("answered");
+        assert_ne!(with, without);
+        assert_eq!(with, identity_uncached(&compiler).expect("uncached"));
     }
 
     /// The keys of the cache and what other machines answer depend on it.

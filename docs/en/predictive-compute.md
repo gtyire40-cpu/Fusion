@@ -4,7 +4,7 @@
 
 Use the CPU nobody uses on the Workers to compute ahead of time what will probably be asked for, and serve it at once only if the request is exactly the same computation.
 
-**Status:** in design; nothing is implemented. Phase 0 (measuring the machines and the network) is closed (20-12-2026): the four conditions are met, with the watcher that freezes speculative work. Phase 1 (prototype) starts when Phase 0 meets the [four conditions](#conditions-to-start-phase-1). Tracking in the [ROADMAP](../../ROADMAP.md#investigación-cálculo-anticipado-predictive-compute) (Spanish).
+**Status:** Phase 0 (measuring the machines and the network) is closed (20-12-2026): the [four conditions](#conditions-to-start-phase-1) are met, with the watcher that freezes speculative work. The Phase 1 prototype and [Phase 2](#phase-2-history) are built and only partly measured. Tracking in the [ROADMAP](../../ROADMAP.md#investigación-cálculo-anticipado-predictive-compute) (Spanish).
 
 **Result store:** the store this document describes (key, tables, confirmation and disputes) is the same as the [computational cache](computational-cache.md) (FCC): it is built once and shared. This document produces results; FCC identifies, validates, keeps and serves them. See [section 15](#15-integration-with-the-unified-store-fcc) and the [computational architecture](computational-architecture.md).
 
@@ -95,7 +95,7 @@ Rules:
 4. The two runs of a confirmation have the same E: on another Worker with that E or, if there is none, on the same Worker later. Which of the two it was is recorded.
 5. Keys from different environments are never merged, even if they give the same output.
 
-**Accepted types:** ELF program with sandbox, without `read_only` folders, marked `cacheable: true` and passing qualification (section 9). Examples: a synthetic load and single-binary tools like `xz` or `zstd`. Scripts, Python, Blender and programs that load modules at run time (`dlopen`) are not accepted, because their key would not cover what really runs.
+**Accepted types:** ELF program with sandbox, marked `cacheable: true` and passing qualification (section 9). Examples: a synthetic load and single-binary tools like `xz` or `zstd`. Python and other programs that load modules at run time (`dlopen`) are in with the [closed root](job-types.md#51-closed-root-closed_root-true), which puts their folders (`read_only`) in the key; without it they are not accepted, because their key would not cover what really runs. Scripts, only as a file of their interpreter.
 
 ## 4. States and flows
 
@@ -360,11 +360,36 @@ T3 (random requests among 200 files) on the ASUS lab Worker, 22-12-2026, orienta
 
 1. **Phase 0: measure, without touching the code.** E0, choose the real load, check the X280's requirements and RAPL, repeat the idle-CPU measurement there, compare the two machines' E, the E2 pilot and a literature search before claiming anything new.
 2. **Phase 1: prototype.** Sections 3–10, with tests P1–P29 and experiments E1–E8.
-3. **Phase 2: history.** Predict what usually comes after each job, as `history.rs` already does for compilation.
+3. **Phase 2: history** (built on 31-12-2026, see below). Predict what usually comes after each job, as `history.rs` already does for compilation.
 4. **Phase 3: API from other machines** and a first adapter.
 5. **Phase 4 (optional): context-based prediction**, only if phases 2 and 3 fall short.
 
 Heterogeneous CPU/GPU computing is a separate line, with its own report.
+
+### Phase 2: history
+
+The Master makes by itself the hints that had to be sent by hand in phase 1 (`--speculative`), for the types whose owner sets `"predict": true` ([job types](job-types.md)). It lives in [foresee.rs](../../crates/fusion-master/src/jobs/foresee.rs). The cache already covers an identical request, except the first time (its result has to be confirmed); this computes **new** ones and that confirmation ahead, with four rules:
+
+| Rule | When | What it computes ahead |
+| --- | --- | --- |
+| `step` | The last 3 requests of the same type and files differ only in numbers that advance by the same amount (3, 4, 5; `o/03.png`, `o/04.png`…) | The next 2 |
+| `follow` | For each of the last 3 files, another job came after this one, on the same file or on its result | That other job, as soon as this one ends with a new file |
+| `again` | Asked for 3 times or more in 7 days, and its result is no longer good (its program or files were updated) | The same, once more (up to 8 per type) |
+| `repeat` | A request just gave the first result of its recipe (unconfirmed: asking again would run it again), and at least 3 different requests of that type came again among its last 200 of the day | The same once more, which confirms it: the next time it is served at once. 15 minutes to be used. Batch pieces are not looked at |
+
+- **They are hints like the others:** priority below low, one per Worker, only in free room; cancelled if the room is needed or their time ends (from 1 minute to 2 hours, depending on the pace of the requests; 24 hours in `again`, 15 minutes in `repeat`).
+- **Nothing on battery:** on a machine running on battery nothing is computed ahead, not even what was sent with `--speculative`, and what was running stops when it is unplugged. Workers 0.1.8 and earlier do not tell.
+- **A brake of its own:** each rule and type stops under 60 % of hits once 5 are scored (20 for the ones sent by hand), and lets go by itself if it hits again.
+- **A wrong guess only costs free CPU:** a request uses a hint only if its key is exactly the same.
+- **The cost of a right one:** each hint runs twice, because a result is delivered once two runs agree.
+- **What it ignores:** the pieces of a batch, jobs in a private network, and services.
+- **Measured on the ASUS (31-12-2026, 16 threads, plugged in, Worker on the same machine), the `step` rule:** requests of 0.8 s of work advancing by 5, one every 3.5 s, 10 scored per mode. The median wait goes from 0.89 to 0.05 s, with 9 of 10 already done when asked for. The CPU spent goes from 12.8 to 28.2 s (2.2 times): two runs per hint, and the last two, which nobody asked for. With automatic limits, 6 per mode: from 0.91 to 0.05 s, all 6 already done (8.0 and 17.4 s of CPU).
+- **`follow`, the same day:** a thumbnail after each photo, 6 per mode: median from 0.54 to 0.09 s, with 4 of 6 already done and the same thumbnails (6.9 and 13.1 s of CPU). The first two were not served because a type needs 3 confirmed results before any is reused.
+- **At random,** 12 per mode: nothing is computed ahead, the wait is the same (0.91 and 0.90 s) and no CPU is spent on it.
+- **`again`, a single time (a rough figure):** when a file the program used changed, Fusion computed the usual request again by itself after 100 s, and 50 s later it was served in 0.07 s instead of 0.94 s.
+- **Again on 31-12-2026 in the afternoon, same machine, 5 alternating rounds** (`target/rm/tres/tres.py`, each round's values in `target/rm/tres/resumen-20261231-tarde.txt`), with the plan's rule (accepted if the median gain exceeds 2 times the largest RSD). `step`: from 0.93 to 0.05 s (19 times), 14 of 15 already done, RSD 1.0 % and 17.0 %: **accepted**. CPU from 25 to 55 s (2.2 times). `again`, 5 usual requests: after the first change, all 5 served in 0.03–0.07 s instead of 0.91–0.93 s; after a second change 4 minutes later, **none**, because the rule did not try the same request again within an hour. So, overall, **inconclusive**. Every answer used the new file.
+- **Fixed the same day and measured that night** (below): `again` no longer skips a new change (only a hint of that same version counts as tried; one that fails is still not sent every minute); it sends up to 8 per type at once, as the table says (before, 4, and the fifth waited one more minute); and the Master looks as soon as a Worker says something changed, while the Worker looks every 20 s instead of every minute. In the measurement, Fusion took 120 s to notice the change. Measured on the night of 31-12-2026, same machine, 3 changes in a row: Fusion noticed them after 17, 25 and 6 s and had the usual requests recomputed after 26, 34 and 15 s; the usual request went from 0.93 to 0.05 s (20 times), **accepted**, and every answer came from the new file. Each round's values in `target/rm/tres/crudo-20261231-211100.csv`. Limit: a single machine; the previous block left the ASUS at 90 °C and this one started at 57 °C.
+- **Still to be measured:** another machine.
 
 ### The E1 formula, changed (24-12-2026)
 

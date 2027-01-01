@@ -18,6 +18,10 @@ pub struct SubmitOptions {
     pub priority: i64,
     pub memory_max_bytes: Option<u64>,
     pub cpu_millicores: Option<u32>,
+    /// FCM: `--memory auto`, `--cpus auto`: the Master chooses the limit
+    /// from what jobs like it used (see jobs/fit.rs).
+    pub auto_memory: bool,
+    pub auto_cpu: bool,
     pub pids_max: Option<u64>,
     /// Minimum logical CPUs the Worker must have.
     pub min_cpus: Option<u32>,
@@ -146,6 +150,7 @@ pub(crate) fn say_at(not_before_ms: Option<i64>, files: bool) -> Result<()> {
 }
 
 pub fn submit_job(data_dir: &Path, options: SubmitOptions) -> Result<String> {
+    say_fit(data_dir, &options)?;
     let chosen = options.node.is_some();
     let (at, files) = (options.not_before_ms, !options.files.is_empty());
     let (job_id, node_name) = queue_job(data_dir, options)?;
@@ -220,7 +225,7 @@ pub(crate) struct Piece<'a> {
 /// `inputs`: its files, already in the store (see [`store_inputs`]).
 pub(crate) fn queue_piece(
     connection: &Connection,
-    options: SubmitOptions,
+    mut options: SubmitOptions,
     inputs: &[artifact::Entry],
     piece: Option<Piece<'_>>,
 ) -> Result<(String, String)> {
@@ -277,6 +282,21 @@ pub(crate) fn queue_piece(
                 "--min-memory debe ser mayor que cero"
             )
         );
+    }
+    // Sent with --node: the Master is not choosing its Worker, so what
+    // `auto` means goes in now (dispatch fills it in for the ones it
+    // places). A piece of a batch too: with --node they all get what was
+    // known when the batch was queued.
+    // shortcut: fit per piece (0.13 ms each); group them if a pinned batch
+    // of thousands of pieces ever takes too long to queue.
+    if options.node.is_some() && (options.auto_memory || options.auto_cpu) {
+        let fit = super::fit::fit(connection, &options.job_type, None, now_unix_ms()?)?;
+        if options.auto_memory {
+            options.memory_max_bytes = fit.memory_bytes;
+        }
+        if options.auto_cpu {
+            options.cpu_millicores = fit.cpu_millicores;
+        }
     }
     let mut retry_on: Vec<&str> = Vec::new();
     for cause in &options.retry_on {
@@ -353,9 +373,9 @@ pub(crate) fn queue_piece(
                            timeout_default, placement, priority, retry_on, inputs_json,
                            batch_id, batch_first, batch_last, req_type_version,
                            run_id, net_address, useful_until_ms, hint_until_ms, batch_pieces,
-                           not_before_ms)
+                           not_before_ms, auto_limits, foresee)
          VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                 ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?25, ?26, ?27)",
+                 ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?25, ?26, ?27, ?28, ?29)",
         params![
             job_id,
             node_id,
@@ -421,6 +441,9 @@ pub(crate) fn queue_piece(
                 .map(|piece| i64::try_from(piece.pieces))
                 .transpose()?,
             options.not_before_ms,
+            auto_bits(options.auto_memory, options.auto_cpu),
+            (piece.is_none() && options.network.is_none() && options.useful_for_secs.is_none())
+                .then_some(CAME),
         ],
     )?;
     Ok((job_id, node_name))

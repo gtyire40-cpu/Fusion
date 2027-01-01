@@ -23,6 +23,18 @@ const T = {
     help_live: "It helps.", help_off: "It does not help.", help_own: "It already helps, set in its job-types.json or its start options: it is taken away there.",
     help_applying: "It applies by itself as soon as this machine ends what it is doing. Until then it takes no new jobs.", help_no: "Ticked, but it cannot help: {why}", help_checking: "Checking that it can work here…",
     done_help: "Saved: it applies in a few seconds.",
+    types_title: "Job types", types_about: "What this machine can do. A sheet is a file in its types.d folder that describes one command; this machine's owner authorises it here, for those exact bytes. It is read when the Worker starts: restart it after a change.",
+    types_file: "From", types_none: "Only the built-in types (echo, sleep).", types_loading: "Reading them…",
+    type_ready: "ready", type_off: "WON'T WORK", type_careful: "careful", type_sheet: "sheet", type_unauthorised: "not authorised here",
+    type_allow: "Authorise…", type_remove: "Remove", type_program: "Program (absolute path on this machine)",
+    type_seconds: "Longest a job of it may take, in seconds (empty: as its sheet says)",
+    type_read_only: "Folders it may read besides the system's, one per line",
+    type_closed: "Show it nothing else of the system: only its program and the libraries it uses",
+    type_look_title: "Authorise the sheet {name}?", type_look_text: "Fusion runs its program in the sandbox, with no network and none of your files. Check these and it shows you the whole command before authorising it.",
+    type_look_ok: "See it", type_allow_title: "Authorise {name} on this machine?",
+    type_allow_text: "This format is being tried out: it may change in a later version.", type_allow_ok: "Authorise it",
+    type_remove_ask: "Remove the sheet {name}?", type_remove_text: "Its authorisation and its file go from this machine. The Master stops being offered it when the Worker restarts.",
+    done_type_allow: "Authorised. Restart the Worker to offer it.", done_type_remove: "Sheet removed.",
     cache_title: "Local build cache", cache_clear: "Empty it", cache_about: "What fusion build compiled on this machine. Emptying it only makes the next build slower.",
     cache_path: "Folder", cache_holds: "Holds", cache_items: "{n} entries, {size}", cache_none: "Not created yet.",
     cache_ask: "Empty the local build cache?", cache_ask_text: "Its entries are deleted; the next build compiles them again.",
@@ -85,6 +97,18 @@ const T = {
     help_live: "Ayuda.", help_off: "No ayuda.", help_own: "Ya ayuda, puesto en su job-types.json o en sus opciones de arranque: se quita allí.",
     help_applying: "Se aplica solo en cuanto este equipo acabe lo que está haciendo. Hasta entonces no recibe trabajos nuevos.", help_no: "Marcado, pero no puede ayudar: {why}", help_checking: "Comprobando que aquí puede funcionar…",
     done_help: "Guardado: se aplica en unos segundos.",
+    types_title: "Tipos de trabajo", types_about: "Lo que este equipo sabe hacer. Una ficha es un archivo de su carpeta types.d que describe una orden; el dueño de este equipo la autoriza aquí, para esos bytes exactos. Se leen al arrancar el Worker: reinícialo tras un cambio.",
+    types_file: "De", types_none: "Solo los tipos de fábrica (echo, sleep).", types_loading: "Leyéndolos…",
+    type_ready: "listo", type_off: "NO FUNCIONA", type_careful: "cuidado", type_sheet: "ficha", type_unauthorised: "sin autorizar aquí",
+    type_allow: "Autorizar…", type_remove: "Quitar", type_program: "Programa (ruta absoluta en este equipo)",
+    type_seconds: "Tiempo máximo de un trabajo suyo, en segundos (vacío: lo que diga su ficha)",
+    type_read_only: "Carpetas que puede leer además de las del sistema, una por línea",
+    type_closed: "No mostrarle nada más del sistema: solo su programa y las bibliotecas que usa",
+    type_look_title: "¿Autorizar la ficha {name}?", type_look_text: "Fusion ejecuta su programa en la caja, sin red y sin tus archivos. Revisa esto y te enseña la orden entera antes de autorizarla.",
+    type_look_ok: "Verla", type_allow_title: "¿Autorizas {name} en este equipo?",
+    type_allow_text: "Este formato está en pruebas: puede cambiar en otra versión.", type_allow_ok: "Autorizarla",
+    type_remove_ask: "¿Quitar la ficha {name}?", type_remove_text: "Su autorización y su archivo salen de este equipo. El Master deja de tenerla cuando se reinicie el Worker.",
+    done_type_allow: "Autorizada. Reinicia el Worker para ofrecerla.", done_type_remove: "Ficha quitada.",
     cache_title: "Caché local de compilación", cache_clear: "Vaciarla", cache_about: "Lo que fusion build compiló en este equipo. Vaciarla solo hace más lenta la próxima compilación.",
     cache_path: "Carpeta", cache_holds: "Contiene", cache_items: "{n} entradas, {size}", cache_none: "Aún no se ha creado.",
     cache_ask: "¿Vaciar la caché local de compilación?", cache_ask_text: "Se borran sus entradas; la próxima compilación las vuelve a compilar.",
@@ -150,6 +174,8 @@ let lastOkMs = 0;
 let failing = false;
 let cache = null;
 let cacheMs = 0; // listing the cache reads every entry: every 30 s at most
+let types = null;
+let typesMs = 0; // reading the types looks at the sandbox: every 30 s at most
 const open = new Set(); // jobs whose output is showing
 
 function t(key, vars = {}) {
@@ -207,11 +233,11 @@ async function act(button, action, body, done) {
   }
 }
 
-function ask(title, text, ok) {
+function ask(title, text, ok, extra) {
   return new Promise((resolve) => {
     const dialog = $("mg-dialog");
     $("mg-d-title").textContent = title;
-    $("mg-d-body").replaceChildren(el("p", "", text));
+    $("mg-d-body").replaceChildren(el("p", "", text), ...(extra ? [extra] : []));
     $("mg-d-ok").textContent = ok;
     $("mg-d-ok").classList.add("danger");
     $("mg-d-cancel").textContent = t("cancel");
@@ -428,6 +454,7 @@ function drawNow() {
   drawJobs(data.jobs);
   drawHelps(data.helps);
   drawApps(data.apps);
+  drawTypes();
   facts($("wk-cache"), cache ? [
     ["cache_path", cache.path],
     ["cache_holds", cache.entries == null ? t("cache_none") : t("cache_items", { n: cache.entries, size: bytes(cache.bytes) })],
@@ -438,6 +465,84 @@ function drawNow() {
     ["f_units", t(data.compile_units ? "yes" : "no")],
     ["f_master_budget", t(data.allow_master_budget ? "yes" : "no")],
   ]);
+}
+
+/// What the owner may fill in for a sheet, with the program the Worker found.
+function allowForm(type) {
+  const form = el("div", "mg-form");
+  const field = (id, key, kind, value) => {
+    const row = el("div", kind === "checkbox" ? "field mg-check" : "field");
+    const input = el(kind === "area" ? "textarea" : "input");
+    if (kind !== "area") input.type = kind;
+    input.id = `wk-t-${id}`;
+    if (value != null) input.value = value;
+    const label = el("label", "", t(key));
+    label.htmlFor = input.id;
+    row.append(...(kind === "checkbox" ? [input, label] : [label, input]));
+    form.append(row);
+    return input;
+  };
+  const program = field("program", "type_program", "text");
+  const seconds = field("seconds", "type_seconds", "number");
+  const readOnly = field("read-only", "type_read_only", "area");
+  const closed = field("closed", "type_closed", "checkbox");
+  if (type.command.length) form.append(el("pre", "", type.command.join(" ")));
+  return {
+    form,
+    read: () => ({ id: type.name, program: program.value, seconds: seconds.value, read_only: readOnly.value, closed_root: closed.checked }),
+  };
+}
+
+/// As `fusion worker types add`: it shows the whole sheet, then it asks.
+async function allowType(button, type) {
+  const { form, read } = allowForm(type);
+  if (!(await ask(t("type_look_title", { name: type.name }), t("type_look_text"), t("type_look_ok"), form))) return;
+  const body = read();
+  button.disabled = true;
+  let text;
+  try {
+    const answer = await fetch("/api/v1/worker/type-look", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const reply = await answer.json().catch(() => ({}));
+    if (!answer.ok) throw new Error(reply.error?.startsWith("e_") ? t(reply.error) : reply.error ?? String(answer.status));
+    text = reply.text;
+  } catch (error) {
+    say(error.message, "bad");
+    return;
+  } finally {
+    button.disabled = false;
+  }
+  if (!(await ask(t("type_allow_title", { name: type.name }), t("type_allow_text"), t("type_allow_ok"), el("pre", "", text)))) return;
+  typesMs = 0;
+  await act(button, "type-allow", body, "done_type_allow");
+}
+
+function drawTypes() {
+  $("wk-types-where").textContent = types ? (types.file ? t("types_file", {}) + ` ${types.file}` : t("types_none")) : t("types_loading");
+  const list = $("wk-types-list");
+  if (!types) return;
+  list.replaceChildren(...types.types.map((type) => {
+    const row = el("tr", "");
+    row.append(el("td", "", type.name));
+    const why = [...type.problems, ...type.warnings.map((warning) => `${t("type_careful")}: ${warning}`), ...type.notes];
+    const state = type.problems.length ? t("type_off") : t("type_ready");
+    row.append(el("td", type.problems.length ? "bad" : "yes", [state, ...why].join(" — ")));
+    const tools = el("td", "r-tools");
+    if (type.sheet) {
+      const allow = el("button", "btn mg-btn", t("type_allow"));
+      allow.type = "button";
+      allow.addEventListener("click", () => allowType(allow, type));
+      const drop = el("button", "btn mg-btn danger", t("type_remove"));
+      drop.type = "button";
+      drop.addEventListener("click", async () => {
+        if (!(await ask(t("type_remove_ask", { name: type.name }), t("type_remove_text"), t("type_remove")))) return;
+        typesMs = 0;
+        act(drop, "type-remove", { id: type.name }, "done_type_remove");
+      });
+      tools.append(allow, drop);
+    }
+    row.append(tools);
+    return row;
+  }));
 }
 
 function translatePage() {
@@ -479,6 +584,11 @@ async function poll() {
       cacheMs = Date.now();
       const listed = await fetch("/api/v1/worker/cache", { cache: "no-store" });
       if (listed.ok) cache = await listed.json();
+    }
+    if (Date.now() - typesMs > 30000) {
+      typesMs = Date.now();
+      const listed = await fetch("/api/v1/worker/types", { cache: "no-store" });
+      if (listed.ok) types = await listed.json();
     }
     lastOkMs = Date.now();
     failing = false;

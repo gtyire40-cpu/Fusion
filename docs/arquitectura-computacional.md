@@ -82,7 +82,7 @@ flowchart TB
 | --- | --- |
 | La caché compartida de la compilación usa una clave del Master y ya sirve objetos entre equipos | [shared_cache.rs](../crates/fusion-master/src/shared_cache.rs) |
 | Los objetos del ASUS y del T410 tienen el mismo código máquina; las diferencias conocidas son una cadena de depuración y un objeto con GCC 16.2 | [resultados](resultados-compilacion.md) |
-| El muestreo de la compilación comprueba 1 de cada 32 unidades; el aviso al Master solo está probado en local | [cc.rs](../crates/fusion-build/src/cc.rs), [ROADMAP](../ROADMAP.md) |
+| El muestreo de la compilación comprueba 1 de cada 32 unidades; el aviso al Master está probado con un equipo real averiado a propósito, que desde entonces queda apartado al primer objeto malo | [cc.rs](../crates/fusion-build/src/cc.rs), [ROADMAP](../ROADMAP.md) |
 | El sandbox monta `/` en solo lectura: `/etc`, `/usr` y `/opt` son legibles y no tienen hash | [sandbox.rs](../crates/fusion-worker/src/sandbox.rs) |
 | Render de 24 fotogramas: X280 solo, 606 s; X280 + T410, 354 s (1,71×) | Pruebas del 18-12-2026 |
 | Un trabajo normal cuesta ≈ 1,35 s más que lanzarlo directamente (≈ 3 %) | Prueba de render en streaming |
@@ -562,7 +562,7 @@ En ráfaga (16 trabajos enviados a la vez a un Worker), unidades ejecutadas a la
 
 | Riesgo | Impacto | Mitigación | Estado |
 | --- | --- | --- | --- |
-| Entrada oculta que no está en la clave | Resultado incorrecto servido | Raíz cerrada, calificación y quórum | **[Propuesta]** |
+| Entrada oculta que no está en la clave | Resultado incorrecto servido | Raíz cerrada, calificación y quórum | **[Hecho]**, la raíz cerrada solo en los tipos que la piden (`closed_root`) |
 | Fallo determinista común a dos ejecuciones | El quórum lo da por bueno | Oráculo por tipo y auditoría | **[Propuesta]**; límite reconocido |
 | Muestreo confundido con garantía | Resultados sin comprobar | FCC no usa muestreo para servir | **[Propuesta]** |
 | Comparador semántico con fallos | Resultado malo aceptado | Igualdad binaria por defecto; comparador versionado y en la clave | **[Propuesta]** |

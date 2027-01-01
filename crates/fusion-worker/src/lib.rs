@@ -21,6 +21,7 @@ pub mod apps;
 pub mod artifacts;
 pub mod benchmark;
 pub mod build_relay;
+pub mod closed_root;
 pub mod compile;
 pub mod dashboard;
 pub mod executor;
@@ -166,6 +167,9 @@ pub fn paired_master(data_dir: &Path) -> Result<Option<(String, Vec<IpAddr>, u16
     }))
 }
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
+/// After leaving on purpose ([`Retell`]): short, yet a type that keeps
+/// changing cannot make it reconnect in a tight loop.
+const RETELL_DELAY: Duration = Duration::from_millis(250);
 /// Time to establish one connection (TCP and TLS) to one address.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 /// Announced addresses tried per Master and attempt.
@@ -218,6 +222,9 @@ pub enum TypesCommand {
         /// A folder it can read, besides the system's. Repeat it for more.
         #[arg(long, value_name = "FOLDER")]
         read_only: Vec<PathBuf>,
+        /// Show it nothing else of the system: only its program, the libraries it uses and the --read-only folders. If its sheet is cacheable, its results also depend on what is in those folders.
+        #[arg(long)]
+        closed_root: bool,
         /// Authorise it without asking.
         #[arg(long)]
         yes: bool,
@@ -487,6 +494,31 @@ impl fmt::Display for IncompatibleVersions {
 
 impl std::error::Error for IncompatibleVersions {}
 
+/// The Worker left on purpose to tell its Master what it runs now (a job
+/// type or a limit changed): nothing failed, so it comes back at once.
+#[derive(Debug)]
+struct Retell(String);
+
+impl fmt::Display for Retell {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Retell {}
+
+/// How long to wait before connecting again after `error`.
+fn reconnect_delay(error: &anyhow::Error) -> Duration {
+    if error
+        .chain()
+        .any(|cause| cause.downcast_ref::<Retell>().is_some())
+    {
+        RETELL_DELAY
+    } else {
+        RECONNECT_DELAY
+    }
+}
+
 /// Explains a refused registration. A version mismatch becomes
 /// [`IncompatibleVersions`], which stops the Worker.
 fn registration_error(status: tonic::Status, announced: &RangeInclusive<u32>) -> anyhow::Error {
@@ -641,8 +673,17 @@ pub async fn run(command: WorkerCommand) -> Result<()> {
                     program,
                     max_timeout,
                     read_only,
+                    closed_root,
                     yes,
-                }) => types_d::add_command(&data_dir, &sheet, program, max_timeout, read_only, yes),
+                }) => types_d::add_command(
+                    &data_dir,
+                    &sheet,
+                    program,
+                    max_timeout,
+                    read_only,
+                    closed_root,
+                    yes,
+                ),
                 Some(TypesCommand::Remove { name }) => types_d::remove_command(&data_dir, &name),
             }
         }
@@ -2081,6 +2122,16 @@ async fn join(options: JoinOptions) -> Result<()> {
         options.data_dir.clone(),
         looked,
     )));
+    let watched = Arc::clone(&registry);
+    let _watching = AbortOnDrop(tokio::spawn(async move {
+        // Only file metadata unless something changed: about 13 ms for a
+        // type that sees a whole Python (6500 files, measured 31-12-2026).
+        loop {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            let types = Arc::clone(&watched);
+            let _ = tokio::task::spawn_blocking(move || types.refresh_all()).await;
+        }
+    }));
     let offered = registry.announced();
     let names: Vec<_> = offered.iter().map(|kind| kind.name.as_str()).collect();
     let names = names.join(", ");
@@ -2373,7 +2424,10 @@ async fn join(options: JoinOptions) -> Result<()> {
                 )
             );
         }
-        if connected_once {
+        let delay = reconnect_delay(&error);
+        if connected_once && delay == RETELL_DELAY {
+            say!("{error:#}");
+        } else if connected_once {
             let seconds = RECONNECT_DELAY.as_secs();
             say_err!(
                 "{}",
@@ -2412,7 +2466,7 @@ async fn join(options: JoinOptions) -> Result<()> {
                 session.stop_jobs(&fusion_i18n::t!("Worker is shutting down", "el Worker se está apagando")).await;
                 return Ok(());
             }
-            () = tokio::time::sleep(RECONNECT_DELAY) => {}
+            () = tokio::time::sleep(delay) => {}
         }
     }
 }
@@ -3146,10 +3200,10 @@ impl Session {
                 Ok(()) = budget.changed() => heartbeat.reset_immediately(),
                 // What it runs is only told when it registers; its jobs go
                 // on through a reconnection.
-                Ok(()) = lost.changed() => bail!("{}", fusion_i18n::t!(
+                Ok(()) = lost.changed() => return Err(Retell(fusion_i18n::t!(
                     "a job type or a limit changed here; reconnecting to tell the Master",
                     "aquí ha cambiado un tipo de trabajo o un límite; se reconecta para decírselo al Master"
-                )),
+                )).into()),
                 command = commands.message() => {
                     match command.with_context(|| fusion_i18n::t!("receiving commands from the Master", "recibiendo órdenes del Master"))? {
                         Some(MasterJobCommand { command: Some(Command::Budget(budget)) }) => {
@@ -3276,6 +3330,7 @@ impl Session {
                             .map(fusion_resources::CgroupManager::memory_headroom),
                         apps: apps_new,
                         busy,
+                        on_battery: !prefer::plugged(),
                     };
                     // Without the applications: the same ones, sent once.
                     let again = HeartbeatRequest { apps: None, ..request.clone() };
@@ -3935,6 +3990,19 @@ mod tests {
         // Revocation still stops it.
         let error = registration_error(tonic::Status::permission_denied("revoked"), &announced);
         assert!(is_permanent_error(&error), "{error:#}");
+    }
+
+    #[test]
+    fn leaving_to_tell_the_master_comes_back_at_once_and_failures_wait() {
+        use super::{RECONNECT_DELAY, RETELL_DELAY, Retell, reconnect_delay};
+        use anyhow::Context as _;
+        let retell = Err::<(), _>(anyhow::Error::from(Retell("changed".into())))
+            .context("job channel")
+            .unwrap_err();
+        assert_eq!(reconnect_delay(&retell), RETELL_DELAY);
+        assert!(!super::is_permanent_error(&retell));
+        let failed = anyhow::Error::from(tonic::Status::unavailable("connection refused"));
+        assert_eq!(reconnect_delay(&failed), RECONNECT_DELAY);
     }
 
     #[test]

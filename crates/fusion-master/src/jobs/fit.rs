@@ -211,6 +211,9 @@ pub(crate) fn say_fit(data_dir: &Path, options: &SubmitOptions) -> Result<()> {
         return Ok(());
     }
     let connection = open_database(data_dir)?;
+    if !super::choices::on(&connection, super::choices::LIMITS)? {
+        return Ok(());
+    }
     let fit = fit(&connection, &options.job_type, None, now_unix_ms()?)?;
     let measured = fit.measured;
     let line = if measured < ADVISED {

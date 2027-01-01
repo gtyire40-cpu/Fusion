@@ -374,7 +374,16 @@ pub(super) fn assign_waiting(
 ) -> Result<()> {
     use crate::assign::{Choice, choose, preempt};
     expire_speculative(connection)?;
-    let types = foreseen_types(connected, &support);
+    let on = |key| super::choices::on(connection, key);
+    let types = if on(super::choices::RESULTS)? {
+        let chosen = (
+            on(super::choices::AHEAD)?,
+            on(super::choices::FRAMES_AHEAD)?,
+        );
+        foreseen_types(connected, &support, chosen)
+    } else {
+        Foreseen::new()
+    };
     let now = now_unix_ms()?;
     let mut guessed = foresee(connection, &types, now);
     // Once a minute is enough to notice that a program was updated, unless

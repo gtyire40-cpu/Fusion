@@ -9,6 +9,7 @@
 //! interrupts jobs already sent over the new connection.
 
 mod cache;
+pub mod choices;
 mod dispatch;
 mod events;
 mod files;
@@ -312,6 +313,7 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
             )?;
         }
     }
+    choices::ensure_schema(connection)?;
     // Phase 7c: the data sheets that batches were split with, as their file
     // had them: they say how to join the results.
     connection.execute(

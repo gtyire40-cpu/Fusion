@@ -356,6 +356,10 @@ pub(super) fn use_results(
     commands: &mut Vec<MasterJobCommand>,
     types: &[fusion_proto::v1::JobTypeInfo],
 ) -> Result<bool> {
+    // FCC off in «Choose»: every job runs, as if no type kept results.
+    if !super::choices::on(connection, super::choices::RESULTS)? {
+        return Ok(false);
+    }
     let store = connection
         .path()
         .and_then(|path| Path::new(path).parent())

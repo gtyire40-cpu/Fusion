@@ -532,8 +532,14 @@ impl JobRegistry {
         }
         match crate::helps::blender(&crate::apps::dirs()) {
             Ok(program) => {
-                let spec = serde_json::json!({ "program": program, "adapter": "blender" });
-                let spec = serde_json::from_value(spec).expect("a job type");
+                // Reused results when it can have them; if not, as before.
+                let spec = match crate::types_d::ticked_blender(data_dir, &program) {
+                    Some(Ok(spec)) => spec,
+                    _ => {
+                        let spec = serde_json::json!({ "program": program, "adapter": "blender" });
+                        serde_json::from_value(spec).expect("a job type")
+                    }
+                };
                 self.types.insert(name.to_owned(), spec);
             }
             Err(why) => drop(self.off.insert(name.to_owned(), why)),

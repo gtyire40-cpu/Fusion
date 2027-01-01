@@ -229,6 +229,10 @@ pub(crate) fn queue_piece(
     inputs: &[artifact::Entry],
     piece: Option<Piece<'_>>,
 ) -> Result<(String, String)> {
+    // FCM off in «Choose»: no limits chosen by Fusion, as before `auto`.
+    if !super::choices::on(connection, super::choices::LIMITS)? {
+        (options.auto_memory, options.auto_cpu) = (false, false);
+    }
     if options.job_type.is_empty() || options.job_type.len() > 64 {
         bail!(
             "{}",

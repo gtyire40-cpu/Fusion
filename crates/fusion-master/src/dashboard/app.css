@@ -126,6 +126,18 @@ body { line-height: 1.2; background: var(--color-frame-dark); }
 @keyframes art-keep { from { transform: translateY(-14px); opacity: 0; } 25%, 90% { transform: none; opacity: 1; } to { opacity: 0; } }
 @keyframes art-split { from, 15%, to { transform: none; } 45%, 80% { transform: translate(var(--to)); } }
 @keyframes art-aside { from { transform: translate(var(--to)); } 35%, to { transform: none; } }
+.art-frames path, .art-roll path { fill-rule: evenodd; }
+.art-on.art-frames path:nth-child(3) { animation-name: art-first; animation-duration: 900ms; }
+.art-on.art-roll path:not(:first-child) { animation-name: art-early; }
+.art-roll path:nth-child(3), .art-fit path:nth-child(3) { animation-delay: 150ms; }
+.art-roll path:nth-child(4), .art-fit path:nth-child(4) { animation-delay: 300ms; }
+.art-fit path:nth-child(5) { animation-delay: 450ms; }
+.art-on.art-fit path:not(:first-child) { animation-name: art-fit; transform-origin: bottom; }
+.art-on.art-store path:nth-child(2) { animation-name: art-keep; }
+.art-on.art-step path { animation-name: art-first; animation-duration: 1200ms; }
+.art-step path:nth-child(2), .art-step path:nth-child(4) { animation-delay: 150ms; }
+.art-step path:nth-child(3) { animation-delay: 300ms; }
+@keyframes art-fit { from, to { transform: none; } 40%, 70% { transform: scaleY(0.55); } }
 @media (prefers-reduced-motion: reduce) { .art-on path { animation-name: none !important; } }
 .field.mg-check:has(> .art) { grid-template-columns: auto minmax(0, max-content) auto; justify-content: start; }
 /* Each section's icon answers in its own way; the link itself stays still. */
@@ -492,6 +504,8 @@ input[type="checkbox"]:disabled { opacity: 0.5; cursor: default; }
 .ck-tag-good { color: var(--color-ok); }
 .ck-tag-bad { color: var(--color-muted); }
 .ck-tag-maybe { color: var(--color-warn); }
+.ck-group { margin: var(--space-xs) 0 0; font-weight: 400; font-size: 1em; color: var(--color-use); display: flex; flex-wrap: wrap; gap: var(--space-3xs) var(--space-xs); align-items: baseline; border-bottom: var(--bevel) solid var(--color-frame); padding-bottom: var(--space-3xs); }
+.ck-group span { color: var(--color-muted); font-size: var(--text-sm); }
 .ck-facts { display: grid; gap: var(--space-xs); }
 .ck-facts > * + * { margin-top: var(--space-xs); }
 .ck-facts summary { cursor: pointer; min-height: 44px; display: flex; align-items: center; }

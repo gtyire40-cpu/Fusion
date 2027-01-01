@@ -312,6 +312,22 @@ const T = {
     ch_y_vscode_compiles: "If you write C or C++.",
     ch_y_vscode_compiled: "It compiled while it was watched.",
     ch_y_vscode_no_compile: "It compiled nothing while it was watched.",
+    ch_n_frames: "Keep the frames already made (FCC)", ch_n_framesahead: "Render frames ahead (Predictive Compute)",
+    ch_n_limits: "Automatic limits (FCM)", ch_n_results: "Keep the results of your jobs (FCC)", ch_n_jobsahead: "Go ahead in your jobs (Predictive Compute)",
+    ch_w_frames: "A frame made again from the same scene comes at once and uses no CPU (254 times faster on the ASUS).",
+    ch_w_framesahead: "When you render stretch after stretch of one scene (1–50, then 51–100), the next stretch is made before you ask for it. It may use up to twice the CPU; never on battery.",
+    ch_w_limits: "Fusion works out how much CPU and memory each job needs and runs more at once (6 times faster on the ASUS). Off: a job without limits of its own takes a whole machine.",
+    ch_w_results: "What was already computed from the same thing is not computed again: it comes at once. Only in the types that can (in a closed box). Off: everything runs again.",
+    ch_w_jobsahead: "From your history, what comes next is ready before you ask for it (about 20 times less waiting), in every type whose results can be kept, not only those that ask for it. It may use up to twice the CPU; never on battery.",
+    ch_y_frames_nobody: "No machine renders yet.", ch_y_frames_none: "No machine that renders keeps them: tick «Help with Blender» in its panel.",
+    ch_y_frames_some: "Some machines that render do not keep them: tick «Help with Blender» in their panel.", ch_y_frames_all: "Every machine that renders keeps them.",
+    ch_y_framesahead_stretches: "Only after two renders that follow each other.", ch_y_framesahead_nowhere: "No machine keeps frames: nowhere to put them.",
+    ch_y_limits_measured: "", ch_y_results_types: "", ch_y_results_no_types: "None of your machines' types can keep results yet.",
+    ch_y_jobsahead_cost: "", ch_y_jobsahead_no_types: "None of your machines' types can keep results yet.",
+    ch_count_machines: "{n} of {total} machines", ch_count_types: "{n} of {total} types",
+    ch_g_share: "Among your machines", ch_g_share_what: "what shares out or keeps the work",
+    ch_g_here: "On this machine", ch_g_here_what: "while the application is open",
+    ch_g_all: "For all your jobs", ch_g_all_what: "goes for all of Fusion, not only this application",
     ch_y_ahead_compiles: "If you write C or C++. It switches on the one above too.",
     ch_y_ahead_compiled: "It compiled while it was watched.",
     ch_y_ahead_no_compile: "It compiled nothing while it was watched.",
@@ -743,6 +759,22 @@ const T = {
     ch_y_vscode_compiles: "Si programas en C o C++.",
     ch_y_vscode_compiled: "Ha compilado mientras la miraba.",
     ch_y_vscode_no_compile: "No ha compilado nada mientras la miraba.",
+    ch_n_frames: "Guardar los fotogramas ya hechos (FCC)", ch_n_framesahead: "Adelantar fotogramas (Predictive Compute)",
+    ch_n_limits: "Límites automáticos (FCM)", ch_n_results: "Guardar resultados de tus trabajos (FCC)", ch_n_jobsahead: "Adelantarse en tus trabajos (Predictive Compute)",
+    ch_w_frames: "Un fotograma repetido con la misma escena sale al momento y sin gastar CPU (254 veces más rápido en el ASUS).",
+    ch_w_framesahead: "Si renderizas por tramos seguidos de una escena (1–50, luego 51–100), tiene el siguiente tramo hecho antes de pedirlo. Puede gastar hasta el doble de CPU; con batería, nunca.",
+    ch_w_limits: "Fusion calcula cuánta CPU y memoria necesita cada trabajo y mete más a la vez (6 veces más rápido en el ASUS). Apagado: un trabajo sin límites propios se lleva un equipo entero.",
+    ch_w_results: "Lo que ya se calculó con lo mismo no se vuelve a calcular: sale al momento. Solo en los tipos que pueden (con caja cerrada). Apagado: todo se calcula otra vez.",
+    ch_w_jobsahead: "Por tu historial, tiene hecho lo siguiente antes de que lo pidas (unas 20 veces menos de espera), en todos los tipos que guardan resultados, no solo en los que lo piden. Puede gastar hasta el doble de CPU; con batería, nunca.",
+    ch_y_frames_nobody: "Todavía no renderiza ningún equipo.", ch_y_frames_none: "Ningún equipo que renderiza los guarda: marca «Ayudar con Blender» en su panel.",
+    ch_y_frames_some: "Algún equipo que renderiza no los guarda: marca «Ayudar con Blender» en su panel.", ch_y_frames_all: "Todos los equipos que renderizan los guardan.",
+    ch_y_framesahead_stretches: "Solo tras dos renders seguidos.", ch_y_framesahead_nowhere: "Ningún equipo guarda fotogramas: no habría dónde dejarlos.",
+    ch_y_limits_measured: "", ch_y_results_types: "", ch_y_results_no_types: "Ningún tipo de tus equipos puede guardar resultados todavía.",
+    ch_y_jobsahead_cost: "", ch_y_jobsahead_no_types: "Ningún tipo de tus equipos puede guardar resultados todavía.",
+    ch_count_machines: "{n} de {total} equipos", ch_count_types: "{n} de {total} tipos",
+    ch_g_share: "Entre tus equipos", ch_g_share_what: "lo que reparte o guarda el trabajo",
+    ch_g_here: "En este equipo", ch_g_here_what: "mientras la aplicación está abierta",
+    ch_g_all: "Para todos tus trabajos", ch_g_all_what: "vale para todo Fusion, no solo para esta aplicación",
     ch_y_ahead_compiles: "Si programas en C o C++. Enciende también la de arriba.",
     ch_y_ahead_compiled: "Ha compilado mientras la miraba.",
     ch_y_ahead_no_compile: "No ha compilado nada mientras la miraba.",
@@ -3341,13 +3373,21 @@ function drawSeen(state) {
 // What each one does, drawn: it moves while it is switched on.
 const ART = {
   ahead: "early", files: "early", vscode: "keep", shaders: "keep", blender: "split", prefer: "first", room: "aside",
+  frames: "frames", framesahead: "roll", limits: "fit", results: "store", jobsahead: "step",
 };
+// «Choose»: what shares out among machines, what changes on this one, and what goes for every job.
+const GROUP = { blender: "share", frames: "share", framesahead: "share", vscode: "share", ahead: "share", limits: "all", results: "all", jobsahead: "all" };
 const SHAPES = {
   first: ["M1 2h5l6 6-6 6H1l6-6z", "M10 2h5l6 6-6 6h-5l6-6z", "M19 2h5l6 6-6 6h-5l6-6z"], // goes in front
   early: ["M28 1h2v14h-2z", "M18 2h8v3h-8z", "M18 6.5h8v3h-8z", "M18 11h8v3h-8z"], // there before it is asked for
   keep: ["M2 12h28v3H2z", "M6 9h20v2H6z", "M6 6h20v2H6z", "M6 3h20v2H6z"], // piled up for the next time
   split: ["M11 3h4v4h-4z", "M17 3h4v4h-4z", "M11 9h4v4h-4z", "M17 9h4v4h-4z"], // a part for each machine
   aside: ["M11 2h10v12H11z", "M4 5h4v6H4z", "M24 5h4v6h-4z"], // the rest makes room
+  frames: ["M1 3h9v10H1zM3 5v6h5V5z", "M11.5 3h9v10h-9zM13.5 5v6h5V5z", "M22 3h9v10h-9zM24 5v6h5V5z"], // the repeated frame, at once
+  roll: ["M29 1h2v14h-2z", "M1 4h8v8H1zM3 6v4h4V6z", "M10 4h8v8h-8zM12 6v4h4V6z", "M19 4h8v8h-8zM21 6v4h4V6z"], // frames there before now
+  fit: ["M1 14h30v2H1z", "M2 6h6v7H2z", "M10 9h6v4h-6z", "M18 4h6v9h-6z", "M26 8h5v5h-5z"], // each job what it uses
+  store: ["M2 7h2v7h24V7h2v9H2z", "M9 1h14v4H9z", "M8 10h16v2H8z"], // a result kept
+  step: ["M1 6h5v4H1z", "M9 6h5v4H9z", "M17 6h5v4h-5z", "M25 4h6v8h-6z"], // the next one before its turn
 };
 function techArt(key, on) {
   const kind = ART[key], art = svg("svg", { viewBox: "0 0 32 16", class: `art art-${kind}${on ? " art-on" : ""}`, "aria-hidden": "true" });
@@ -3410,8 +3450,10 @@ function drawChoice(mine, look, box, flipped = "") {
   const tags = { true: ["good", "ch_good"], false: ["bad", "ch_bad"], null: ["maybe", "ch_maybe"] };
   const picks = look.techs.map((tech) => {
     const pick = el("div", "ck-pick"), field = el("div", "field mg-check"), tick = el("input"), label = el("label", "", t(`ch_n_${tech.key}`));
-    const [kind, says] = tags[String(tech.good)], tag = el("span", `ck-tag ck-tag-${kind}`, t(says));
-    Object.assign(tick, { type: "checkbox", id: `ch-${tech.key}`, checked: tech.on });
+    const count = tech.n?.total != null && tech.key !== "jobsahead" ? t(tech.key === "frames" ? "ch_count_machines" : "ch_count_types", { n: num(tech.n.n), total: num(tech.n.total) }) : "";
+    const [kind, says] = tags[String(tech.good)], tag = el("span", `ck-tag ck-tag-${kind}`, count || t(says));
+    // The frames are kept where a machine's owner ticks it, never from here.
+    Object.assign(tick, { type: "checkbox", id: `ch-${tech.key}`, checked: tech.on, disabled: tech.key === "frames" });
     label.htmlFor = tick.id;
     const n = tech.n ?? {}, part = typeof tech.n === "number" ? `${num(tech.n * 100)} %` : "", size = bytes(typeof tech.n === "number" ? tech.n : n.kept ?? 0);
     const what = t({ vscode: "dg_acc_fcc", ahead: "dg_acc_pc", prefer: look.can_speed ? "ch_w_prefer" : "ch_w_prefer_only" }[tech.key] ?? `ch_w_${tech.key}`);
@@ -3431,7 +3473,15 @@ function drawChoice(mine, look, box, flipped = "") {
   const notes = [];
   if (!look.known) notes.push(t(look.category === "game" ? "ch_share_game" : "ch_share_no"));
   if (seen?.compiles && look.known !== "vscode") notes.push(t("dg_no_terminals"));
-  box.replaceChildren(el("h3", "", t("dg_hand")), ...picks, ...notes.map((text) => el("p", "legend muted", text)));
+  // In three groups, always in the same order, each under its heading.
+  const grouped = ["share", "here", "all"].flatMap((group) => {
+    const these = picks.filter((pick) => (GROUP[pick.dataset.tech] ?? "here") === group);
+    if (!these.length) return [];
+    const head = el("h4", "ck-group", t(`ch_g_${group}`));
+    head.append(el("span", "", t(`ch_g_${group}_what`)));
+    return [head, ...these];
+  });
+  box.replaceChildren(el("h3", "", t("dg_hand")), ...notes.map((text) => el("p", "legend muted", text)), ...grouped);
   if (flipped) return glow(picks.find((pick) => pick.dataset.tech === flipped));
   move(box, [{ opacity: 0 }, { opacity: 1 }], { duration: 200, easing: "steps(5)" });
   // The verdict of each one is stamped, one after another.

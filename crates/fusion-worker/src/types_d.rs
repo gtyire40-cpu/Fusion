@@ -212,6 +212,42 @@ fn approval(bytes: &[u8]) -> Result<Approval, Refused> {
     })
 }
 
+/// The sheet the panel's Blender box gives, when Blender is a folder of its
+/// own: results reused, in a closed root of that folder.
+const TICKED_BLENDER: &str = include_str!("blender-render.json");
+
+/// The panel's Blender from [`TICKED_BLENDER`], checked like any sheet, as
+/// if its owner had authorised it with its folder and `--closed-root`: the
+/// box is that authorisation. `None` when Blender is not a folder of its own
+/// like blender.org's (`blender` beside `4.5/scripts`): a system package
+/// spreads it over /usr, and a closed root of one folder would miss parts.
+pub fn ticked_blender(data_dir: &Path, program: &Path) -> Option<Result<JobTypeSpec, Refused>> {
+    let folder = program.parent()?;
+    let numbered = |name: &str| {
+        name.split_once('.').is_some_and(|(major, minor)| {
+            [major, minor]
+                .iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        })
+    };
+    let own = fs::read_dir(folder).ok()?.flatten().any(|entry| {
+        entry.file_name().to_str().is_some_and(numbered) && entry.path().join("scripts").is_dir()
+    });
+    if !own {
+        return None;
+    }
+    Some(sheet::read(TICKED_BLENDER.as_bytes()).and_then(|sheet| {
+        let approval = Approval {
+            approves: sheet.sha256.clone(),
+            program: program.to_owned(),
+            max_timeout_secs: None,
+            read_only: vec![folder.to_owned()],
+            closed_root: true,
+        };
+        spec(data_dir, sheet, &approval)
+    }))
+}
+
 /// The job type of `sheet` as `approval` allows it, all of it checked but
 /// the program's version.
 fn spec(data_dir: &Path, sheet: Sheet, approval: &Approval) -> Result<JobTypeSpec, Refused> {
@@ -707,6 +743,36 @@ pub(crate) mod tests {
     fn write(path: &Path, text: &str) {
         fs::write(path, text).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn the_panels_blender_reuses_results_only_when_it_is_a_folder_of_its_own() {
+        let data = tempfile::tempdir().unwrap();
+        let apps = tempfile::tempdir().unwrap();
+        let folder = apps.path().join("blender-4.5.17-linux-x64");
+        fs::create_dir(&folder).unwrap();
+        let program = folder.join("blender");
+        fs::write(&program, "").unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        // Like a system package: nothing of its own beside it.
+        assert!(ticked_blender(data.path(), &program).is_none());
+        fs::create_dir_all(folder.join("4.5/scripts")).unwrap();
+        let spec = ticked_blender(data.path(), &program)
+            .expect("blender.org's")
+            .expect("a valid sheet");
+        assert_eq!(spec.program, program);
+        assert_eq!(spec.read_only, vec![folder]);
+        assert_eq!(spec.closed_root, Some(true));
+        assert_eq!(spec.sandbox, Some(true));
+        assert_eq!(spec.cacheable, Some(true));
+        assert_eq!(spec.hardware_sensitive, Some(true));
+        assert_eq!(spec.comparator.as_deref(), Some("png-pixels-2"));
+        assert!(spec.adapter.is_none());
+        // The same arguments as `fusion render` sends to the adapter.
+        let sheet = spec.sheet.expect("from a sheet");
+        assert_eq!(sheet.name, fusion_build::blender::RENDER_TYPE);
+        let values = ["scene.blend".to_owned(), "3".to_owned(), "5".to_owned()];
+        assert!(sheet.build(&values, "in", "out").is_ok());
     }
 
     /// The sheet `name`, authorised to run /bin/ls; `also` goes into it.

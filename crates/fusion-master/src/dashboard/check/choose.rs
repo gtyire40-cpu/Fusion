@@ -30,6 +30,23 @@ struct About<'a> {
     /// What is chosen on its machine.
     on: &'a DetectedApp,
     accelerate: &'a Value,
+    everywhere: &'a Everywhere,
+}
+
+/// What all of Fusion does now, for the rows that are not of one application.
+#[derive(Default)]
+struct Everywhere {
+    /// As chosen (see `jobs::choices`).
+    limits: bool,
+    results: bool,
+    ahead: bool,
+    frames_ahead: bool,
+    /// Machines that render, and those of them that keep the frames.
+    rendering: usize,
+    keeping: usize,
+    /// Job types the machines offer, and those whose results can be kept.
+    types: usize,
+    kept: usize,
 }
 
 /// `good`: worth it, not worth it, or not known until it is tried. `why`
@@ -78,6 +95,38 @@ fn techs(about: &About) -> Vec<Value> {
             ));
         }
         _ => {}
+    }
+
+    // Blender's frames: kept where a machine that renders keeps them, which
+    // its owner ticks there («Help with Blender»); ahead, chosen here.
+    let fusion = about.everywhere;
+    if about.known == "blender" {
+        let count = json!({ "n": fusion.keeping, "total": fusion.rendering });
+        let why = match (fusion.keeping, fusion.rendering) {
+            (_, 0) => "nobody",
+            (0, _) => "none",
+            (kept, all) if kept < all => "some",
+            _ => "all",
+        };
+        all.push(tech(
+            "frames",
+            fusion.keeping > 0,
+            Some(fusion.keeping > 0),
+            why,
+            count,
+        ));
+        let (good, why) = if fusion.keeping > 0 {
+            (None, "stretches")
+        } else {
+            (Some(false), "nowhere")
+        };
+        all.push(tech(
+            "framesahead",
+            fusion.frames_ahead,
+            good,
+            why,
+            Value::Null,
+        ));
     }
 
     let plain = without("fcm");
@@ -135,6 +184,30 @@ fn techs(about: &About) -> Vec<Value> {
         () => (false, "light"),
     };
     all.push(tech("room", about.on.room, Some(good), why, Value::Null));
+
+    // For every job, whatever the application.
+    all.push(tech(
+        "limits",
+        fusion.limits,
+        Some(true),
+        "measured",
+        Value::Null,
+    ));
+    let count = json!({ "n": fusion.kept, "total": fusion.types });
+    let why = if fusion.kept > 0 { "types" } else { "no_types" };
+    all.push(tech(
+        "results",
+        fusion.results,
+        Some(fusion.kept > 0),
+        why,
+        count.clone(),
+    ));
+    let (good, why) = if fusion.kept > 0 {
+        (None, "cost")
+    } else {
+        (Some(false), "no_types")
+    };
+    all.push(tech("jobsahead", fusion.ahead, good, why, count));
     all
 }
 
@@ -173,6 +246,7 @@ impl Dashboard {
         let list = features
             .and_then(|features| features.apps)
             .unwrap_or_default();
+        let everywhere = self.everywhere(&connection)?;
         let techs = techs(&About {
             known,
             game: found.category == "game",
@@ -182,6 +256,7 @@ impl Dashboard {
             before: before.as_ref(),
             on: &found,
             accelerate: &accelerate,
+            everywhere: &everywhere,
         });
         Ok(json!({
             "ok": true,
@@ -224,6 +299,43 @@ impl Dashboard {
             .count())
     }
 
+    /// What the online machines offer, with what is chosen for all of Fusion.
+    fn everywhere(&self, connection: &Connection) -> Result<Everywhere> {
+        use crate::jobs::choices;
+        let render = fusion_build::blender::RENDER_TYPE;
+        let nodes = self.nodes(connection, crate::now_unix_ms()?)?;
+        let offered: Vec<Vec<fusion_proto::v1::JobTypeInfo>> = nodes
+            .iter()
+            .filter(|node| node.state == "online")
+            .filter_map(|node| self.hub.features(&node.id)?.jobs)
+            .map(|jobs| jobs.types)
+            .collect();
+        let rendering = || {
+            offered
+                .iter()
+                .filter_map(|types| types.iter().find(|kind| kind.name == render))
+        };
+        // Fusion's own are not the owner's jobs.
+        let mut types = std::collections::BTreeMap::new();
+        for kind in offered
+            .iter()
+            .flatten()
+            .filter(|kind| !["echo", "sleep", "benchmark"].contains(&kind.name.as_str()))
+        {
+            *types.entry(kind.name.as_str()).or_insert(false) |= kind.cacheable;
+        }
+        Ok(Everywhere {
+            limits: choices::on(connection, choices::LIMITS)?,
+            results: choices::on(connection, choices::RESULTS)?,
+            ahead: choices::on(connection, choices::AHEAD)?,
+            frames_ahead: choices::on(connection, choices::FRAMES_AHEAD)?,
+            rendering: rendering().count(),
+            keeping: rendering().filter(|kind| kind.cacheable).count(),
+            types: types.len(),
+            kept: types.values().filter(|kept| **kept).count(),
+        })
+    }
+
     /// `POST /api/v1/admin/app-use`: switches one of them on or off.
     pub(in crate::dashboard) fn use_for_app(
         &self,
@@ -232,6 +344,19 @@ impl Dashboard {
         key: &str,
         on: bool,
     ) -> Result<Value> {
+        // For all of Fusion: in its database. The frames are kept where its
+        // owner ticks it, never from here.
+        let everywhere = [
+            ("limits", crate::jobs::choices::LIMITS),
+            ("results", crate::jobs::choices::RESULTS),
+            ("jobsahead", crate::jobs::choices::AHEAD),
+            ("framesahead", crate::jobs::choices::FRAMES_AHEAD),
+        ];
+        if let Some((_, choice)) = everywhere.iter().find(|(name, _)| *name == key) {
+            let connection = crate::open_database(&self.data_dir)?;
+            crate::jobs::choices::set(&connection, choice, on)?;
+            return Ok(json!({ "ok": true }));
+        }
         if ["blender", "vscode", "ahead"].contains(&key) {
             // One needs the other: both, instead of saying so.
             if key == "ahead" && on && accelerate::view(&self.data_dir)["vscode"] != true {
@@ -291,10 +416,11 @@ mod tests {
             before: None,
             on: &on,
             accelerate: &json!({}),
+            everywhere: &Everywhere::default(),
         };
         let row = |key: &str, good: Value, why: &str| (key.to_owned(), good, why.to_owned());
         assert_eq!(
-            says(&about),
+            says(&about)[..4],
             [
                 row("prefer", json!(true), "game"),
                 row("files", Value::Null, "unseen"),
@@ -318,7 +444,7 @@ mod tests {
         let seen = watched(0.02, json!(0.97), "performance");
         about.seen = Some(&seen);
         assert_eq!(
-            says(&about),
+            says(&about)[..4],
             [
                 row("prefer", json!(false), "card"),
                 row("files", json!(true), "waited"),
@@ -354,6 +480,74 @@ mod tests {
         about.known = "vscode";
         assert_eq!(says(&about)[1], row("ahead", json!(false), "no_compile"));
         about.here = false;
-        assert_eq!(says(&about).len(), 4);
+        assert_eq!(says(&about).len(), 7);
+    }
+
+    #[test]
+    fn what_goes_for_all_of_fusion_is_in_every_application_and_the_frames_in_blender() {
+        let on = DetectedApp::default();
+        let fusion = Everywhere {
+            limits: true,
+            results: true,
+            rendering: 3,
+            keeping: 2,
+            types: 5,
+            kept: 3,
+            ..Everywhere::default()
+        };
+        let mut about = About {
+            known: "",
+            game: true,
+            here: true,
+            helpers: 0,
+            seen: None,
+            before: None,
+            on: &on,
+            accelerate: &json!({}),
+            everywhere: &fusion,
+        };
+        let keys = |about: &About| -> Vec<String> {
+            techs(about)
+                .iter()
+                .map(|one| one["key"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(
+            keys(&about),
+            [
+                "prefer",
+                "files",
+                "shaders",
+                "room",
+                "limits",
+                "results",
+                "jobsahead"
+            ]
+        );
+        let all = techs(&about);
+        assert_eq!(
+            (
+                all[4]["on"].clone(),
+                all[5]["on"].clone(),
+                all[6]["on"].clone()
+            ),
+            (json!(true), json!(true), json!(false))
+        );
+        assert_eq!(all[5]["n"], json!({ "n": 3, "total": 5 }));
+        about.known = "blender";
+        assert_eq!(keys(&about)[..3], ["blender", "frames", "framesahead"]);
+        let frames = &techs(&about)[1];
+        assert_eq!(
+            (frames["on"].clone(), frames["why"].clone()),
+            (json!(true), json!("some"))
+        );
+        // Nowhere kept: nothing to compute ahead into.
+        let none = Everywhere {
+            rendering: 1,
+            ..Everywhere::default()
+        };
+        about.everywhere = &none;
+        assert_eq!(techs(&about)[1]["why"], "none");
+        assert_eq!(techs(&about)[2]["good"], json!(false));
     }
 }

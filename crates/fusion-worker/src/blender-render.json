@@ -1,0 +1,23 @@
+{
+  "format": 1,
+  "name": "blender-render",
+  "idempotent": true,
+  "version": { "args": ["--version"], "line_starts": "Blender " },
+  "params": [
+    { "name": "scene", "kind": "input", "ends_with": ".blend" },
+    { "name": "first", "kind": "integer", "min": 0, "max": 1048574 },
+    { "name": "last", "kind": "integer", "min": 0, "max": 1048574, "not_below": "first" }
+  ],
+  "command": [
+    "--threads", "{threads}", "--background", "--factory-startup", "--disable-autoexec", "-noaudio",
+    "{in}/{scene}", "--render-output", "{out}/frame_######", "--render-format", "PNG",
+    "--frame-start", "{first}", "--frame-end", "{last}", "--frame-jump", "1",
+    "--render-anim", "--", "--cycles-device", "CPU"
+  ],
+  "outputs": { "files": "range" },
+  "split": { "by": "range", "first": "first", "last": "last" },
+  "collect": { "as": "folder" },
+  "cacheable": true,
+  "comparator": "png-pixels-2",
+  "hardware_sensitive": true
+}

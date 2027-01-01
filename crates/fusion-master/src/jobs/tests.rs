@@ -2306,7 +2306,11 @@ fn predictable(names: &[&str], environment: &str) -> Foreseen {
         types: types.collect(),
         ..budget()
     };
-    foreseen_types(&["node-a".to_owned()], &|_| Some(support.clone()))
+    foreseen_types(
+        &["node-a".to_owned()],
+        &|_| Some(support.clone()),
+        (false, false),
+    )
 }
 
 #[test]
@@ -5487,5 +5491,152 @@ fn png_decoding_is_limited_per_job_worker_and_table() -> Result<()> {
     recent.insert("newer", None);
     assert!(recent.get("k2").is_some(), "pinned: kept");
     assert!(recent.get("k3").is_none());
+    Ok(())
+}
+
+/// «Choose» (Elegir): what is switched off there is not done, and what is
+/// switched on is.
+#[test]
+fn what_is_switched_off_in_choose_is_not_done() -> Result<()> {
+    let (dir, connection) = setup()?;
+    let auto = || {
+        submit_job(
+            dir.path(),
+            SubmitOptions {
+                auto_memory: true,
+                auto_cpu: true,
+                ..options(0)
+            },
+        )
+    };
+    let bits = |job: &str| -> Option<i64> {
+        connection
+            .query_row(
+                "SELECT auto_limits FROM jobs WHERE job_id = ?1",
+                [job],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(bits(&auto()?), Some(3));
+    choices::set(&connection, choices::LIMITS, false)?;
+    assert_eq!(
+        bits(&auto()?).unwrap_or(0),
+        0,
+        "a whole Worker, as before auto"
+    );
+    choices::set(&connection, choices::LIMITS, true)?;
+    connection.execute("DELETE FROM jobs", [])?;
+
+    // A qualified, confirmed result is served; switched off, it runs.
+    let dir = dir.path();
+    for _ in 0..2 {
+        run_cached(dir, &connection, 'a', "x")?;
+    }
+    qualify(&connection, QUALIFIED - 1)?;
+    assert!(run_cached(dir, &connection, 'a', "x")?.1);
+    choices::set(&connection, choices::RESULTS, false)?;
+    assert!(!run_cached(dir, &connection, 'a', "x")?.1);
+    choices::set(&connection, choices::RESULTS, true)?;
+    assert!(run_cached(dir, &connection, 'a', "x")?.1);
+
+    // Which types may be computed ahead: those that ask, all that keep
+    // results, or renders too.
+    let support = fusion_proto::v1::JobSupport {
+        types: ["asks", "keeps", fusion_build::blender::RENDER_TYPE, "runs"]
+            .iter()
+            .map(|name| fusion_proto::v1::JobTypeInfo {
+                name: (*name).to_owned(),
+                cacheable: *name != "runs",
+                predict: *name == "asks",
+                environment: "a".repeat(64),
+                ..Default::default()
+            })
+            .collect(),
+        ..budget()
+    };
+    let names = |chosen| -> Vec<String> {
+        foreseen_types(&["node-a".to_owned()], &|_| Some(support.clone()), chosen)
+            .into_keys()
+            .collect()
+    };
+    assert_eq!(names((false, false)), ["asks"]);
+    assert_eq!(names((false, true)), ["asks", "blender-render"]);
+    assert_eq!(names((true, false)), ["asks", "blender-render", "keeps"]);
+    Ok(())
+}
+
+/// `frames`: a render that goes on from the one before of the same scene
+/// gets its next stretch computed ahead, piece by piece.
+#[test]
+fn a_render_that_goes_on_from_the_last_one_gets_its_next_frames_ahead() -> Result<()> {
+    let (dir, connection) = setup()?;
+    let render = fusion_build::blender::RENDER_TYPE;
+    let support = fusion_proto::v1::JobSupport {
+        types: vec![fusion_proto::v1::JobTypeInfo {
+            name: render.to_owned(),
+            cacheable: true,
+            environment: "a".repeat(64),
+            ..Default::default()
+        }],
+        ..budget()
+    };
+    let types = foreseen_types(
+        &["node-a".to_owned()],
+        &|_| Some(support.clone()),
+        (false, true),
+    );
+    let rendered = |frames: (u64, u64)| -> Result<()> {
+        // Each render created after the one before, as in real use.
+        std::thread::sleep(Duration::from_millis(2));
+        let batch = crate::batch::submit_batch(
+            dir.path(),
+            SubmitOptions {
+                node: None,
+                job_type: render.to_owned(),
+                args: ["scene.blend", "{first}", "{last}"]
+                    .map(str::to_owned)
+                    .to_vec(),
+                ..options(0)
+            },
+            frames,
+            Some(2),
+        )?;
+        connection.execute(
+            "UPDATE jobs SET state = 'completed', finished_ms = ?2 WHERE batch_id = ?1",
+            params![batch, now_unix_ms()?],
+        )?;
+        foresee(&connection, &types, now_unix_ms()?)
+    };
+    let ahead = || -> Result<Vec<String>> {
+        Ok(foreseen(&connection, "frames")?
+            .into_iter()
+            .map(|(_, args, _)| args)
+            .collect())
+    };
+    rendered((1, 4))?;
+    assert!(ahead()?.is_empty(), "one render says nothing of the next");
+    choices::set(&connection, choices::FRAMES_AHEAD, false)?;
+    rendered((5, 8))?;
+    assert!(ahead()?.is_empty(), "not chosen");
+    // One that does not go on from the one before: nothing.
+    rendered((20, 23))?;
+    choices::set(&connection, choices::FRAMES_AHEAD, true)?;
+    foresee(&connection, &types, now_unix_ms()?)?;
+    assert!(
+        ahead()?.is_empty(),
+        "1-4 and 5-8 are no longer the last render"
+    );
+    rendered((24, 27))?;
+    assert_eq!(
+        ahead()?,
+        [
+            r#"["scene.blend","28","29"]"#,
+            r#"["scene.blend","30","31"]"#
+        ]
+    );
+    // Asked again: nothing twice.
+    foresee(&connection, &types, now_unix_ms()?)?;
+    assert_eq!(ahead()?.len(), 2);
     Ok(())
 }

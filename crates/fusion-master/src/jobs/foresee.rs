@@ -13,6 +13,9 @@
 //! - `repeat`: a request that just got the first result of its recipe: once
 //!   more, which confirms it, so asking again is served at once instead of
 //!   running a second time.
+//! - `frames`: a whole render that starts where the one before of the same
+//!   scene ended (1-50, then 51-100): the next stretch, piece by piece as it
+//!   was split. Only when chosen in «Choose» ([`choices::FRAMES_AHEAD`]).
 //!
 //! A wrong guess only costs idle CPU time, never a wrong result: a hint is
 //! only used by a request with exactly its key.
@@ -50,16 +53,21 @@ const REQUESTS: &str = "hint_until_ms IS NULL AND batch_id IS NULL AND copy_of I
 /// The connected Workers' types that may be computed ahead.
 pub(super) type Foreseen = BTreeMap<String, Vec<JobTypeInfo>>;
 
+/// `all`: every type whose results can be kept, as chosen in «Choose»
+/// ([`choices::AHEAD`]); `frames`: renders too ([`choices::FRAMES_AHEAD`]).
 pub(super) fn foreseen_types(
     connected: &[String],
     support: &impl Fn(&str) -> Option<fusion_proto::v1::JobSupport>,
+    (all, frames): (bool, bool),
 ) -> Foreseen {
+    let render = fusion_build::blender::RENDER_TYPE;
+    let wanted = |info: &JobTypeInfo| info.predict || all || (frames && info.name == render);
     let mut types = Foreseen::new();
     for info in connected
         .iter()
         .filter_map(|node| support(node))
         .flat_map(|support| support.types)
-        .filter(|info| info.predict && !info.not_idempotent && reusable(info))
+        .filter(|info| wanted(info) && !info.not_idempotent && reusable(info))
     {
         types.entry(info.name.clone()).or_default().push(info);
     }
@@ -155,6 +163,120 @@ pub(super) fn foresee(connection: &Connection, types: &Foreseen, now: i64) -> Re
         follow(connection, &job_id, types, now)?;
         if types.contains_key(&job_type) {
             repeat(connection, &job_id, now)?;
+        }
+    }
+    if types.contains_key(fusion_build::blender::RENDER_TYPE)
+        && choices::on(connection, choices::FRAMES_AHEAD)?
+    {
+        frames(connection, now)?;
+    }
+    Ok(())
+}
+
+/// `frames`: renders that ended whole within this long are looked at.
+const FRAMES_WITHIN: i64 = HOUR;
+
+/// A render (a batch of [`RENDER_TYPE`](fusion_build::blender::RENDER_TYPE))
+/// that ended whole and began right after another of the same scene: each
+/// of its pieces once more, as far on as the render was long. Looked at on
+/// every round while it is recent: [`PENDING`] at a time, and what is already
+/// there is not asked again.
+fn frames(connection: &Connection, now: i64) -> Result<()> {
+    let render = fusion_build::blender::RENDER_TYPE;
+    let ended: Vec<(String, i64, i64, Option<String>, i64)> = connection
+        .prepare_cached(
+            "SELECT batch_id, MIN(batch_first), MAX(batch_last), MAX(inputs_json), MAX(created_ms)
+             FROM jobs
+             WHERE job_type = ?1 AND batch_id IN (
+                 SELECT batch_id FROM jobs WHERE job_type = ?1 AND batch_id IS NOT NULL
+                   AND finished_ms > ?2)
+             GROUP BY batch_id
+             HAVING COUNT(DISTINCT CASE WHEN state = 'completed' THEN batch_first END)
+                    = MAX(batch_pieces)",
+        )?
+        .query_map(params![render, now - FRAMES_WITHIN], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let why = t!(
+        "computed ahead: the next frames of a render that goes on from the one before",
+        "calculado por adelantado: los fotogramas siguientes de un render que sigue al anterior"
+    );
+    for (batch, first, last, inputs_json, created_ms) in ended {
+        let follows: bool = connection
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM jobs WHERE job_type = ?1 AND batch_id IS NOT NULL
+                                  AND batch_id != ?2 AND inputs_json IS ?3
+                                  AND created_ms > ?4 AND created_ms < ?5
+                                GROUP BY batch_id HAVING MAX(batch_last) = ?6 - 1)",
+            )?
+            .query_row(
+                params![render, batch, inputs_json, now - DAY, created_ms, first],
+                |row| row.get(0),
+            )?;
+        // Only the last render of the scene: an older chain was left behind.
+        let newer: bool = connection
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM jobs WHERE job_type = ?1 AND batch_id IS NOT NULL
+                                  AND batch_id != ?2 AND inputs_json IS ?3 AND created_ms > ?4)",
+            )?
+            .query_row(params![render, batch, inputs_json, created_ms], |row| {
+                row.get(0)
+            })?;
+        let span = last - first + 1;
+        if !follows || newer || last + span > fusion_build::blender::MAX_FRAME as i64 {
+            continue;
+        }
+        let pieces: Vec<(String, String, i64, i64)> = connection
+            .prepare_cached(
+                "SELECT job_id, args_json, batch_first, batch_last FROM jobs
+                 WHERE batch_id = ?1 AND state = 'completed' ORDER BY batch_first",
+            )?
+            .query_map([&batch], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let inputs: Vec<artifact::Entry> = inputs_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str(json).ok())
+            .unwrap_or_default();
+        for (job_id, args_json, piece_first, piece_last) in pieces {
+            let args: Vec<String> = serde_json::from_str(&args_json).unwrap_or_default();
+            // `fusion render`'s: the scene, its first frame and its last.
+            let [scene, from, to] = args.as_slice() else {
+                continue;
+            };
+            if *from != piece_first.to_string() || *to != piece_last.to_string() {
+                continue;
+            }
+            let model = Asked {
+                job_id,
+                job_type: render.to_owned(),
+                args: args.clone(),
+                inputs: inputs.clone(),
+                outputs: Vec::new(),
+                created_ms,
+            };
+            let next = [
+                scene.clone(),
+                (piece_first + span).to_string(),
+                (piece_last + span).to_string(),
+            ];
+            hint(
+                connection,
+                &model,
+                &next,
+                &inputs,
+                ("frames", &why),
+                HOUR,
+                now,
+            )?;
         }
     }
     Ok(())

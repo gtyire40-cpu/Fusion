@@ -2139,7 +2139,10 @@ mod tests {
         fs::write(dir.path().join(crate::helps::HELPS_FILE), "blender\n").expect("tick");
         let (_, reports) = JobRegistry::report(dir.path()).expect("report");
         let name = fusion_build::blender::RENDER_TYPE;
-        assert!(reports.iter().any(|report| report.name == name), "{reports:?}");
+        assert!(
+            reports.iter().any(|report| report.name == name),
+            "{reports:?}"
+        );
     }
 
     /// A1: Blender does not read OMP_NUM_THREADS; its adapter is told by

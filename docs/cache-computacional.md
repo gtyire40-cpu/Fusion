@@ -221,7 +221,7 @@ Con la raíz cerrada, Python ya entra. Blender por su adaptador y Ray siguen fue
 5. Si no existe, es un trabajo normal, y su resultado entra como `sin confirmar`.
 6. Las salidas que descarga un Worker entran también en su caché de archivos por SHA-256, para no pedirlas otra vez por red.
 
-**Interruptor (01-01-2027, sin probar en hardware real):** en «Elegir» del panel, «Guardar resultados de tus trabajos» viene marcado. Desmarcado, el Master no sirve ningún resultado guardado (todo se calcula otra vez) y no adelanta nada; los resultados ya guardados no se borran y vuelven a valer al marcarlo.
+**Interruptor (01-01-2027; la casilla, vista y guardada en el ASUS; lo que hace, solo en las pruebas):** en «Elegir» del panel, «Guardar resultados de tus trabajos» viene marcado. Desmarcado, el Master no sirve ningún resultado guardado (todo se calcula otra vez) y no adelanta nada; los resultados ya guardados no se borran y vuelven a valer al marcarlo.
 
 ## 9. Seguridad
 

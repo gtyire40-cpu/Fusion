@@ -153,7 +153,7 @@ Cada Worker libre coge el siguiente trozo, y un trozo cuyo Worker se cae se rein
 - Fusion comprueba que cada archivo es el que mandó el Worker, no que el Worker lo calculara bien.
 
 **Varios trozos a la vez en un Worker:**
-- Un trozo sin `--cpus` o sin `--memory` lleva `auto` en lo que falte (desde la versión siguiente a la 0.1.8): los primeros ocupan el Worker entero y los demás solo lo que usaron esos, así que caben varios. Con `--cpus all --memory all`, el Worker entero y uno cada vez, como antes.
+- Un trozo sin `--cpus` o sin `--memory` lleva `auto` en lo que falte (desde la 0.1.9): los primeros ocupan el Worker entero y los demás solo lo que usaron esos, así que caben varios. Con `--cpus all --memory all`, el Worker entero y uno cada vez, como antes.
 - Con lo que necesita un trozo (por ejemplo `--cpus 1 --memory 256M`), cada Worker hace a la vez tantos como le quepan. Un Worker sin cgroups (`--allow-unlimited`) no los acepta, porque no puede aplicar esos límites.
 - Con `"sandbox": true`, los archivos de entrada no se copian para cada trozo: el trozo ve el de la caché, en solo lectura. Sin caja se copian, y con muchos trozos y archivos grandes las copias pueden frenar el disco durante segundos.
 

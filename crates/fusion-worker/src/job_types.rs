@@ -1697,7 +1697,11 @@ pub(crate) fn libraries(program: &Path) -> Result<Vec<PathBuf>> {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    if text.contains("not a dynamic executable") || text.contains("statically linked") {
+    // glibc says the first two; musl (Alpine) the third.
+    if text.contains("not a dynamic executable")
+        || text.contains("statically linked")
+        || text.contains("Not a valid dynamic program")
+    {
         return Ok(Vec::new());
     }
     if !output.status.success() || text.contains("not found") {

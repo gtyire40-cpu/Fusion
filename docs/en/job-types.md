@@ -153,7 +153,7 @@ Each free Worker takes the next piece, and a piece whose Worker goes away is ret
 - Fusion checks that each file is the one the Worker sent, not that the Worker computed it right.
 
 **Several pieces at once on a Worker:**
-- A piece without `--cpus` or without `--memory` gets `auto` for what is missing (from the version after 0.1.8): the first ones take the whole Worker and the rest only what those used, so several fit. With `--cpus all --memory all`, the whole Worker and one at a time, as before.
+- A piece without `--cpus` or without `--memory` gets `auto` for what is missing (from 0.1.9 on): the first ones take the whole Worker and the rest only what those used, so several fit. With `--cpus all --memory all`, the whole Worker and one at a time, as before.
 - With what a piece needs (for example `--cpus 1 --memory 256M`), each Worker does as many at once as fit. A Worker without cgroups (`--allow-unlimited`) does not take them, because it cannot apply those limits.
 - With `"sandbox": true`, input files are not copied for each piece: the piece sees the cached one, read-only. Without the sandbox they are copied, and with many pieces and big files the copies can hold the disk back for seconds.
 

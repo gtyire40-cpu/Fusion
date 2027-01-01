@@ -872,10 +872,15 @@ mod tests {
             r#"{"id":"copy","program":"/bin/ls"}"#,
         )
         .await;
-        if crate::sandbox::probe().is_err() {
+        // Busybox's ls (Alpine) has no --version: the sheet cannot be read.
+        let gnu_ls = std::process::Command::new("/bin/ls")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if crate::sandbox::probe().is_err() || !gnu_ls {
             assert!(allowed.starts_with("HTTP/1.1 400"), "{allowed}");
             assert!(!authorisation.exists(), "authorised without a sandbox");
-            eprintln!("skipped the rest: needs bubblewrap");
+            eprintln!("skipped the rest: needs bubblewrap and GNU ls");
             return;
         }
         assert!(allowed.starts_with("HTTP/1.1 200"), "{allowed}");

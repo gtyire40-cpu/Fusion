@@ -115,8 +115,15 @@ fn the_master_chooses_a_worker_that_runs_the_job_and_has_room() {
 
     // No Worker runs it: it waits (and can be cancelled).
     let missing = submit_anywhere(data_dir.path(), &["missing"]);
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    let show = fusion(data_dir.path(), &["job", "show", &missing]);
+    // Until the dispatcher has been round once: slow on a busy CI runner.
+    let mut show = String::new();
+    for _ in 0..100 {
+        show = fusion(data_dir.path(), &["job", "show", &missing]);
+        if !show.contains("waiting for the Master to choose") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
     assert!(show.contains("e2e-a: does not run \"missing\""), "{show}");
     assert!(show.contains("e2e-b: does not run \"missing\""), "{show}");
     fusion(data_dir.path(), &["job", "cancel", &missing]);

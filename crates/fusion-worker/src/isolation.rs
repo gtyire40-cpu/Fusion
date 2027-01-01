@@ -615,7 +615,9 @@ pub fn own_keyring(command: &mut Command) {
 /// with `binary` (this Fusion) inside. An error is why it could not look:
 /// a sandbox that cannot be checked is not used either.
 pub fn inspect(binary: &Path, bwrap: &Path, args: &[OsString]) -> Result<Vec<Finding>, String> {
-    let whole = |three: &[OsString]| three[0] == "--ro-bind" && three[2] == "/";
+    // Also the system shown writable, the very thing I2 is about.
+    let whole =
+        |three: &[OsString]| (three[0] == "--ro-bind" || three[0] == "--bind") && three[2] == "/";
     if args.windows(3).any(whole) {
         return run(binary, bwrap, args, None);
     }

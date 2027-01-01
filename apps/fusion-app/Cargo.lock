@@ -472,7 +472,7 @@ dependencies = [
 
 [[package]]
 name = "fusion-app"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "fusion-discovery",
  "fusion-i18n",
@@ -482,7 +482,7 @@ dependencies = [
 
 [[package]]
 name = "fusion-discovery"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "anyhow",
  "fusion-i18n",
@@ -493,7 +493,7 @@ dependencies = [
 
 [[package]]
 name = "fusion-i18n"
-version = "0.1.8"
+version = "0.1.9"
 
 [[package]]
 name = "futf"

@@ -221,7 +221,7 @@ With the closed root, Python is in. Blender through its adapter and Ray stay out
 5. If it does not exist, it is a normal job, and its result goes in as `unconfirmed`.
 6. Outputs a Worker downloads also go into its file cache by SHA-256, so they are not fetched again over the network.
 
-**Switch (01-01-2027, not tested on real hardware):** in the dashboard's «Choose», «Keep the results of your jobs» comes ticked. Unticked, the Master serves no kept result (everything is computed again) and computes nothing ahead; results already kept are not deleted and count again once it is ticked.
+**Switch (01-01-2027; the tick, seen and kept on the ASUS; what it does, only in the tests):** in the dashboard's «Choose», «Keep the results of your jobs» comes ticked. Unticked, the Master serves no kept result (everything is computed again) and computes nothing ahead; results already kept are not deleted and count again once it is ticked.
 
 ## 9. Security
 

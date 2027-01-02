@@ -3658,6 +3658,7 @@ fn snapshot_to_proto(node_id: &str, snapshot: HardwareSnapshot) -> ProtoNodeCapa
             load_average_1: snapshot.cpu.load_average_1,
             load_average_5: snapshot.cpu.load_average_5,
             load_average_15: snapshot.cpu.load_average_15,
+            level: snapshot.cpu.level,
         }),
         memory: Some(ProtoMemoryCapabilities {
             total_bytes: snapshot.memory.total_bytes,
@@ -3683,6 +3684,16 @@ fn snapshot_to_proto(node_id: &str, snapshot: HardwareSnapshot) -> ProtoNodeCapa
             .collect(),
         primary_local_ip: snapshot.primary_local_ip,
         master_latency_ms: snapshot.master_latency_ms,
+        gpus: snapshot
+            .gpus
+            .into_iter()
+            .map(|gpu| fusion_proto::v1::Gpu {
+                vendor: gpu.vendor,
+                name: gpu.name,
+                driver: gpu.driver,
+                memory_bytes: gpu.memory_bytes,
+            })
+            .collect(),
     }
 }
 

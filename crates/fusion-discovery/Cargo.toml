@@ -15,4 +15,5 @@ mdns-sd.workspace = true
 serde.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile = "3"

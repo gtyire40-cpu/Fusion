@@ -365,6 +365,31 @@ pub(crate) fn queue_piece(
             )
         );
     }
+    // More than the machine has at all never fits: said now, instead of a
+    // job that waits until cancelled.
+    if let (Some(_), Some(asked)) = (&options.node, options.memory_max_bytes) {
+        let total: Option<i64> = connection
+            .query_row(
+                "SELECT json_extract(capabilities_json, '$.memory.total_bytes') FROM nodes
+                 WHERE node_id = ?1",
+                [&node_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(total) = total.and_then(|total| u64::try_from(total).ok()) {
+            if asked > total {
+                let (asked, total) = (format_bytes(asked), format_bytes(total));
+                bail!(
+                    "{}",
+                    fusion_i18n::t!(
+                        "--memory {asked}: {node_name} has {total} in all, so it would never fit there",
+                        "--memory {asked}: {node_name} tiene {total} en total, así que nunca cabría allí"
+                    )
+                );
+            }
+        }
+    }
     let net_address = match &options.network {
         Some(run) => Some(network_address(connection, run)?),
         None => None,

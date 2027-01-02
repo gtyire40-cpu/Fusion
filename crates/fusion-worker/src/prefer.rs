@@ -12,6 +12,7 @@ use std::{
     path::Path,
     process::{Child, Command, Stdio},
     sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 
 use crate::apps::{self, Open, Starts};
@@ -44,6 +45,26 @@ pub static NOW: Mutex<Given> = Mutex::new(Given {
 
 /// How the machine got to full speed, while something asks for it.
 static SPEED: Mutex<Option<Speed>> = Mutex::new(None);
+
+/// A game that starts in steps (Steam's first launcher ends, then the game's
+/// begins) is not there for a moment: full speed is kept this long after.
+const LINGER: Duration = Duration::from_secs(15);
+/// When something last asked for full speed.
+static ASKED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Whether full speed is still wanted: asked now, or a moment ago while it
+/// was had. Never once the Worker stops.
+fn wanted(on: bool, stopping: bool, asked: &mut Option<Instant>, now: Instant, had: bool) -> bool {
+    if stopping {
+        *asked = None;
+        return false;
+    }
+    if on {
+        *asked = Some(now);
+        return true;
+    }
+    had && asked.is_some_and(|when| now.duration_since(when) < LINGER)
+}
 
 enum Speed {
     /// It has no such setting, or it did not let it.
@@ -222,8 +243,11 @@ pub fn plugged() -> bool {
 /// Asks for full speed while `on` and plugged in, as any program of its owner
 /// may; then puts back the one it had. Whether it is so now.
 pub fn full_speed(on: bool) -> bool {
-    let on = on && !NOW.lock().expect("preference lock").stopping;
+    let stopping = NOW.lock().expect("preference lock").stopping;
     let mut held = SPEED.lock().expect("speed lock");
+    let mut asked = ASKED.lock().expect("asked lock");
+    let on = wanted(on, stopping, &mut asked, Instant::now(), held.is_some());
+    drop(asked);
     if !on || !plugged() {
         if let Some(Speed::Until(mut child)) = held.take() {
             drop(child.stdin.take());
@@ -328,6 +352,34 @@ mod tests {
     }
 
     const APPS: &str = "0::/user.slice/user-1000.slice/user@1000.service/app.slice";
+
+    #[test]
+    fn full_speed_outlasts_a_game_that_is_gone_for_a_moment() {
+        let (start, mut asked) = (Instant::now(), None);
+        assert!(
+            !wanted(false, false, &mut asked, start, false),
+            "nothing asked"
+        );
+        assert!(wanted(true, false, &mut asked, start, false));
+        // Steam's launcher ended, the game has not begun yet.
+        let gap = start + Duration::from_secs(4);
+        assert!(
+            wanted(false, false, &mut asked, gap, true),
+            "kept through the gap"
+        );
+        assert!(
+            !wanted(false, false, &mut asked, gap, false),
+            "never started by the gap"
+        );
+        assert!(
+            !wanted(false, false, &mut asked, start + LINGER, true),
+            "it closed"
+        );
+        // The Worker stops: at once, and not kept afterwards.
+        assert!(wanted(true, false, &mut asked, gap, true));
+        assert!(!wanted(true, true, &mut asked, gap, true));
+        assert!(!wanted(false, false, &mut asked, gap, true));
+    }
 
     #[test]
     fn only_a_group_of_its_own_gets_preference_and_it_is_taken_back() {

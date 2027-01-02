@@ -96,6 +96,10 @@ pub const DUPLICATE_MARGIN: f64 = 1.2;
 /// A unit is late after `STRAGGLER_FACTOR × estimate + STRAGGLER_GRACE` s.
 pub const STRAGGLER_FACTOR: f64 = 3.0;
 pub const STRAGGLER_GRACE: f64 = 10.0;
+/// The grace when the estimate comes from an earlier build of the unit
+/// (C14): in 2585 measured units the latest was 0.19 s over 3 × its cost,
+/// so a stuck normal one waits 1.3 s instead of 10.3 s.
+pub const STRAGGLER_GRACE_KNOWN: f64 = 1.0;
 /// A learned speed factor stays within this many times the node's
 /// calibration. Speeds and unit costs are learned together and only their
 /// product is seen: without an anchor their scale drifts with every build,
@@ -1024,9 +1028,13 @@ impl Scheduler {
             .iter()
             .filter(|(_, job)| job.twin.is_none() && !self.nodes[&job.node].local)
             .filter(|(_, job)| {
-                job.started.is_some_and(|started| {
-                    now - started > STRAGGLER_FACTOR * job.duration + STRAGGLER_GRACE
-                })
+                let grace = if job.cost_known {
+                    STRAGGLER_GRACE_KNOWN
+                } else {
+                    STRAGGLER_GRACE
+                };
+                job.started
+                    .is_some_and(|started| now - started > STRAGGLER_FACTOR * job.duration + grace)
             })
             .map(|(ticket, _)| *ticket)
             .collect();
@@ -1402,6 +1410,24 @@ mod tests {
         assert_eq!(copy.node, "local");
         s.pair(a.ticket, copy.ticket);
         assert!(s.stragglers(30.0).is_empty());
+    }
+
+    #[test]
+    fn a_unit_built_before_is_late_sooner() {
+        let mut s = Scheduler::new(1000);
+        s.add_node("remote", 1, false);
+        s.add_node("local", 1, true);
+        s.set_speed("remote", 1.0);
+        s.set_speed("local", 5.0);
+        let first = s.assign(&unit("a", 1000), 0.0, &[]).expect("a");
+        s.ready(0.0);
+        s.finished(first.ticket, 1.0, seen(1.0));
+        let again = s.assign(&unit("a", 1000), 10.0, &[]).expect("again");
+        assert_eq!(again.node, "remote");
+        s.ready(10.0);
+        // Its cost is known: late after 3 × 1 + 1 = 4 s, not 13.
+        assert!(s.stragglers(13.9).is_empty());
+        assert_eq!(s.stragglers(14.1), vec![again.ticket]);
     }
 
     /// Simulation: a build of many units on nodes of very different speed.

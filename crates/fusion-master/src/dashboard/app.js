@@ -35,7 +35,7 @@ const T = {
     back_nodes: "All machines", n_hw_title: "Hardware", n_work_title: "Work and budget", n_net_title: "Network", n_chart_title: "Last 2 hours",
     col_iface: "Interface", col_kind: "Type", col_speed: "Speed", col_addresses: "Addresses",
     f_state: "State", f_seen: "Last heartbeat", f_arch: "Architecture", f_cpu: "CPU", f_cores: "Cores / threads", f_ram: "Memory",
-    f_temp: "Temperature", f_compile: "Compiles units", f_vendor: "Maker", f_freq: "Max. frequency", f_ram_used: "Memory in use",
+    f_temp: "Temperature", f_compile: "Compiles units", f_vendor: "Maker", f_freq: "Max. frequency", f_level: "Instruction level", f_gpu: "Graphics card", f_gpu_unused: "Fusion does not use it yet", f_ram_used: "Memory in use",
     f_ram_free: "Memory available", f_telemetry: "Hardware data", f_protocol_n: "Protocol", f_budget_cpu: "Fusion budget (CPU)",
     f_budget_mem: "Fusion budget (memory)", f_jobs: "Jobs running", f_flight: "Units in flight", f_units: "Units compiled",
     f_unit_errors: "Code errors / failed", f_mean: "Mean unit time", f_id: "Node ID", f_latency: "Latency to the Master", f_ip: "Main IP",
@@ -322,8 +322,8 @@ const T = {
     ch_y_frames_nobody: "No machine renders yet.", ch_y_frames_none: "No machine that renders keeps them: tick «Help with Blender» in its panel.",
     ch_y_frames_some: "Some machines that render do not keep them: tick «Help with Blender» in their panel.", ch_y_frames_all: "Every machine that renders keeps them.",
     ch_y_framesahead_stretches: "Only after two renders that follow each other.", ch_y_framesahead_nowhere: "No machine keeps frames: nowhere to put them.",
-    ch_y_limits_measured: "", ch_y_results_types: "", ch_y_results_no_types: "None of your machines' types can keep results yet.",
-    ch_y_jobsahead_cost: "", ch_y_jobsahead_no_types: "None of your machines' types can keep results yet.",
+    ch_y_limits_measured: "", ch_y_results_types: "", ch_y_results_no_types: "None of your machines' types can keep results yet. For one to: tick «Help with Blender» in the panel of a machine with Blender from blender.org, or add a sheet that keeps them.",
+    ch_y_jobsahead_cost: "", ch_y_jobsahead_no_types: "None of your machines' types can keep results yet. For one to: tick «Help with Blender» in the panel of a machine with Blender from blender.org, or add a sheet that keeps them.",
     ch_count_machines: "{n} of {total} machines", ch_count_types: "{n} of {total} types",
     ch_g_share: "Among your machines", ch_g_share_what: "what shares out or keeps the work",
     ch_g_here: "On this machine", ch_g_here_what: "while the application is open",
@@ -482,7 +482,7 @@ const T = {
     back_nodes: "Todos los equipos", n_hw_title: "Hardware", n_work_title: "Trabajo y presupuesto", n_net_title: "Red", n_chart_title: "Últimas 2 horas",
     col_iface: "Interfaz", col_kind: "Tipo", col_speed: "Velocidad", col_addresses: "Direcciones",
     f_state: "Estado", f_seen: "Último latido", f_arch: "Arquitectura", f_cpu: "CPU", f_cores: "Núcleos / hilos", f_ram: "Memoria",
-    f_temp: "Temperatura", f_compile: "Compila unidades", f_vendor: "Fabricante", f_freq: "Frecuencia máx.", f_ram_used: "Memoria en uso",
+    f_temp: "Temperatura", f_compile: "Compila unidades", f_vendor: "Fabricante", f_freq: "Frecuencia máx.", f_level: "Nivel de instrucciones", f_gpu: "Gráfica", f_gpu_unused: "Fusion aún no la usa", f_ram_used: "Memoria en uso",
     f_ram_free: "Memoria disponible", f_telemetry: "Datos de hardware", f_protocol_n: "Protocolo", f_budget_cpu: "Presupuesto de Fusion (CPU)",
     f_budget_mem: "Presupuesto de Fusion (memoria)", f_jobs: "Trabajos en marcha", f_flight: "Unidades en vuelo", f_units: "Unidades compiladas",
     f_unit_errors: "Errores de código / fallidas", f_mean: "Tiempo medio por unidad", f_id: "ID del equipo", f_latency: "Latencia al Master", f_ip: "IP principal",
@@ -769,8 +769,8 @@ const T = {
     ch_y_frames_nobody: "Todavía no renderiza ningún equipo.", ch_y_frames_none: "Ningún equipo que renderiza los guarda: marca «Ayudar con Blender» en su panel.",
     ch_y_frames_some: "Algún equipo que renderiza no los guarda: marca «Ayudar con Blender» en su panel.", ch_y_frames_all: "Todos los equipos que renderizan los guardan.",
     ch_y_framesahead_stretches: "Solo tras dos renders seguidos.", ch_y_framesahead_nowhere: "Ningún equipo guarda fotogramas: no habría dónde dejarlos.",
-    ch_y_limits_measured: "", ch_y_results_types: "", ch_y_results_no_types: "Ningún tipo de tus equipos puede guardar resultados todavía.",
-    ch_y_jobsahead_cost: "", ch_y_jobsahead_no_types: "Ningún tipo de tus equipos puede guardar resultados todavía.",
+    ch_y_limits_measured: "", ch_y_results_types: "", ch_y_results_no_types: "Ningún tipo de tus equipos puede guardar resultados todavía. Para que uno pueda: marca «Ayudar con Blender» en el panel de un equipo con el Blender de blender.org, o añade una ficha que los guarde.",
+    ch_y_jobsahead_cost: "", ch_y_jobsahead_no_types: "Ningún tipo de tus equipos puede guardar resultados todavía. Para que uno pueda: marca «Ayudar con Blender» en el panel de un equipo con el Blender de blender.org, o añade una ficha que los guarde.",
     ch_count_machines: "{n} de {total} equipos", ch_count_types: "{n} de {total} tipos",
     ch_g_share: "Entre tus equipos", ch_g_share_what: "lo que reparte o guarda el trabajo",
     ch_g_here: "En este equipo", ch_g_here_what: "mientras la aplicación está abierta",
@@ -3000,6 +3000,12 @@ function drawNode(data, node) {
   fact(hwList, "f_arch", hw?.cpu?.architecture ?? t("no_data"));
   fact(hwList, "f_cores", hw ? `${hw.cpu.physical_cores ?? "?"} / ${hw.cpu.logical_threads}` : t("no_data"));
   fact(hwList, "f_freq", hw?.cpu?.max_frequency_mhz ? `${num(hw.cpu.max_frequency_mhz)} MHz` : t("no_data"));
+  if (hw?.cpu?.level) fact(hwList, "f_level", hw.cpu.level);
+  // C12: only shown, so nobody expects Fusion to use them.
+  for (const gpu of hw?.gpus ?? []) {
+    const memory = gpu.memory_bytes ? `, ${bytes(gpu.memory_bytes)}` : "";
+    fact(hwList, "f_gpu", `${gpu.vendor} ${gpu.name}${memory}. ${t("f_gpu_unused")}`);
+  }
   fact(hwList, "f_ram", memTotal(node) == null ? t("no_data") : bytes(memTotal(node)));
   fact(hwList, "f_ram_used", node.fresh && hw ? bytes(hw.memory.used_bytes) : t("no_data"));
   fact(hwList, "f_ram_free", node.fresh && hw ? bytes(hw.memory.available_bytes) : t("no_data"));

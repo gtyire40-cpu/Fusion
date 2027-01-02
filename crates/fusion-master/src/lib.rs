@@ -548,6 +548,10 @@ fn print_node_detail(detail: &NodeDetail<'_>) {
         )
     );
     print_optional(
+        &t!("CPU instruction level", "Nivel de instrucciones de la CPU"),
+        cpu.level.clone(),
+    );
+    print_optional(
         &t!("CPU maximum frequency", "Frecuencia máxima de CPU"),
         cpu.max_frequency_mhz.map(|value| format!("{value} MHz")),
     );
@@ -585,6 +589,26 @@ fn print_node_detail(detail: &NodeDetail<'_>) {
         )
     );
     println!("{}", t!("Memory free: {free}", "Memoria libre: {free}"));
+    let gpus = &detail.capabilities.gpus;
+    if !gpus.is_empty() {
+        println!(
+            "{}",
+            t!(
+                "Graphics cards (Fusion does not use them yet):",
+                "Gráficas (Fusion aún no las usa):"
+            )
+        );
+    }
+    for gpu in gpus {
+        let memory = gpu.memory_bytes.map(format_bytes);
+        let extra: Vec<String> = [gpu.driver.clone(), memory].into_iter().flatten().collect();
+        let extra = if extra.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", extra.join(", "))
+        };
+        println!("  {} {}{extra}", gpu.vendor, gpu.name);
+    }
     print_optional(
         &t!("Primary local IP", "IP local principal"),
         detail.capabilities.primary_local_ip.clone(),
@@ -2338,6 +2362,7 @@ fn snapshot_from_proto(
             load_average_1: cpu.load_average_1,
             load_average_5: cpu.load_average_5,
             load_average_15: cpu.load_average_15,
+            level: cpu.level,
         },
         memory: MemoryCapabilities {
             total_bytes: memory.total_bytes,
@@ -2367,6 +2392,16 @@ fn snapshot_from_proto(
             .collect(),
         primary_local_ip: capabilities.primary_local_ip,
         master_latency_ms: capabilities.master_latency_ms,
+        gpus: capabilities
+            .gpus
+            .into_iter()
+            .map(|gpu| fusion_discovery::Gpu {
+                vendor: gpu.vendor,
+                name: gpu.name,
+                driver: gpu.driver,
+                memory_bytes: gpu.memory_bytes,
+            })
+            .collect(),
     })
 }
 

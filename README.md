@@ -93,6 +93,16 @@ Las vulnerabilidades se reportan en privado: ver [SECURITY.md](SECURITY.md).
 - Para compilar con Fusion: `gcc` o `clang` en el equipo que compila. Los Workers que compilan para otros necesitan bubblewrap (`bwrap`), pero no un compilador.
 - Para compilar Fusion: Rust 1.85 o más nuevo.
 
+**Compatibilidad** (01-01-2027):
+
+| Dónde | x86_64 | ARM64 | Cómo se comprueba |
+|---|---|---|---|
+| Debian estable, Ubuntu 24.04, Fedora, Arch, openSUSE Tumbleweed (glibc) | Sí | Debian trixie | El CI compila y pasa todas las pruebas, la caja incluida, en cada cambio |
+| Alpine (musl) | Sí | Sí | Igual, en el CI |
+| Pop!_OS, Ubuntu, Manjaro y Parrot en equipos reales (ASUS, X280, T410, IdeaPad) | Sí | — | A mano, con las medidas de cada fase |
+
+Los paquetes publicados (`.deb` y `.tar.gz`) son para x86_64 con glibc 2.34 o más nueva (Ubuntu 22.04, Debian 12, Fedora 35 o posteriores). En ARM64 o con musl hay que compilar Fusion desde el código. El Blender de Flatpak o de Snap no sirve para los trabajos aislados.
+
 ---
 
 ## 6. Instalar y empezar

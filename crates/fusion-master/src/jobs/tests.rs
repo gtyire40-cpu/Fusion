@@ -68,6 +68,34 @@ fn submit(dir: &Path, retries: u32) -> Result<String> {
     submit_job(dir, options(retries))
 }
 
+#[test]
+fn more_memory_than_the_chosen_machine_has_is_refused_at_once() -> Result<()> {
+    let (directory, connection) = setup()?;
+    let too_much = |bytes: u64| SubmitOptions {
+        memory_max_bytes: Some(bytes),
+        ..options(0)
+    };
+    // Nothing known of it yet: queued as before.
+    submit_job(directory.path(), too_much(64 << 30))?;
+    connection.execute(
+        "UPDATE nodes SET capabilities_json = '{\"memory\":{\"total_bytes\":8589934592}}'
+         WHERE node_id = 'node-a'",
+        [],
+    )?;
+    let error = submit_job(directory.path(), too_much(9 << 30)).expect_err("never fits");
+    assert!(format!("{error:#}").contains("never fit"), "{error:#}");
+    submit_job(directory.path(), too_much(8 << 30))?;
+    // Without --node the Master chooses among all of them: not refused here.
+    submit_job(
+        directory.path(),
+        SubmitOptions {
+            node: None,
+            ..too_much(9 << 30)
+        },
+    )?;
+    Ok(())
+}
+
 /// The time zone belongs to the whole process, so it runs in its own.
 #[test]
 fn at_reads_this_machines_clock() -> Result<()> {

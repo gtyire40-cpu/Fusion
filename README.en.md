@@ -93,6 +93,16 @@ Report vulnerabilities privately: see [SECURITY.en.md](SECURITY.en.md).
 - To build with Fusion: `gcc` or `clang` on the building machine. Workers that build for others need bubblewrap (`bwrap`), not a compiler.
 - To build Fusion: Rust 1.85 or newer.
 
+**Compatibility** (01-01-2027):
+
+| Where | x86_64 | ARM64 | How it is checked |
+|---|---|---|---|
+| Debian stable, Ubuntu 24.04, Fedora, Arch, openSUSE Tumbleweed (glibc) | Yes | Debian trixie | CI builds and passes every test, the sandbox included, on every change |
+| Alpine (musl) | Yes | Yes | The same, in CI |
+| Pop!_OS, Ubuntu, Manjaro and Parrot on real machines (ASUS, X280, T410, IdeaPad) | Yes | — | By hand, with each phase's measurements |
+
+The published packages (`.deb` and `.tar.gz`) are for x86_64 with glibc 2.34 or newer (Ubuntu 22.04, Debian 12, Fedora 35 or later). On ARM64 or with musl, Fusion must be built from source. Blender from Flatpak or Snap does not work for sandboxed jobs.
+
 ---
 
 ## 6. Install and start

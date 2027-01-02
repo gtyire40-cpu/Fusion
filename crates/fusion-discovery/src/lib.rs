@@ -19,6 +19,18 @@ pub struct HardwareSnapshot {
     pub network_interfaces: Vec<NetworkInterface>,
     pub primary_local_ip: Option<String>,
     pub master_latency_ms: Option<f64>,
+    /// C12: only shown; Fusion does not use them yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpus: Vec<Gpu>,
+}
+
+/// A graphics card as Linux lists it, read without waking it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Gpu {
+    pub vendor: String,
+    pub name: String,
+    pub driver: Option<String>,
+    pub memory_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -34,6 +46,10 @@ pub struct CpuCapabilities {
     pub load_average_1: Option<f64>,
     pub load_average_5: Option<f64>,
     pub load_average_15: Option<f64>,
+    /// x86-64 instruction level, "x86-64-v1" to "x86-64-v4" (C12). None on
+    /// other processors and from older Workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -82,6 +98,8 @@ impl Default for SystemPaths {
 pub struct HardwareProbe {
     paths: SystemPaths,
     previous_cpu_times: Option<(u64, u64)>,
+    // shortcut: read once, so a card plugged in later shows after a restart.
+    gpus: Option<Vec<Gpu>>,
 }
 
 impl HardwareProbe {
@@ -96,13 +114,19 @@ impl HardwareProbe {
     ) -> Result<HardwareSnapshot> {
         let interfaces = collect_network_interfaces(&self.paths.sys_root)?;
         let primary_local_ip = local_ip_for_master(master);
-        collect_from_sources(
+        let mut snapshot = collect_from_sources(
             &self.paths,
             interfaces,
             primary_local_ip,
             master_latency_ms,
             &mut self.previous_cpu_times,
-        )
+        )?;
+        let sys_root = &self.paths.sys_root;
+        snapshot.gpus = self
+            .gpus
+            .get_or_insert_with(|| read_gpus(sys_root, &PCI_IDS.map(Path::new)))
+            .clone();
+        Ok(snapshot)
     }
 }
 
@@ -238,12 +262,14 @@ fn collect_from_sources(
         primary_local_ip,
         master_latency_ms: master_latency_ms
             .filter(|latency| latency.is_finite() && *latency >= 0.0),
+        gpus: Vec::new(),
     })
 }
 
 fn parse_cpu_info(contents: &str) -> Result<CpuCapabilities> {
     let mut vendor = None;
     let mut model = None;
+    let mut flags = None;
     let mut logical_threads = 0_u32;
     let mut physical_cores = BTreeSet::new();
     let mut socket_core_counts = BTreeMap::<String, u32>::new();
@@ -266,6 +292,7 @@ fn parse_cpu_info(contents: &str) -> Result<CpuCapabilities> {
                 "model name" | "Hardware" | "Processor" if model.is_none() => {
                     model = Some(value.to_owned())
                 }
+                "flags" if flags.is_none() => flags = Some(value.to_owned()),
                 "physical id" => physical_id = Some(value.to_owned()),
                 "core id" => core_id = Some(value.to_owned()),
                 "cpu cores" => {
@@ -331,8 +358,111 @@ fn parse_cpu_info(contents: &str) -> Result<CpuCapabilities> {
         architecture: std::env::consts::ARCH.to_owned(),
         physical_cores,
         logical_threads,
+        level: (std::env::consts::ARCH == "x86_64")
+            .then(|| x86_level(flags.as_deref().unwrap_or_default()))
+            .flatten(),
         ..CpuCapabilities::default()
     })
+}
+
+/// The x86-64 level (psABI) the flags of /proc/cpuinfo reach. None without
+/// flags: nothing to say.
+fn x86_level(flags: &str) -> Option<String> {
+    let has: BTreeSet<&str> = flags.split_whitespace().collect();
+    if has.is_empty() {
+        return None;
+    }
+    // lahf_lm, pni (SSE3) and abm (LZCNT) are how Linux names them.
+    let levels: [&[&str]; 3] = [
+        &[
+            "cx16", "lahf_lm", "popcnt", "pni", "sse4_1", "sse4_2", "ssse3",
+        ],
+        &[
+            "avx", "avx2", "bmi1", "bmi2", "f16c", "fma", "abm", "movbe", "xsave",
+        ],
+        &["avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl"],
+    ];
+    let reached = levels
+        .iter()
+        .take_while(|needed| needed.iter().all(|flag| has.contains(flag)))
+        .count();
+    Some(format!("x86-64-v{}", reached + 1))
+}
+
+/// Where distributions keep the names of PCI devices.
+const PCI_IDS: [&str; 3] = [
+    "/usr/share/hwdata/pci.ids",
+    "/usr/share/misc/pci.ids",
+    "/usr/share/pci.ids",
+];
+
+/// The graphics cards under /sys/class/drm. Only files the kernel keeps
+/// itself are read (ids, driver, amdgpu's memory), never the card: one
+/// asleep stays asleep.
+fn read_gpus(sys_root: &Path, pci_ids: &[&Path]) -> Vec<Gpu> {
+    let Ok(cards) = fs::read_dir(sys_root.join("class/drm")) else {
+        return Vec::new();
+    };
+    let mut cards: Vec<PathBuf> = cards
+        .flatten()
+        .filter(|card| {
+            let name = card.file_name();
+            let name = name.to_string_lossy();
+            name.strip_prefix("card").is_some_and(|number| {
+                !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+            })
+        })
+        .map(|card| card.path().join("device"))
+        .collect();
+    cards.sort();
+    let read = |path: PathBuf| {
+        fs::read_to_string(path)
+            .ok()
+            .map(|text| text.trim().to_owned())
+    };
+    let names = pci_ids
+        .iter()
+        .find_map(|path| fs::read_to_string(path).ok());
+    cards
+        .into_iter()
+        .filter_map(|device| {
+            let vendor_id = read(device.join("vendor"))?;
+            let device_id = read(device.join("device"))?;
+            let (vendor_id, device_id) = (
+                vendor_id.trim_start_matches("0x").to_lowercase(),
+                device_id.trim_start_matches("0x").to_lowercase(),
+            );
+            let (vendor, name) = names
+                .as_deref()
+                .and_then(|names| pci_name(names, &vendor_id, &device_id))
+                .unwrap_or_else(|| (vendor_id.clone(), device_id.clone()));
+            Some(Gpu {
+                vendor,
+                name,
+                driver: fs::read_link(device.join("driver"))
+                    .ok()
+                    .and_then(|link| Some(link.file_name()?.to_str()?.to_owned())),
+                memory_bytes: read(device.join("mem_info_vram_total"))
+                    .and_then(|bytes| bytes.parse().ok()),
+            })
+        })
+        .collect()
+}
+
+/// The vendor's and the device's names in pci.ids ("1002  Advanced Micro
+/// Devices…", then "\t1900  Phoenix…"). The vendor alone if the device is
+/// not there.
+fn pci_name(names: &str, vendor_id: &str, device_id: &str) -> Option<(String, String)> {
+    let mut lines = names.lines().skip_while(|line| {
+        line.starts_with('#') || line.starts_with('\t') || !line.starts_with(vendor_id)
+    });
+    let vendor = lines.next()?.get(vendor_id.len()..)?.trim().to_owned();
+    let device = lines
+        .take_while(|line| line.starts_with('\t') || line.starts_with('#') || line.is_empty())
+        .filter(|line| !line.starts_with("\t\t"))
+        .find_map(|line| line.strip_prefix('\t')?.strip_prefix(device_id))
+        .map_or_else(|| device_id.to_owned(), |name| name.trim().to_owned());
+    Some((vendor, device))
 }
 
 fn parse_cpu_times(contents: &str) -> Result<(u64, u64)> {
@@ -621,6 +751,88 @@ fn unix_time_ms() -> Result<i64> {
                 "la hora del sistema pasa del rango admitido"
             )
         })
+}
+
+#[cfg(test)]
+mod c12_tests {
+    use super::*;
+
+    #[test]
+    fn the_instruction_level_is_the_highest_whole_one() {
+        assert_eq!(x86_level(""), None);
+        assert_eq!(x86_level("fpu sse2").as_deref(), Some("x86-64-v1"));
+        let v2 = "cx16 lahf_lm popcnt pni sse4_1 sse4_2 ssse3";
+        assert_eq!(x86_level(v2).as_deref(), Some("x86-64-v2"));
+        let v3 = format!("{v2} avx avx2 bmi1 bmi2 f16c fma abm movbe xsave");
+        assert_eq!(x86_level(&v3).as_deref(), Some("x86-64-v3"));
+        // AVX-512 without v3 is not v4.
+        let odd = format!("{v2} avx512f avx512bw avx512cd avx512dq avx512vl");
+        assert_eq!(x86_level(&odd).as_deref(), Some("x86-64-v2"));
+        let v4 = format!("{v3} avx512f avx512bw avx512cd avx512dq avx512vl");
+        assert_eq!(x86_level(&v4).as_deref(), Some("x86-64-v4"));
+    }
+
+    #[test]
+    fn graphics_cards_are_named_from_pci_ids_and_left_asleep() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let card = |name: &str, vendor: &str, device: &str, driver: Option<&str>| -> Result<()> {
+            let dir = root.path().join("class/drm").join(name).join("device");
+            fs::create_dir_all(&dir)?;
+            fs::write(dir.join("vendor"), format!("{vendor}\n"))?;
+            fs::write(dir.join("device"), format!("{device}\n"))?;
+            if let Some(driver) = driver {
+                std::os::unix::fs::symlink(
+                    format!("../../bus/pci/drivers/{driver}"),
+                    dir.join("driver"),
+                )?;
+            }
+            Ok(())
+        };
+        card("card1", "0x10de", "0x2d99", Some("nvidia"))?;
+        card("card0", "0x1002", "0x1900", Some("amdgpu"))?;
+        fs::write(
+            root.path()
+                .join("class/drm/card0/device/mem_info_vram_total"),
+            "536870912\n",
+        )?;
+        // Connectors are not cards.
+        fs::create_dir_all(root.path().join("class/drm/card0-eDP-1"))?;
+        let ids = root.path().join("pci.ids");
+        fs::write(
+            &ids,
+            "# comment\n1002  Advanced Micro Devices, Inc. [AMD/ATI]\n\t1900  Phoenix3\n\t\t1043 1234  Some laptop\n\
+             10de  NVIDIA Corporation\n\t2d98  Another\n",
+        )?;
+        let gpus = read_gpus(root.path(), &[Path::new("/no/such/pci.ids"), &ids]);
+        assert_eq!(gpus.len(), 2);
+        assert_eq!(gpus[0].vendor, "Advanced Micro Devices, Inc. [AMD/ATI]");
+        assert_eq!(gpus[0].name, "Phoenix3");
+        assert_eq!(gpus[0].driver.as_deref(), Some("amdgpu"));
+        assert_eq!(gpus[0].memory_bytes, Some(536_870_912));
+        // A device pci.ids does not know yet: its id.
+        assert_eq!(
+            (gpus[1].vendor.as_str(), gpus[1].name.as_str()),
+            ("NVIDIA Corporation", "2d99")
+        );
+        assert_eq!(gpus[1].memory_bytes, None);
+        // Without pci.ids, ids only.
+        let bare = read_gpus(root.path(), &[]);
+        assert_eq!(
+            (bare[0].vendor.as_str(), bare[0].name.as_str()),
+            ("1002", "1900")
+        );
+        assert!(read_gpus(&root.path().join("none"), &[]).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_snapshot_from_an_older_worker_still_reads() -> Result<()> {
+        let old: HardwareSnapshot = serde_json::from_str(
+            r#"{"observed_unix_ms":1,"cpu":{"vendor":"v","model":"m","architecture":"x86_64","physical_cores":null,"logical_threads":4,"max_frequency_mhz":null,"utilization_percent":null,"temperature_celsius":null,"load_average_1":null,"load_average_5":null,"load_average_15":null},"memory":{"total_bytes":1,"used_bytes":0,"available_bytes":1,"free_bytes":1},"network_interfaces":[],"primary_local_ip":null,"master_latency_ms":null}"#,
+        )?;
+        assert!(old.gpus.is_empty() && old.cpu.level.is_none());
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -128,7 +128,7 @@ Details (crate `fusion-scheduler`, no network or clock, tested with a simulation
 - **Measured network:** a least-squares regression separates latency and time per byte.
 - **Ties:** the building machine wins, then the node name.
 - **Copy of the straggler:** at the end of the build, with a free slot, if a running unit would finish sooner in that slot (with a 20 % margin), a copy is started; the first wins. At most one copy per unit.
-- **Failures:** if a Worker fails or disconnects, the unit is placed again; if it fails on two, it is compiled on the machine. A Worker that fails its calibration or 3 units in a row is left out for 60 s. If a unit takes more than three times the estimate plus 10 s, a copy is started on the machine. An error in the code itself is returned as is.
+- **Failures:** if a Worker fails or disconnects, the unit is placed again; if it fails on two, it is compiled on the machine. A Worker that fails its calibration or 3 units in a row is left out for 60 s. If a unit takes more than three times the estimate plus 10 s (plus 1 s if the estimate comes from an earlier build of that unit: in 2585 measured units, the latest was 0.19 s over), a copy is started on the machine. An error in the code itself is returned as is.
 - **Several builds at once:** units someone waits for first, ahead-of-time ones after.
 
 In the simulation, from the second build the result is within 0.5 % of the lower bound no algorithm can beat.

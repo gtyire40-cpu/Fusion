@@ -209,6 +209,10 @@ impl JobRegistry {
         if let Ok(program) = std::env::current_exe() {
             registry.add_benchmark(program);
         }
+        if registry.ticked_shadowed(data_dir) {
+            let text = ticked_shadowed_text();
+            eprintln!("{}", fusion_i18n::t!("WARNING: {text}", "AVISO: {text}"));
+        }
         registry.add_ticked(data_dir);
         for (name, spec) in &registry.types {
             if let Some(shown) = shows_data(data_dir, &spec.read_only) {
@@ -544,6 +548,15 @@ impl JobRegistry {
             }
             Err(why) => drop(self.off.insert(name.to_owned(), why)),
         }
+    }
+
+    /// The panel's Blender box is ticked, but job-types.json has that type
+    /// too: the file wins and the box changes nothing (its owner may expect
+    /// results kept).
+    fn ticked_shadowed(&self, data_dir: &Path) -> bool {
+        let name = fusion_build::blender::RENDER_TYPE;
+        crate::helps::ticked(data_dir).contains(crate::helps::BLENDER)
+            && (self.types.contains_key(name) || self.off.contains_key(name))
     }
 
     /// Why a type of this Worker was left out as it was read.
@@ -1155,6 +1168,14 @@ fn sandbox_unsaid(name: &str, file: &Path) -> String {
     )
 }
 
+fn ticked_shadowed_text() -> String {
+    let name = fusion_build::blender::RENDER_TYPE;
+    fusion_i18n::t!(
+        "Blender is ticked in the panel, but job-types.json has its own {name:?}, which wins: the box changes nothing (with it, renders can keep their results). To use the box, remove {name:?} from job-types.json and restart the Worker",
+        "Blender está marcado en el panel, pero job-types.json tiene su propio {name:?}, y manda ese: la casilla no cambia nada (con ella, los renders pueden guardar sus resultados). Para usar la casilla, quita {name:?} de job-types.json y reinicia el Worker"
+    )
+}
+
 fn sheet_not_used(name: &str) -> String {
     fusion_i18n::t!(
         "the sheet {name:?} is not used: this Worker already has its own type with that name (job-types.json, or built in), which wins",
@@ -1267,6 +1288,7 @@ impl JobRegistry {
         let path = data_dir.join(JOB_TYPES_FILE);
         let (file, mut registry) = Self::own(data_dir)?;
         // As the Worker starts: also the Blender ticked in the panel.
+        let shadowed = registry.ticked_shadowed(data_dir);
         registry.add_ticked(data_dir);
         let unused = registry.add_sheets(data_dir);
         let sandbox = registry
@@ -1455,6 +1477,13 @@ impl JobRegistry {
                 report.warnings.push(sheet_not_used(name));
             }
             reports.push(report);
+        }
+        let render = fusion_build::blender::RENDER_TYPE;
+        if let Some(report) = reports
+            .iter_mut()
+            .find(|one| shadowed && one.name == render)
+        {
+            report.warnings.push(ticked_shadowed_text());
         }
         Ok((file, reports))
     }
@@ -2143,6 +2172,32 @@ mod tests {
             reports.iter().any(|report| report.name == name),
             "{reports:?}"
         );
+        let said = |reports: &[TypeReport]| {
+            let mut warnings = reports.iter().flat_map(|report| &report.warnings);
+            warnings.any(|warning| warning.contains("job-types.json"))
+        };
+        assert!(!said(&reports), "{reports:?}");
+        // With a blender-render of its own in job-types.json the box changes
+        // nothing: said, so its owner does not expect results kept.
+        fs::write(
+            dir.path().join(JOB_TYPES_FILE),
+            format!(r#"{{ "{name}": {{ "program": "/bin/echo", "adapter": "blender" }} }}"#),
+        )
+        .expect("job types");
+        let (_, reports) = JobRegistry::report(dir.path()).expect("report");
+        let own = reports
+            .iter()
+            .find(|report| report.name == name)
+            .expect(name);
+        assert!(
+            own.warnings
+                .iter()
+                .any(|warning| warning.contains("job-types.json")),
+            "{own:?}"
+        );
+        fs::remove_file(dir.path().join(crate::helps::HELPS_FILE)).expect("untick");
+        let (_, reports) = JobRegistry::report(dir.path()).expect("report");
+        assert!(!said(&reports), "{reports:?}");
     }
 
     /// A1: Blender does not read OMP_NUM_THREADS; its adapter is told by

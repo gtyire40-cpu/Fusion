@@ -528,6 +528,15 @@ message NodeCapabilities {
   repeated NetworkInterface network_interfaces = 5;
   optional string primary_local_ip = 6;
   optional double master_latency_ms = 7;
+  // C12: only shown, not used to place jobs. Older Workers send none.
+  repeated Gpu gpus = 8;
+}
+
+message Gpu {
+  string vendor = 1;
+  string name = 2;
+  optional string driver = 3;
+  optional uint64 memory_bytes = 4;
 }
 
 message ResourceUpdate {
@@ -546,6 +555,8 @@ message CpuCapabilities {
   optional double load_average_1 = 9;
   optional double load_average_5 = 10;
   optional double load_average_15 = 11;
+  // C12: "x86-64-v1" to "x86-64-v4"; absent elsewhere and from older Workers.
+  optional string level = 12;
 }
 
 message MemoryCapabilities {

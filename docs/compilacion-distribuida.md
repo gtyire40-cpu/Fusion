@@ -128,7 +128,7 @@ Detalles (crate `fusion-scheduler`, sin red ni reloj, probado con una simulació
 - **Red medida:** una regresión por mínimos cuadrados separa latencia y tiempo por byte.
 - **Empates:** gana el equipo que compila, y después el nombre del nodo.
 - **Copia de la rezagada:** al final del build, con un hueco libre, si una unidad en marcha acabaría antes en ese hueco (con un 20 % de margen), se lanza una copia; vale la primera. Como mucho una copia por unidad.
-- **Fallos:** si un Worker falla o se desconecta, la unidad se coloca otra vez; si falla en dos, se compila en el equipo. Un Worker que falla su calibración o 3 unidades seguidas queda fuera 60 s. Si una unidad tarda más del triple de lo estimado más 10 s, se lanza una copia en el equipo. Un error del propio código se devuelve tal cual.
+- **Fallos:** si un Worker falla o se desconecta, la unidad se coloca otra vez; si falla en dos, se compila en el equipo. Un Worker que falla su calibración o 3 unidades seguidas queda fuera 60 s. Si una unidad tarda más del triple de lo estimado más 10 s (más 1 s si lo estimado sale de una compilación anterior de esa unidad: en 2585 unidades medidas, la que más se pasó lo hizo en 0,19 s), se lanza una copia en el equipo. Un error del propio código se devuelve tal cual.
 - **Varios builds a la vez:** primero las unidades que alguien espera, después las anticipadas.
 
 En la simulación, desde el segundo build el resultado queda a menos de un 0,5 % de la cota inferior que ningún algoritmo puede batir.
